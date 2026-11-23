@@ -753,6 +753,7 @@ public class SensorServiceTests
     {
         var s = SensorService.Read();
         Assert.True(s.RamTotal > 0);
+        Assert.InRange(s.RamUsed, 0, s.RamTotal);
         Assert.InRange(s.CpuUse, 0, 100);
         Assert.InRange(s.DiskActive, 0, 100);
     }

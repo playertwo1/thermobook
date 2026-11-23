@@ -56,7 +56,7 @@ internal sealed class SensorService : IDisposable
 
     public static Snapshot Read()
     {
-        var cpu = First("SELECT PercentProcessorUtility, PercentProcessorPerformance, ProcessorFrequency FROM Win32_PerfFormattedData_Counters_ProcessorInformation WHERE Name='_Total'");
+        var cpu = First("SELECT PercentProcessorTime, PercentProcessorPerformance, ProcessorFrequency FROM Win32_PerfFormattedData_Counters_ProcessorInformation WHERE Name='_Total'");
         double perf = D(cpu?["PercentProcessorPerformance"]);
 
         var engines = Query("SELECT Name, UtilizationPercentage FROM Win32_PerfFormattedData_GPUPerformanceCounters_GPUEngine")
@@ -69,7 +69,8 @@ internal sealed class SensorService : IDisposable
 
         var os = First("SELECT TotalVisibleMemorySize, FreePhysicalMemory FROM Win32_OperatingSystem");
         double ramTotal = D(os?["TotalVisibleMemorySize"]) * 1024;
-        double ramFree = D(os?["FreePhysicalMemory"]) * 1024;
+        var memory = First("SELECT AvailableKBytes FROM Win32_PerfFormattedData_PerfOS_Memory");
+        double ramAvailable = D(memory?["AvailableKBytes"] ?? os?["FreePhysicalMemory"]) * 1024;
 
         var disk = First("SELECT PercentIdleTime, DiskReadBytesPersec, DiskWriteBytesPersec FROM Win32_PerfFormattedData_PerfDisk_PhysicalDisk WHERE Name='_Total'");
         var c = First("SELECT FreeSpace FROM Win32_LogicalDisk WHERE DeviceID='C:'");
@@ -81,11 +82,11 @@ internal sealed class SensorService : IDisposable
             .ToArray();
 
         return new Snapshot(
-            CpuUse: Math.Min(100, D(cpu?["PercentProcessorUtility"])),
+            CpuUse: Math.Clamp(D(cpu?["PercentProcessorTime"]), 0, 100),
             CpuGHz: D(cpu?["ProcessorFrequency"]) * perf / 100_000.0,
             CpuPerf: perf,
             Gpu: gpu.All, Gpu3D: gpu.ThreeD, GpuVideo: gpu.Video, GpuMem: gpuMem,
-            RamUsed: ramTotal - ramFree, RamTotal: ramTotal,
+            RamUsed: Math.Clamp(ramTotal - ramAvailable, 0, ramTotal), RamTotal: ramTotal,
             DiskActive: Math.Clamp(100 - D(disk?["PercentIdleTime"]), 0, 100),
             DiskRead: D(disk?["DiskReadBytesPersec"]),
             DiskWrite: D(disk?["DiskWriteBytesPersec"]),
