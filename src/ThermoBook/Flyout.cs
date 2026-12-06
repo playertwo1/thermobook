@@ -12,7 +12,25 @@ internal static class FlyoutText
 
     private static string Pct(double v) => double.IsFinite(v) ? $"{v:0}%" : "–";
 
-    public static List<FlyoutLine> Lines(Snapshot s, PowerMode? mode, bool background, bool auto = false)
+    private static string Rate(double bytesPerSec) =>
+        bytesPerSec >= 1024 * 1024 ? $"{bytesPerSec / 1048576:0.#} MB/s" : $"{bytesPerSec / 1024:0} KB/s";
+
+    /// <summary>Linhas "Apps com mais CPU/memória/disco"; categoria sem ninguém acima do ruído não aparece.</summary>
+    public static List<FlyoutLine> AppLines(TopApps? top)
+    {
+        var l = new List<FlyoutLine>();
+        if (top is null) return l;
+        void Add(string title, IReadOnlyList<AppUsage> apps, Func<AppUsage, string> value)
+        {
+            if (apps.Count > 0) l.Add(new($"{title}: {string.Join(" · ", apps.Select(a => $"{a.Name} {value(a)}"))}"));
+        }
+        Add("Mais CPU", top.Cpu, a => $"{a.Cpu:0}%");
+        Add("Mais RAM", top.Memory, a => MainForm.Bytes(a.Memory));
+        Add("Mais disco", top.Disk, a => Rate(a.Disk));
+        return l;
+    }
+
+    public static List<FlyoutLine> Lines(Snapshot s, PowerMode? mode, bool background, bool auto = false, TopApps? top = null)
     {
         var l = new List<FlyoutLine>();
         if (s.Temps.Length == 0) l.Add(new("Temperatura: indisponível"));
@@ -30,6 +48,7 @@ internal static class FlyoutText
         l.Add(new($"Disco: {Pct(s.DiskActive)}"));
         l.Add(new($"Modo: {mode?.Name ?? "Personalizado"}{(auto ? " · automático" : "")}"));
         l.Add(new($"Segundo plano: {(background ? "ligado" : "desligado")}"));
+        l.AddRange(AppLines(top));
         return l;
     }
 }
@@ -107,17 +126,18 @@ internal sealed class PillFlyout : IDisposable
     private readonly PillForm _pill;
     private readonly FlyoutForm _form = new();
     private readonly System.Windows.Forms.Timer _show = new() { Interval = 300 }, _hide = new() { Interval = 150 };
+    private readonly ProcessSampler _sampler = new();
     private Snapshot? _latest;
 
     public PillFlyout(PillForm pill)
     {
         _pill = pill;
-        pill.MouseEnter += (_, _) => { _hide.Stop(); if (!_form.Visible) _show.Start(); };
-        pill.MouseLeave += (_, _) => { _show.Stop(); if (_form.Visible) _hide.Start(); };
+        pill.MouseEnter += (_, _) => { _hide.Stop(); if (!_form.Visible) _show.Start(); _sampler.Start(); };
+        pill.MouseLeave += (_, _) => { _show.Stop(); if (_form.Visible) _hide.Start(); else _sampler.Stop(); };
         pill.MouseDown += (_, _) => Hide(); // arrastar ou clicar fecha o flyout
         pill.VisibleChanged += (_, _) => { if (!pill.Visible) Hide(); };
         _show.Tick += (_, _) => { _show.Stop(); if (pill.Visible && _latest is not null) ShowNow(); };
-        _hide.Tick += (_, _) => { _hide.Stop(); _form.Hide(); };
+        _hide.Tick += (_, _) => { _hide.Stop(); _form.Hide(); _sampler.Stop(); };
     }
 
     public void Update(Snapshot s)
@@ -130,7 +150,7 @@ internal sealed class PillFlyout : IDisposable
     {
         if (_latest is null) return;
         float scale = _pill.DeviceDpi / 96f;
-        _form.SetLines(FlyoutText.Lines(_latest, _pill.Mode, _pill.Background, _pill.Auto), scale);
+        _form.SetLines(FlyoutText.Lines(_latest, _pill.Mode, _pill.Background, _pill.Auto, _sampler.Latest), scale);
         var area = Screen.FromControl(_pill).WorkingArea;
         _form.Location = FlyoutPlacement.Place(_pill.Bounds, _pill.PillOrientation, _form.Size, area, (int)Math.Round(GapLogical * scale));
     }
@@ -146,12 +166,14 @@ internal sealed class PillFlyout : IDisposable
         _show.Stop();
         _hide.Stop();
         _form.Hide();
+        _sampler.Stop();
     }
 
     public void Dispose()
     {
         _show.Dispose();
         _hide.Dispose();
+        _sampler.Dispose();
         _form.Dispose();
     }
 }

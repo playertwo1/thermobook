@@ -3234,3 +3234,63 @@ public class AutoModeTests
         Assert.False(alerta.Active);
     }
 }
+
+
+public class TopAppsTests
+{
+    private static ProcRaw P(int pid, string name, long cpu, long mem, ulong io) => new(pid, name, cpu, mem, io);
+
+    [Fact]
+    public void SomaProcessosDeMesmoNomeEOrdenaPorCpu()
+    {
+        // 2 s, 4 núcleos: 8 s de CPU disponíveis. chrome usou 1 s + 1 s = 25%; code usou 0,4 s = 5%.
+        var prev = new[] { P(10, "chrome", 0, 100, 0), P(11, "chrome", 0, 50, 0), P(20, "code", 0, 70, 0) };
+        var cur = new[] { P(10, "chrome", 10_000_000, 100, 0), P(11, "chrome", 10_000_000, 50, 0), P(20, "code", 4_000_000, 70, 0) };
+        var top = TopAppsCalc.Compute(prev, cur, 2, 4);
+        Assert.Equal(["chrome", "code"], top.Cpu.Select(a => a.Name));
+        Assert.Equal(25, top.Cpu[0].Cpu, 3);
+        Assert.Equal(5, top.Cpu[1].Cpu, 3);
+        Assert.Equal(150, top.Memory[0].Memory);
+    }
+
+    [Fact]
+    public void DiscoEmBytesPorSegundoEIgnoraRuido()
+    {
+        var prev = new[] { P(1, "a", 0, 1, 0), P(2, "b", 0, 1, 0) };
+        var cur = new[] { P(1, "a", 0, 1, 20_000_000), P(2, "b", 0, 1, 100) };
+        var top = TopAppsCalc.Compute(prev, cur, 2, 4);
+        Assert.Single(top.Disk);
+        Assert.Equal(10_000_000, top.Disk[0].Disk, 3);
+        Assert.Empty(top.Cpu);
+    }
+
+    [Fact]
+    public void ProcessoNovoOuPidReaproveitadoNaoContaCpuNemDisco()
+    {
+        var prev = new[] { P(1, "a", 50_000_000, 1, 5_000_000_000) };
+        var cur = new[] { P(1, "outro", 100, 1, 10), P(2, "novo", 90_000_000, 5, 9_000_000_000) };
+        var top = TopAppsCalc.Compute(prev, cur, 1, 1);
+        Assert.Empty(top.Cpu);
+        Assert.Empty(top.Disk);
+        Assert.Equal("novo", top.Memory[0].Name);
+    }
+
+    [Fact]
+    public void LimitaAosTresMaiores()
+    {
+        var prev = Enumerable.Range(1, 6).Select(i => P(i, $"p{i}", 0, 0, 0)).ToArray();
+        var cur = Enumerable.Range(1, 6).Select(i => P(i, $"p{i}", i * 10_000_000, i, 0)).ToArray();
+        Assert.Equal(["p6", "p5", "p4"], TopAppsCalc.Compute(prev, cur, 10, 1).Cpu.Select(a => a.Name));
+    }
+
+    [Fact]
+    public void FlyoutMostraAppsEOmiteCategoriaVazia()
+    {
+        var top = new TopApps([new("chrome", 12.4, 0, 0)], [new("code", 0, 1_500_000_000, 0)], []);
+        var texts = FlyoutText.AppLines(top).Select(l => l.Text).ToList();
+        Assert.Equal(2, texts.Count);
+        Assert.StartsWith("Mais CPU: chrome 12%", texts[0]);
+        Assert.StartsWith("Mais RAM: code", texts[1]);
+        Assert.Empty(FlyoutText.AppLines(null));
+    }
+}

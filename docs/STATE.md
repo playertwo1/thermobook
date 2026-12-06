@@ -71,6 +71,7 @@ Confirmar com o dono antes da subfase indicada. Se não houver resposta, siga a 
 
 ## Notas da última sessão
 
+- Extra (fora do roadmap): o flyout da pílula mostra os 3 apps que mais usam CPU, RAM e disco (agrupados por nome). `ProcessSampler` amostra a cada 2 s só enquanto o flyout está aberto. 407 testes. **Não rodei o app**: falta ver no PC se os valores batem com o Gerenciador de Tarefas.
 - 13.2: `TrayApp.RunAutoMode` (tique de 1 s) + `PollProcesses` (timer de 5 s fora da interface) + `ModeState.Auto` mostrado no flyout, painel rápido, pílula (leitor de tela) e dica da bandeja. Ligar só pelo `settings.json` até a 13.3. Não rodei o app. 281 testes.
 - 13.1: `AutoMode` (regras puras, edge-triggered: só pede troca quando o modo desejado muda), `AutoRules`/`ProgramRule`, `Settings.Auto` (null = nunca configurado) e `TempAlert.Active`. Nada ligado ao app ainda (13.2). 280 testes passando.
 - Roadmap novo (fases 13–18) com os itens 1–5 do backlog; fases 0–12 e o STATE da v0.2 arquivados em `docs/archive/`. Nenhum código mudou.

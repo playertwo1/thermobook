@@ -47,6 +47,7 @@ Mapa do repositório. Se criar ou mover um arquivo importante, atualize aqui.
 | `src/ThermoBook/Services/UpdateService.cs` | Fase 17: versão e consulta à API de Releases do GitHub (só verifica). |
 | `src/ThermoBook/Services/UpdateInstaller.cs` | Fase 17: baixa o instalador, confere o SHA-256 e o roda em modo silencioso. |
 | `src/ThermoBook/Services/NvidiaSensor.cs` | Fase 15: temperatura da GPU NVIDIA pela NVML (nvml.dll do driver); nulo sem NVIDIA. |
+| `src/ThermoBook/Services/ProcessSampler.cs` | Apps que mais usam CPU, RAM e disco no flyout da pílula: leitura de processos em thread de fundo só com o flyout aberto e cálculo puro (`TopAppsCalc`). |
 | `src/ThermoBook/ToolsPage.cs` | Aba Ferramentas: limpeza (11.2) e otimização do Windows (11.3: itens marcáveis, Aplicar, Desfazer). |
 | `tests/ThermoBook.Tests/CoreTests.cs` | Testes xUnit. |
 | `installer/ThermoBook.iss` | Instalador Inno Setup. |
