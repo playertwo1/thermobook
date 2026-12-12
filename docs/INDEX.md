@@ -52,8 +52,9 @@ Mapa do repositório. Se criar ou mover um arquivo importante, atualize aqui.
 | `tests/ThermoBook.Tests/CoreTests.cs` | Testes xUnit. |
 | `installer/ThermoBook.iss` | Instalador Inno Setup. |
 | `.github/workflows/build.yml` | Build e testes em push/PR. |
+| `.github/workflows/hygiene.yml` | Higiene do repositório em push/PR (bloqueia arquivos > 500 KB sem allowlist e binários `.exe`/`.zip`/`.dll`/`.docx`). |
 | `.github/workflows/release.yml` | Tag `v*` → instalador na GitHub Release. |
-| `prototype/Monitor_Temperatura.ps1` | Protótipo original em PowerShell (referência). |
+| [`prototype/Monitor_Temperatura.ps1` (tag `v0.4.1`)](https://github.com/playertwo1/thermobook/blob/v0.4.1/prototype/Monitor_Temperatura.ps1) | Protótipo original em PowerShell (arquivado no histórico Git). |
 
 ## Arquivos previstos na próxima versão
 
