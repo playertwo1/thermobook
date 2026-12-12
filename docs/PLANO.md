@@ -4,7 +4,7 @@ App de bandeja para Windows que mostra temperatura e uso de CPU, GPU, RAM e disc
 
 ## Ponto de partida
 
-O protótipo em PowerShell ([`prototype/Monitor_Temperatura.ps1`](../prototype/Monitor_Temperatura.ps1)) já funciona e validou a ideia:
+O protótipo em PowerShell ([`prototype/Monitor_Temperatura.ps1` na tag `v0.4.1`](https://github.com/playertwo1/thermobook/blob/v0.4.1/prototype/Monitor_Temperatura.ps1)) já funciona e validou a ideia:
 
 - Desligar o Turbo Boost (`PERFBOOSTMODE = 0`) baixou a temperatura de **83–86 °C para 54–57 °C** com o mesmo uso.
 - Todas as leituras funcionam **sem administrador e sem driver**: contadores de desempenho do Windows via WMI.
@@ -77,7 +77,7 @@ thermobook/
   tests/ThermoBook.Tests/   xUnit
   installer/ThermoBook.iss  Inno Setup
   assets/thermobook.ico
-  prototype/                protótipo PowerShell (referência)
+  prototype/                protótipo PowerShell (arquivado na tag v0.4.1)
   .github/workflows/        build.yml (PR/push), release.yml (tag v*)
 ```
 

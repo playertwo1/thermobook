@@ -186,7 +186,7 @@ O instalador sai em `installer\Output\`. A publicação de novas releases é fei
 | [`tests/ThermoBook.Tests/`](tests/ThermoBook.Tests) | Testes xUnit (lógica de encaixe, modos, snapshot do segundo plano, parser das tarefas, registro com chave falsa) |
 | [`installer/`](installer) | Script do Inno Setup |
 | [`docs/`](docs) | [Roadmap](docs/ROADMAP.md), [estado atual](docs/STATE.md), [mapa de arquivos](docs/INDEX.md), [checklist de verificação](docs/VERIFICACAO.md) |
-| [`prototype/`](prototype) | Protótipo original em PowerShell |
+| [`prototype/` (tag `v0.4.1`)](https://github.com/playertwo1/thermobook/blob/v0.4.1/prototype/Monitor_Temperatura.ps1) | Protótipo original em PowerShell (arquivado no histórico Git) |
 
 ## Contribuir
 
