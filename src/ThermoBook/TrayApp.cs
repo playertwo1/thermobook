@@ -431,7 +431,7 @@ internal sealed class TrayApp : ApplicationContext
         _quick.Location = FlyoutPlacement.Place(_pill.Bounds, _pill.PillOrientation, _quick.Size, Screen.FromControl(_pill).WorkingArea, (int)Math.Round(8 * k));
         _quick.Show();
         _quick.Activate();
-        _quick.Focus();
+        _quick.FocusActiveMode();
     }
 
     private void OnTick()
