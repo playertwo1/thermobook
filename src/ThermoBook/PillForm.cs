@@ -20,11 +20,10 @@ internal readonly record struct PillState(int? Temp, int? Cpu, int? Gpu, int? Ra
 /// </summary>
 internal sealed class PillForm : FloatingForm
 {
-    private static readonly Color Bg = Color.Black, Border = Color.FromArgb(0x24, 0x24, 0x24), Fg = Color.FromArgb(0xF4, 0xF4, 0xF6);
+    private static readonly Color Bg = Theme.Bg, Border = Theme.Border, Fg = Theme.Fg;
 
-    private static readonly Color Muted = Color.FromArgb(0xA9, 0xAB, 0xB5), Track = Color.FromArgb(0x24, 0x24, 0x24),
-        CpuColor = Color.FromArgb(0x40, 0x9C, 0xFF), GpuColor = Color.FromArgb(0xB4, 0x82, 0xFF), RamColor = Color.FromArgb(0x3C, 0xC8, 0xC8),
-        DiskColor = Color.FromArgb(0xF0, 0xC8, 0x3C);
+    private static readonly Color Muted = Theme.Muted, Track = Theme.Border,
+        CpuColor = Theme.Cpu, GpuColor = Theme.Gpu, RamColor = Theme.Ram, DiskColor = Theme.Disk;
     private static readonly string[] RowNames = ["Temperatura", "Processador", "GPU", "Memória RAM", "Disco", "Modo de energia"];
 
     private PillState? _state;
@@ -233,7 +232,7 @@ internal sealed class PillForm : FloatingForm
     // Sem vermelho nem laranja: essas cores são só de temperatura e alertas (DESIGN.md).
     private static Color ModeColor(string name) => name switch
     {
-        "Economia" => Color.FromArgb(0x5A, 0xD2, 0x78),
+        "Economia" => Theme.TempOk,
         "Frio" => CpuColor,
         "Eficiência" => RamColor,
         "Equilibrado" => Fg,

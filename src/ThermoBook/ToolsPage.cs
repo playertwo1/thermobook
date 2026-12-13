@@ -36,7 +36,7 @@ internal sealed class ToolsPage : UserControl
     internal readonly CheckBox Trim;
     internal readonly List<(BloatApp App, CheckBox Box)> AppBoxes = [];
     private readonly FlowLayoutPanel _list;
-    private readonly Label _appsNote, _status, _defender;
+    private readonly Label _scheduleAt, _scheduleColon, _appsNote, _status, _defender;
     private readonly Button _clean, _apply, _undo;
 
     /// <param name="root">Só nos testes: chave falsa usada no lugar de HKCU e de HKLM.</param>
@@ -64,6 +64,7 @@ internal sealed class ToolsPage : UserControl
         ForeColor = Theme.Fg;
 
         _list = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoScroll = true, Padding = new Padding(12) };
+        Theme.ApplyDarkExplorer(_list);
         _list.Controls.Add(Theme.Header("Limpeza"));
         _list.Controls.Add(Theme.Note("Temporários, relatórios de erro, cache do Windows Update e cache DNS. Itens em uso são pulados. Pede permissão de administrador."));
         Recycle = Check("Também esvaziar a Lixeira (não tem volta)", @checked: false);
@@ -86,7 +87,9 @@ internal sealed class ToolsPage : UserControl
         ScheduleKind.SelectedIndexChanged += (_, _) => { if (!_syncing) FillDays(); };
         ScheduleApply = Theme.Button("Salvar agendamento (administrador)");
         ScheduleApply.Click += async (_, _) => await ApplyScheduleAsync();
-        _list.Controls.Add(Row(ScheduleKind, ScheduleDay, Caption("às"), ScheduleHour, Caption(":"), ScheduleMinute));
+        _scheduleAt = Caption("às");
+        _scheduleColon = Caption(":");
+        _list.Controls.Add(Row(ScheduleKind, ScheduleDay, _scheduleAt, ScheduleHour, _scheduleColon, ScheduleMinute));
         ScheduleApply.Margin = new Padding(12, 6, 3, 3);
         _list.Controls.Add(ScheduleApply);
         ScheduleLast = new Label { AutoSize = true, MaximumSize = new Size(640, 0), ForeColor = Theme.Muted, Margin = new Padding(12, 2, 3, 6) };
@@ -131,12 +134,17 @@ internal sealed class ToolsPage : UserControl
     private static ComboBox Combo(int width, params string[] items)
     {
         var box = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = width, BackColor = Theme.Raised, ForeColor = Theme.Fg, FlatStyle = FlatStyle.Flat, Margin = new Padding(4, 6, 4, 3) };
+        Theme.ApplyDarkComboBox(box);
         box.Items.AddRange(items);
         return box;
     }
 
-    private static NumericUpDown Number(int min, int max) =>
-        new() { Minimum = min, Maximum = max, Width = 52, BackColor = Theme.Raised, ForeColor = Theme.Fg, BorderStyle = BorderStyle.FixedSingle, Margin = new Padding(4, 6, 4, 3) };
+    private static NumericUpDown Number(int min, int max)
+    {
+        var n = new NumericUpDown { Minimum = min, Maximum = max, Width = 52, BackColor = Theme.Raised, ForeColor = Theme.Fg, BorderStyle = BorderStyle.FixedSingle, Margin = new Padding(4, 6, 4, 3) };
+        Theme.ApplyDarkExplorer(n);
+        return n;
+    }
 
     private static Label Caption(string text) => new() { Text = text, AutoSize = true, ForeColor = Theme.Fg, Margin = new Padding(4, 9, 4, 0) };
 
@@ -159,7 +167,9 @@ internal sealed class ToolsPage : UserControl
         }
         else if (ScheduleKind.SelectedIndex == 2)
             for (int d = 1; d <= 28; d++) ScheduleDay.Items.Add($"dia {d}");
-        ScheduleDay.Enabled = ScheduleHour.Enabled = ScheduleMinute.Enabled = ScheduleKind.SelectedIndex > 0;
+        bool active = ScheduleKind.SelectedIndex > 0;
+        ScheduleDay.Enabled = ScheduleHour.Enabled = ScheduleMinute.Enabled = active;
+        ScheduleDay.Visible = _scheduleAt.Visible = ScheduleHour.Visible = _scheduleColon.Visible = ScheduleMinute.Visible = active;
         if (ScheduleDay.Items.Count > 0) ScheduleDay.SelectedIndex = Math.Clamp(previous, 0, ScheduleDay.Items.Count - 1);
     }
 

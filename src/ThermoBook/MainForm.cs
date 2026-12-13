@@ -16,13 +16,11 @@ internal sealed partial class MainForm : Form
     private const int HistoryLength = 60; // um ponto por segundo: o último minuto
 
     private static readonly Color Bg = Theme.Bg, CardBg = Theme.Raised, Fg = Theme.Fg, Dim = Theme.Muted;
-    private static readonly Color Blue = Color.FromArgb(64, 156, 255), Green = Color.FromArgb(80, 200, 120), Purple = Color.FromArgb(180, 130, 255),
-        Teal = Color.FromArgb(60, 200, 200), Yellow = Color.FromArgb(240, 200, 60);
     private static readonly uint[] TurboOrder = [0, 3, 1, 2, 4];
     private static readonly string[] TabNames = ["Monitor", "Modos", "Ferramentas", "Configurações"]; // na ordem de PanelTab
 
-    private readonly Card _temp = new("Temperatura", Green, 30, 100), _cpu = new("Processador", Blue), _gpu = new("GPU Intel Arc", Green),
-        _ram = new("Memória RAM", Purple), _disk = new("Disco (SSD)", Teal), _bat = new("Bateria", Yellow);
+    private readonly Card _temp = new("Temperatura", Theme.TempOk, 30, 100), _cpu = new("Processador", Theme.Cpu), _gpu = new("GPU", Theme.Gpu),
+        _ram = new("Memória RAM", Theme.Ram), _disk = new("Disco (SSD)", Theme.Disk), _bat = new("Bateria", Theme.Fg);
     private readonly Dictionary<PowerMode, Button> _profileButtons = [];
     private readonly ComboBox _turbo;
     private readonly TrackBar _limit;
@@ -53,6 +51,12 @@ internal sealed partial class MainForm : Form
     internal Control TempGraph => _temp.GraphControl;
     internal Control CpuCard => _cpu;
     internal Control CpuGraph => _cpu.GraphControl;
+    internal (string Title, Color Color) TempCardMeta => (_temp.Title, _temp.CardColor);
+    internal (string Title, Color Color) CpuCardMeta => (_cpu.Title, _cpu.CardColor);
+    internal (string Title, Color Color) GpuCardMeta => (_gpu.Title, _gpu.CardColor);
+    internal (string Title, Color Color) RamCardMeta => (_ram.Title, _ram.CardColor);
+    internal (string Title, Color Color) DiskCardMeta => (_disk.Title, _disk.CardColor);
+    internal (string Title, Color Color) BatteryCardMeta => (_bat.Title, _bat.CardColor);
 
     /// <summary>Os gráficos mostram as últimas 24 h do histórico em vez do último minuto.</summary>
     internal bool DayMode { get; private set; }
@@ -124,6 +128,7 @@ internal sealed partial class MainForm : Form
         // Aba Modos: os 6 modos com descrição e, embaixo, os controles avançados da v0.1.
         var tip = new ToolTip();
         var modes = new FlowLayoutPanel { FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoScroll = true, Padding = new Padding(12) };
+        Theme.ApplyDarkExplorer(modes);
         modes.Controls.Add(Theme.Header("Modo de energia"));
         var table = new TableLayoutPanel { AutoSize = true, ColumnCount = 2, Margin = new Padding(8, 0, 0, 0) };
         var modeDescriptions = new List<Label>();
@@ -151,8 +156,8 @@ internal sealed partial class MainForm : Form
             DropDownStyle = ComboBoxStyle.DropDownList, BackColor = CardBg, ForeColor = Fg,
             Width = 190, Margin = new Padding(4, 8, 14, 0),
         };
-        // Tema escuro nativo só na ComboBox: o modo escuro global do WinForms apaga as cores das bordas dos perfis.
-        _turbo.HandleCreated += (_, _) => SetWindowTheme(_turbo.Handle, "DarkMode_CFD", null);
+        // Tema escuro nativo só nos controles que precisam: o modo escuro global do WinForms apaga as cores das bordas dos perfis.
+        Theme.ApplyDarkComboBox(_turbo);
         foreach (var t in TurboOrder)
         {
             string name = PowerService.TurboNames[t];
@@ -507,6 +512,8 @@ internal sealed partial class MainForm : Form
             Controls.AddRange([_graph, _detail, _value, t]);
         }
 
+        public string Title => _title;
+        public Color CardColor => _color;
         public int HistoryCount => _history.Count;
         public string ValueText => _value.Text;
         public int GraphInvalidationCount => _graph.InvalidationCount;
@@ -636,7 +643,4 @@ internal sealed partial class MainForm : Form
 
     [LibraryImport("dwmapi.dll")]
     private static partial int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
-
-    [LibraryImport("uxtheme.dll", StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int SetWindowTheme(IntPtr hwnd, string? subAppName, string? subIdList);
 }
