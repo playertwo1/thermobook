@@ -114,14 +114,16 @@ internal sealed class FlyoutForm : FloatingForm
     {
         int cap = maxWidth is > 0 ? maxWidth.Value : ComputeMaxWidth(scale);
         if (_lines.SequenceEqual(lines) && _scale == scale && _maxWidth == cap) return;
-        // A fonte só muda com a escala (DPI). Nunca descarta a anterior em uso pelo controle: o WinForms ainda a referencia
+        // A fonte só muda com a escala (DPI). Atribui a nova antes de descartar a anterior
         // (e antes do primeiro SetLines, Font é a DefaultFont compartilhada).
         if (_font is null || _scale != scale)
         {
             var f = new Font("Segoe UI Variable", 13 * scale, FontStyle.Regular, GraphicsUnit.Pixel);
             if (f.Name != "Segoe UI Variable") { f.Dispose(); f = new Font("Segoe UI", 13 * scale, FontStyle.Regular, GraphicsUnit.Pixel); }
+            var prev = _font;
             _font = f;
             Font = f;
+            prev?.Dispose();
         }
         _lines = lines;
         _scale = scale;
@@ -151,6 +153,14 @@ internal sealed class FlyoutForm : FloatingForm
     {
         int pad = (int)Math.Round(12 * _scale), lineH = Font.Height + (int)Math.Round(4 * _scale);
         return new Rectangle(pad, pad + index * lineH, Math.Max(0, ClientSize.Width - 2 * pad), lineH);
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        base.Dispose(disposing);
+        if (!disposing) return;
+        _font?.Dispose();
+        _font = null;
     }
 
     protected override AccessibleObject CreateAccessibilityInstance() => new FlyoutAccessible(this);

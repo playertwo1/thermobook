@@ -29,7 +29,9 @@ internal sealed partial class MainForm : Form
     private readonly Label _current, _status;
     private readonly Button[] _tabButtons = new Button[TabNames.Length];
     private readonly Control[] _pages;
-    private readonly Font _bold;
+    private readonly Icon? _icon;
+    private readonly Font _baseFont, _bold;
+    private readonly ToolTip _tip = new();
     private readonly Button _live, _day;
     private readonly Func<DateTime, IReadOnlyList<HistoryPoint>> _readHistory;
     private DateTime _dayLoaded;
@@ -107,14 +109,16 @@ internal sealed partial class MainForm : Form
         AutoScaleDimensions = new SizeF(96, 96);
         AutoScaleMode = AutoScaleMode.Dpi;
         Text = "ThermoBook";
-        Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
-        Font = new Font("Segoe UI", 9.5f);
+        _icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+        Icon = _icon;
+        _baseFont = new Font("Segoe UI", 9.5f);
+        Font = _baseFont;
         BackColor = Bg;
         ForeColor = Fg;
         ClientSize = new Size(1040, 680);
         MinimumSize = new Size(820, 600);
         StartPosition = FormStartPosition.CenterScreen;
-        _bold = new Font(Font, FontStyle.Bold);
+        _bold = new Font(_baseFont, FontStyle.Bold);
 
         var grid = new TableLayoutPanel { Padding = new Padding(6), ColumnCount = 3, RowCount = 2 };
         for (int i = 0; i < 3; i++) grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 33.33f));
@@ -122,7 +126,6 @@ internal sealed partial class MainForm : Form
         grid.Controls.AddRange([_temp, _cpu, _gpu, _ram, _disk, _bat]);
 
         // Aba Modos: os 6 modos com descrição e, embaixo, os controles avançados da v0.1.
-        var tip = new ToolTip();
         var modes = new FlowLayoutPanel { FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoScroll = true, Padding = new Padding(12) };
         modes.Controls.Add(Theme.Header("Modo de energia"));
         var table = new TableLayoutPanel { AutoSize = true, ColumnCount = 2, Margin = new Padding(8, 0, 0, 0) };
@@ -187,7 +190,7 @@ internal sealed partial class MainForm : Form
             var fan = Theme.Button("Abrir Configurações Samsung...");
             fan.Margin = new Padding(12, 3, 3, 3);
             fan.Click += (_, _) => openFan();
-            tip.SetToolTip(fan, "Abre Configurações Samsung > Bateria e desempenho. \"Alto desempenho\" faz a ventoinha girar mais forte.");
+            _tip.SetToolTip(fan, "Abre Configurações Samsung > Bateria e desempenho. \"Alto desempenho\" faz a ventoinha girar mais forte.");
             modes.Controls.Add(fan);
         }
 
@@ -238,7 +241,7 @@ internal sealed partial class MainForm : Form
         _day.Click += (_, _) => SetDayMode(true);
         var openFolder = Theme.Button("Abrir pasta do histórico");
         openFolder.Click += (_, _) => (openHistoryFolder ?? OpenDefaultFolder)();
-        tip.SetToolTip(_day, "Temperatura, CPU, GPU e RAM das últimas 24 h, lidas dos arquivos do histórico (um ponto por minuto).");
+        _tip.SetToolTip(_day, "Temperatura, CPU, GPU e RAM das últimas 24 h, lidas dos arquivos do histórico (um ponto por minuto).");
         var bar = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, Padding = new Padding(6, 4, 6, 0), BackColor = Bg };
         bar.Controls.AddRange([_live, _day, openFolder]);
         grid.Dock = DockStyle.Fill;
@@ -325,6 +328,16 @@ internal sealed partial class MainForm : Form
             Hide();
         }
         base.OnFormClosing(e);
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        base.Dispose(disposing);
+        if (!disposing) return;
+        _tip.Dispose();
+        _bold.Dispose();
+        _baseFont.Dispose();
+        _icon?.Dispose();
     }
 
     protected override void OnVisibleChanged(EventArgs e)
@@ -486,6 +499,13 @@ internal sealed partial class MainForm : Form
         private readonly Graph _graph = new() { Dock = DockStyle.Fill };
         private readonly List<double> _history = [];
         private readonly double _min, _max;
+        private readonly Font _valueFont, _titleFont, _dayFont;
+        private readonly Pen _gridPen = new(Color.FromArgb(55, 55, 62));
+        private readonly SolidBrush _dimBrush = new(Dim);
+        private Pen? _seriesPen;
+        private SolidBrush? _seriesFill;
+        private Color _seriesColor;
+        private int _seriesPenWidth;
         private Color _color;
 
         public Card(string title, Color color, double min = 0, double max = 100)
@@ -499,9 +519,12 @@ internal sealed partial class MainForm : Form
             AccessibleRole = AccessibleRole.Grouping;
             AccessibleName = title;
             AccessibleDescription = "Aguardando leitura";
+            _valueFont = new Font("Segoe UI Semibold", 22);
+            _titleFont = new Font("Segoe UI Semibold", 10);
+            _dayFont = new Font("Segoe UI", 8f);
             _detail = new Label { Dock = DockStyle.Top, AutoSize = true, Padding = new Padding(0, 0, 0, 2), ForeColor = Dim, Text = "...", AutoEllipsis = true };
-            _value = new Label { Dock = DockStyle.Top, AutoSize = true, Padding = new Padding(0, 2, 0, 2), Font = new Font("Segoe UI Semibold", 22), ForeColor = color, Text = "--" };
-            var t = new Label { Dock = DockStyle.Top, AutoSize = true, Padding = new Padding(0, 0, 0, 2), Font = new Font("Segoe UI Semibold", 10), ForeColor = Dim, Text = title.ToUpper() };
+            _value = new Label { Dock = DockStyle.Top, AutoSize = true, Padding = new Padding(0, 2, 0, 2), Font = _valueFont, ForeColor = color, Text = "--" };
+            var t = new Label { Dock = DockStyle.Top, AutoSize = true, Padding = new Padding(0, 0, 0, 2), Font = _titleFont, ForeColor = Dim, Text = title.ToUpper() };
             _graph.Paint += DrawGraph;
             UpdateGraphAccessible();
             Controls.AddRange([_graph, _detail, _value, t]);
@@ -550,26 +573,38 @@ internal sealed partial class MainForm : Form
             _graph.Summary = summary;
         }
 
+        private (Pen Pen, SolidBrush Fill) SeriesTools()
+        {
+            int width = LogicalToDeviceUnits(2);
+            if (_seriesPen is null || _seriesFill is null || _seriesColor != _color || _seriesPenWidth != width)
+            {
+                var nextPen = new Pen(_color, width);
+                var nextFill = new SolidBrush(Color.FromArgb(50, _color));
+                _seriesPen?.Dispose();
+                _seriesFill?.Dispose();
+                _seriesPen = nextPen;
+                _seriesFill = nextFill;
+                _seriesColor = _color;
+                _seriesPenWidth = width;
+            }
+            return (_seriesPen, _seriesFill);
+        }
+
         private void DrawDay(Graphics g, float w, float h)
         {
             var from = _dayNow.AddHours(-24);
-            using (var small = new Font("Segoe UI", 8f))
-            using (var dim = new SolidBrush(Dim))
+            g.DrawString("24 h atrás", _dayFont, _dimBrush, 2, h - _dayFont.Height - 1);
+            var now = "agora";
+            g.DrawString(now, _dayFont, _dimBrush, w - g.MeasureString(now, _dayFont).Width - 2, h - _dayFont.Height - 1);
+            if (_dayPoints!.Count == 0)
             {
-                g.DrawString("24 h atrás", small, dim, 2, h - small.Height - 1);
-                var now = "agora";
-                g.DrawString(now, small, dim, w - g.MeasureString(now, small).Width - 2, h - small.Height - 1);
-                if (_dayPoints!.Count == 0)
-                {
-                    const string none = "Sem histórico nas últimas 24 h";
-                    g.DrawString(none, small, dim, (w - g.MeasureString(none, small).Width) / 2, h / 2 - small.Height / 2);
-                    return;
-                }
+                const string none = "Sem histórico nas últimas 24 h";
+                g.DrawString(none, _dayFont, _dimBrush, (w - g.MeasureString(none, _dayFont).Width) / 2, h / 2 - _dayFont.Height / 2);
+                return;
             }
             float X(DateTime t) => (float)(Math.Clamp((t - from).TotalMinutes / (24 * 60.0), 0, 1) * w);
             float Y(double v) => (float)(h - 1 - Math.Clamp((v - _min) / (_max - _min), 0, 1) * (h - 3));
-            using var pen = new Pen(_color, LogicalToDeviceUnits(2));
-            using var fill = new SolidBrush(Color.FromArgb(50, _color));
+            var (pen, fill) = SeriesTools();
             foreach (var seg in HistoryReader.Segments(_dayPoints))
             {
                 var pts = seg.Select(p => new PointF(X(p.Time), Y(p.Value))).ToArray();
@@ -585,8 +620,7 @@ internal sealed partial class MainForm : Form
             float w = _graph.ClientSize.Width, h = _graph.ClientSize.Height;
             if (w < 10 || h < 10) return;
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            using (var gridPen = new Pen(Color.FromArgb(55, 55, 62)))
-                foreach (float f in new[] { 0.25f, 0.5f, 0.75f }) g.DrawLine(gridPen, 0, h * f, w, h * f);
+            foreach (float f in new[] { 0.25f, 0.5f, 0.75f }) g.DrawLine(_gridPen, 0, h * f, w, h * f);
             if (_dayPoints is not null) { DrawDay(g, w, h); return; }
 
             int n = _history.Count;
@@ -598,10 +632,24 @@ internal sealed partial class MainForm : Form
                 double v = Math.Clamp((_history[i] - _min) / (_max - _min), 0, 1);
                 pts[i] = new PointF(w - (n - 1 - i) * step, (float)(h - 1 - v * (h - 3)));
             }
-            using (var fill = new SolidBrush(Color.FromArgb(50, _color)))
-                g.FillPolygon(fill, [.. pts, new PointF(pts[^1].X, h), new PointF(pts[0].X, h)]);
-            using var pen = new Pen(_color, LogicalToDeviceUnits(2));
+            var (pen, fill) = SeriesTools();
+            g.FillPolygon(fill, [.. pts, new PointF(pts[^1].X, h), new PointF(pts[0].X, h)]);
             g.DrawLines(pen, pts);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            base.Dispose(disposing);
+            if (!disposing) return;
+            _seriesPen?.Dispose();
+            _seriesPen = null;
+            _seriesFill?.Dispose();
+            _seriesFill = null;
+            _gridPen.Dispose();
+            _dimBrush.Dispose();
+            _dayFont.Dispose();
+            _valueFont.Dispose();
+            _titleFont.Dispose();
         }
     }
 

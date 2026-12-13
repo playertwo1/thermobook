@@ -85,6 +85,7 @@ internal abstract partial class FloatingForm : Form
     private DockEdges _regionEdges = (DockEdges)(-1);
     private Size _regionSize;
     private int _regionRadius = -1;
+    private Region? _region;
 
     private (int TopLeft, int TopRight, int BottomRight, int BottomLeft) CornerRadii()
     {
@@ -126,7 +127,11 @@ internal abstract partial class FloatingForm : Form
         (_regionEdges, _regionSize, _regionRadius) = (edges, Size, radius);
         var (tl, tr, br, bl) = CornerRadii();
         using var path = CreateRoundedPath(new RectangleF(0f, 0f, Width, Height), tl, tr, br, bl);
-        Region = new Region(path); // o setter descarta a Region anterior
+        var next = new Region(path);
+        var prev = _region;
+        _region = next;
+        Region = next;
+        prev?.Dispose();
     }
 
     protected override void OnPaint(PaintEventArgs e)
@@ -151,6 +156,16 @@ internal abstract partial class FloatingForm : Form
         e.Graphics.DrawPath(pen, path);
         e.Graphics.SmoothingMode = prevSmoothing;
         e.Graphics.PixelOffsetMode = prevOffset;
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        base.Dispose(disposing);
+        if (disposing)
+        {
+            _region?.Dispose();
+            _region = null;
+        }
     }
 
     protected override void WndProc(ref Message m)
