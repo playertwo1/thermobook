@@ -3596,6 +3596,7 @@ public class AccessibilityAndNavigationTests
         Assert.Contains("73°", form.TempCard.AccessibleDescription);
         Assert.Equal(AccessibleRole.Graphic, form.TempGraph.AccessibilityObject.Role);
         Assert.Contains("73 °C", form.TempGraph.AccessibilityObject.Description);
+        Assert.Contains("atual 73 °C", form.TempGraph.AccessibilityObject.Name);
         Assert.Equal("Processador: 42%", form.CpuCard.AccessibleName);
         Assert.Contains("42%", form.CpuGraph.AccessibilityObject.Value);
 
@@ -3629,6 +3630,7 @@ public class AccessibilityAndNavigationTests
             Assert.Same(ao, child.Parent);
             Assert.True(child.Bounds.Width > 0 && child.Bounds.Height > 0);
         }
+        Assert.All(lines, l => Assert.Contains(l.Text, ao.Name));
         Assert.Null(ao.GetChild(-1));
         Assert.Null(ao.GetChild(lines.Count));
     }

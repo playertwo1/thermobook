@@ -128,7 +128,8 @@ internal sealed class FlyoutForm : FloatingForm
 
     private sealed class FlyoutAccessible(FlyoutForm form) : ControlAccessibleObject(form)
     {
-        public override string? Name { get => "Detalhes do ThermoBook"; set { } }
+        // O UI Automation (Narrador) não percorre os filhos virtuais abaixo; o texto precisa estar no nome.
+        public override string? Name { get => string.Join(". ", form._lines.Select(l => l.Text).Prepend("Detalhes do ThermoBook")); set { } }
         public override int GetChildCount() => form._lines.Count;
         public override AccessibleObject? GetChild(int index) =>
             index >= 0 && index < form._lines.Count ? new LineAccessible(this, form, index) : null;

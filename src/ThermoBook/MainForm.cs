@@ -501,9 +501,8 @@ internal sealed partial class MainForm : Form
         private void UpdateGraphAccessible()
         {
             string summary = FormatGraphSummary(_title, _unit, _history, _dayPoints);
-            _graph.AccessibleName = _dayPoints is not null
-                ? $"Gráfico de {_title} (últimas 24 horas)"
-                : $"Gráfico de {_title} (último minuto)";
+            // O resumo vai no nome: o UI Automation não recebe Description/Value de um Panel.
+            _graph.AccessibleName = $"Gráfico de {summary}";
             _graph.AccessibleDescription = summary;
             _graph.Summary = summary;
         }
