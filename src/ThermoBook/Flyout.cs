@@ -146,6 +146,37 @@ internal sealed class FlyoutForm : FloatingForm
             TextRenderer.DrawText(e.Graphics, _lines[i].Text, Font, rect, color, DrawFlags);
         }
     }
+
+    internal Rectangle LineBounds(int index)
+    {
+        int pad = (int)Math.Round(12 * _scale), lineH = Font.Height + (int)Math.Round(4 * _scale);
+        return new Rectangle(pad, pad + index * lineH, Math.Max(0, ClientSize.Width - 2 * pad), lineH);
+    }
+
+    protected override AccessibleObject CreateAccessibilityInstance() => new FlyoutAccessible(this);
+
+    private sealed class FlyoutAccessible(FlyoutForm form) : ControlAccessibleObject(form)
+    {
+        // O UI Automation (Narrador) não percorre os filhos virtuais abaixo; o texto precisa estar no nome.
+        public override string? Name { get => string.Join(". ", form._lines.Select(l => l.Text).Prepend("Detalhes do ThermoBook")); set { } }
+        public override int GetChildCount() => form._lines.Count;
+        public override AccessibleObject? GetChild(int index) =>
+            index >= 0 && index < form._lines.Count ? new LineAccessible(this, form, index) : null;
+    }
+
+    private sealed class LineAccessible(AccessibleObject parent, FlyoutForm form, int index) : AccessibleObject
+    {
+        public override string? Name
+        {
+            get => index >= 0 && index < form._lines.Count ? form._lines[index].Text : string.Empty;
+            set { }
+        }
+        public override AccessibleRole Role => AccessibleRole.StaticText;
+        public override AccessibleObject Parent => parent;
+        public override Rectangle Bounds => index >= 0 && index < form._lines.Count
+            ? form.RectangleToScreen(form.LineBounds(index))
+            : Rectangle.Empty;
+    }
 }
 
 /// <summary>Liga o flyout à pílula: abre 300 ms depois de o mouse entrar, fecha 150 ms depois de sair.</summary>

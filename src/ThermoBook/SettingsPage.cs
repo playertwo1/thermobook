@@ -41,7 +41,7 @@ internal sealed class SettingsPage : UserControl
         list.Controls.Add(Theme.Note("Some sozinha quando um app está em tela cheia. Arraste para mudar de borda."));
 
         list.Controls.Add(Theme.Header("Atalho para desligar a tela"));
-        Hotkey = new TextBox { Width = 200, BackColor = Theme.Raised, ForeColor = Theme.Fg, BorderStyle = BorderStyle.FixedSingle, Margin = new Padding(12, 6, 4, 3) };
+        Hotkey = new TextBox { Width = 200, BackColor = Theme.Raised, ForeColor = Theme.Fg, BorderStyle = BorderStyle.FixedSingle, Margin = new Padding(12, 6, 4, 3), AccessibleName = "Atalho para desligar a tela" };
         HotkeyApply = Theme.Button("Usar este atalho");
         HotkeyApply.Click += (_, _) => ApplyHotkey();
         Hotkey.KeyDown += (_, e) => { if (e.KeyCode == Keys.Enter) { ApplyHotkey(); e.SuppressKeyPress = true; } };
@@ -52,7 +52,9 @@ internal sealed class SettingsPage : UserControl
 
         list.Controls.Add(Theme.Header("Alerta de temperatura"));
         AlertCelsius = Number(60, 105);
+        AlertCelsius.AccessibleName = "Temperatura limite do alerta em graus Celsius";
         AlertSeconds = Number(5, 600);
+        AlertSeconds.AccessibleName = "Duração do alerta em segundos";
         AlertCelsius.ValueChanged += (_, _) => Change(s => s with { AlertCelsius = (double)AlertCelsius.Value });
         AlertSeconds.ValueChanged += (_, _) => Change(s => s with { AlertSeconds = (int)AlertSeconds.Value });
         list.Controls.Add(Row(Caption("Avisar acima de"), AlertCelsius, Caption("°C por"), AlertSeconds, Caption("segundos seguidos")));
@@ -65,16 +67,19 @@ internal sealed class SettingsPage : UserControl
         AutoOn.CheckedChanged += (_, _) => ChangeRules(r => r with { Enabled = AutoOn.Checked });
         list.Controls.Add(AutoOn);
         OnBattery = ModeBox(true);
+        OnBattery.AccessibleName = "Modo na bateria";
         OnAc = ModeBox(true);
+        OnAc.AccessibleName = "Modo na tomada";
         OnBattery.SelectedIndexChanged += (_, _) => ChangeRules(r => r with { OnBattery = ModeOf(OnBattery) });
         OnAc.SelectedIndexChanged += (_, _) => ChangeRules(r => r with { OnAc = ModeOf(OnAc) });
         list.Controls.Add(Row(Caption("Na bateria:"), OnBattery, Caption("Na tomada:"), OnAc));
-        Programs = new ListBox { Width = 330, Height = 84, BackColor = Theme.Raised, ForeColor = Theme.Fg, BorderStyle = BorderStyle.FixedSingle, Margin = new Padding(12, 6, 3, 3) };
+        Programs = new ListBox { Width = 330, Height = 84, BackColor = Theme.Raised, ForeColor = Theme.Fg, BorderStyle = BorderStyle.FixedSingle, Margin = new Padding(12, 6, 3, 3), AccessibleName = "Regras por programa" };
         Programs.KeyDown += (_, e) => { if (e.KeyCode == Keys.Delete) RemoveProgram(); };
         list.Controls.Add(Programs);
-        ProgramName = new ComboBox { Width = 150, BackColor = Theme.Raised, ForeColor = Theme.Fg, FlatStyle = FlatStyle.Flat, Margin = new Padding(12, 6, 4, 3) };
+        ProgramName = new ComboBox { Width = 150, BackColor = Theme.Raised, ForeColor = Theme.Fg, FlatStyle = FlatStyle.Flat, Margin = new Padding(12, 6, 4, 3), AccessibleName = "Nome do programa" };
         ProgramName.DropDown += (_, _) => FillRunning();
         ProgramMode = ModeBox(false);
+        ProgramMode.AccessibleName = "Modo para o programa";
         ProgramMode.SelectedIndex = 1; // Frio
         ProgramAdd = Theme.Button("Adicionar");
         ProgramAdd.Click += (_, _) => AddProgram();

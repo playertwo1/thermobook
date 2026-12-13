@@ -432,7 +432,7 @@ internal sealed class TrayApp : ApplicationContext
         _quick.Show();
         PositionQuickPanel();
         _quick.Activate();
-        _quick.Focus();
+        _quick.FocusActiveMode();
     }
 
     /// <summary>Posiciona o painel rápido no DPI do monitor da pílula, antes e depois de exibir ou mudar de DPI.</summary>
