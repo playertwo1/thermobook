@@ -31,6 +31,9 @@ internal abstract partial class FloatingForm : Form
     /// <summary>Bordas da tela que a janela toca: esses cantos ficam retos (notch). Só a pílula encosta.</summary>
     protected virtual DockEdges DockedEdges => DockEdges.None;
 
+    /// <summary>Cor da borda arredondada de 1 px pintada dentro da <see cref="Region"/>; null não pinta borda (ex.: pílula).</summary>
+    protected virtual Color? BorderColor => null;
+
     /// <summary>false (padrão): nunca recebe foco. true: janela interativa por teclado, como o painel rápido.</summary>
     protected virtual bool CanActivate => false;
 
@@ -69,27 +72,85 @@ internal abstract partial class FloatingForm : Form
         if (IsHandleCreated) ApplyRegion(); // encostar ou desencostar da borda muda os cantos
     }
 
+    protected override void OnDpiChanged(DpiChangedEventArgs e)
+    {
+        base.OnDpiChanged(e);
+        if (IsHandleCreated)
+        {
+            ApplyRegion();
+            Invalidate();
+        }
+    }
+
     private DockEdges _regionEdges = (DockEdges)(-1);
     private Size _regionSize;
+    private int _regionRadius = -1;
+
+    private (int TopLeft, int TopRight, int BottomRight, int BottomLeft) CornerRadii()
+    {
+        int max = Math.Min(Width, Height) / 2;
+        return PillDock.Corners(Math.Clamp(RegionRadius, 0, Math.Max(0, max)), DockedEdges);
+    }
+
+    /// <summary>Constrói um caminho com cantos arredondados independentes dentro de <paramref name="bounds"/>.</summary>
+    internal static GraphicsPath CreateRoundedPath(RectangleF bounds, float tl, float tr, float br, float bl)
+    {
+        var path = new GraphicsPath();
+        if (bounds.Width <= 0f || bounds.Height <= 0f) return path;
+
+        float maxR = Math.Min(bounds.Width, bounds.Height) / 2f;
+        tl = Math.Clamp(tl, 0f, maxR);
+        tr = Math.Clamp(tr, 0f, maxR);
+        br = Math.Clamp(br, 0f, maxR);
+        bl = Math.Clamp(bl, 0f, maxR);
+
+        float l = bounds.Left, t = bounds.Top, r = bounds.Right, b = bounds.Bottom;
+
+        path.AddLine(l + tl, t, r - tr, t);
+        if (tr > 0f) path.AddArc(r - 2f * tr, t, 2f * tr, 2f * tr, 270f, 90f);
+        path.AddLine(r, t + tr, r, b - br);
+        if (br > 0f) path.AddArc(r - 2f * br, b - 2f * br, 2f * br, 2f * br, 0f, 90f);
+        path.AddLine(r - br, b, l + bl, b);
+        if (bl > 0f) path.AddArc(l, b - 2f * bl, 2f * bl, 2f * bl, 90f, 90f);
+        path.AddLine(l, b - bl, l, t + tl);
+        if (tl > 0f) path.AddArc(l, t, 2f * tl, 2f * tl, 180f, 90f);
+        path.CloseFigure();
+        return path;
+    }
 
     private void ApplyRegion()
     {
         var edges = DockedEdges;
-        if (edges == _regionEdges && Size == _regionSize) return; // arrastar muda a posição a todo instante; os cantos quase nunca
-        (_regionEdges, _regionSize) = (edges, Size);
-        int max = Math.Min(Width, Height) / 2;
-        var (tl, tr, br, bl) = PillDock.Corners(Math.Clamp(RegionRadius, 0, max), edges);
-        using var path = new GraphicsPath();
-        path.AddLine(tl, 0, Width - tr, 0);
-        if (tr > 0) path.AddArc(Width - 2 * tr, 0, 2 * tr, 2 * tr, 270, 90);
-        path.AddLine(Width, tr, Width, Height - br);
-        if (br > 0) path.AddArc(Width - 2 * br, Height - 2 * br, 2 * br, 2 * br, 0, 90);
-        path.AddLine(Width - br, Height, bl, Height);
-        if (bl > 0) path.AddArc(0, Height - 2 * bl, 2 * bl, 2 * bl, 90, 90);
-        path.AddLine(0, Height - bl, 0, tl);
-        if (tl > 0) path.AddArc(0, 0, 2 * tl, 2 * tl, 180, 90);
-        path.CloseFigure();
+        int radius = RegionRadius;
+        if (edges == _regionEdges && Size == _regionSize && radius == _regionRadius) return; // arrastar muda a posição a todo instante; os cantos quase nunca
+        (_regionEdges, _regionSize, _regionRadius) = (edges, Size, radius);
+        var (tl, tr, br, bl) = CornerRadii();
+        using var path = CreateRoundedPath(new RectangleF(0f, 0f, Width, Height), tl, tr, br, bl);
         Region = new Region(path); // o setter descarta a Region anterior
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        base.OnPaint(e);
+        if (BorderColor is not { } border || Width <= 1 || Height <= 1) return;
+
+        var (tl, tr, br, bl) = CornerRadii();
+        const float inset = 0.5f;
+        var bounds = new RectangleF(inset, inset, Width - 1f, Height - 1f);
+        using var path = CreateRoundedPath(
+            bounds,
+            Math.Max(0f, tl - inset),
+            Math.Max(0f, tr - inset),
+            Math.Max(0f, br - inset),
+            Math.Max(0f, bl - inset));
+        var prevSmoothing = e.Graphics.SmoothingMode;
+        var prevOffset = e.Graphics.PixelOffsetMode;
+        e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+        e.Graphics.PixelOffsetMode = PixelOffsetMode.HighQuality;
+        using var pen = new Pen(border, 1f);
+        e.Graphics.DrawPath(pen, path);
+        e.Graphics.SmoothingMode = prevSmoothing;
+        e.Graphics.PixelOffsetMode = prevOffset;
     }
 
     protected override void WndProc(ref Message m)

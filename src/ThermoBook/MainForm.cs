@@ -126,6 +126,7 @@ internal sealed partial class MainForm : Form
         var modes = new FlowLayoutPanel { FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoScroll = true, Padding = new Padding(12) };
         modes.Controls.Add(Theme.Header("Modo de energia"));
         var table = new TableLayoutPanel { AutoSize = true, ColumnCount = 2, Margin = new Padding(8, 0, 0, 0) };
+        var modeDescriptions = new List<Label>();
         foreach (var p in PowerService.Modes)
         {
             var b = Theme.Button(p.Name, 130);
@@ -134,14 +135,17 @@ internal sealed partial class MainForm : Form
             b.AccessibleDescription = p.Description;
             _profileButtons[p] = b;
             table.Controls.Add(b);
-            table.Controls.Add(new Label { Text = p.Description, AutoSize = true, ForeColor = Dim, Anchor = AnchorStyles.Left, Margin = new Padding(8, 0, 3, 0) });
+            var desc = new Label { Text = p.Description, AutoSize = true, ForeColor = Dim, Anchor = AnchorStyles.Left, Margin = new Padding(8, 0, 3, 0) };
+            modeDescriptions.Add(desc);
+            table.Controls.Add(desc);
         }
         modes.Controls.Add(table);
         _current = new Label { AutoSize = true, ForeColor = Fg, Margin = new Padding(12, 8, 3, 0) };
         modes.Controls.Add(_current);
 
         modes.Controls.Add(Theme.Header("Avançado"));
-        modes.Controls.Add(Theme.Note("Turbo e limite da CPU à mão. A combinação aparece como \"Personalizado\" e não é reaplicada ao abrir o app."));
+        var advancedNote = Theme.Note("Turbo e limite da CPU à mão. A combinação aparece como \"Personalizado\" e não é reaplicada ao abrir o app.");
+        modes.Controls.Add(advancedNote);
         _turbo = new ComboBox
         {
             DropDownStyle = ComboBoxStyle.DropDownList, BackColor = CardBg, ForeColor = Fg,
@@ -168,7 +172,13 @@ internal sealed partial class MainForm : Form
         {
             if (_turbo.SelectedIndex >= 0) applyPower(TurboOrder[_turbo.SelectedIndex], (uint)_limit.Value);
         };
-        var advanced = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = new Padding(8, 0, 0, 0) };
+        var advanced = new FlowLayoutPanel
+        {
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            WrapContents = true,
+            Margin = new Padding(8, 0, 0, 0),
+        };
         advanced.Controls.AddRange([Lbl("Turbo Boost:"), _turbo, Lbl("Limite da CPU:"), _limit, limitLabel, apply]);
         modes.Controls.Add(advanced);
         if (openFan is not null)
@@ -181,10 +191,32 @@ internal sealed partial class MainForm : Form
             modes.Controls.Add(fan);
         }
 
+        int lastModesViewportWidth = -1;
+        void UpdateModesWrap()
+        {
+            int viewportW = modes.ClientSize.Width > 0 ? modes.ClientSize.Width : ClientSize.Width;
+            if (viewportW <= 0 || viewportW == lastModesViewportWidth) return;
+            lastModesViewportWidth = viewportW;
+            int buttonColW = _profileButtons.Values.Max(b => b.Width + b.Margin.Horizontal);
+            int descMarginH = modeDescriptions.Count > 0 ? modeDescriptions[0].Margin.Horizontal : 0;
+            var (descMaxW, advancedMaxW) = ComputeModesWrapWidths(
+                viewportW, modes.Padding.Horizontal, table.Margin.Horizontal, buttonColW, descMarginH, advanced.Margin.Horizontal);
+            int innerW = Math.Max(120, viewportW - modes.Padding.Horizontal);
+
+            modes.SuspendLayout();
+            foreach (var desc in modeDescriptions) desc.MaximumSize = new Size(descMaxW, 0);
+            _current.MaximumSize = new Size(Math.Max(120, innerW - _current.Margin.Horizontal), 0);
+            advancedNote.MaximumSize = new Size(Math.Max(120, innerW - advancedNote.Margin.Horizontal), 0);
+            advanced.MaximumSize = new Size(advancedMaxW, 0);
+            modes.ResumeLayout(true);
+        }
+        modes.SizeChanged += (_, _) => UpdateModesWrap();
+        modes.VisibleChanged += (_, _) => { if (modes.Visible) UpdateModesWrap(); };
+
         _status = new Label
         {
-            Dock = DockStyle.Bottom, Height = 26, Padding = new Padding(12, 0, 0, 0), TextAlign = ContentAlignment.MiddleLeft,
-            BackColor = Bg, ForeColor = Dim, Text = "Coletando dados...",
+            Dock = DockStyle.Bottom, AutoSize = true, AutoEllipsis = true, Padding = new Padding(12, 4, 12, 4),
+            TextAlign = ContentAlignment.MiddleLeft, BackColor = Bg, ForeColor = Dim, Text = "Coletando dados...",
         };
 
         var nav = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, Padding = new Padding(12, 8, 12, 4), BackColor = Bg };
@@ -227,6 +259,7 @@ internal sealed partial class MainForm : Form
         Controls.AddRange([host, nav, _status]);
         ShowTab(PanelTab.Monitor);
         ResumeLayout(true);
+        UpdateModesWrap();
     }
 
     /// <summary>Mostra uma aba. As páginas escondidas não são criadas até aparecerem (a de Ferramentas só lê apps e Defender aí).</summary>
@@ -396,6 +429,16 @@ internal sealed partial class MainForm : Form
         : secondsLeft > 0 ? $"Na bateria, ~{secondsLeft / 3600}h{secondsLeft % 3600 / 60:00} restantes"
         : "Na bateria";
 
+    /// <summary>Calcula as larguras máximas de quebra das descrições dos modos e da linha Avançado para evitar rolagem horizontal.</summary>
+    internal static (int DescriptionMaxWidth, int AdvancedMaxWidth) ComputeModesWrapWidths(
+        int viewportWidth, int paddingHorizontal, int tableMarginHorizontal, int buttonColWidth, int descMarginHorizontal, int advancedMarginHorizontal)
+    {
+        int available = Math.Max(120, viewportWidth - paddingHorizontal);
+        int descMax = Math.Max(120, available - tableMarginHorizontal - buttonColWidth - descMarginHorizontal);
+        int advancedMax = Math.Max(120, available - advancedMarginHorizontal);
+        return (descMax, advancedMax);
+    }
+
     private static Label Lbl(string text, Color? color = null) =>
         new() { Text = text, AutoSize = true, ForeColor = color ?? Dim, Margin = new Padding(4, 11, 4, 0) };
 
@@ -456,9 +499,9 @@ internal sealed partial class MainForm : Form
             AccessibleRole = AccessibleRole.Grouping;
             AccessibleName = title;
             AccessibleDescription = "Aguardando leitura";
-            _detail = new Label { Dock = DockStyle.Top, Height = 22, ForeColor = Dim, Text = "...", AutoEllipsis = true };
-            _value = new Label { Dock = DockStyle.Top, Height = 46, Font = new Font("Segoe UI Semibold", 22), ForeColor = color, Text = "--" };
-            var t = new Label { Dock = DockStyle.Top, Height = 22, Font = new Font("Segoe UI Semibold", 10), ForeColor = Dim, Text = title.ToUpper() };
+            _detail = new Label { Dock = DockStyle.Top, AutoSize = true, Padding = new Padding(0, 0, 0, 2), ForeColor = Dim, Text = "...", AutoEllipsis = true };
+            _value = new Label { Dock = DockStyle.Top, AutoSize = true, Padding = new Padding(0, 2, 0, 2), Font = new Font("Segoe UI Semibold", 22), ForeColor = color, Text = "--" };
+            var t = new Label { Dock = DockStyle.Top, AutoSize = true, Padding = new Padding(0, 0, 0, 2), Font = new Font("Segoe UI Semibold", 10), ForeColor = Dim, Text = title.ToUpper() };
             _graph.Paint += DrawGraph;
             UpdateGraphAccessible();
             Controls.AddRange([_graph, _detail, _value, t]);
