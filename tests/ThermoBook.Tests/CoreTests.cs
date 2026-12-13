@@ -943,6 +943,130 @@ public class SensorServiceTests
         Assert.Equal(200.0, cache.Get(t0.AddSeconds(30)));
         Assert.Equal(2, reads);
     }
+
+    [Fact]
+    public void GpuAggregator_mantem_mesmo_resultado_quando_instancias_com_utilizacao_zero_sao_omitidas()
+    {
+        const string luid = "luid_0x00000000_0x00012ADC_phys_0";
+        (string Name, double Util)[] allInstances =
+        [
+            ($"pid_100_{luid}_eng_0_engtype_3D", 0),
+            ($"pid_101_{luid}_eng_0_engtype_3D", 12),
+            ($"pid_102_{luid}_eng_0_engtype_3D", 18),
+            ($"pid_200_{luid}_eng_1_engtype_3D", 0),
+            ($"pid_300_{luid}_eng_2_engtype_VideoDecode", 0),
+            ($"pid_301_{luid}_eng_2_engtype_VideoDecode", 45),
+            ($"pid_400_{luid}_eng_3_engtype_Copy", 0),
+        ];
+
+        var withZeros = GpuAggregator.Aggregate(allInstances);
+        var onlyActive = GpuAggregator.Aggregate(allInstances.Where(i => i.Util > 0));
+
+        Assert.Equal(withZeros, onlyActive);
+
+        // Todas zeradas também produzem (0, 0, 0) com ou sem filtro.
+        (string Name, double Util)[] allIdle =
+        [
+            ($"pid_100_{luid}_eng_0_engtype_3D", 0),
+            ($"pid_300_{luid}_eng_2_engtype_VideoDecode", 0),
+        ];
+        Assert.Equal(GpuAggregator.Aggregate(allIdle), GpuAggregator.Aggregate(allIdle.Where(i => i.Util > 0)));
+    }
+
+    [Fact]
+    public void ReadParallel_executa_consultas_em_paralelo_e_preserva_campos_do_Snapshot()
+    {
+        int started = 0;
+        using var twoRunning = new ManualResetEventSlim(false);
+        void SyncParallel()
+        {
+            if (Interlocked.Increment(ref started) >= 2)
+                twoRunning.Set();
+            Assert.True(twoRunning.Wait(TimeSpan.FromSeconds(5)), "As consultas WMI não executaram em paralelo.");
+        }
+
+        var cpu = new CpuSample(42, 115, 2400);
+        List<(string Name, double Util)> engines =
+        [
+            ("pid_10_luid_0x0_eng_0_engtype_3D", 28),
+            ("pid_20_luid_0x0_eng_1_engtype_VideoDecode", 54),
+        ];
+        List<double> gpuMem = [256e6, 1.2e9];
+        var memory = new MemorySample(16e9, 6e9);
+        var disk = new DiskSample(75, 4e6, 2e6);
+        const double cFree = 180e9;
+        List<double> rawTemps = [3332, 3382]; // 60 °C e 65 °C
+
+        var actual = SensorService.ReadParallel(
+            readCpu: () => { SyncParallel(); return cpu; },
+            readGpuEngines: () => { SyncParallel(); return engines; },
+            readGpuMemory: () => { SyncParallel(); return gpuMem; },
+            readDisk: () => { SyncParallel(); return disk; },
+            readThermal: () => { SyncParallel(); return rawTemps; },
+            readMemory: () => memory,
+            readCFree: () => cFree);
+
+        var expected = SensorService.MapSnapshot(cpu, engines, gpuMem, memory, disk, cFree, rawTemps);
+
+        Assert.Equal(5, started);
+        Assert.Equal(expected.CpuUse, actual.CpuUse);
+        Assert.Equal(expected.CpuGHz, actual.CpuGHz);
+        Assert.Equal(expected.CpuPerf, actual.CpuPerf);
+        Assert.Equal(expected.Gpu, actual.Gpu);
+        Assert.Equal(expected.Gpu3D, actual.Gpu3D);
+        Assert.Equal(expected.GpuVideo, actual.GpuVideo);
+        Assert.Equal(expected.GpuMem, actual.GpuMem);
+        Assert.Equal(expected.RamUsed, actual.RamUsed);
+        Assert.Equal(expected.RamTotal, actual.RamTotal);
+        Assert.Equal(expected.DiskActive, actual.DiskActive);
+        Assert.Equal(expected.DiskRead, actual.DiskRead);
+        Assert.Equal(expected.DiskWrite, actual.DiskWrite);
+        Assert.Equal(expected.CFree, actual.CFree);
+        Assert.Equal(expected.Temps, actual.Temps);
+        Assert.Equal(expected.GpuTemp, actual.GpuTemp);
+    }
+
+    [Fact]
+    public void ReadParallel_isola_consulta_vazia_sem_afetar_demais_campos()
+    {
+        var actual = SensorService.ReadParallel(
+            readCpu: () => new CpuSample(30, 100, 2000),
+            readGpuEngines: () => [],
+            readGpuMemory: () => [],
+            readDisk: () => new DiskSample(90, 1e6, 5e5),
+            readThermal: () => [],
+            readMemory: () => new MemorySample(16e9, 8e9),
+            readCFree: () => 100e9);
+
+        Assert.Equal(30, actual.CpuUse);
+        Assert.Equal(0, actual.Gpu);
+        Assert.Equal(0, actual.GpuMem);
+        Assert.Equal(10, actual.DiskActive);
+        Assert.Empty(actual.Temps);
+        Assert.Equal(8e9, actual.RamUsed);
+    }
+
+    [Theory]
+    [InlineData(true, 0, 1000)]
+    [InlineData(true, 350, 650)]
+    [InlineData(true, 950, 100)]
+    [InlineData(true, 2500, 100)]
+    [InlineData(false, 400, 1600)]
+    [InlineData(false, 3000, 100)]
+    [InlineData(true, -50, 1000)]
+    public void RemainingWaitMs_compensa_duracao_da_leitura_com_piso_de_100ms(bool uiVisible, long elapsedMs, int expectedWaitMs)
+    {
+        Assert.Equal(expectedWaitMs, SensorService.RemainingWaitMs(uiVisible, elapsedMs));
+    }
+
+    [Fact]
+    public void Opcoes_WMI_e_filtro_GPU_estao_configurados_para_leitura_rapida()
+    {
+        var opts = SensorService.CreateFastEnumerationOptions();
+        Assert.False(opts.Rewindable);
+        Assert.True(opts.ReturnImmediately);
+        Assert.Contains("WHERE UtilizationPercentage > 0", SensorService.GpuEngineWql);
+    }
 }
 
 public class PowerServiceTests
