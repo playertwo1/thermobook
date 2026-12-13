@@ -9,7 +9,7 @@ internal sealed class TrayApp : ApplicationContext
     private const string SamsungSettingsPackage = "SAMSUNGELECTRONICSCO.LTD.SamsungSettings1.5_3c1yjt4zspk6g";
 
     private readonly SettingsStore _store;
-    private Settings _settings;
+    private volatile Settings _settings;
     private readonly SensorService _sensors = new();
     private readonly StartupService _startup = new();
     private TempAlert _alert;
@@ -38,12 +38,16 @@ internal sealed class TrayApp : ApplicationContext
     private bool _alertBalloonShown; // o clique no balão só troca de perfil se o balão for o do alerta
     private readonly AutoMode _auto = new();
     private readonly System.Threading.Timer _processTimer;
+    private bool _processTimerActive;
     private UpdateInfo? _update;
     private ToolStripMenuItem _updateItem = null!;
     private System.Threading.Timer _updateTimer = null!;
     private bool _updateBalloonShown, _installing;
     private readonly HistoryWriter _history = new(HistoryWriter.DefaultDir);
     private readonly System.Threading.Timer _historyTimer;
+    private bool _historyTimerActive;
+    private int _recordingHistory;
+    private Snapshot? _lastPushedSnapshot;
     private volatile string _modeName = "";
     private DateTime _pruned;
     private volatile string[] _running = []; // nomes dos processos abertos, lidos a cada 5 s fora da thread da interface
@@ -139,8 +143,12 @@ internal sealed class TrayApp : ApplicationContext
             ShowError($"Não consegui registrar o atalho {_settings.Hotkey} (já em uso ou inválido). O ThermoBook segue sem ele.");
         RefreshPowerState(syncControls: true);
         UpdatePillVisibility();
-        _processTimer = new System.Threading.Timer(_ => PollProcesses(), null, 0, 5000);
-        _historyTimer = new System.Threading.Timer(_ => RecordHistory(), null, 1000, 1000);
+        _processTimerActive = BackgroundTimers.ShouldPollProcesses(_settings);
+        var (procDue, procPeriod) = BackgroundTimers.Schedule(_processTimerActive, 0, BackgroundTimers.ProcessPollPeriodMs);
+        _processTimer = new System.Threading.Timer(_ => PollProcesses(), null, procDue, procPeriod);
+        _historyTimerActive = BackgroundTimers.ShouldRecordHistory(_settings);
+        var (histDue, histPeriod) = BackgroundTimers.Schedule(_historyTimerActive, BackgroundTimers.HistoryRecordPeriodMs, BackgroundTimers.HistoryRecordPeriodMs);
+        _historyTimer = new System.Threading.Timer(_ => RecordHistory(), null, histDue, histPeriod);
         // Primeira procura 30 s depois de abrir (não disputa a partida); depois confere de hora em hora se já passou um dia.
         _updateTimer = new System.Threading.Timer(_ => _ = CheckForUpdateAsync(), null, 30_000, 3_600_000);
         _timer.Tick += (_, _) => OnTick();
@@ -250,9 +258,19 @@ internal sealed class TrayApp : ApplicationContext
         if (next.AlertCelsius != _settings.AlertCelsius || next.AlertSeconds != _settings.AlertSeconds)
             _alert = new TempAlert(next.AlertCelsius, TimeSpan.FromSeconds(next.AlertSeconds));
         SaveSettings(next);
+        SyncBackgroundTimers();
         UpdatePillVisibility();
         SyncSettingsViews();
         return error;
+    }
+
+    private void SyncBackgroundTimers()
+    {
+        bool pollProcesses = BackgroundTimers.ShouldPollProcesses(_settings);
+        if (BackgroundTimers.Apply(_processTimer, ref _processTimerActive, pollProcesses, 0, BackgroundTimers.ProcessPollPeriodMs) && !pollProcesses)
+            _running = [];
+        BackgroundTimers.Apply(_historyTimer, ref _historyTimerActive, BackgroundTimers.ShouldRecordHistory(_settings),
+            BackgroundTimers.HistoryRecordPeriodMs, BackgroundTimers.HistoryRecordPeriodMs);
     }
 
     private void SetStartup(bool on)
@@ -288,11 +306,10 @@ internal sealed class TrayApp : ApplicationContext
     {
         try
         {
-            uint turbo = PowerService.GetTurbo(), limit = PowerService.GetLimit();
-            var current = PowerService.Current();
-            _modeState.Set(new ModeState(current, turbo, limit, BackgroundMode.IsOn(_settings), current is not null && current == _auto.Wanted));
+            var power = PowerService.ReadCurrentState();
+            _modeState.Set(new ModeState(power.Mode, power.Turbo, power.Limit, BackgroundMode.IsOn(_settings), power.Mode is not null && power.Mode == _auto.Wanted));
             // Sem mudança o evento não dispara; ao abrir o painel ou depois de aplicar, os controles precisam acompanhar mesmo assim.
-            if (syncControls) _panel.ShowPower(turbo, limit, current, true);
+            if (syncControls) _panel.ShowPower(power.Turbo, power.Limit, power.Mode, true);
         }
         catch (Exception ex)
         {
@@ -375,14 +392,17 @@ internal sealed class TrayApp : ApplicationContext
     /// <summary>Thread do timer (nunca a da interface): soma a última leitura ao minuto e grava quando ele fecha.</summary>
     private void RecordHistory()
     {
-        try
+        BackgroundTimers.TryRunExclusive(ref _recordingHistory, () =>
         {
-            if (!_settings.History || _sensors.Latest is not { } s) return;
-            var now = DateTime.Now;
-            if (_pruned != now.Date) { _pruned = now.Date; _history.Prune(now); }
-            _history.Add(now, HistorySample.From(s, _modeName));
-        }
-        catch (Exception ex) { Debug.WriteLine(ex); } // exceção no timer derrubaria o app
+            try
+            {
+                if (!_settings.History || _sensors.Latest is not { } s) return;
+                var now = DateTime.Now;
+                if (_pruned != now.Date) { _pruned = now.Date; _history.Prune(now); }
+                _history.Add(now, HistorySample.From(s, _modeName));
+            }
+            catch (Exception ex) { Debug.WriteLine(ex); } // exceção no timer derrubaria o app
+        });
     }
 
     /// <summary>Thread do timer: só lista processos se alguma regra de programa estiver valendo.</summary>
@@ -456,7 +476,11 @@ internal sealed class TrayApp : ApplicationContext
 
         var s = _sensors.Latest;
         if (s is null) return;
-        _panel.Push(s);
+        if (!ReferenceEquals(s, _lastPushedSnapshot))
+        {
+            _lastPushedSnapshot = s;
+            _panel.Push(s);
+        }
         if (_pill.Visible) _pill.Push(s);
         _flyout.Update(s);
         if (_alert.Check(s.TempMax, DateTime.Now)) OnOverheat(s.TempMax);

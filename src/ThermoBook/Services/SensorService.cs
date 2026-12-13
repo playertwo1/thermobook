@@ -56,6 +56,7 @@ internal sealed partial class SensorService : IDisposable
 
     private readonly Thread _thread;
     private readonly AutoResetEvent _wake = new(false);
+    private readonly WmiSession _wmi = new();
     private volatile bool _stop;
     private volatile bool _uiVisible = true;
     private volatile Snapshot? _latest;
@@ -89,11 +90,12 @@ internal sealed partial class SensorService : IDisposable
         {
             try
             {
-                _latest = Read() with { GpuTemp = _nvidia.Read() }; // NVML só nesta thread
+                _latest = Read(_wmi, _uiVisible) with { GpuTemp = _nvidia.Read() }; // NVML só nesta thread
                 LastError = null;
             }
             catch (Exception ex)
             {
+                _wmi.Reset();
                 LastError = ex.Message;
             }
             if (_stop) break;
@@ -101,32 +103,46 @@ internal sealed partial class SensorService : IDisposable
         }
     }
 
-    public static Snapshot Read()
-    {
-        var cpu = First(
+    public static Snapshot Read(bool uiVisible = true) => Read(new WmiSession(), uiVisible);
+
+    private static Snapshot Read(WmiSession wmi, bool uiVisible) => ReadCore(
+        uiVisible,
+        readCpu: () => wmi.First(
             "SELECT PercentProcessorTime, PercentProcessorPerformance, ProcessorFrequency FROM Win32_PerfFormattedData_Counters_ProcessorInformation WHERE Name='_Total'",
-            o => new CpuSample(D(o["PercentProcessorTime"]), D(o["PercentProcessorPerformance"]), D(o["ProcessorFrequency"])));
-
-        var engines = Query(
+            o => new CpuSample(D(o["PercentProcessorTime"]), D(o["PercentProcessorPerformance"]), D(o["ProcessorFrequency"]))),
+        readGpuEngines: () => wmi.Query(
             "SELECT Name, UtilizationPercentage FROM Win32_PerfFormattedData_GPUPerformanceCounters_GPUEngine",
-            o => ((string)(o["Name"] ?? ""), D(o["UtilizationPercentage"])));
-
-        var gpuMemSamples = Query(
+            o => ((string)(o["Name"] ?? ""), D(o["UtilizationPercentage"]))),
+        readGpuMemory: () => wmi.Query(
             "SELECT DedicatedUsage, SharedUsage FROM Win32_PerfFormattedData_GPUPerformanceCounters_GPUAdapterMemory",
-            o => D(o["DedicatedUsage"]) + D(o["SharedUsage"]));
-
-        var memory = ReadMemory();
-
-        var disk = First(
+            o => D(o["DedicatedUsage"]) + D(o["SharedUsage"])),
+        readMemory: ReadMemory,
+        readDisk: () => wmi.First(
             "SELECT PercentIdleTime, DiskReadBytesPersec, DiskWriteBytesPersec FROM Win32_PerfFormattedData_PerfDisk_PhysicalDisk WHERE Name='_Total'",
-            o => new DiskSample(D(o["PercentIdleTime"]), D(o["DiskReadBytesPersec"]), D(o["DiskWriteBytesPersec"])));
-
-        double cFree = CDriveCache.Get(DateTime.UtcNow);
-
-        // HighPrecisionTemperature vem em décimos de Kelvin.
-        var rawTemps = Query(
+            o => new DiskSample(D(o["PercentIdleTime"]), D(o["DiskReadBytesPersec"]), D(o["DiskWriteBytesPersec"]))),
+        readCFree: () => CDriveCache.Get(DateTime.UtcNow),
+        readThermal: () => wmi.Query(
             "SELECT HighPrecisionTemperature FROM Win32_PerfFormattedData_Counters_ThermalZoneInformation",
-            o => D(o["HighPrecisionTemperature"]));
+            o => D(o["HighPrecisionTemperature"])));
+
+    /// <summary>Executa a coleta omitindo memória de GPU e disco quando nenhuma janela está visível.</summary>
+    internal static Snapshot ReadCore(
+        bool uiVisible,
+        Func<CpuSample?> readCpu,
+        Func<IEnumerable<(string Name, double Util)>> readGpuEngines,
+        Func<IEnumerable<double>> readGpuMemory,
+        Func<MemorySample?> readMemory,
+        Func<DiskSample?> readDisk,
+        Func<double> readCFree,
+        Func<IEnumerable<double>> readThermal)
+    {
+        var cpu = readCpu();
+        var engines = readGpuEngines();
+        IEnumerable<double> gpuMemSamples = uiVisible ? readGpuMemory() : [];
+        var memory = readMemory();
+        DiskSample? disk = uiVisible ? readDisk() : null;
+        double cFree = readCFree();
+        var rawTemps = readThermal();
 
         return MapSnapshot(cpu, engines, gpuMemSamples, memory, disk, cFree, rawTemps);
     }
@@ -172,47 +188,66 @@ internal sealed partial class SensorService : IDisposable
             GpuTemp: gpuTemp);
     }
 
-    private static List<T> Query<T>(string wql, Func<ManagementBaseObject, T> project)
+    /// <summary>Mantém um único <see cref="ManagementScope"/> conectado na thread de coleta, reconectando só após falha.</summary>
+    private sealed class WmiSession
     {
-        try
-        {
-            using var searcher = new ManagementObjectSearcher(wql);
-            using var results = searcher.Get();
-            var list = new List<T>();
-            foreach (ManagementBaseObject obj in results)
-            {
-                using (obj)
-                {
-                    list.Add(project(obj));
-                }
-            }
-            return list;
-        }
-        catch (ManagementException)
-        {
-            return []; // classe inexistente nesta máquina (ex.: VM sem contadores de GPU): só esse cartão fica zerado
-        }
-    }
+        private ManagementScope? _scope;
 
-    private static T? First<T>(string wql, Func<ManagementBaseObject, T> project) where T : struct
-    {
-        try
+        private ManagementScope Connect()
         {
-            using var searcher = new ManagementObjectSearcher(wql);
-            using var results = searcher.Get();
-            foreach (ManagementBaseObject obj in results)
+            if (_scope is { IsConnected: true }) return _scope;
+            var scope = new ManagementScope(@"\\.\root\cimv2");
+            scope.Connect();
+            _scope = scope;
+            return scope;
+        }
+
+        public List<T> Query<T>(string wql, Func<ManagementBaseObject, T> project)
+        {
+            try
             {
-                using (obj)
+                using var searcher = new ManagementObjectSearcher(Connect(), new ObjectQuery(wql));
+                using var results = searcher.Get();
+                var list = new List<T>();
+                foreach (ManagementBaseObject obj in results)
                 {
-                    return project(obj);
+                    using (obj)
+                    {
+                        list.Add(project(obj));
+                    }
                 }
+                return list;
             }
-            return null;
+            catch (Exception ex) when (ex is ManagementException or COMException)
+            {
+                _scope = null;
+                return []; // classe inexistente nesta máquina (ex.: VM sem contadores de GPU): só esse cartão fica zerado
+            }
         }
-        catch (ManagementException)
+
+        public T? First<T>(string wql, Func<ManagementBaseObject, T> project) where T : struct
         {
-            return null;
+            try
+            {
+                using var searcher = new ManagementObjectSearcher(Connect(), new ObjectQuery(wql));
+                using var results = searcher.Get();
+                foreach (ManagementBaseObject obj in results)
+                {
+                    using (obj)
+                    {
+                        return project(obj);
+                    }
+                }
+                return null;
+            }
+            catch (Exception ex) when (ex is ManagementException or COMException)
+            {
+                _scope = null;
+                return null;
+            }
         }
+
+        public void Reset() => _scope = null;
     }
 
     private static MemorySample? ReadMemory()

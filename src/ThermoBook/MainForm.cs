@@ -49,6 +49,7 @@ internal sealed partial class MainForm : Form
     internal string StatusText => _status.Text;
     internal int TotalGraphInvalidations => _temp.GraphInvalidationCount + _cpu.GraphInvalidationCount +
         _gpu.GraphInvalidationCount + _ram.GraphInvalidationCount + _disk.GraphInvalidationCount + _bat.GraphInvalidationCount;
+    internal int PowerStatusReadCount { get; private set; }
     internal Control TempCard => _temp;
     internal Control TempGraph => _temp.GraphControl;
     internal Control CpuCard => _cpu;
@@ -345,6 +346,7 @@ internal sealed partial class MainForm : Form
     /// <summary>Acrescenta uma leitura aos cartões. Com o painel escondido, minimizado ou fora da aba Monitor, guarda só o histórico numérico.</summary>
     public void Push(Snapshot s)
     {
+        if (ReferenceEquals(s, _latest)) return;
         _latest = s;
         _latestAt = DateTime.Now;
 
@@ -354,6 +356,7 @@ internal sealed partial class MainForm : Form
         _ram.Record(s.RamPercent);
         _disk.Record(s.DiskActive);
 
+        PowerStatusReadCount++;
         var power = SystemInformation.PowerStatus;
         double bat = power.BatteryChargeStatus.HasFlag(BatteryChargeStatus.NoSystemBattery)
             ? 0
