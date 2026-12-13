@@ -12,9 +12,11 @@ internal sealed class QuickPanel : FloatingForm
         Fg = Color.FromArgb(0xF4, 0xF4, 0xF6), Muted = Color.FromArgb(0xA9, 0xAB, 0xB5), BorderColor = Color.FromArgb(0x24, 0x24, 0x24);
 
     private readonly Dictionary<PowerMode, Button> _modeButtons = [];
+    private readonly Button[][] _navRows;
     private readonly Button _background;
     private readonly Label _modeCaption;
     private readonly ToolTip _tip = new();
+    private PowerMode? _currentMode;
 
     protected override bool CanActivate => true;
     protected override int RegionRadius => (int)Math.Round(14 * DeviceDpi / 96f);
@@ -39,6 +41,7 @@ internal sealed class QuickPanel : FloatingForm
         Controls.Add(_modeCaption);
 
         int bw = (inner - 2 * gap) / 3;
+        var modeGrid = new Button[PowerService.Modes.Length];
         for (int i = 0; i < PowerService.Modes.Length; i++)
         {
             var m = PowerService.Modes[i];
@@ -46,6 +49,7 @@ internal sealed class QuickPanel : FloatingForm
             b.Click += (_, _) => applyMode(m);
             _tip.SetToolTip(b, m.Description);
             _modeButtons[m] = b;
+            modeGrid[i] = b;
             Controls.Add(b);
         }
 
@@ -67,6 +71,14 @@ internal sealed class QuickPanel : FloatingForm
         var full = MakeButton("Abrir painel completo", pad, ay + ah + gap + 4, inner, rowH);
         full.Click += (_, _) => { Hide(); openFull(); };
         Controls.Add(full);
+
+        _navRows =
+        [
+            modeGrid[0..3],
+            modeGrid[3..6],
+            [_background, screen, tools],
+            [full],
+        ];
         ResumeLayout(true);
     }
 
@@ -82,8 +94,8 @@ internal sealed class QuickPanel : FloatingForm
         };
         b.FlatAppearance.BorderSize = 0;
         b.FlatAppearance.MouseOverBackColor = Color.FromArgb(0x24, 0x24, 0x24);
-        // Anel de foco visível para o teclado.
-        b.GotFocus += (_, _) => { b.FlatAppearance.BorderSize = 2; b.FlatAppearance.BorderColor = Fg; };
+        // Anel de foco visível para o teclado (em Accent, ou Fg se o botão já estiver selecionado em Accent).
+        b.GotFocus += (_, _) => { b.FlatAppearance.BorderSize = 2; b.FlatAppearance.BorderColor = Theme.FocusBorderColor(b); };
         b.LostFocus += (_, _) => b.FlatAppearance.BorderSize = 0;
         return b;
     }
@@ -91,17 +103,39 @@ internal sealed class QuickPanel : FloatingForm
     /// <summary>Marca o modo atual (null = Personalizado), o estado do segundo plano e se o modo veio do modo automático.</summary>
     public void SetState(PowerMode? current, bool background, bool auto = false)
     {
+        _currentMode = current;
         _modeCaption.Text = auto ? "Modo de energia · automático" : "Modo de energia";
         foreach (var (m, b) in _modeButtons) Highlight(b, m == current);
         _background.Text = background ? "Segundo\nplano ligado" : "Segundo\nplano desligado";
         Highlight(_background, background);
     }
 
+    /// <summary>Coloca o foco inicial no botão do modo ativo (ou no primeiro modo quando Personalizado).</summary>
+    public void FocusActiveMode()
+    {
+        var target = _currentMode is { } m && _modeButtons.TryGetValue(m, out var b)
+            ? b
+            : _modeButtons[PowerService.Modes[0]];
+        ActiveControl = target;
+        target.Focus();
+    }
+
+    /// <summary>Move o foco na grade de linhas de tamanho variável sem sair do painel.</summary>
+    internal static (int Row, int Col) NavigateGrid(int row, int col, int[] rowLengths, Keys key) => key switch
+    {
+        Keys.Left => (row, Math.Max(0, col - 1)),
+        Keys.Right => (row, Math.Min(rowLengths[row] - 1, col + 1)),
+        Keys.Up => (Math.Max(0, row - 1), Math.Min(col, rowLengths[Math.Max(0, row - 1)] - 1)),
+        Keys.Down => (Math.Min(rowLengths.Length - 1, row + 1), Math.Min(col, rowLengths[Math.Min(rowLengths.Length - 1, row + 1)] - 1)),
+        _ => (row, col),
+    };
+
     private static void Highlight(Button b, bool on)
     {
         b.BackColor = on ? Accent : Raised;
         b.ForeColor = on ? Color.Black : Fg; // preto sobre o azul: contraste muito melhor que branco
         b.FlatAppearance.MouseOverBackColor = on ? Accent : Color.FromArgb(0x24, 0x24, 0x24);
+        if (b.Focused) b.FlatAppearance.BorderColor = Theme.FocusBorderColor(b);
     }
 
     protected override void OnDeactivate(EventArgs e)
@@ -113,6 +147,23 @@ internal sealed class QuickPanel : FloatingForm
     protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
     {
         if (keyData == Keys.Escape) { Hide(); return true; }
+        if (keyData is Keys.Left or Keys.Right or Keys.Up or Keys.Down)
+        {
+            for (int r = 0; r < _navRows.Length; r++)
+            {
+                int c = Array.IndexOf(_navRows[r], ActiveControl);
+                if (c < 0) continue;
+                var lengths = new int[_navRows.Length];
+                for (int i = 0; i < _navRows.Length; i++) lengths[i] = _navRows[i].Length;
+                var (nr, nc) = NavigateGrid(r, c, lengths, keyData);
+                var target = _navRows[nr][nc];
+                ActiveControl = target;
+                target.Focus();
+                return true;
+            }
+            FocusActiveMode();
+            return true;
+        }
         return base.ProcessCmdKey(ref msg, keyData);
     }
 

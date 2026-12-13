@@ -76,9 +76,13 @@ internal sealed class ToolsPage : UserControl
         _list.Controls.Add(Theme.Header("Limpeza automática"));
         _list.Controls.Add(Theme.Note("Roda sozinha pelo Agendador de Tarefas, só na tomada, sem esvaziar a Lixeira. Ligar e desligar pedem administrador (uma vez). Guarda uma cópia do app em Arquivos de Programas."));
         ScheduleKind = Combo(130, "Desligada", "Toda semana", "Todo mês");
+        ScheduleKind.AccessibleName = "Frequência da limpeza automática";
         ScheduleDay = Combo(130);
+        ScheduleDay.AccessibleName = "Dia da limpeza automática";
         ScheduleHour = Number(0, 23);
+        ScheduleHour.AccessibleName = "Hora da limpeza automática";
         ScheduleMinute = Number(0, 59);
+        ScheduleMinute.AccessibleName = "Minuto da limpeza automática";
         ScheduleKind.SelectedIndexChanged += (_, _) => { if (!_syncing) FillDays(); };
         ScheduleApply = Theme.Button("Salvar agendamento (administrador)");
         ScheduleApply.Click += async (_, _) => await ApplyScheduleAsync();

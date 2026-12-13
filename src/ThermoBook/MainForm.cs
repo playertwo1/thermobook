@@ -49,6 +49,10 @@ internal sealed partial class MainForm : Form
     internal string StatusText => _status.Text;
     internal int TotalGraphInvalidations => _temp.GraphInvalidationCount + _cpu.GraphInvalidationCount +
         _gpu.GraphInvalidationCount + _ram.GraphInvalidationCount + _disk.GraphInvalidationCount + _bat.GraphInvalidationCount;
+    internal Control TempCard => _temp;
+    internal Control TempGraph => _temp.GraphControl;
+    internal Control CpuCard => _cpu;
+    internal Control CpuGraph => _cpu.GraphControl;
 
     /// <summary>Os gráficos mostram as últimas 24 h do histórico em vez do último minuto.</summary>
     internal bool DayMode { get; private set; }
@@ -243,6 +247,16 @@ internal sealed partial class MainForm : Form
         if (tab == PanelTab.Monitor) RefreshMonitor();
     }
 
+    /// <summary>Calcula o índice da aba seguinte para as setas, Home e End na faixa de abas.</summary>
+    internal static int NextTabIndex(int current, int count, Keys key) => key switch
+    {
+        Keys.Left => (current - 1 + count) % count,
+        Keys.Right => (current + 1) % count,
+        Keys.Home => 0,
+        Keys.End => count - 1,
+        _ => current,
+    };
+
     protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
     {
         // Ctrl+Tab / Ctrl+Shift+Tab trocam de aba, como num TabControl.
@@ -250,6 +264,12 @@ internal sealed partial class MainForm : Form
         {
             int step = keyData.HasFlag(Keys.Shift) ? -1 : 1;
             ShowTab((PanelTab)(((int)Tab + step + TabNames.Length) % TabNames.Length));
+            return true;
+        }
+        int focusedTab = Array.IndexOf(_tabButtons, ActiveControl);
+        if (focusedTab >= 0 && keyData is Keys.Left or Keys.Right or Keys.Home or Keys.End)
+        {
+            ShowTab((PanelTab)NextTabIndex(focusedTab, TabNames.Length, keyData));
             return true;
         }
         return base.ProcessCmdKey(ref msg, keyData);
@@ -379,9 +399,46 @@ internal sealed partial class MainForm : Form
     private static Label Lbl(string text, Color? color = null) =>
         new() { Text = text, AutoSize = true, ForeColor = color ?? Dim, Margin = new Padding(4, 11, 4, 0) };
 
+    /// <summary>Resumo em português para leitores de tela no gráfico ao vivo (1 min) ou 24 h.</summary>
+    internal static string FormatGraphSummary(string title, string unit, IReadOnlyList<double> live, IReadOnlyList<(DateTime Time, double Value)>? day)
+    {
+        if (day is not null)
+        {
+            double min = double.PositiveInfinity, max = double.NegativeInfinity;
+            int count = 0;
+            for (int i = 0; i < day.Count; i++)
+            {
+                double v = day[i].Value;
+                if (!double.IsFinite(v)) continue;
+                if (v < min) min = v;
+                if (v > max) max = v;
+                count++;
+            }
+            return count == 0
+                ? $"{title}, últimas 24 horas: sem histórico disponível"
+                : $"{title}, últimas 24 horas: mínimo {min:0}{unit}, máximo {max:0}{unit} ({count} leituras)";
+        }
+
+        double liveMin = double.PositiveInfinity, liveMax = double.NegativeInfinity, last = double.NaN;
+        int liveCount = 0;
+        for (int i = 0; i < live.Count; i++)
+        {
+            double v = live[i];
+            if (!double.IsFinite(v)) continue;
+            if (v < liveMin) liveMin = v;
+            if (v > liveMax) liveMax = v;
+            last = v;
+            liveCount++;
+        }
+        return liveCount == 0
+            ? $"{title}, último minuto: aguardando leituras"
+            : $"{title}, último minuto: atual {last:0}{unit}, mínimo {liveMin:0}{unit}, máximo {liveMax:0}{unit} ({liveCount} leituras)";
+    }
+
     /// <summary>Cartão com título, valor grande, linha de detalhe e gráfico do último minuto.</summary>
     private sealed class Card : Panel
     {
+        private readonly string _title, _unit;
         private readonly Label _value, _detail;
         private readonly Graph _graph = new() { Dock = DockStyle.Fill };
         private readonly List<double> _history = [];
@@ -390,21 +447,27 @@ internal sealed partial class MainForm : Form
 
         public Card(string title, Color color, double min = 0, double max = 100)
         {
-            (_color, _min, _max) = (color, min, max);
+            (_title, _color, _min, _max) = (title, color, min, max);
+            _unit = title == "Temperatura" ? " °C" : "%";
             Dock = DockStyle.Fill;
             BackColor = CardBg;
             Margin = new Padding(6);
             Padding = new Padding(12, 8, 12, 10);
+            AccessibleRole = AccessibleRole.Grouping;
+            AccessibleName = title;
+            AccessibleDescription = "Aguardando leitura";
             _detail = new Label { Dock = DockStyle.Top, Height = 22, ForeColor = Dim, Text = "...", AutoEllipsis = true };
             _value = new Label { Dock = DockStyle.Top, Height = 46, Font = new Font("Segoe UI Semibold", 22), ForeColor = color, Text = "--" };
             var t = new Label { Dock = DockStyle.Top, Height = 22, Font = new Font("Segoe UI Semibold", 10), ForeColor = Dim, Text = title.ToUpper() };
             _graph.Paint += DrawGraph;
+            UpdateGraphAccessible();
             Controls.AddRange([_graph, _detail, _value, t]);
         }
 
         public int HistoryCount => _history.Count;
         public string ValueText => _value.Text;
         public int GraphInvalidationCount => _graph.InvalidationCount;
+        public Control GraphControl => _graph;
 
         public void Record(double v)
         {
@@ -417,6 +480,9 @@ internal sealed partial class MainForm : Form
             _value.Text = value;
             _detail.Text = detail;
             if (color is { } c) _value.ForeColor = _color = c;
+            AccessibleName = $"{_title}: {value}";
+            AccessibleDescription = detail;
+            UpdateGraphAccessible();
             _graph.InvalidateGraph();
         }
 
@@ -428,7 +494,17 @@ internal sealed partial class MainForm : Form
         {
             _dayPoints = points;
             _dayNow = now;
+            UpdateGraphAccessible();
             _graph.InvalidateGraph();
+        }
+
+        private void UpdateGraphAccessible()
+        {
+            string summary = FormatGraphSummary(_title, _unit, _history, _dayPoints);
+            // O resumo vai no nome: o UI Automation não recebe Description/Value de um Panel.
+            _graph.AccessibleName = $"Gráfico de {summary}";
+            _graph.AccessibleDescription = summary;
+            _graph.Summary = summary;
         }
 
         private void DrawDay(Graphics g, float w, float h)
@@ -489,6 +565,8 @@ internal sealed partial class MainForm : Form
     private sealed class Graph : Panel
     {
         public int InvalidationCount { get; private set; }
+        [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+        public string Summary { get; set; } = "";
 
         public Graph()
         {
@@ -500,6 +578,16 @@ internal sealed partial class MainForm : Form
         {
             InvalidationCount++;
             Invalidate();
+        }
+
+        protected override AccessibleObject CreateAccessibilityInstance() => new GraphAccessible(this);
+
+        private sealed class GraphAccessible(Graph graph) : ControlAccessibleObject(graph)
+        {
+            public override AccessibleRole Role => AccessibleRole.Graphic;
+            public override string? Name { get => graph.AccessibleName; set { } }
+            public override string? Description => graph.Summary;
+            public override string? Value => graph.Summary;
         }
     }
 

@@ -3426,3 +3426,213 @@ public class TopAppsTests
         Assert.Empty(FlyoutText.AppLines(null));
     }
 }
+
+public class AccessibilityAndNavigationTests
+{
+    private static void SendCmdKey(Form form, Keys keys)
+    {
+        var msg = new Message { HWnd = form.Handle, Msg = 0x0100 /* WM_KEYDOWN */ };
+        typeof(Form).GetMethod("ProcessCmdKey", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
+            .Invoke(form, [msg, keys]);
+    }
+
+    [Fact]
+    public void SettingsPage_todos_os_campos_tem_AccessibleName_em_portugues()
+    {
+        using var page = new SettingsPage(_ => null, _ => { });
+        Control[] inputs = [page.Hotkey, page.AlertCelsius, page.AlertSeconds, page.OnBattery, page.OnAc, page.Programs, page.ProgramName, page.ProgramMode];
+        Assert.All(inputs, c => Assert.False(string.IsNullOrWhiteSpace(c.AccessibleName)));
+        Assert.Equal("Atalho para desligar a tela", page.Hotkey.AccessibleName);
+        Assert.Equal("Temperatura limite do alerta em graus Celsius", page.AlertCelsius.AccessibleName);
+        Assert.Equal("Duração do alerta em segundos", page.AlertSeconds.AccessibleName);
+        Assert.Equal("Modo na bateria", page.OnBattery.AccessibleName);
+        Assert.Equal("Modo na tomada", page.OnAc.AccessibleName);
+        Assert.Equal("Regras por programa", page.Programs.AccessibleName);
+        Assert.Equal("Nome do programa", page.ProgramName.AccessibleName);
+        Assert.Equal("Modo para o programa", page.ProgramMode.AccessibleName);
+    }
+
+    [Fact]
+    public void ToolsPage_controles_de_agendamento_tem_AccessibleName_em_portugues()
+    {
+        using var page = new ToolsPage([], _ => { }, elevated: _ => Task.FromResult(new TaskReport(TaskOutcome.Ok, "")),
+            listApps: () => [], removeApp: _ => Task.CompletedTask, defenderStatus: () => "ok", confirm: _ => true,
+            getSchedule: () => null, setSchedule: _ => { }, readLog: () => null);
+        Control[] inputs = [page.ScheduleKind, page.ScheduleDay, page.ScheduleHour, page.ScheduleMinute];
+        Assert.All(inputs, c => Assert.False(string.IsNullOrWhiteSpace(c.AccessibleName)));
+        Assert.Equal("Frequência da limpeza automática", page.ScheduleKind.AccessibleName);
+        Assert.Equal("Dia da limpeza automática", page.ScheduleDay.AccessibleName);
+        Assert.Equal("Hora da limpeza automática", page.ScheduleHour.AccessibleName);
+        Assert.Equal("Minuto da limpeza automática", page.ScheduleMinute.AccessibleName);
+    }
+
+    [Fact]
+    public void Theme_FocusBorderColor_usa_Accent_quando_neutro_e_Fg_quando_destacado()
+    {
+        using var b = Theme.Button("Teste");
+        Assert.Equal(Theme.Accent, Theme.FocusBorderColor(b));
+
+        Theme.Highlight(b, true);
+        Assert.Equal(Theme.Accent, b.BackColor);
+        Assert.Equal(Theme.Fg, Theme.FocusBorderColor(b));
+
+        Theme.Highlight(b, false);
+        Assert.Equal(Theme.Raised, b.BackColor);
+        Assert.Equal(Theme.Accent, Theme.FocusBorderColor(b));
+    }
+
+    [Theory]
+    [InlineData(0, 0, Keys.Right, 0, 1)]
+    [InlineData(0, 2, Keys.Right, 0, 2)]
+    [InlineData(0, 0, Keys.Left, 0, 0)]
+    [InlineData(0, 1, Keys.Down, 1, 1)]
+    [InlineData(1, 2, Keys.Down, 2, 2)]
+    [InlineData(2, 2, Keys.Down, 3, 0)]
+    [InlineData(3, 0, Keys.Down, 3, 0)]
+    [InlineData(3, 0, Keys.Left, 3, 0)]
+    [InlineData(3, 0, Keys.Right, 3, 0)]
+    [InlineData(3, 0, Keys.Up, 2, 0)]
+    [InlineData(0, 1, Keys.Up, 0, 1)]
+    public void QuickPanel_NavigateGrid_move_dentro_das_linhas_sem_sair_do_painel(int r, int c, Keys key, int er, int ec)
+    {
+        int[] rows = [3, 3, 3, 1];
+        Assert.Equal((er, ec), QuickPanel.NavigateGrid(r, c, rows, key));
+    }
+
+    [Fact]
+    public void QuickPanel_FocusActiveMode_e_setas_navegam_entre_todas_as_linhas()
+    {
+        using var panel = new QuickPanel(_ => { }, () => { }, () => { }, () => { }, () => { });
+        panel.Location = new Point(-3000, -3000);
+        var frio = PowerService.ModeByName("Frio")!;
+        panel.SetState(frio, false);
+        panel.Show();
+        panel.FocusActiveMode();
+        Assert.Equal("Frio", panel.ActiveControl?.Text);
+
+        SendCmdKey(panel, Keys.Right);
+        Assert.Equal("Eficiência", panel.ActiveControl?.Text);
+
+        SendCmdKey(panel, Keys.Down);
+        Assert.Equal("Máximo", panel.ActiveControl?.Text);
+
+        SendCmdKey(panel, Keys.Down);
+        Assert.Equal("Ferramentas", panel.ActiveControl?.Text);
+
+        SendCmdKey(panel, Keys.Down);
+        Assert.Equal("Abrir painel completo", panel.ActiveControl?.Text);
+
+        SendCmdKey(panel, Keys.Up);
+        Assert.StartsWith("Segundo", panel.ActiveControl?.Text);
+
+        // Quando Personalizado (null), FocusActiveMode cai no primeiro modo ("Economia").
+        panel.SetState(null, false);
+        panel.FocusActiveMode();
+        Assert.Equal("Economia", panel.ActiveControl?.Text);
+    }
+
+    [Theory]
+    [InlineData(0, Keys.Right, 1)]
+    [InlineData(3, Keys.Right, 0)]
+    [InlineData(0, Keys.Left, 3)]
+    [InlineData(2, Keys.Home, 0)]
+    [InlineData(0, Keys.End, 3)]
+    public void MainForm_NextTabIndex_calcula_proxima_aba(int cur, Keys key, int expected) =>
+        Assert.Equal(expected, MainForm.NextTabIndex(cur, 4, key));
+
+    [Fact]
+    public void MainForm_setas_Home_e_End_trocam_de_aba_quando_foco_esta_na_faixa_de_abas()
+    {
+        using var form = new MainForm(_ => { }, (_, _) => { }, openFan: null, new Panel(), new Panel());
+        form.Show();
+        Assert.Equal(PanelTab.Monitor, form.Tab);
+
+        SendCmdKey(form, Keys.Right);
+        Assert.Equal(PanelTab.Modes, form.Tab);
+        Assert.Equal("Modos", form.ActiveControl?.Text);
+
+        SendCmdKey(form, Keys.End);
+        Assert.Equal(PanelTab.Settings, form.Tab);
+        Assert.Equal("Configurações", form.ActiveControl?.Text);
+
+        SendCmdKey(form, Keys.Home);
+        Assert.Equal(PanelTab.Monitor, form.Tab);
+        Assert.Equal("Monitor", form.ActiveControl?.Text);
+
+        SendCmdKey(form, Keys.Left);
+        Assert.Equal(PanelTab.Settings, form.Tab);
+        Assert.Equal("Configurações", form.ActiveControl?.Text);
+    }
+
+    [Fact]
+    public void MainForm_FormatGraphSummary_formata_ao_vivo_e_24h()
+    {
+        Assert.Contains("aguardando leituras", MainForm.FormatGraphSummary("Temperatura", " °C", [], null));
+        string live = MainForm.FormatGraphSummary("Temperatura", " °C", [50, 62, 58], null);
+        Assert.Contains("atual 58 °C", live);
+        Assert.Contains("mínimo 50 °C", live);
+        Assert.Contains("máximo 62 °C", live);
+
+        var t0 = new DateTime(2026, 11, 18, 12, 0, 0);
+        Assert.Contains("sem histórico disponível", MainForm.FormatGraphSummary("Processador", "%", [], []));
+        string day = MainForm.FormatGraphSummary("Processador", "%", [], [(t0.AddMinutes(-10), 15), (t0, 80)]);
+        Assert.Contains("últimas 24 horas", day);
+        Assert.Contains("mínimo 15%", day);
+        Assert.Contains("máximo 80%", day);
+    }
+
+    [Fact]
+    public void MainForm_Card_e_Graph_atualizam_acessibilidade_sem_invalidacoes_extras()
+    {
+        using var form = new MainForm(_ => { }, (_, _) => { }, openFan: null, new Panel(), new Panel(), _ => []);
+        form.Show();
+        int before = form.TotalGraphInvalidations;
+
+        var s = new Snapshot(42, 3.1, 110, 15, 15, 0, 2e9, 16e9, 32e9, 20, 1e6, 2e6, 300e9, [73, 70]);
+        form.Push(s);
+
+        Assert.Equal(before + 6, form.TotalGraphInvalidations);
+        Assert.Equal("Temperatura: 73 °C", form.TempCard.AccessibleName);
+        Assert.Contains("73°", form.TempCard.AccessibleDescription);
+        Assert.Equal(AccessibleRole.Graphic, form.TempGraph.AccessibilityObject.Role);
+        Assert.Contains("73 °C", form.TempGraph.AccessibilityObject.Description);
+        Assert.Contains("atual 73 °C", form.TempGraph.AccessibilityObject.Name);
+        Assert.Equal("Processador: 42%", form.CpuCard.AccessibleName);
+        Assert.Contains("42%", form.CpuGraph.AccessibilityObject.Value);
+
+        int beforeDay = form.TotalGraphInvalidations;
+        form.SetDayMode(true);
+        var now = new DateTime(2026, 11, 18, 12, 0, 0);
+        form.ApplyDay([new(now.AddMinutes(-5), 55, 25, 10, 40), new(now, 68, 60, 12, 45)], now);
+        Assert.Equal(beforeDay + 6, form.TotalGraphInvalidations);
+        Assert.Contains("últimas 24 horas", form.TempGraph.AccessibleName);
+        Assert.Contains("mínimo 55 °C", form.TempGraph.AccessibilityObject.Description);
+        Assert.Contains("máximo 68 °C", form.TempGraph.AccessibilityObject.Description);
+    }
+
+    [Fact]
+    public void FlyoutForm_expoe_linhas_na_arvore_de_acessibilidade_sem_roubar_foco()
+    {
+        using var form = new FlyoutForm();
+        _ = form.Handle;
+        var snap = new Snapshot(12, 2.1, 90, 2, 5, 1, 0, 2e9, 8e9, 3, 1e6, 2e6, 500e9, [54.0]);
+        var lines = FlyoutText.Lines(snap, PowerService.ModeByName("Frio"), background: true);
+        form.SetLines(lines, 1f);
+
+        var ao = form.AccessibilityObject;
+        Assert.Equal(lines.Count, ao.GetChildCount());
+        for (int i = 0; i < lines.Count; i++)
+        {
+            var child = ao.GetChild(i);
+            Assert.NotNull(child);
+            Assert.Equal(lines[i].Text, child!.Name);
+            Assert.Equal(AccessibleRole.StaticText, child.Role);
+            Assert.Same(ao, child.Parent);
+            Assert.True(child.Bounds.Width > 0 && child.Bounds.Height > 0);
+        }
+        Assert.All(lines, l => Assert.Contains(l.Text, ao.Name));
+        Assert.Null(ao.GetChild(-1));
+        Assert.Null(ao.GetChild(lines.Count));
+    }
+}
+
