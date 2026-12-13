@@ -6,6 +6,9 @@ internal static class Theme
     public static readonly Color Bg = Color.Black, Raised = Color.FromArgb(0x14, 0x14, 0x14), Border = Color.FromArgb(0x24, 0x24, 0x24),
         Fg = Color.FromArgb(0xF4, 0xF4, 0xF6), Muted = Color.FromArgb(0xA9, 0xAB, 0xB5), Accent = Color.FromArgb(0x40, 0x9C, 0xFF);
 
+    /// <summary>Cor do anel de foco: <see cref="Accent"/> normalmente, ou <see cref="Fg"/> quando o botão já está destacado em <see cref="Accent"/>.</summary>
+    internal static Color FocusBorderColor(Button b) => b.BackColor == Accent ? Fg : Accent;
+
     /// <summary>Botão chapado em <see cref="Raised"/>, com anel de foco do teclado (mesmo estilo do painel rápido).</summary>
     public static Button Button(string text, int width = 0)
     {
@@ -17,7 +20,7 @@ internal static class Theme
         if (width > 0) b.Width = width; else b.AutoSize = true;
         b.FlatAppearance.BorderSize = 0;
         b.FlatAppearance.MouseOverBackColor = Border;
-        b.GotFocus += (_, _) => { b.FlatAppearance.BorderSize = 2; b.FlatAppearance.BorderColor = Fg; };
+        b.GotFocus += (_, _) => { b.FlatAppearance.BorderSize = 2; b.FlatAppearance.BorderColor = FocusBorderColor(b); };
         b.LostFocus += (_, _) => b.FlatAppearance.BorderSize = 0;
         return b;
     }
@@ -28,6 +31,7 @@ internal static class Theme
         b.BackColor = on ? Accent : Raised;
         b.ForeColor = on ? Color.Black : Fg;
         b.FlatAppearance.MouseOverBackColor = on ? Accent : Border;
+        if (b.Focused) b.FlatAppearance.BorderColor = FocusBorderColor(b);
     }
 
     public static Label Header(string text) =>
