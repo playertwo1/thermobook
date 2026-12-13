@@ -297,6 +297,56 @@ public class MainFormTests
     }
 
     [Fact]
+    public void Escondido_guarda_60_pontos_sem_tocar_labels_nem_invalidar_graficos_e_atualiza_ao_abrir()
+    {
+        using var form = Painel();
+        int beforeInvalidations = form.TotalGraphInvalidations;
+        string initialStatus = form.StatusText;
+
+        for (int i = 1; i <= 65; i++)
+        {
+            var s = new Snapshot(i, 2.5, 100, 10, 8, 2, 1e9, 8e9, 32e9, 5, 1e6, 2e6, 400e9, [40 + i % 30]);
+            form.Push(s);
+        }
+
+        // Enquanto escondido: ring buffer retém 60 pontos, zero mutação de texto e zero Invalidate nos gráficos.
+        Assert.Equal(60, form.MinCardHistoryCount);
+        Assert.Equal("--", form.TempValueText);
+        Assert.Equal("--", form.CpuValueText);
+        Assert.Equal(initialStatus, form.StatusText);
+        Assert.Equal(beforeInvalidations, form.TotalGraphInvalidations);
+
+        // Ao mostrar o painel: renderiza imediatamente a última leitura e invalida os 6 gráficos.
+        form.Show();
+        Assert.Equal("65%", form.CpuValueText);
+        Assert.Equal("45 °C", form.TempValueText);
+        Assert.NotEqual(initialStatus, form.StatusText);
+        Assert.Equal(beforeInvalidations + 6, form.TotalGraphInvalidations);
+    }
+
+    [Fact]
+    public void Fora_da_aba_Monitor_nao_atualiza_controles_e_atualiza_ao_voltar()
+    {
+        using var form = Painel();
+        form.Show();
+        form.ShowTab(PanelTab.Tools);
+
+        int beforeInvalidations = form.TotalGraphInvalidations;
+        var s = new Snapshot(42, 3.1, 110, 15, 15, 0, 2e9, 16e9, 32e9, 20, 1e6, 2e6, 300e9, [73, 70]);
+        form.Push(s);
+
+        Assert.Equal(1, form.MinCardHistoryCount);
+        Assert.Equal("--", form.TempValueText);
+        Assert.Equal("--", form.CpuValueText);
+        Assert.Equal(beforeInvalidations, form.TotalGraphInvalidations);
+
+        form.ShowTab(PanelTab.Monitor);
+        Assert.Equal("73 °C", form.TempValueText);
+        Assert.Equal("42%", form.CpuValueText);
+        Assert.Equal(beforeInvalidations + 6, form.TotalGraphInvalidations);
+    }
+
+    [Fact]
     public void Close_from_another_program_only_hides()
     {
         // Regressão: WM_CLOSE sem SC_CLOSE chega como TaskManagerClosing; o painel era descartado e o "abrir" seguinte derrubava o app.
@@ -756,6 +806,88 @@ public class SensorServiceTests
         Assert.InRange(s.RamUsed, 0, s.RamTotal);
         Assert.InRange(s.CpuUse, 0, 100);
         Assert.InRange(s.DiskActive, 0, 100);
+    }
+
+    [Fact]
+    public void MapSnapshot_degrada_para_zero_quando_consultas_WMI_vem_vazias()
+    {
+        var s = SensorService.MapSnapshot(
+            cpu: null,
+            gpuEngines: [],
+            gpuMemorySamples: [],
+            memory: null,
+            disk: null,
+            cFreeBytes: 0,
+            rawThermalTenthsKelvin: []);
+
+        Assert.Equal(0, s.CpuUse);
+        Assert.Equal(0, s.CpuGHz);
+        Assert.Equal(0, s.CpuPerf);
+        Assert.Equal(0, s.Gpu);
+        Assert.Equal(0, s.Gpu3D);
+        Assert.Equal(0, s.GpuVideo);
+        Assert.Equal(0, s.GpuMem);
+        Assert.Equal(0, s.RamUsed);
+        Assert.Equal(0, s.RamTotal);
+        Assert.Equal(0, s.RamPercent);
+        Assert.Equal(0, s.DiskActive);
+        Assert.Equal(0, s.DiskRead);
+        Assert.Equal(0, s.DiskWrite);
+        Assert.Equal(0, s.CFree);
+        Assert.Empty(s.Temps);
+        Assert.Equal(0, s.TempMax);
+        Assert.Null(s.GpuTemp);
+    }
+
+    [Fact]
+    public void MapSnapshot_converte_leituras_validas_corretamente()
+    {
+        var s = SensorService.MapSnapshot(
+            cpu: new CpuSample(110, 125, 2400),
+            gpuEngines: [("pid_1_luid_0x0_eng_0_engtype_3D", 35)],
+            gpuMemorySamples: [512e6, 1.5e9],
+            memory: new MemorySample(32e9, 12e9),
+            disk: new DiskSample(82, 5e6, 3e6),
+            cFreeBytes: 250e9,
+            rawThermalTenthsKelvin: [3282, 2500, 5000], // 55 °C válido; -23 °C e 227 °C descartados
+            gpuTemp: 61);
+
+        Assert.Equal(100, s.CpuUse); // clamped
+        Assert.Equal(3.0, s.CpuGHz, 3);
+        Assert.Equal(125, s.CpuPerf);
+        Assert.True(s.InTurbo);
+        Assert.Equal(35, s.Gpu);
+        Assert.Equal(35, s.Gpu3D);
+        Assert.Equal(1.5e9, s.GpuMem);
+        Assert.Equal(20e9, s.RamUsed);
+        Assert.Equal(32e9, s.RamTotal);
+        Assert.Equal(18, s.DiskActive);
+        Assert.Equal(5e6, s.DiskRead);
+        Assert.Equal(3e6, s.DiskWrite);
+        Assert.Equal(250e9, s.CFree);
+        Assert.Equal([55.0], s.Temps);
+        Assert.Equal(61, s.GpuTemp);
+    }
+
+    [Fact]
+    public void Intervalo_de_coleta_alinha_com_1s_visivel_e_desacelera_na_bandeja()
+    {
+        Assert.Equal(1000, SensorService.PollIntervalMs(uiVisible: true));
+        Assert.True(SensorService.PollIntervalMs(uiVisible: false) > 1000);
+    }
+
+    [Fact]
+    public void DiskSpaceCache_reaproveita_leitura_dentro_do_intervalo()
+    {
+        int reads = 0;
+        var cache = new DiskSpaceCache(TimeSpan.FromSeconds(30), () => ++reads * 100.0);
+        var t0 = new DateTime(2026, 1, 1, 12, 0, 0, DateTimeKind.Utc);
+
+        Assert.Equal(100.0, cache.Get(t0));
+        Assert.Equal(100.0, cache.Get(t0.AddSeconds(15)));
+        Assert.Equal(1, reads);
+        Assert.Equal(200.0, cache.Get(t0.AddSeconds(30)));
+        Assert.Equal(2, reads);
     }
 }
 

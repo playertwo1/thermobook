@@ -483,3 +483,11 @@ $RECYCLE.BIN/
 
 # Saída do Inno Setup
 installer/Output/
+
+# Higiene do repositório: binários, arquivos compactados e rascunhos de design
+*.exe
+*.dll
+*.zip
+*.docx
+.impeccable/
+

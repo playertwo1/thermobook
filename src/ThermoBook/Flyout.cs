@@ -140,6 +140,8 @@ internal sealed class PillFlyout : IDisposable
         _hide.Tick += (_, _) => { _hide.Stop(); _form.Hide(); _sampler.Stop(); };
     }
 
+    public bool IsVisible => _form.Visible;
+
     public void Update(Snapshot s)
     {
         _latest = s;

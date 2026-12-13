@@ -33,8 +33,22 @@ internal sealed partial class MainForm : Form
     private readonly Button _live, _day;
     private readonly Func<DateTime, IReadOnlyList<HistoryPoint>> _readHistory;
     private DateTime _dayLoaded;
+    private Snapshot? _latest;
+    private DateTime _latestAt;
+    private bool _dirty;
+    private FormWindowState _lastWindowState = FormWindowState.Normal;
 
     public PanelTab Tab { get; private set; }
+
+    private bool IsMonitorVisible => Visible && WindowState != FormWindowState.Minimized && Tab == PanelTab.Monitor;
+
+    internal int MinCardHistoryCount => Math.Min(Math.Min(_temp.HistoryCount, _cpu.HistoryCount),
+        Math.Min(Math.Min(_gpu.HistoryCount, _ram.HistoryCount), Math.Min(_disk.HistoryCount, _bat.HistoryCount)));
+    internal string TempValueText => _temp.ValueText;
+    internal string CpuValueText => _cpu.ValueText;
+    internal string StatusText => _status.Text;
+    internal int TotalGraphInvalidations => _temp.GraphInvalidationCount + _cpu.GraphInvalidationCount +
+        _gpu.GraphInvalidationCount + _ram.GraphInvalidationCount + _disk.GraphInvalidationCount + _bat.GraphInvalidationCount;
 
     /// <summary>Os gráficos mostram as últimas 24 h do histórico em vez do último minuto.</summary>
     internal bool DayMode { get; private set; }
@@ -226,6 +240,7 @@ internal sealed partial class MainForm : Form
             b.AccessibleDescription = on ? "Aba selecionada" : null;
         }
         ActiveControl = _tabButtons[(int)tab]; // o anel de foco acompanha a aba, mesmo quando ela é aberta pelo painel rápido
+        if (tab == PanelTab.Monitor) RefreshMonitor();
     }
 
     protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
@@ -259,28 +274,76 @@ internal sealed partial class MainForm : Form
         base.OnFormClosing(e);
     }
 
-    /// <summary>Acrescenta uma leitura aos cartões. Chamado a cada segundo, mesmo com o painel escondido.</summary>
+    protected override void OnVisibleChanged(EventArgs e)
+    {
+        base.OnVisibleChanged(e);
+        if (Visible) RefreshMonitor();
+    }
+
+    protected override void OnResize(EventArgs e)
+    {
+        base.OnResize(e);
+        var state = WindowState;
+        if (_lastWindowState == FormWindowState.Minimized && state != FormWindowState.Minimized)
+            RefreshMonitor();
+        _lastWindowState = state;
+    }
+
+    /// <summary>Acrescenta uma leitura aos cartões. Com o painel escondido, minimizado ou fora da aba Monitor, guarda só o histórico numérico.</summary>
     public void Push(Snapshot s)
     {
-        double t = s.TempMax;
-        _temp.Push(t, $"{t:0} °C", $"Sensores: {string.Join(" / ", s.Temps.Select(x => $"{x:0}°"))}  ({TempState(t)})", TrayIconRenderer.TempColor(t));
-        _cpu.Push(s.CpuUse, $"{s.CpuUse:0}%", $"{s.CpuGHz:0.00} GHz  ({s.CpuPerf:0}% da base{(s.InTurbo ? ", em turbo" : "")})");
-        _gpu.Push(s.Gpu, $"{s.Gpu:0}%", $"3D {s.Gpu3D:0}%   Vídeo {s.GpuVideo:0}%   Mem {Bytes(s.GpuMem)}" + (s.GpuTemp is { } g ? $"   {g:0} °C" : ""));
-        _ram.Push(s.RamPercent, $"{s.RamPercent:0}%", $"{Bytes(s.RamUsed)} de {Bytes(s.RamTotal)} em uso");
-        _disk.Push(s.DiskActive, $"{s.DiskActive:0}%", $"Ler {Bytes(s.DiskRead)}/s  Gravar {Bytes(s.DiskWrite)}/s  C: {Bytes(s.CFree)} livre");
+        _latest = s;
+        _latestAt = DateTime.Now;
+
+        _temp.Record(s.TempMax);
+        _cpu.Record(s.CpuUse);
+        _gpu.Record(s.Gpu);
+        _ram.Record(s.RamPercent);
+        _disk.Record(s.DiskActive);
 
         var power = SystemInformation.PowerStatus;
+        double bat = power.BatteryChargeStatus.HasFlag(BatteryChargeStatus.NoSystemBattery)
+            ? 0
+            : Math.Round(power.BatteryLifePercent * 100);
+        _bat.Record(bat);
+
+        if (!IsMonitorVisible)
+        {
+            _dirty = true;
+            return;
+        }
+
+        RenderSnapshot(s, power);
+    }
+
+    /// <summary>Atualiza os cartões e redesenha os 6 gráficos imediatamente com a última leitura, se o Monitor estiver visível.</summary>
+    public void RefreshMonitor()
+    {
+        if (!_dirty || _latest is not { } s || !IsMonitorVisible) return;
+        RenderSnapshot(s, SystemInformation.PowerStatus);
+    }
+
+    private void RenderSnapshot(Snapshot s, PowerStatus power)
+    {
+        _dirty = false;
+        double t = s.TempMax;
+        _temp.Render($"{t:0} °C", $"Sensores: {string.Join(" / ", s.Temps.Select(x => $"{x:0}°"))}  ({TempState(t)})", TrayIconRenderer.TempColor(t));
+        _cpu.Render($"{s.CpuUse:0}%", $"{s.CpuGHz:0.00} GHz  ({s.CpuPerf:0}% da base{(s.InTurbo ? ", em turbo" : "")})");
+        _gpu.Render($"{s.Gpu:0}%", $"3D {s.Gpu3D:0}%   Vídeo {s.GpuVideo:0}%   Mem {Bytes(s.GpuMem)}" + (s.GpuTemp is { } g ? $"   {g:0} °C" : ""));
+        _ram.Render($"{s.RamPercent:0}%", $"{Bytes(s.RamUsed)} de {Bytes(s.RamTotal)} em uso");
+        _disk.Render($"{s.DiskActive:0}%", $"Ler {Bytes(s.DiskRead)}/s  Gravar {Bytes(s.DiskWrite)}/s  C: {Bytes(s.CFree)} livre");
+
         if (power.BatteryChargeStatus.HasFlag(BatteryChargeStatus.NoSystemBattery))
-            _bat.Push(0, "--", "Sem bateria");
+            _bat.Render("--", "Sem bateria");
         else
         {
             double bat = Math.Round(power.BatteryLifePercent * 100);
-            _bat.Push(bat, $"{bat:0}%", BatteryText(power.PowerLineStatus == PowerLineStatus.Online,
+            _bat.Render($"{bat:0}%", BatteryText(power.PowerLineStatus == PowerLineStatus.Online,
                 power.BatteryChargeStatus.HasFlag(BatteryChargeStatus.Charging), power.BatteryLifeRemaining));
         }
 
         if (DayMode && DateTime.Now - _dayLoaded > TimeSpan.FromMinutes(1)) LoadDay(); // uma linha nova por minuto
-        _status.Text = $"Atualizado {DateTime.Now:HH:mm:ss}   |   Ventoinha: controlada pelo firmware Samsung (sem leitura de RPM no Windows)";
+        _status.Text = $"Atualizado {_latestAt:HH:mm:ss}   |   Ventoinha: controlada pelo firmware Samsung (sem leitura de RPM no Windows)";
     }
 
     /// <param name="syncControls">false durante a leitura periódica, para não desfazer o que o usuário está escolhendo.</param>
@@ -339,14 +402,22 @@ internal sealed partial class MainForm : Form
             Controls.AddRange([_graph, _detail, _value, t]);
         }
 
-        public void Push(double v, string value, string detail, Color? color = null)
+        public int HistoryCount => _history.Count;
+        public string ValueText => _value.Text;
+        public int GraphInvalidationCount => _graph.InvalidationCount;
+
+        public void Record(double v)
         {
             _history.Add(v);
             if (_history.Count > HistoryLength) _history.RemoveAt(0);
+        }
+
+        public void Render(string value, string detail, Color? color = null)
+        {
             _value.Text = value;
             _detail.Text = detail;
             if (color is { } c) _value.ForeColor = _color = c;
-            _graph.Invalidate();
+            _graph.InvalidateGraph();
         }
 
         private List<(DateTime Time, double Value)>? _dayPoints;
@@ -357,7 +428,7 @@ internal sealed partial class MainForm : Form
         {
             _dayPoints = points;
             _dayNow = now;
-            _graph.Invalidate();
+            _graph.InvalidateGraph();
         }
 
         private void DrawDay(Graphics g, float w, float h)
@@ -417,10 +488,18 @@ internal sealed partial class MainForm : Form
 
     private sealed class Graph : Panel
     {
+        public int InvalidationCount { get; private set; }
+
         public Graph()
         {
             DoubleBuffered = true;
             ResizeRedraw = true;
+        }
+
+        public void InvalidateGraph()
+        {
+            InvalidationCount++;
+            Invalidate();
         }
     }
 

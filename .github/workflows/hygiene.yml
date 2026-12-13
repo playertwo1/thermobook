@@ -1,0 +1,55 @@
+name: hygiene
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  hygiene:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verificar tamanho e extensões de arquivos rastreados
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          MAX_BYTES=512000 # 500 KB
+          ALLOWLIST_FILE=".github/hygiene-allowlist.txt"
+          declare -A ALLOWLIST=()
+
+          if [[ -f "$ALLOWLIST_FILE" ]]; then
+            while IFS= read -r line || [[ -n "$line" ]]; do
+              line="${line%%#*}"
+              line="$(echo "$line" | xargs)"
+              [[ -n "$line" ]] && ALLOWLIST["$line"]=1
+            done < "$ALLOWLIST_FILE"
+          fi
+
+          ERRORS=0
+
+          while IFS= read -r -d '' file; do
+            [[ -f "$file" ]] || continue
+
+            lower="${file,,}"
+            case "$lower" in
+              *.exe|*.zip|*.dll|*.docx)
+                echo "::error file=$file::Binário não permitido rastreado no Git ($file). Publique artefatos de release via GitHub Releases."
+                ERRORS=1
+                ;;
+            esac
+
+            size="$(wc -c < "$file")"
+            if (( size > MAX_BYTES )) && [[ -z "${ALLOWLIST[$file]+x}" ]]; then
+              echo "::error file=$file::Arquivo excede 500 KB ($size bytes): $file. Anexe artefatos grandes em GitHub Releases ou liste o caminho em $ALLOWLIST_FILE."
+              ERRORS=1
+            fi
+          done < <(git ls-files -z)
+
+          if (( ERRORS != 0 )); then
+            exit 1
+          fi
+
+          echo "Higiene do repositório verificada com sucesso."

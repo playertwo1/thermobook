@@ -145,7 +145,13 @@ internal sealed class TrayApp : ApplicationContext
         _timer.Tick += (_, _) => OnTick();
         _timer.Start();
         if (showPanel) ShowPanel();
+        SyncSensorPolling();
     }
+
+    private bool IsAnyUiVisible =>
+        (_panel.Visible && _panel.WindowState != FormWindowState.Minimized) || _pill.Visible || _flyout.IsVisible;
+
+    private void SyncSensorPolling() => _sensors.SetUiVisible(IsAnyUiVisible);
 
     private static int IconSize => SystemInformation.SmallIconSize.Width;
 
@@ -158,7 +164,9 @@ internal sealed class TrayApp : ApplicationContext
         RefreshPowerState(syncControls: true);
         _panel.Show();
         if (_panel.WindowState == FormWindowState.Minimized) _panel.WindowState = FormWindowState.Normal;
+        _panel.RefreshMonitor();
         _panel.Activate();
+        SyncSensorPolling();
     }
 
     /// <summary>Outro programa trocou o plano de energia: o modo salvo é gravado no plano novo.</summary>
@@ -407,7 +415,13 @@ internal sealed class TrayApp : ApplicationContext
         _fullscreenApp = FullscreenGuard.IsFullscreenAppActive();
         bool show = _settings.ShowPill && !_fullscreenApp;
         if (show == _pill.Visible) return;
-        if (show) _pill.Show(); else _pill.Hide();
+        if (show)
+        {
+            if (_sensors.Latest is { } s) _pill.Push(s);
+            _pill.Show();
+        }
+        else _pill.Hide();
+        SyncSensorPolling();
     }
 
     private void ToggleQuickPanel()
@@ -425,13 +439,14 @@ internal sealed class TrayApp : ApplicationContext
         // Só atualiza o que é mostrado (ex.: modo trocado nas Configurações do Windows vira "Personalizado"); a reaplicação vem do PlanWatcher.
         if (++_ticks % 5 == 0) RefreshPowerState();
         if (_ticks % 2 == 0) UpdatePillVisibility();
+        SyncSensorPolling();
         RunAutoMode();
         UpdateIcon(force: false);
 
         var s = _sensors.Latest;
         if (s is null) return;
         _panel.Push(s);
-        _pill.Push(s);
+        if (_pill.Visible) _pill.Push(s);
         _flyout.Update(s);
         if (_alert.Check(s.TempMax, DateTime.Now)) OnOverheat(s.TempMax);
     }

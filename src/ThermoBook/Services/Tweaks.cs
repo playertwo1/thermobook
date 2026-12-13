@@ -151,7 +151,8 @@ internal static class Tweaks
         try
         {
             using var search = new ManagementObjectSearcher(@"root\Microsoft\Windows\Storage", "SELECT * FROM MSFT_Volume WHERE DriveType = 3");
-            foreach (ManagementObject volume in search.Get())
+            using var volumes = search.Get();
+            foreach (ManagementObject volume in volumes)
                 using (volume)
                 {
                     if (volume["DriveLetter"] is not char letter || letter == '\0') continue;
@@ -175,7 +176,8 @@ internal static class Tweaks
         {
             using var search = new ManagementObjectSearcher(@"root\Microsoft\Windows\Defender",
                 "SELECT AntivirusEnabled, RealTimeProtectionEnabled, AntivirusSignatureLastUpdated FROM MSFT_MpComputerStatus");
-            foreach (ManagementObject s in search.Get())
+            using var statuses = search.Get();
+            foreach (ManagementObject s in statuses)
                 using (s)
                 {
                     DateTime? updated = s["AntivirusSignatureLastUpdated"] is string dmtf ? ManagementDateTimeConverter.ToDateTime(dmtf) : null;
