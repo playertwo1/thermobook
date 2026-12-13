@@ -75,21 +75,45 @@ internal static class FlyoutPlacement
             Math.Clamp(x, area.Left, Math.Max(area.Left, area.Right - flyout.Width)),
             Math.Clamp(y, area.Top, Math.Max(area.Top, area.Bottom - flyout.Height)));
     }
+    /// <summary>Estima o tamanho de uma janela escalada por DPI ao trocar de monitor antes do Show().</summary>
+    public static Size ScaleSizeForDpi(Size size, int fromDpi, int toDpi)
+    {
+        if (fromDpi <= 0 || toDpi <= 0 || fromDpi == toDpi) return size;
+        double ratio = (double)toDpi / fromDpi;
+        return new Size((int)Math.Round(size.Width * ratio), (int)Math.Round(size.Height * ratio));
+    }
 }
 
 /// <summary>Janela do flyout. Não rouba foco (herda de <see cref="FloatingForm"/>).</summary>
 internal sealed class FlyoutForm : FloatingForm
 {
-    private static readonly Color Border = Color.FromArgb(0x24, 0x24, 0x24), Fg = Color.FromArgb(0xF4, 0xF4, 0xF6);
+    internal const int MaxWidthLogical = 380;
+    private const double MaxAreaWidthFraction = 0.45;
+    private const TextFormatFlags MeasureFlags = TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix;
+    private const TextFormatFlags DrawFlags = MeasureFlags | TextFormatFlags.EndEllipsis;
+
+    private static readonly Color Fg = Theme.Fg;
     private List<FlyoutLine> _lines = [];
     private float _scale = 1f;
+    private int _maxWidth;
     private Font? _font;
 
     protected override int RegionRadius => (int)Math.Round(14 * _scale);
+    protected override Color? BorderColor => Theme.Border;
 
-    public void SetLines(List<FlyoutLine> lines, float scale)
+    /// <summary>Largura máxima do flyout: 380 px lógicos escalados por DPI ou 45% da área útil do monitor, o que for menor.</summary>
+    internal static int ComputeMaxWidth(float scale, int? workAreaWidth = null)
     {
-        if (_lines.SequenceEqual(lines) && _scale == scale) return;
+        int byDpi = (int)Math.Round(MaxWidthLogical * scale);
+        if (workAreaWidth is not > 0) return byDpi;
+        int byArea = (int)Math.Floor(workAreaWidth.Value * MaxAreaWidthFraction);
+        return Math.Max(1, Math.Min(byDpi, byArea));
+    }
+
+    public void SetLines(List<FlyoutLine> lines, float scale, int? maxWidth = null)
+    {
+        int cap = maxWidth is > 0 ? maxWidth.Value : ComputeMaxWidth(scale);
+        if (_lines.SequenceEqual(lines) && _scale == scale && _maxWidth == cap) return;
         // A fonte só muda com a escala (DPI). Nunca descarta a anterior em uso pelo controle: o WinForms ainda a referencia
         // (e antes do primeiro SetLines, Font é a DefaultFont compartilhada).
         if (_font is null || _scale != scale)
@@ -101,20 +125,25 @@ internal sealed class FlyoutForm : FloatingForm
         }
         _lines = lines;
         _scale = scale;
+        _maxWidth = cap;
         int pad = (int)Math.Round(12 * scale), lineH = Font.Height + (int)Math.Round(4 * scale);
-        int w = lines.Max(l => TextRenderer.MeasureText(l.Text, Font, Size.Empty, TextFormatFlags.NoPadding).Width);
-        ClientSize = new Size(w + 2 * pad, lines.Count * lineH + 2 * pad - (int)Math.Round(4 * scale));
+        int textW = lines.Count == 0 ? 0 : lines.Max(l => TextRenderer.MeasureText(l.Text, Font, Size.Empty, MeasureFlags).Width);
+        int width = Math.Min(textW + 2 * pad, cap);
+        int height = lines.Count == 0 ? 2 * pad : lines.Count * lineH + 2 * pad - (int)Math.Round(4 * scale);
+        ClientSize = new Size(width, height);
         Invalidate();
     }
 
     protected override void OnPaint(PaintEventArgs e)
     {
-        using (var pen = new Pen(Border)) e.Graphics.DrawRectangle(pen, 0, 0, Width - 1, Height - 1);
+        base.OnPaint(e);
         int pad = (int)Math.Round(12 * _scale), lineH = Font.Height + (int)Math.Round(4 * _scale);
+        int textWidth = Math.Max(0, ClientSize.Width - 2 * pad);
         for (int i = 0; i < _lines.Count; i++)
         {
             var color = _lines[i].Temp is { } t ? TrayIconRenderer.TempColor(t) : Fg;
-            TextRenderer.DrawText(e.Graphics, _lines[i].Text, Font, new Point(pad, pad + i * lineH), color, TextFormatFlags.NoPadding);
+            var rect = new Rectangle(pad, pad + i * lineH, textWidth, lineH);
+            TextRenderer.DrawText(e.Graphics, _lines[i].Text, Font, rect, color, DrawFlags);
         }
     }
 }
@@ -152,8 +181,9 @@ internal sealed class PillFlyout : IDisposable
     {
         if (_latest is null) return;
         float scale = _pill.DeviceDpi / 96f;
-        _form.SetLines(FlyoutText.Lines(_latest, _pill.Mode, _pill.Background, _pill.Auto, _sampler.Latest), scale);
         var area = Screen.FromControl(_pill).WorkingArea;
+        int maxWidth = FlyoutForm.ComputeMaxWidth(scale, area.Width);
+        _form.SetLines(FlyoutText.Lines(_latest, _pill.Mode, _pill.Background, _pill.Auto, _sampler.Latest), scale, maxWidth);
         _form.Location = FlyoutPlacement.Place(_pill.Bounds, _pill.PillOrientation, _form.Size, area, (int)Math.Round(GapLogical * scale));
     }
 

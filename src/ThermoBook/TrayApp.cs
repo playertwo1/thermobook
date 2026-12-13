@@ -83,6 +83,7 @@ internal sealed class TrayApp : ApplicationContext
             { ToolTipText = "Limpeza e otimização do Windows (abre o painel na aba Ferramentas)." });
         _flyout = new PillFlyout(_pill);
         _quick = new QuickPanel(m => ApplyMode(m), ToggleBackground, DisplayService.TurnOff, () => ShowPanel(), () => ShowPanel(PanelTab.Tools));
+        _quick.DpiChanged += (_, _) => { if (_quick.Visible) PositionQuickPanel(); };
         _pill.Clicked += ToggleQuickPanel;
         _pill.Restore(_settings.PillMonitor, _settings.PillPositions);
         _pill.PlacementChanged += (key, pos) =>
@@ -427,11 +428,21 @@ internal sealed class TrayApp : ApplicationContext
     private void ToggleQuickPanel()
     {
         if (_quick.Visible) { _quick.Hide(); return; }
-        float k = _pill.DeviceDpi / 96f;
-        _quick.Location = FlyoutPlacement.Place(_pill.Bounds, _pill.PillOrientation, _quick.Size, Screen.FromControl(_pill).WorkingArea, (int)Math.Round(8 * k));
+        PositionQuickPanel();
         _quick.Show();
+        PositionQuickPanel();
         _quick.Activate();
         _quick.Focus();
+    }
+
+    /// <summary>Posiciona o painel rápido no DPI do monitor da pílula, antes e depois de exibir ou mudar de DPI.</summary>
+    private void PositionQuickPanel()
+    {
+        _quick.PerformLayout();
+        float k = _pill.DeviceDpi / 96f;
+        var area = Screen.FromControl(_pill).WorkingArea;
+        var size = FlyoutPlacement.ScaleSizeForDpi(_quick.Size, _quick.DeviceDpi, _pill.DeviceDpi);
+        _quick.Location = FlyoutPlacement.Place(_pill.Bounds, _pill.PillOrientation, size, area, (int)Math.Round(8 * k));
     }
 
     private void OnTick()

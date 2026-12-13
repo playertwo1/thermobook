@@ -425,6 +425,42 @@ public class MainFormTests
         Assert.Equal(1, abriu);
     }
 
+    [Fact]
+    public void ComputeModesWrapWidths_calcula_larguras_sem_estourar_viewport()
+    {
+        var (descMax, advMax) = MainForm.ComputeModesWrapWidths(
+            viewportWidth: 800, paddingHorizontal: 24, tableMarginHorizontal: 8, buttonColWidth: 138, descMarginHorizontal: 11, advancedMarginHorizontal: 8);
+        Assert.Equal(800 - 24 - 8 - 138 - 11, descMax);
+        Assert.Equal(800 - 24 - 8, advMax);
+
+        var (minDesc, minAdv) = MainForm.ComputeModesWrapWidths(100, 24, 8, 138, 11, 8);
+        Assert.Equal(120, minDesc);
+        Assert.Equal(120, minAdv);
+    }
+
+    [Fact]
+    public void MainForm_usa_AutoSize_nos_rotulos_e_WrapContents_no_Avancado()
+    {
+        using var form = Painel();
+        form.Size = new Size(820, 600);
+        form.Show();
+        form.ShowTab(PanelTab.Modes);
+
+        var status = form.Controls.OfType<Label>().Single(l => l.Dock == DockStyle.Bottom);
+        Assert.True(status.AutoSize);
+
+        var host = form.Controls.OfType<Panel>().Single(p => p.Dock == DockStyle.Fill);
+        var modes = host.Controls.OfType<FlowLayoutPanel>().Single(p => p.Visible);
+        var advanced = modes.Controls.OfType<FlowLayoutPanel>().Single();
+        Assert.True(advanced.WrapContents);
+        Assert.True(advanced.MaximumSize.Width > 0);
+
+        var table = modes.Controls.OfType<TableLayoutPanel>().Single();
+        var descriptions = table.Controls.OfType<Label>().ToList();
+        Assert.Equal(PowerService.Modes.Length, descriptions.Count);
+        Assert.All(descriptions, d => Assert.True(d.MaximumSize.Width > 0));
+    }
+
     private static Button FindButton(Control root, string text) =>
         FindButtonOrNull(root, text) ?? throw new InvalidOperationException(text);
 
@@ -470,6 +506,24 @@ public class NotchTests
         Assert.Equal((0, 0, 18, 18), PillDock.Corners(18, DockEdges.Top));
         Assert.Equal((0, 0, 0, 18), PillDock.Corners(18, DockEdges.Top | DockEdges.Right));
         Assert.Equal((18, 18, 18, 18), PillDock.Corners(18, DockEdges.None));
+    }
+
+    [Fact]
+    public void CreateRoundedPath_gera_caminho_fechado_e_tolera_limites_vazios()
+    {
+        using var path = FloatingForm.CreateRoundedPath(new RectangleF(0.5f, 0.5f, 279f, 243f), 13.5f, 13.5f, 13.5f, 13.5f);
+        Assert.True(path.PointCount > 0);
+        var bounds = path.GetBounds();
+        Assert.InRange(bounds.Left, 0.4f, 0.6f);
+        Assert.InRange(bounds.Top, 0.4f, 0.6f);
+        Assert.InRange(bounds.Right, 279.4f, 279.6f);
+        Assert.InRange(bounds.Bottom, 243.4f, 243.6f);
+
+        using var clamped = FloatingForm.CreateRoundedPath(new RectangleF(0f, 0f, 20f, 10f), 50f, 50f, 50f, 50f);
+        Assert.True(clamped.PointCount > 0);
+
+        using var empty = FloatingForm.CreateRoundedPath(RectangleF.Empty, 14f, 14f, 14f, 14f);
+        Assert.Equal(0, empty.PointCount);
     }
 }
 
@@ -1479,6 +1533,35 @@ public class FlyoutTests
         form.SetLines(FlyoutText.Lines(Snap([54.0, 78.0]), null, false), 1f);
         Assert.True(form.Height > altura);
     }
+
+    [Theory]
+    [InlineData(1.0f, null, 380)]
+    [InlineData(1.5f, null, 570)]
+    [InlineData(1.0f, 1920, 380)]
+    [InlineData(1.5f, 1920, 570)]
+    [InlineData(2.0f, 1280, 576)] // 45% de 1280 = 576 < 760
+    [InlineData(1.0f, 800, 360)]  // 45% de 800 = 360 < 380
+    public void ComputeMaxWidth_respeita_teto_por_DPI_e_45_por_cento_da_area(float scale, int? areaWidth, int esperado) =>
+        Assert.Equal(esperado, FlyoutForm.ComputeMaxWidth(scale, areaWidth));
+
+    [Theory]
+    [InlineData(280, 244, 96, 144, 420, 366)]
+    [InlineData(420, 366, 144, 96, 280, 244)]
+    [InlineData(280, 244, 96, 96, 280, 244)]
+    public void ScaleSizeForDpi_ajusta_tamanho_entre_monitores_com_DPI_diferente(int w, int h, int fromDpi, int toDpi, int ew, int eh) =>
+        Assert.Equal(new Size(ew, eh), FlyoutPlacement.ScaleSizeForDpi(new Size(w, h), fromDpi, toDpi));
+
+    [Fact]
+    public void FlyoutForm_limita_largura_quando_linha_de_processos_e_longa()
+    {
+        using var form = new FlyoutForm();
+        var longLine = new FlyoutLine("Mais CPU: ProcessoComNomeExtremamenteLongoParaEstourarLargura 45% · OutroProcessoMuitoLongoTambem 32% · TerceiroProcessoLongo 18%");
+        form.SetLines([longLine], 1f, maxWidth: 320);
+        Assert.True(form.ClientSize.Width <= 320);
+
+        form.SetLines([longLine], 1f);
+        Assert.True(form.ClientSize.Width <= FlyoutForm.MaxWidthLogical);
+    }
 }
 
 public class QuickPanelTests
@@ -1494,12 +1577,21 @@ public class QuickPanelTests
         return painel;
     }
 
+    private static IEnumerable<T> Descendants<T>(Control root) where T : Control
+    {
+        foreach (Control c in root.Controls)
+        {
+            if (c is T match) yield return match;
+            foreach (var inner in Descendants<T>(c)) yield return inner;
+        }
+    }
+
     private static Button Botao(QuickPanel painel, string texto) =>
-        painel.Controls.OfType<Button>().Single(b => b.Text == texto);
+        Descendants<Button>(painel).Single(b => b.Text == texto);
 
     // O texto do botão de segundo plano muda com o estado ("Segundo\nplano ligado").
     private static Button Segundo(QuickPanel painel) =>
-        painel.Controls.OfType<Button>().Single(b => b.Text.StartsWith("Segundo"));
+        Descendants<Button>(painel).Single(b => b.Text.StartsWith("Segundo"));
 
     [Fact]
     public void Cada_botao_de_modo_aplica_o_seu_modo_na_ordem_de_Modes()
@@ -1586,12 +1678,24 @@ public class QuickPanelTests
     {
         using var painel = Abrir();
         var frio = PowerService.ModeByName("Frio")!;
-        Label Titulo() => painel.Controls.OfType<Label>().Single(l => l.Text.StartsWith("Modo de energia"));
+        Label Titulo() => Descendants<Label>(painel).Single(l => l.Text.StartsWith("Modo de energia"));
 
         painel.SetState(frio, false, auto: true);
         Assert.Equal("Modo de energia · automático", Titulo().Text);
         painel.SetState(frio, false);
         Assert.Equal("Modo de energia", Titulo().Text);
+    }
+
+    [Fact]
+    public void QuickPanel_usa_fontes_em_pontos_e_TableLayoutPanel_auto_ajustavel()
+    {
+        using var painel = Abrir();
+        Assert.True(painel.AutoSize);
+        Assert.Equal(GraphicsUnit.Point, painel.Font.Unit);
+        var layout = Assert.Single(painel.Controls.OfType<TableLayoutPanel>());
+        Assert.True(layout.AutoSize);
+        Assert.All(Descendants<Button>(painel), b => Assert.Equal(GraphicsUnit.Point, b.Font.Unit));
+        Assert.All(Descendants<Label>(painel), l => Assert.Equal(GraphicsUnit.Point, l.Font.Unit));
     }
 
     [Fact]
@@ -1620,7 +1724,7 @@ public class QuickPanelTests
     public void Tab_percorre_modos_depois_acoes_e_rodape()
     {
         using var painel = Abrir();
-        var botoes = painel.Controls.OfType<Button>().ToList();
+        var botoes = Descendants<Button>(painel).ToList();
         Assert.All(botoes, b => Assert.True(b.TabStop));
         Assert.Equal(botoes.Count, botoes.Select(b => b.TabIndex).Distinct().Count()); // TabIndex definido, não empatado
 
