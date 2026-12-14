@@ -806,6 +806,43 @@ public class PillTests
             PillForm.RowName(PillLayout.Mode, st, PowerService.ModeByName("Frio"), true));
         Assert.Equal("Modo de energia: Economia, automático",
             PillForm.RowName(PillLayout.Mode, st, PowerService.ModeByName("Economia"), false, auto: true));
+        Assert.Equal(string.Empty, PillForm.RowName(-1, st, null, false));
+        Assert.Equal(string.Empty, PillForm.RowName(PillLayout.ItemCount, st, null, false));
+    }
+
+    [Fact]
+    public void Acessibilidade_expoe_linhas_e_valida_indices()
+    {
+        AccessibleObject? firstChild;
+        using (var form = new PillForm())
+        {
+            _ = form.Handle;
+            var snap = Snap(cpu: 13, gpu: 2, ramUsed: 61, temp: 54);
+            var mode = PowerService.ModeByName("Frio");
+            form.Push(snap);
+            form.SetMode(mode, background: true);
+
+            var ao = form.AccessibilityObject;
+            Assert.Equal(PillLayout.ItemCount, ao.GetChildCount());
+            Assert.Null(ao.GetChild(-1));
+            Assert.Null(ao.GetChild(PillLayout.ItemCount));
+
+            var expectedState = PillState.From(snap);
+            for (int i = 0; i < PillLayout.ItemCount; i++)
+            {
+                var child = ao.GetChild(i);
+                Assert.NotNull(child);
+                Assert.Equal(PillForm.RowName(i, expectedState, mode, background: true), child!.Name);
+                Assert.Equal(AccessibleRole.StaticText, child.Role);
+                Assert.Same(ao, child.Parent);
+                Assert.True(child.Bounds.Width > 0 && child.Bounds.Height > 0);
+            }
+
+            firstChild = ao.GetChild(0);
+        }
+
+        Assert.NotNull(firstChild);
+        Assert.Equal(Rectangle.Empty, firstChild!.Bounds);
     }
 
     [Fact]
@@ -2355,7 +2392,7 @@ public class CleanupTests
 
     [Theory]
     [InlineData(@"C:")]
-    [InlineData(@"C:")]
+    [InlineData(@"C:\")]
     [InlineData(@"relativa")]
     [InlineData(@"")]
     public void Recusa_raiz_de_disco_e_caminho_relativo(string root) => Assert.Equal(0, Cleanup.DeleteContents(root));
