@@ -3927,4 +3927,130 @@ public class BackgroundTimersTests
     }
 }
 
+public class WinFormsLifecycleTests
+{
+    private static void PaintControl(Control control)
+    {
+        int w = Math.Max(1, control.Width);
+        int h = Math.Max(1, control.Height);
+        using var bmp = new Bitmap(w, h);
+        control.DrawToBitmap(bmp, new Rectangle(0, 0, w, h));
+    }
+
+    [Fact]
+    public void FloatingForm_subclasses_redimensionam_e_descartam_sem_erro()
+    {
+        using (var pill = new PillForm())
+        {
+            _ = pill.Handle;
+            pill.PillOrientation = Orientation.Horizontal;
+            pill.PillOrientation = Orientation.Vertical;
+            pill.Size = new Size(pill.Width + 10, pill.Height + 10);
+            Assert.NotNull(pill.Region);
+            pill.Dispose();
+            pill.Dispose(); // Dispose repetido deve ser seguro
+        }
+
+        using (var flyout = new FlyoutForm())
+        {
+            _ = flyout.Handle;
+            flyout.ClientSize = new Size(160, 80);
+            flyout.ClientSize = new Size(220, 120);
+            Assert.NotNull(flyout.Region);
+            flyout.Dispose();
+            flyout.Dispose();
+        }
+
+        using (var quick = new QuickPanel(_ => { }, () => { }, () => { }, () => { }, () => { }))
+        {
+            _ = quick.Handle;
+            quick.Size = new Size(300, 220);
+            quick.Size = new Size(340, 260);
+            Assert.NotNull(quick.Region);
+            quick.Dispose();
+            quick.Dispose();
+        }
+    }
+
+    [Fact]
+    public void FlyoutForm_troca_escala_repinta_e_descarta_sem_erro()
+    {
+        var snap = new Snapshot(25, 2.4, 95, 10, 12, 2, 1e9, 8e9, 16e9, 5, 1e6, 2e6, 200e9, [62.0, 78.0]);
+        var lines = FlyoutText.Lines(snap, PowerService.ModeByName("Frio"), background: true);
+
+        using var form = new FlyoutForm();
+        _ = form.Handle;
+        foreach (float scale in new[] { 1.0f, 1.5f, 2.0f, 1.25f, 1.0f })
+        {
+            form.SetLines(lines, scale);
+            Assert.NotNull(form.Font);
+            Assert.NotNull(form.Region);
+            PaintControl(form);
+        }
+        form.Dispose();
+    }
+
+    [Fact]
+    public void PillForm_repinta_com_estados_modos_e_orientacoes_e_descarta_sem_erro()
+    {
+        using var pill = new PillForm();
+        _ = pill.Handle;
+
+        PaintControl(pill); // estado inicial nulo
+
+        var modes = new PowerMode?[] { null, PowerService.ModeByName("Economia"), PowerService.ModeByName("Frio"), PowerService.ModeByName("Máximo") };
+        double[] temps = [52.0, 80.0, 94.0];
+
+        for (int i = 0; i < temps.Length; i++)
+        {
+            pill.SetMode(modes[i], background: i % 2 == 1, auto: i == 1);
+            pill.Push(new Snapshot(30 + i * 20, 2.8, 100, 15 + i * 10, 10, 5, 1e9, 8e9, 16e9, 10 + i * 20, 1e6, 2e6, 200e9, [temps[i]]));
+            PaintControl(pill);
+        }
+
+        pill.PillOrientation = Orientation.Horizontal;
+        pill.SetMode(modes[^1], background: true);
+        PaintControl(pill);
+
+        pill.PillOrientation = Orientation.Vertical;
+        PaintControl(pill);
+
+        pill.Dispose();
+    }
+
+    [Fact]
+    public void MainForm_repinta_graficos_ao_vivo_e_24h_e_descarta_sem_erro()
+    {
+        using var form = new MainForm(_ => { }, (_, _) => { }, openFan: null, new Panel(), new Panel(), _ => []);
+        form.Show();
+
+        // Ao vivo: pelo menos 2 leituras para desenhar a linha e variações de cor da temperatura.
+        double[] temps = [55.0, 78.0, 93.0];
+        for (int i = 0; i < temps.Length; i++)
+        {
+            form.Push(new Snapshot(20 + i * 25, 2.9, 105, 10 + i * 15, 10, 2, 1e9, 8e9, 16e9, 15 + i * 10, 1e6, 2e6, 200e9, [temps[i]]));
+            PaintControl(form.TempGraph);
+            PaintControl(form.CpuGraph);
+        }
+
+        // Modo 24 h: primeiro sem pontos, depois com série populada.
+        var now = new DateTime(2026, 11, 18, 12, 0, 0);
+        form.SetDayMode(true);
+        form.ApplyDay([], now);
+        PaintControl(form.TempGraph);
+
+        form.ApplyDay([new(now.AddMinutes(-15), 54, 20, 10, 40), new(now.AddMinutes(-5), 76, 45, 15, 42), new(now, 91, 70, 20, 45)], now);
+        PaintControl(form.TempGraph);
+        PaintControl(form.CpuGraph);
+
+        // Volta ao vivo e troca de aba antes de descartar.
+        form.SetDayMode(false);
+        form.ShowTab(PanelTab.Modes);
+        form.ShowTab(PanelTab.Monitor);
+        PaintControl(form.TempGraph);
+
+        form.Dispose();
+    }
+}
+
 

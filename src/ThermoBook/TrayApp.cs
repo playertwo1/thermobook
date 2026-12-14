@@ -19,6 +19,7 @@ internal sealed class TrayApp : ApplicationContext
     private readonly RegisteredWaitHandle _openPanelWait;
     private readonly NotifyIcon _tray;
     private readonly ContextMenuStrip _menu = new();
+    private readonly Font _menuBoldFont;
     private readonly ToolStripMenuItem _status;
     private readonly Dictionary<PowerMode, ToolStripMenuItem> _profileItems = [];
     private readonly ToolStripMenuItem _background;
@@ -72,7 +73,8 @@ internal sealed class TrayApp : ApplicationContext
         _status = new ToolStripMenuItem("Lendo sensores...") { Enabled = false };
         _menu.Items.Add(_status);
         _menu.Items.Add(new ToolStripSeparator());
-        _menu.Items.Add(new ToolStripMenuItem("Abrir painel", null, (_, _) => ShowPanel()) { Font = new Font(_menu.Font, FontStyle.Bold) });
+        _menuBoldFont = new Font(_menu.Font, FontStyle.Bold);
+        _menu.Items.Add(new ToolStripMenuItem("Abrir painel", null, (_, _) => ShowPanel()) { Font = _menuBoldFont });
         _menu.Items.Add(new ToolStripSeparator());
         foreach (var p in PowerService.Modes)
         {
@@ -105,7 +107,7 @@ internal sealed class TrayApp : ApplicationContext
         _autoModeItem = new ToolStripMenuItem("Modo automático") { CheckOnClick = true, ToolTipText = "Troca o modo pela tomada/bateria e por programas abertos (regras em Configurações)." };
         _autoModeItem.Click += (_, _) => ChangeSettings(s => s with { Auto = (s.Auto ?? AutoRules.Default) with { Enabled = _autoModeItem.Checked } });
         _menu.Items.Add(_autoModeItem);
-        _updateItem = new ToolStripMenuItem("Atualizar", null, (_, _) => _ = InstallUpdateAsync()) { Visible = false, Font = new Font(_menu.Font, FontStyle.Bold) };
+        _updateItem = new ToolStripMenuItem("Atualizar", null, (_, _) => _ = InstallUpdateAsync()) { Visible = false, Font = _menuBoldFont };
         _menu.Items.Add(_updateItem);
         if (openFan is not null)
             _menu.Items.Add("Ventoinha (Configurações Samsung)...", null, (_, _) => openFan());
@@ -532,6 +534,7 @@ internal sealed class TrayApp : ApplicationContext
     protected override void ExitThreadCore()
     {
         _timer.Stop();
+        _timer.Dispose();
         _processTimer.Dispose();
         _historyTimer.Dispose();
         _updateTimer.Dispose();
@@ -545,6 +548,8 @@ internal sealed class TrayApp : ApplicationContext
         _quick.Dispose();
         _flyout.Dispose();
         _pill.Dispose();
+        _menu.Dispose();
+        _menuBoldFont.Dispose();
         _sensors.Dispose();
         _icon.Dispose();
         base.ExitThreadCore();
