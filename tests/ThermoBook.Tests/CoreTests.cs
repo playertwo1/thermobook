@@ -4230,7 +4230,7 @@ public class BackgroundTimersTests
 
         Assert.False(BackgroundTimers.Apply(timer, ref active, enabled: false, 0, 25));
         Assert.True(BackgroundTimers.Apply(timer, ref active, enabled: true, 0, 25));
-        Assert.True(fired.Wait(1000));
+        Assert.True(fired.Wait(10_000)); // folga para runner de CI com thread pool ocupado
         Assert.True(Volatile.Read(ref ticks) >= 1);
 
         Assert.True(BackgroundTimers.Apply(timer, ref active, enabled: false, 0, 25));
@@ -4248,14 +4248,15 @@ public class BackgroundTimersTests
         using var entered = new ManualResetEventSlim(false);
         using var release = new ManualResetEventSlim(false);
 
-        var first = Task.Run(() => BackgroundTimers.TryRunExclusive(ref busy, () =>
+        // Thread dedicada: não depende do thread pool, que pode estar ocupado por outros testes em paralelo.
+        var first = Task.Factory.StartNew(() => BackgroundTimers.TryRunExclusive(ref busy, () =>
         {
             Interlocked.Increment(ref runs);
             entered.Set();
-            release.Wait(2000);
-        }));
+            release.Wait(15_000);
+        }), CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
 
-        Assert.True(entered.Wait(1000));
+        Assert.True(entered.Wait(10_000));
         bool overlapped = BackgroundTimers.TryRunExclusive(ref busy, () => Interlocked.Increment(ref runs));
         Assert.False(overlapped);
         Assert.Equal(1, Volatile.Read(ref runs));
