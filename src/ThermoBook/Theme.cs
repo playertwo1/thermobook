@@ -1,10 +1,22 @@
+using System.Drawing.Drawing2D;
+using System.Runtime.InteropServices;
+
 namespace ThermoBook;
 
-/// <summary>Cores do DESIGN.md e o botão escuro usado pelas abas do painel completo.</summary>
-internal static class Theme
+/// <summary>Cores do DESIGN.md, botão escuro, menu AMOLED e tema nativo seletivo para controles WinForms.</summary>
+internal static partial class Theme
 {
     public static readonly Color Bg = Color.Black, Raised = Color.FromArgb(0x14, 0x14, 0x14), Border = Color.FromArgb(0x24, 0x24, 0x24),
         Fg = Color.FromArgb(0xF4, 0xF4, 0xF6), Muted = Color.FromArgb(0xA9, 0xAB, 0xB5), Accent = Color.FromArgb(0x40, 0x9C, 0xFF);
+
+    public static readonly Color TempOk = Color.FromArgb(0x5A, 0xD2, 0x78), TempWarm = Color.FromArgb(0xFF, 0xA5, 0x3C),
+        TempHot = Color.FromArgb(0xFF, 0x55, 0x55), Cpu = Color.FromArgb(0x40, 0x9C, 0xFF),
+        Gpu = Color.FromArgb(0xB4, 0x82, 0xFF), Ram = Color.FromArgb(0x3C, 0xC8, 0xC8), Disk = Color.FromArgb(0xF0, 0xC8, 0x3C);
+
+    internal const string DarkComboTheme = "DarkMode_CFD";
+    internal const string DarkExplorerTheme = "DarkMode_Explorer";
+
+    private static readonly DarkMenuRenderer MenuRenderer = new();
 
     /// <summary>Cor do anel de foco: <see cref="Accent"/> normalmente, ou <see cref="Fg"/> quando o botão já está destacado em <see cref="Accent"/>.</summary>
     internal static Color FocusBorderColor(Button b) => b.BackColor == Accent ? Fg : Accent;
@@ -39,4 +51,135 @@ internal static class Theme
 
     public static Label Note(string text) =>
         new() { Text = text, AutoSize = true, ForeColor = Muted, MaximumSize = new Size(640, 0), Margin = new Padding(3, 0, 3, 6) };
+
+    /// <summary>Aplica o tema AMOLED (fundo preto, texto claro, separadores escuros e check em <see cref="Accent"/>) ao menu de contexto.</summary>
+    public static void StyleMenu(ContextMenuStrip menu)
+    {
+        menu.Renderer = MenuRenderer;
+        menu.BackColor = Bg;
+        menu.ForeColor = Fg;
+    }
+
+    /// <summary>Aplica tema escuro nativo (<c>DarkMode_CFD</c>) a uma <see cref="ComboBox"/> na criação do handle.</summary>
+    public static void ApplyDarkComboBox(ComboBox control) => ApplyNativeTheme(control, DarkComboTheme);
+
+    /// <summary>Aplica tema escuro nativo (<c>DarkMode_Explorer</c>) a painéis roláveis, listas e controles numéricos (incluindo seus filhos).</summary>
+    public static void ApplyDarkExplorer(Control control)
+    {
+        ApplyNativeTheme(control, DarkExplorerTheme);
+        if (control is NumericUpDown)
+            foreach (Control child in control.Controls)
+                ApplyNativeTheme(child, DarkExplorerTheme);
+    }
+
+    /// <summary>Aplica <c>SetWindowTheme</c> de forma seletiva, sem ligar o modo escuro global do WinForms que apaga bordas de foco em botões chapados.</summary>
+    internal static void ApplyNativeTheme(Control control, string themeName)
+    {
+        void Apply()
+        {
+            if (control.IsHandleCreated) _ = SetWindowTheme(control.Handle, themeName, null);
+        }
+        control.HandleCreated += (_, _) => Apply();
+        Apply();
+    }
+
+    /// <summary>Tabela de cores AMOLED para <see cref="ContextMenuStrip"/>.</summary>
+    internal sealed class DarkMenuColorTable : ProfessionalColorTable
+    {
+        public DarkMenuColorTable() => UseSystemColors = false;
+
+        public override Color ToolStripDropDownBackground => Bg;
+        public override Color ImageMarginGradientBegin => Bg;
+        public override Color ImageMarginGradientMiddle => Bg;
+        public override Color ImageMarginGradientEnd => Bg;
+        public override Color MenuBorder => Border;
+        public override Color MenuItemBorder => Border;
+        public override Color MenuItemSelected => Raised;
+        public override Color MenuItemSelectedGradientBegin => Raised;
+        public override Color MenuItemSelectedGradientEnd => Raised;
+        public override Color MenuItemPressedGradientBegin => Border;
+        public override Color MenuItemPressedGradientMiddle => Border;
+        public override Color MenuItemPressedGradientEnd => Border;
+        public override Color SeparatorDark => Border;
+        public override Color SeparatorLight => Bg;
+        public override Color CheckBackground => Raised;
+        public override Color CheckSelectedBackground => Border;
+        public override Color CheckPressedBackground => Border;
+        public override Color ButtonSelectedHighlight => Raised;
+        public override Color ButtonSelectedBorder => Border;
+    }
+
+    /// <summary>Renderizador AMOLED para menus de contexto da bandeja e da pílula.</summary>
+    internal sealed class DarkMenuRenderer : ToolStripProfessionalRenderer
+    {
+        public DarkMenuRenderer() : base(new DarkMenuColorTable()) => RoundedEdges = false;
+
+        protected override void OnRenderMenuItemBackground(ToolStripItemRenderEventArgs e)
+        {
+            if (!e.Item.Selected || !e.Item.Enabled) return;
+            var rect = new Rectangle(2, 0, Math.Max(0, e.Item.Width - 4), Math.Max(0, e.Item.Height - 1));
+            using var fill = new SolidBrush(Raised);
+            using var border = new Pen(Border);
+            e.Graphics.FillRectangle(fill, rect);
+            e.Graphics.DrawRectangle(border, rect);
+        }
+
+        protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
+        {
+            var color = e.Item?.Enabled == true ? Fg : Muted;
+            e.TextColor = color;
+            TextRenderer.DrawText(e.Graphics, e.Text, e.TextFont, e.TextRectangle, color, e.TextFormat);
+        }
+
+        protected override void OnRenderItemCheck(ToolStripItemImageRenderEventArgs e)
+        {
+            var r = e.ImageRectangle;
+            if (r.Width <= 0 || r.Height <= 0) return;
+            using (var bg = new SolidBrush(e.Item.Selected ? Border : Raised))
+                e.Graphics.FillRectangle(bg, r);
+            var prev = e.Graphics.SmoothingMode;
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            try
+            {
+                using var pen = new Pen(Accent, Math.Max(1.5f, r.Width / 9f))
+                {
+                    StartCap = LineCap.Round,
+                    EndCap = LineCap.Round,
+                    LineJoin = LineJoin.Round,
+                };
+                PointF[] check =
+                [
+                    new(r.Left + r.Width * 0.22f, r.Top + r.Height * 0.52f),
+                    new(r.Left + r.Width * 0.42f, r.Top + r.Height * 0.72f),
+                    new(r.Left + r.Width * 0.78f, r.Top + r.Height * 0.28f),
+                ];
+                e.Graphics.DrawLines(pen, check);
+            }
+            finally { e.Graphics.SmoothingMode = prev; }
+        }
+
+        protected override void OnRenderSeparator(ToolStripSeparatorRenderEventArgs e)
+        {
+            using var pen = new Pen(Border);
+            if (e.Vertical)
+            {
+                int x = e.Item.Width / 2;
+                e.Graphics.DrawLine(pen, x, 4, x, Math.Max(4, e.Item.Height - 4));
+            }
+            else
+            {
+                int y = e.Item.Height / 2;
+                e.Graphics.DrawLine(pen, 8, y, Math.Max(8, e.Item.Width - 8), y);
+            }
+        }
+
+        protected override void OnRenderArrow(ToolStripArrowRenderEventArgs e)
+        {
+            e.ArrowColor = e.Item?.Enabled == true ? Fg : Muted;
+            base.OnRenderArrow(e);
+        }
+    }
+
+    [LibraryImport("uxtheme.dll", StringMarshalling = StringMarshalling.Utf16)]
+    private static partial int SetWindowTheme(IntPtr hwnd, string? subAppName, string? subIdList);
 }

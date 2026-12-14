@@ -70,6 +70,7 @@ internal sealed class TrayApp : ApplicationContext
         _openPanelWait = ThreadPool.RegisterWaitForSingleObject(openPanelSignal,
             (_, _) => _panel.BeginInvoke(() => ShowPanel()), null, Timeout.Infinite, executeOnlyOnce: false);
 
+        Theme.StyleMenu(_menu);
         _status = new ToolStripMenuItem("Lendo sensores...") { Enabled = false };
         _menu.Items.Add(_status);
         _menu.Items.Add(new ToolStripSeparator());

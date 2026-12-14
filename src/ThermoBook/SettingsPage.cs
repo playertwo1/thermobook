@@ -33,6 +33,7 @@ internal sealed class SettingsPage : UserControl
         ForeColor = Theme.Fg;
 
         var list = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoScroll = true, Padding = new Padding(12) };
+        Theme.ApplyDarkExplorer(list);
 
         list.Controls.Add(Theme.Header("Pílula"));
         Pill = Check("Mostrar a pílula flutuante");
@@ -74,9 +75,11 @@ internal sealed class SettingsPage : UserControl
         OnAc.SelectedIndexChanged += (_, _) => ChangeRules(r => r with { OnAc = ModeOf(OnAc) });
         list.Controls.Add(Row(Caption("Na bateria:"), OnBattery, Caption("Na tomada:"), OnAc));
         Programs = new ListBox { Width = 330, Height = 84, BackColor = Theme.Raised, ForeColor = Theme.Fg, BorderStyle = BorderStyle.FixedSingle, Margin = new Padding(12, 6, 3, 3), AccessibleName = "Regras por programa" };
+        Theme.ApplyDarkExplorer(Programs);
         Programs.KeyDown += (_, e) => { if (e.KeyCode == Keys.Delete) RemoveProgram(); };
         list.Controls.Add(Programs);
         ProgramName = new ComboBox { Width = 150, BackColor = Theme.Raised, ForeColor = Theme.Fg, FlatStyle = FlatStyle.Flat, Margin = new Padding(12, 6, 4, 3), AccessibleName = "Nome do programa" };
+        Theme.ApplyDarkComboBox(ProgramName);
         ProgramName.DropDown += (_, _) => FillRunning();
         ProgramMode = ModeBox(false);
         ProgramMode.AccessibleName = "Modo para o programa";
@@ -161,6 +164,7 @@ internal sealed class SettingsPage : UserControl
     private static ComboBox ModeBox(bool none)
     {
         var box = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 110, BackColor = Theme.Raised, ForeColor = Theme.Fg, FlatStyle = FlatStyle.Flat, Margin = new Padding(4, 6, 4, 3) };
+        Theme.ApplyDarkComboBox(box);
         if (none) box.Items.Add("(nenhum)");
         foreach (var m in PowerService.Modes) box.Items.Add(m.Name);
         return box;
@@ -225,8 +229,12 @@ internal sealed class SettingsPage : UserControl
 
     private static Label Caption(string text) => new() { Text = text, AutoSize = true, ForeColor = Theme.Fg, Margin = new Padding(4, 9, 4, 0) };
 
-    private static NumericUpDown Number(int min, int max) =>
-        new() { Minimum = min, Maximum = max, Width = 64, BackColor = Theme.Raised, ForeColor = Theme.Fg, BorderStyle = BorderStyle.FixedSingle, Margin = new Padding(4, 6, 4, 3) };
+    private static NumericUpDown Number(int min, int max)
+    {
+        var n = new NumericUpDown { Minimum = min, Maximum = max, Width = 64, BackColor = Theme.Raised, ForeColor = Theme.Fg, BorderStyle = BorderStyle.FixedSingle, Margin = new Padding(4, 6, 4, 3) };
+        Theme.ApplyDarkExplorer(n);
+        return n;
+    }
 
     private static FlowLayoutPanel Row(params Control[] controls)
     {

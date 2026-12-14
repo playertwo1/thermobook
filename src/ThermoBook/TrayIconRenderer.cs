@@ -9,9 +9,9 @@ internal static partial class TrayIconRenderer
 {
     public static Color TempColor(double celsius) => celsius switch
     {
-        >= 90 => Color.FromArgb(255, 85, 85),
-        >= 75 => Color.FromArgb(255, 165, 60),
-        _ => Color.FromArgb(90, 210, 120),
+        >= 90 => Theme.TempHot,
+        >= 75 => Theme.TempWarm,
+        _ => Theme.TempOk,
     };
 
     /// <param name="celsius">null enquanto ainda não houver leitura.</param>
@@ -51,7 +51,7 @@ internal static partial class TrayIconRenderer
             if (background)
             {
                 float d = size * 0.34f;
-                using var dot = new SolidBrush(Color.FromArgb(64, 156, 255));
+                using var dot = new SolidBrush(Theme.Accent);
                 using var ring = new Pen(Color.FromArgb(28, 28, 32), Math.Max(1f, size * 0.06f));
                 g.FillEllipse(dot, size - d - 1, size - d - 1, d, d);
                 g.DrawEllipse(ring, size - d - 1, size - d - 1, d, d);

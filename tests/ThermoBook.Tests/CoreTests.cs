@@ -3971,6 +3971,102 @@ public class AccessibilityAndNavigationTests
     }
 }
 
+public class ThemeTests
+{
+    [Fact]
+    public void Theme_tokens_seguem_paleta_exata_do_DESIGN_md()
+    {
+        Assert.Equal(Color.Black, Theme.Bg);
+        Assert.Equal(Color.FromArgb(0x14, 0x14, 0x14), Theme.Raised);
+        Assert.Equal(Color.FromArgb(0x24, 0x24, 0x24), Theme.Border);
+        Assert.Equal(Color.FromArgb(0xF4, 0xF4, 0xF6), Theme.Fg);
+        Assert.Equal(Color.FromArgb(0xA9, 0xAB, 0xB5), Theme.Muted);
+        Assert.Equal(Color.FromArgb(0x40, 0x9C, 0xFF), Theme.Accent);
+        Assert.Equal(Color.FromArgb(0x5A, 0xD2, 0x78), Theme.TempOk);
+        Assert.Equal(Color.FromArgb(0xFF, 0xA5, 0x3C), Theme.TempWarm);
+        Assert.Equal(Color.FromArgb(0xFF, 0x55, 0x55), Theme.TempHot);
+        Assert.Equal(Color.FromArgb(0x40, 0x9C, 0xFF), Theme.Cpu);
+        Assert.Equal(Color.FromArgb(0xB4, 0x82, 0xFF), Theme.Gpu);
+        Assert.Equal(Color.FromArgb(0x3C, 0xC8, 0xC8), Theme.Ram);
+        Assert.Equal(Color.FromArgb(0xF0, 0xC8, 0x3C), Theme.Disk);
+
+        Assert.Equal(Theme.TempOk, TrayIconRenderer.TempColor(60));
+        Assert.Equal(Theme.TempWarm, TrayIconRenderer.TempColor(80));
+        Assert.Equal(Theme.TempHot, TrayIconRenderer.TempColor(95));
+    }
+
+    [Fact]
+    public void Theme_StyleMenu_aplica_renderizador_e_cores_AMOLED()
+    {
+        using var menu = new ContextMenuStrip();
+        Theme.StyleMenu(menu);
+
+        Assert.IsType<Theme.DarkMenuRenderer>(menu.Renderer);
+        Assert.Equal(Theme.Bg, menu.BackColor);
+        Assert.Equal(Theme.Fg, menu.ForeColor);
+
+        var table = new Theme.DarkMenuColorTable();
+        Assert.False(table.UseSystemColors);
+        Assert.Equal(Theme.Bg, table.ToolStripDropDownBackground);
+        Assert.Equal(Theme.Bg, table.ImageMarginGradientBegin);
+        Assert.Equal(Theme.Bg, table.ImageMarginGradientEnd);
+        Assert.Equal(Theme.Border, table.MenuBorder);
+        Assert.Equal(Theme.Border, table.SeparatorDark);
+        Assert.Equal(Theme.Bg, table.SeparatorLight);
+        Assert.Equal(Theme.Raised, table.MenuItemSelected);
+    }
+
+    [Fact]
+    public void MainForm_cartoes_do_Monitor_usam_tokens_do_DESIGN_md_e_titulo_GPU_neutro()
+    {
+        using var form = new MainForm(_ => { }, (_, _) => { }, openFan: null, new Panel(), new Panel());
+
+        Assert.Equal(("Temperatura", Theme.TempOk), form.TempCardMeta);
+        Assert.Equal(("Processador", Theme.Cpu), form.CpuCardMeta);
+        Assert.Equal(("GPU", Theme.Gpu), form.GpuCardMeta);
+        Assert.Equal(("Memória RAM", Theme.Ram), form.RamCardMeta);
+        Assert.Equal(("Disco (SSD)", Theme.Disk), form.DiskCardMeta);
+        Assert.Equal(("Bateria", Theme.Fg), form.BatteryCardMeta);
+    }
+
+    [Fact]
+    public void ToolsPage_esconde_controles_de_agendamento_quando_Desligada_e_exibe_quando_ativa()
+    {
+        using var page = new ToolsPage([], _ => { }, elevated: _ => Task.FromResult(new TaskReport(TaskOutcome.Ok, "")),
+            listApps: () => [], removeApp: _ => Task.CompletedTask, defenderStatus: () => "ok", confirm: _ => true,
+            getSchedule: () => null, setSchedule: _ => { }, readLog: () => null);
+
+        Assert.Equal(0, page.ScheduleKind.SelectedIndex);
+        Assert.False(page.ScheduleDay.Enabled);
+        Assert.False(page.ScheduleHour.Enabled);
+        Assert.False(page.ScheduleMinute.Enabled);
+        Assert.False(page.ScheduleDay.Visible);
+        Assert.False(page.ScheduleHour.Visible);
+        Assert.False(page.ScheduleMinute.Visible);
+
+        page.ScheduleKind.SelectedIndex = 1;
+        Assert.True(page.ScheduleDay.Enabled);
+        Assert.True(page.ScheduleHour.Enabled);
+        Assert.True(page.ScheduleMinute.Enabled);
+        Assert.True(page.ScheduleDay.Visible);
+        Assert.True(page.ScheduleHour.Visible);
+        Assert.True(page.ScheduleMinute.Visible);
+
+        page.ScheduleKind.SelectedIndex = 0;
+        Assert.False(page.ScheduleDay.Enabled);
+        Assert.False(page.ScheduleDay.Visible);
+        Assert.False(page.ScheduleHour.Visible);
+        Assert.False(page.ScheduleMinute.Visible);
+    }
+
+    [Fact]
+    public void Program_nao_ativa_SetColorMode_global_para_preservar_bordas_de_foco()
+    {
+        var fonte = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "src", "ThermoBook", "Program.cs"));
+        Assert.DoesNotContain("SetColorMode", fonte);
+    }
+}
+
 public class WinFormsLifecycleTests
 {
     private static void PaintControl(Control control)
@@ -4134,7 +4230,7 @@ public class BackgroundTimersTests
 
         Assert.False(BackgroundTimers.Apply(timer, ref active, enabled: false, 0, 25));
         Assert.True(BackgroundTimers.Apply(timer, ref active, enabled: true, 0, 25));
-        Assert.True(fired.Wait(1000));
+        Assert.True(fired.Wait(10_000)); // folga para runner de CI com thread pool ocupado
         Assert.True(Volatile.Read(ref ticks) >= 1);
 
         Assert.True(BackgroundTimers.Apply(timer, ref active, enabled: false, 0, 25));
@@ -4152,14 +4248,15 @@ public class BackgroundTimersTests
         using var entered = new ManualResetEventSlim(false);
         using var release = new ManualResetEventSlim(false);
 
-        var first = Task.Run(() => BackgroundTimers.TryRunExclusive(ref busy, () =>
+        // Thread dedicada: não depende do thread pool, que pode estar ocupado por outros testes em paralelo.
+        var first = Task.Factory.StartNew(() => BackgroundTimers.TryRunExclusive(ref busy, () =>
         {
             Interlocked.Increment(ref runs);
             entered.Set();
-            release.Wait(2000);
-        }));
+            release.Wait(15_000);
+        }), CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
 
-        Assert.True(entered.Wait(1000));
+        Assert.True(entered.Wait(10_000));
         bool overlapped = BackgroundTimers.TryRunExclusive(ref busy, () => Interlocked.Increment(ref runs));
         Assert.False(overlapped);
         Assert.Equal(1, Volatile.Read(ref runs));
