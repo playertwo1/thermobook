@@ -45,13 +45,7 @@ internal static partial class PowerService
     public static readonly Guid ProcThrottleMax = new("bc5038f7-23e0-4960-96da-33abaf5935ec");
     public static readonly Guid PerfBoostMode = new("be337238-0d82-4146-a960-4f3749d470c7");
     public static readonly Guid PerfEpp = new("36687f9e-e3a5-4dbf-b1dc-15eb381c6863");
-    public static readonly Guid PerfEpp1 = new("36687f9e-e3a5-4dbf-b1dc-15eb381c6864"); // núcleos de eficiência
     public static readonly Guid CpMinCores = new("0cc5b647-c1df-4637-891a-dec35c318583");
-    public static readonly Guid CpMaxCores = new("ea062031-0e34-4ff1-9b6d-eb1059334028");
-    public static readonly Guid CpIncreaseTime = new("2ddd5a84-5a71-437e-912a-db0b8c788732");
-    public static readonly Guid CpDecreaseTime = new("dfd10d17-d5eb-45dd-877a-9a34ddd15c82");
-    public static readonly Guid PerfIncreaseThreshold = new("06cadf0e-64ed-448a-8927-ce7bf90eb35d");
-    public static readonly Guid PerfDecreaseThreshold = new("12a0ab44-fe28-4fa9-b3bd-4b64f44960a6");
     // Botões/tampa e suspensão (modo segundo plano)
     public static readonly Guid SubButtons = new("4f971e89-eebd-4455-a8de-9e59040e7347");
     public static readonly Guid LidAction = new("5ca83367-6e45-459f-a27b-476b1d01c936");
@@ -60,10 +54,8 @@ internal static partial class PowerService
     public static readonly Guid HibernateIdle = new("9d7815a6-7ee4-497e-8888-515a05f02364");
     // Disco
     public static readonly Guid DiskIdle = new("6738e2c4-e8a5-4a42-b16a-e040e769756e");
-    // Personalidade do plano (GUID_POWERSCHEME_PERSONALITY, usado na fase 7.3)
-    // GUID_ACTIVE_POWERSCHEME: avisa a cada troca de plano (a personalidade só avisa quando o tipo do plano muda)
+    // GUID_ACTIVE_POWERSCHEME: avisa a cada troca de plano
     public static readonly Guid ActivePowerScheme = new("31f9f286-5084-42fe-b720-2b0264993763");
-    public static readonly Guid SchemePersonality = new("245d8541-3943-4422-b025-13a784f679b7");
     // Overlays do modo de energia do Windows
     public static readonly Guid OverlayBestEfficiency = new("961cc777-2547-4f9d-8174-7d86181b8a7a");
     public static readonly Guid OverlayBalanced = Guid.Empty;
@@ -75,6 +67,9 @@ internal static partial class PowerService
     /// <summary>Configuração ausente neste hardware/plano (ex.: PERFEPP1 sem núcleos E).</summary>
     internal static bool IsMissing(uint err) => err is ErrorFileNotFound or 0x57 /* INVALID_PARAMETER */ or 0x490 /* NOT_FOUND */;
 
+    /// <summary>Leitura consolidada do plano ativo (apenas AC) para a interface.</summary>
+    internal readonly record struct PowerState(PowerMode? Mode, uint Turbo, uint Limit, uint? Epp, uint? CpuMin);
+
     public static uint GetTurbo() => Read(SubProcessor, PerfBoostMode)?.Ac ?? 0;
     public static uint GetLimit() => Read(SubProcessor, ProcThrottleMax)?.Ac ?? 100;
     public static uint? GetEpp() => Read(SubProcessor, PerfEpp)?.Ac;
@@ -82,13 +77,35 @@ internal static partial class PowerService
     /// <summary>Modo cujos valores batem com o plano ativo, ou null se for uma combinação personalizada.</summary>
     public static uint? GetCpuMin() => Read(SubProcessor, ProcThrottleMin)?.Ac;
 
+    /// <summary>Lê turbo, limite, EPP, CPU mínima (apenas AC) e resolve o modo ativo com uma única consulta ao plano ativo.</summary>
+    public static PowerState ReadCurrentState() => ReadCurrentState(ActiveScheme, ReadPlanAc);
+
+    internal static PowerState ReadCurrentState(Func<Guid> activeScheme, Func<Guid, Guid, Guid, uint?> readAc)
+    {
+        var scheme = activeScheme();
+        uint turbo = readAc(scheme, SubProcessor, PerfBoostMode) ?? 0;
+        uint limit = readAc(scheme, SubProcessor, ProcThrottleMax) ?? 100;
+        uint? epp = readAc(scheme, SubProcessor, PerfEpp);
+        uint? cpuMin = readAc(scheme, SubProcessor, ProcThrottleMin);
+        return new PowerState(Match(turbo, limit, epp, cpuMin), turbo, limit, epp, cpuMin);
+    }
+
     /// <summary>Modo cujos valores batem com o plano ativo, ou null ("Personalizado").</summary>
-    public static PowerMode? Current() => Match(GetTurbo(), GetLimit(), GetEpp(), GetCpuMin());
+    public static PowerMode? Current() => ReadCurrentState().Mode;
 
     // shortcut: o overlay não entra na comparação porque fora do plano Equilibrado ele não pega e o modo nunca bateria. Upgrade: comparar o overlay só quando o plano ativo for o Equilibrado.
     /// <param name="cpuMin">null = não comparar (hardware sem a configuração).</param>
     public static PowerMode? Match(uint turbo, uint limit, uint? epp, uint? cpuMin = null) =>
         Modes.FirstOrDefault(m => m.Turbo == turbo && m.CpuMax == limit && m.Epp == epp && (cpuMin is null || m.CpuMinAc == cpuMin));
+
+    /// <summary>Lê apenas o valor em tomada (AC) no plano informado; null se a configuração não existe.</summary>
+    internal static uint? ReadPlanAc(Guid scheme, Guid sub, Guid setting)
+    {
+        var err = PowerReadACValueIndex(IntPtr.Zero, ref scheme, ref sub, ref setting, out uint ac);
+        if (IsMissing(err)) return null;
+        Check(err);
+        return ac;
+    }
 
     /// <summary>Lê o valor em tomada (AC) e bateria (DC) no plano ativo; null se a configuração não existe.</summary>
     public static (uint Ac, uint Dc)? Read(Guid sub, Guid setting) => ReadPlan(ActiveScheme(), sub, setting);

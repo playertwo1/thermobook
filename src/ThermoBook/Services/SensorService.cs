@@ -61,6 +61,7 @@ internal sealed partial class SensorService : IDisposable
 
     private readonly Thread _thread;
     private readonly AutoResetEvent _wake = new(false);
+    private readonly WmiSession _wmi = new();
     private volatile bool _stop;
     private volatile bool _uiVisible = true;
     private volatile Snapshot? _latest;
@@ -103,11 +104,12 @@ internal sealed partial class SensorService : IDisposable
             sw.Restart();
             try
             {
-                _latest = Read() with { GpuTemp = _nvidia.Read() }; // NVML só nesta thread
+                _latest = Read(_wmi, _uiVisible) with { GpuTemp = _nvidia.Read() }; // NVML só nesta thread
                 LastError = null;
             }
             catch (Exception ex)
             {
+                _wmi.Reset();
                 LastError = ex.Message;
             }
             if (_stop) break;
@@ -115,34 +117,50 @@ internal sealed partial class SensorService : IDisposable
         }
     }
 
-    public static Snapshot Read()
+    public static Snapshot Read(bool uiVisible = true) => Read(new WmiSession(), uiVisible);
+
+    private static Snapshot Read(WmiSession wmi, bool uiVisible)
     {
-        var scope = CreateConnectedScope();
-        return ReadParallel(
-            readCpu: () => First(
-                scope,
+        wmi.Connect(); // conecta uma vez antes das consultas paralelas
+        return ReadCore(
+            uiVisible,
+            readCpu: () => wmi.First(
                 "SELECT PercentProcessorTime, PercentProcessorPerformance, ProcessorFrequency FROM Win32_PerfFormattedData_Counters_ProcessorInformation WHERE Name='_Total'",
                 o => new CpuSample(D(o["PercentProcessorTime"]), D(o["PercentProcessorPerformance"]), D(o["ProcessorFrequency"]))),
-            readGpuEngines: () => Query(
-                scope,
+            readGpuEngines: () => wmi.Query(
                 GpuEngineWql,
                 o => ((string)(o["Name"] ?? ""), D(o["UtilizationPercentage"]))),
-            readGpuMemory: () => Query(
-                scope,
+            readGpuMemory: () => wmi.Query(
                 "SELECT DedicatedUsage, SharedUsage FROM Win32_PerfFormattedData_GPUPerformanceCounters_GPUAdapterMemory",
                 o => D(o["DedicatedUsage"]) + D(o["SharedUsage"])),
-            readDisk: () => First(
-                scope,
+            readMemory: ReadMemory,
+            readDisk: () => wmi.First(
                 "SELECT PercentIdleTime, DiskReadBytesPersec, DiskWriteBytesPersec FROM Win32_PerfFormattedData_PerfDisk_PhysicalDisk WHERE Name='_Total'",
                 o => new DiskSample(D(o["PercentIdleTime"]), D(o["DiskReadBytesPersec"]), D(o["DiskWriteBytesPersec"]))),
-            readThermal: () => Query(
-                scope,
-                // HighPrecisionTemperature vem em décimos de Kelvin.
+            readCFree: () => CDriveCache.Get(DateTime.UtcNow),
+            // HighPrecisionTemperature vem em décimos de Kelvin.
+            readThermal: () => wmi.Query(
                 "SELECT HighPrecisionTemperature FROM Win32_PerfFormattedData_Counters_ThermalZoneInformation",
-                o => D(o["HighPrecisionTemperature"])),
-            readMemory: ReadMemory,
-            readCFree: () => CDriveCache.Get(DateTime.UtcNow));
+                o => D(o["HighPrecisionTemperature"])));
     }
+
+    /// <summary>Executa a coleta em paralelo, omitindo memória de GPU e disco quando nenhuma janela está visível.</summary>
+    internal static Snapshot ReadCore(
+        bool uiVisible,
+        Func<CpuSample?> readCpu,
+        Func<IEnumerable<(string Name, double Util)>> readGpuEngines,
+        Func<IEnumerable<double>> readGpuMemory,
+        Func<MemorySample?> readMemory,
+        Func<DiskSample?> readDisk,
+        Func<double> readCFree,
+        Func<IEnumerable<double>> readThermal) => ReadParallel(
+            readCpu,
+            () => readGpuEngines().ToList(),
+            uiVisible ? () => readGpuMemory().ToList() : () => [],
+            uiVisible ? readDisk : () => null,
+            () => readThermal().ToList(),
+            readMemory,
+            readCFree);
 
     internal static Snapshot ReadParallel(
         Func<CpuSample?> readCpu,
@@ -221,53 +239,72 @@ internal sealed partial class SensorService : IDisposable
         ReturnImmediately = true,
     };
 
-    private static ManagementScope CreateConnectedScope()
+    /// <summary>Mantém um único <see cref="ManagementScope"/> conectado, reconectando só após falha; seguro para consultas paralelas.</summary>
+    private sealed class WmiSession
     {
-        var scope = new ManagementScope(CimV2Namespace);
-        scope.Connect();
-        return scope;
-    }
+        private readonly object _gate = new();
+        private ManagementScope? _scope;
 
-    private static List<T> Query<T>(ManagementScope scope, string wql, Func<ManagementBaseObject, T> project)
-    {
-        try
+        public ManagementScope Connect()
         {
-            using var searcher = new ManagementObjectSearcher(scope, new ObjectQuery(wql), CreateFastEnumerationOptions());
-            using var results = searcher.Get();
-            var list = new List<T>();
-            foreach (ManagementBaseObject obj in results)
+            lock (_gate)
             {
-                using (obj)
-                {
-                    list.Add(project(obj));
-                }
+                if (_scope is { IsConnected: true }) return _scope;
+                var scope = new ManagementScope(CimV2Namespace);
+                scope.Connect();
+                _scope = scope;
+                return scope;
             }
-            return list;
         }
-        catch (ManagementException)
-        {
-            return []; // classe inexistente nesta máquina (ex.: VM sem contadores de GPU): só esse cartão fica zerado
-        }
-    }
 
-    private static T? First<T>(ManagementScope scope, string wql, Func<ManagementBaseObject, T> project) where T : struct
-    {
-        try
+        public List<T> Query<T>(string wql, Func<ManagementBaseObject, T> project)
         {
-            using var searcher = new ManagementObjectSearcher(scope, new ObjectQuery(wql), CreateFastEnumerationOptions());
-            using var results = searcher.Get();
-            foreach (ManagementBaseObject obj in results)
+            try
             {
-                using (obj)
+                using var searcher = new ManagementObjectSearcher(Connect(), new ObjectQuery(wql), CreateFastEnumerationOptions());
+                using var results = searcher.Get();
+                var list = new List<T>();
+                foreach (ManagementBaseObject obj in results)
                 {
-                    return project(obj);
+                    using (obj)
+                    {
+                        list.Add(project(obj));
+                    }
                 }
+                return list;
             }
-            return null;
+            catch (Exception ex) when (ex is ManagementException or COMException)
+            {
+                Reset();
+                return []; // classe inexistente nesta máquina (ex.: VM sem contadores de GPU): só esse cartão fica zerado
+            }
         }
-        catch (ManagementException)
+
+        public T? First<T>(string wql, Func<ManagementBaseObject, T> project) where T : struct
         {
-            return null;
+            try
+            {
+                using var searcher = new ManagementObjectSearcher(Connect(), new ObjectQuery(wql), CreateFastEnumerationOptions());
+                using var results = searcher.Get();
+                foreach (ManagementBaseObject obj in results)
+                {
+                    using (obj)
+                    {
+                        return project(obj);
+                    }
+                }
+                return null;
+            }
+            catch (Exception ex) when (ex is ManagementException or COMException)
+            {
+                Reset();
+                return null;
+            }
+        }
+
+        public void Reset()
+        {
+            lock (_gate) _scope = null;
         }
     }
 

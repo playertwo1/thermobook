@@ -347,6 +347,24 @@ public class MainFormTests
     }
 
     [Fact]
+    public void Push_ignora_mesma_referencia_de_Snapshot_sem_duplicar_pontos_nem_reler_bateria()
+    {
+        using var form = Painel();
+        var s1 = new Snapshot(25, 2.4, 95, 10, 8, 2, 1e9, 8e9, 32e9, 5, 1e6, 2e6, 400e9, [55]);
+        form.Push(s1);
+        form.Push(s1);
+        form.Push(s1);
+
+        Assert.Equal(1, form.MinCardHistoryCount);
+        Assert.Equal(1, form.PowerStatusReadCount);
+
+        var s2 = s1 with { CpuUse = 30 };
+        form.Push(s2);
+        Assert.Equal(2, form.MinCardHistoryCount);
+        Assert.Equal(2, form.PowerStatusReadCount);
+    }
+
+    [Fact]
     public void Close_from_another_program_only_hides()
     {
         // Regressão: WM_CLOSE sem SC_CLOSE chega como TaskManagerClosing; o painel era descartado e o "abrir" seguinte derrubava o app.
@@ -1067,6 +1085,51 @@ public class SensorServiceTests
         Assert.True(opts.ReturnImmediately);
         Assert.Contains("WHERE UtilizationPercentage > 0", SensorService.GpuEngineWql);
     }
+
+    [Fact]
+    public void ReadCore_pula_memoria_GPU_e_disco_quando_UI_esta_oculta()
+    {
+        int cpuCalls = 0, gpuEngineCalls = 0, gpuMemCalls = 0, diskCalls = 0, thermalCalls = 0;
+
+        var hidden = SensorService.ReadCore(
+            uiVisible: false,
+            readCpu: () => { cpuCalls++; return new CpuSample(30, 100, 2400); },
+            readGpuEngines: () => { gpuEngineCalls++; return [("pid_1_luid_0x0_eng_0_engtype_3D", 12)]; },
+            readGpuMemory: () => { gpuMemCalls++; return [2e9]; },
+            readMemory: () => new MemorySample(32e9, 16e9),
+            readDisk: () => { diskCalls++; return new DiskSample(80, 1e6, 2e6); },
+            readCFree: () => 100e9,
+            readThermal: () => { thermalCalls++; return [3282]; });
+
+        Assert.Equal(1, cpuCalls);
+        Assert.Equal(1, gpuEngineCalls);
+        Assert.Equal(0, gpuMemCalls);
+        Assert.Equal(0, diskCalls);
+        Assert.Equal(1, thermalCalls);
+        Assert.Equal(0, hidden.GpuMem);
+        Assert.Equal(0, hidden.DiskActive);
+        Assert.Equal(30, hidden.CpuUse);
+        Assert.Equal(12, hidden.Gpu);
+        Assert.Equal([55.0], hidden.Temps);
+
+        var visible = SensorService.ReadCore(
+            uiVisible: true,
+            readCpu: () => { cpuCalls++; return new CpuSample(30, 100, 2400); },
+            readGpuEngines: () => { gpuEngineCalls++; return [("pid_1_luid_0x0_eng_0_engtype_3D", 12)]; },
+            readGpuMemory: () => { gpuMemCalls++; return [2e9]; },
+            readMemory: () => new MemorySample(32e9, 16e9),
+            readDisk: () => { diskCalls++; return new DiskSample(80, 1e6, 2e6); },
+            readCFree: () => 100e9,
+            readThermal: () => { thermalCalls++; return [3282]; });
+
+        Assert.Equal(2, cpuCalls);
+        Assert.Equal(2, gpuEngineCalls);
+        Assert.Equal(1, gpuMemCalls);
+        Assert.Equal(1, diskCalls);
+        Assert.Equal(2, thermalCalls);
+        Assert.Equal(2e9, visible.GpuMem);
+        Assert.Equal(20, visible.DiskActive);
+    }
 }
 
 public class PowerServiceTests
@@ -1103,10 +1166,7 @@ public class PowerServiceTests
     [
         [PowerService.SubProcessor, PowerService.ProcThrottleMin], [PowerService.SubProcessor, PowerService.ProcThrottleMax],
         [PowerService.SubProcessor, PowerService.PerfBoostMode], [PowerService.SubProcessor, PowerService.PerfEpp],
-        [PowerService.SubProcessor, PowerService.PerfEpp1], [PowerService.SubProcessor, PowerService.CpMinCores],
-        [PowerService.SubProcessor, PowerService.CpMaxCores], [PowerService.SubProcessor, PowerService.CpIncreaseTime],
-        [PowerService.SubProcessor, PowerService.CpDecreaseTime], [PowerService.SubProcessor, PowerService.PerfIncreaseThreshold],
-        [PowerService.SubProcessor, PowerService.PerfDecreaseThreshold], [PowerService.SubDisk, PowerService.DiskIdle],
+        [PowerService.SubProcessor, PowerService.CpMinCores], [PowerService.SubDisk, PowerService.DiskIdle],
     ];
 
     [Theory]
@@ -1117,6 +1177,53 @@ public class PowerServiceTests
         if (v is null) return; // ausente neste hardware: ignorado
         Assert.True(PowerService.Write(sub, setting, v.Value.Ac, v.Value.Dc));
         Assert.Equal(v, PowerService.Read(sub, setting));
+    }
+
+    [Fact]
+    public void ReadCurrentState_consulta_plano_ativo_uma_vez_e_le_so_AC()
+    {
+        var expectedScheme = Guid.NewGuid();
+        foreach (var mode in PowerService.Modes)
+        {
+            int schemeCalls = 0;
+            var readSettings = new List<(Guid Scheme, Guid Sub, Guid Setting)>();
+            var values = new Dictionary<Guid, uint>
+            {
+                [PowerService.PerfBoostMode] = mode.Turbo,
+                [PowerService.ProcThrottleMax] = mode.CpuMax,
+                [PowerService.PerfEpp] = mode.Epp,
+                [PowerService.ProcThrottleMin] = mode.CpuMinAc,
+            };
+
+            var state = PowerService.ReadCurrentState(
+                activeScheme: () => { schemeCalls++; return expectedScheme; },
+                readAc: (scheme, sub, setting) =>
+                {
+                    readSettings.Add((scheme, sub, setting));
+                    return values.TryGetValue(setting, out var v) ? v : null;
+                });
+
+            Assert.Equal(1, schemeCalls);
+            Assert.Equal(4, readSettings.Count);
+            Assert.All(readSettings, r =>
+            {
+                Assert.Equal(expectedScheme, r.Scheme);
+                Assert.Equal(PowerService.SubProcessor, r.Sub);
+            });
+            Assert.Equal(
+                [PowerService.PerfBoostMode, PowerService.ProcThrottleMax, PowerService.PerfEpp, PowerService.ProcThrottleMin],
+                readSettings.Select(r => r.Setting));
+            Assert.Same(mode, state.Mode);
+            Assert.Equal(PowerService.Match(state.Turbo, state.Limit, state.Epp, state.CpuMin), state.Mode);
+        }
+
+        // Quando todas as configurações estão ausentes, degrada para os mesmos padrões de GetTurbo/GetLimit/Match.
+        var missing = PowerService.ReadCurrentState(() => expectedScheme, (_, _, _) => null);
+        Assert.Equal(0u, missing.Turbo);
+        Assert.Equal(100u, missing.Limit);
+        Assert.Null(missing.Epp);
+        Assert.Null(missing.CpuMin);
+        Assert.Null(missing.Mode);
     }
 
     [Fact]
@@ -3987,6 +4094,86 @@ public class WinFormsLifecycleTests
         PaintControl(form.TempGraph);
 
         form.Dispose();
+    }
+}
+
+public class BackgroundTimersTests
+{
+    [Fact]
+    public void Politica_pausa_timers_quando_recursos_estao_desligados()
+    {
+        Assert.False(BackgroundTimers.ShouldPollProcesses(new Settings(Auto: null)));
+        Assert.False(BackgroundTimers.ShouldPollProcesses(new Settings(Auto: new AutoRules(Enabled: false, Programs: [new("ffmpeg", "Frio")]))));
+        Assert.False(BackgroundTimers.ShouldPollProcesses(new Settings(Auto: new AutoRules(Enabled: true, Programs: []))));
+        Assert.True(BackgroundTimers.ShouldPollProcesses(new Settings(Auto: new AutoRules(Enabled: true, Programs: [new("ffmpeg", "Frio")]))));
+
+        Assert.False(BackgroundTimers.ShouldRecordHistory(new Settings(History: false)));
+        Assert.True(BackgroundTimers.ShouldRecordHistory(new Settings(History: true)));
+
+        Assert.Equal((Timeout.Infinite, Timeout.Infinite), BackgroundTimers.Schedule(false, 0, 5000));
+        Assert.Equal((0, 5000), BackgroundTimers.Schedule(true, 0, 5000));
+        Assert.Equal((Timeout.Infinite, Timeout.Infinite), BackgroundTimers.Schedule(false, 1000, 1000));
+        Assert.Equal((1000, 1000), BackgroundTimers.Schedule(true, 1000, 1000));
+    }
+
+    [Fact]
+    public void Apply_pausa_e_retoma_timer_real_somente_quando_estado_muda()
+    {
+        int ticks = 0;
+        using var fired = new ManualResetEventSlim(false);
+        bool active = false;
+        var (due, period) = BackgroundTimers.Schedule(active, 0, 25);
+        using var timer = new System.Threading.Timer(_ =>
+        {
+            Interlocked.Increment(ref ticks);
+            fired.Set();
+        }, null, due, period);
+
+        Thread.Sleep(60);
+        Assert.Equal(0, Volatile.Read(ref ticks));
+
+        Assert.False(BackgroundTimers.Apply(timer, ref active, enabled: false, 0, 25));
+        Assert.True(BackgroundTimers.Apply(timer, ref active, enabled: true, 0, 25));
+        Assert.True(fired.Wait(1000));
+        Assert.True(Volatile.Read(ref ticks) >= 1);
+
+        Assert.True(BackgroundTimers.Apply(timer, ref active, enabled: false, 0, 25));
+        Thread.Sleep(40);
+        int pausedCount = Volatile.Read(ref ticks);
+        Thread.Sleep(80);
+        Assert.Equal(pausedCount, Volatile.Read(ref ticks));
+    }
+
+    [Fact]
+    public async Task TryRunExclusive_descarta_chamadas_sobrepostas_e_libera_apos_termino_ou_erro()
+    {
+        int busy = 0;
+        int runs = 0;
+        using var entered = new ManualResetEventSlim(false);
+        using var release = new ManualResetEventSlim(false);
+
+        var first = Task.Run(() => BackgroundTimers.TryRunExclusive(ref busy, () =>
+        {
+            Interlocked.Increment(ref runs);
+            entered.Set();
+            release.Wait(2000);
+        }));
+
+        Assert.True(entered.Wait(1000));
+        bool overlapped = BackgroundTimers.TryRunExclusive(ref busy, () => Interlocked.Increment(ref runs));
+        Assert.False(overlapped);
+        Assert.Equal(1, Volatile.Read(ref runs));
+
+        release.Set();
+        Assert.True(await first);
+
+        // Após terminar (mesmo com exceção), a próxima execução volta a ser aceita.
+        Assert.Throws<InvalidOperationException>(() =>
+            BackgroundTimers.TryRunExclusive(ref busy, () => throw new InvalidOperationException("falha simulada")));
+
+        bool afterError = BackgroundTimers.TryRunExclusive(ref busy, () => Interlocked.Increment(ref runs));
+        Assert.True(afterError);
+        Assert.Equal(2, Volatile.Read(ref runs));
     }
 }
 
