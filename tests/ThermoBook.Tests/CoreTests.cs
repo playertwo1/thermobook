@@ -1,4 +1,5 @@
 using System.Drawing;
+using System.Management;
 using System.Windows.Forms;
 using ThermoBook.Services;
 
@@ -1224,6 +1225,73 @@ public class SensorServiceTests
         Assert.Equal(2e6, visible.DiskWrite);
     }
 
+    [Theory]
+    [InlineData(ManagementStatus.InvalidClass, false)]
+    [InlineData(ManagementStatus.NotFound, false)]
+    [InlineData(ManagementStatus.InvalidQuery, false)]
+    [InlineData(ManagementStatus.NotSupported, false)]
+    [InlineData(ManagementStatus.Failed, true)]
+    [InlineData(ManagementStatus.CallCanceled, true)]
+    [InlineData(ManagementStatus.TransportFailure, true)]
+    [InlineData(ManagementStatus.Timedout, true)]
+    [InlineData(ManagementStatus.ProviderFailure, true)]
+    [InlineData(ManagementStatus.ServerTooBusy, true)]
+    public void ShouldResetScope_classifica_erros_permanentes_e_transitorios(ManagementStatus status, bool expected)
+    {
+        Assert.Equal(expected, SensorService.ShouldResetScope(status));
+    }
+
+    [Fact]
+    public void ReadCore_nao_agenda_tarefas_no_ThreadPool_para_consultas_puladas_com_UI_oculta()
+    {
+        int hiddenScheduled = 0;
+        var hidden = SensorService.ReadCore(
+            uiVisible: false,
+            readCpu: () => new CpuSample(25, 100, 2400),
+            readGpuEngines: () => [("pid_1_luid_0x0_eng_0_engtype_3D", 10)],
+            readGpuMemory: () => [2e9],
+            readMemory: () => new MemorySample(32e9, 16e9),
+            readDisk: () => new DiskSample(80, 1e6, 2e6),
+            readCFree: () => 100e9,
+            readThermal: () => [3282],
+            onTaskScheduled: () => Interlocked.Increment(ref hiddenScheduled));
+
+        Assert.Equal(3, hiddenScheduled);
+        Assert.True(double.IsNaN(hidden.GpuMem));
+        Assert.True(double.IsNaN(hidden.DiskActive));
+
+        int visibleScheduled = 0;
+        var visible = SensorService.ReadCore(
+            uiVisible: true,
+            readCpu: () => new CpuSample(25, 100, 2400),
+            readGpuEngines: () => [("pid_1_luid_0x0_eng_0_engtype_3D", 10)],
+            readGpuMemory: () => [2e9],
+            readMemory: () => new MemorySample(32e9, 16e9),
+            readDisk: () => new DiskSample(80, 1e6, 2e6),
+            readCFree: () => 100e9,
+            readThermal: () => [3282],
+            onTaskScheduled: () => Interlocked.Increment(ref visibleScheduled));
+
+        Assert.Equal(5, visibleScheduled);
+        Assert.Equal(2e9, visible.GpuMem);
+        Assert.Equal(20, visible.DiskActive);
+
+        int nullDelegatesScheduled = 0;
+        var directNull = SensorService.ReadParallel(
+            readCpu: () => new CpuSample(25, 100, 2400),
+            readGpuEngines: () => [],
+            readGpuMemory: null,
+            readDisk: null,
+            readThermal: () => [],
+            readMemory: () => new MemorySample(16e9, 8e9),
+            readCFree: () => 50e9,
+            onTaskScheduled: () => Interlocked.Increment(ref nullDelegatesScheduled));
+
+        Assert.Equal(3, nullDelegatesScheduled);
+        Assert.Equal(0, directNull.GpuMem);
+        Assert.Equal(0, directNull.DiskActive);
+    }
+
     [Fact]
     public async Task ReadParallel_interrompe_prontamente_quando_cancelado()
     {
@@ -1264,17 +1332,25 @@ public class SensorServiceTests
         }
     }
 
-    private sealed class TrackingNvmlApi : INvmlApi
+    private sealed class TrackingNvmlApi(ManualResetEventSlim disposedEvent) : INvmlApi
     {
-        public int Disposed;
+        public int InitCalls;
+        public int ReadCalls;
+        public int DisposeCalls;
+        public int InitThreadId;
         public int ReadThreadId;
         public int DisposeThreadId;
-        public readonly ManualResetEventSlim DisposedEvent = new(false);
 
-        public int Init() => 0;
+        public int Init()
+        {
+            Interlocked.Increment(ref InitCalls);
+            InitThreadId = Environment.CurrentManagedThreadId;
+            return 0;
+        }
 
         public int DeviceCount(out uint count)
         {
+            Interlocked.Increment(ref ReadCalls);
             ReadThreadId = Environment.CurrentManagedThreadId;
             count = 1;
             return 0;
@@ -1288,16 +1364,17 @@ public class SensorServiceTests
 
         public void Dispose()
         {
+            Interlocked.Increment(ref DisposeCalls);
             DisposeThreadId = Environment.CurrentManagedThreadId;
-            Interlocked.Increment(ref Disposed);
-            DisposedEvent.Set();
+            disposedEvent.Set();
         }
     }
 
     [Fact]
     public void Dispose_encerra_prontamente_fecha_NVML_na_thread_de_fundo_e_e_idempotente()
     {
-        var api = new TrackingNvmlApi();
+        using var nvmlDisposed = new ManualResetEventSlim(false);
+        var api = new TrackingNvmlApi(nvmlDisposed);
         using var firstReadDone = new ManualResetEventSlim(false);
         var sample = new Snapshot(10, 2.0, 100, 5, 5, 0, 0, 4e9, 16e9, 0, 0, 0, 100e9, [50]);
 
@@ -1320,55 +1397,69 @@ public class SensorServiceTests
         sw.Stop();
 
         Assert.True(sw.ElapsedMilliseconds < 1500, $"Dispose demorou demais: {sw.ElapsedMilliseconds} ms");
-        Assert.Equal(1, Volatile.Read(ref api.Disposed));
+        Assert.Equal(1, Volatile.Read(ref api.DisposeCalls));
         Assert.Equal(api.ReadThreadId, api.DisposeThreadId);
         Assert.NotEqual(Environment.CurrentManagedThreadId, api.DisposeThreadId);
         Assert.True(svc.IsWakeDisposed);
     }
 
     [Fact]
-    public void Dispose_com_leitor_travado_alem_do_timeout_nao_libera_NVML_nem_wake_na_thread_chamadora()
+    public void Dispose_com_timeout_no_Join_e_idempotente_e_descarta_NVML_so_na_thread_de_fundo()
     {
-        var api = new TrackingNvmlApi();
-        using var stalled = new ManualResetEventSlim(false);
-        using var release = new ManualResetEventSlim(false);
-        int calls = 0;
-        var sample = new Snapshot(10, 2.0, 100, 5, 5, 0, 0, 4e9, 16e9, 0, 0, 0, 100e9, [50]);
+        using var firstPollDone = new ManualResetEventSlim(false);
+        using var blockedInSecondPoll = new ManualResetEventSlim(false);
+        using var releaseSecondPoll = new ManualResetEventSlim(false);
+        using var nvmlDisposed = new ManualResetEventSlim(false);
 
-        var svc = new SensorService(
-            readSnapshot: (_, _) =>
+        var nvmlApi = new TrackingNvmlApi(nvmlDisposed);
+        int pollCount = 0;
+        int loopThreadId = 0;
+
+        var service = new SensorService(
+            readSnapshot: _ =>
             {
-                if (Interlocked.Increment(ref calls) == 1)
-                    return sample; // primeira leitura inicializa a NVML
-                stalled.Set();
-                release.Wait(TimeSpan.FromSeconds(10)); // simula consulta WMI travada que ignora cancelamento
-                return sample;
+                loopThreadId = Environment.CurrentManagedThreadId;
+                int n = Interlocked.Increment(ref pollCount);
+                if (n == 1)
+                {
+                    firstPollDone.Set();
+                }
+                else
+                {
+                    blockedInSecondPoll.Set();
+                    releaseSecondPoll.Wait(TimeSpan.FromSeconds(5));
+                }
+                return new Snapshot(10, 2.4, 100, 5, 5, 0, 0, 8e9, 16e9, 0, 0, 0, 100e9, [50]);
             },
-            nvidia: new NvidiaSensor(() => api),
-            joinTimeoutMs: 120);
+            nvidia: new NvidiaSensor(() => nvmlApi),
+            joinTimeoutMs: 50);
 
-        try
-        {
-            Assert.True(stalled.Wait(TimeSpan.FromSeconds(5)));
+        Assert.True(firstPollDone.Wait(TimeSpan.FromSeconds(5)));
+        // Acorda a segunda coleta imediatamente e aguarda a thread bloquear dentro dela.
+        service.SetUiVisible(false);
+        service.SetUiVisible(true);
+        Assert.True(blockedInSecondPoll.Wait(TimeSpan.FromSeconds(5)));
 
-            svc.Dispose();
-            svc.Dispose(); // segunda chamada também deve ser segura
+        int readsBeforeDispose = Volatile.Read(ref nvmlApi.ReadCalls);
 
-            // Como o join expirou enquanto a thread de fundo ainda roda, NVML e _wake não podem ser liberados pela thread chamadora.
-            Assert.Equal(0, Volatile.Read(ref api.Disposed));
-            Assert.False(svc.IsWakeDisposed);
+        // Dispose expira no Join(50), não deve lançar nem descartar a NVML enquanto a thread está viva.
+        service.Dispose();
+        service.Dispose(); // idempotente
+        service.SetUiVisible(true); // chamada concorrente/pós-Dispose não lança
 
-            // Ao destravar o leitor, a própria thread de fundo fecha a NVML no finally de Loop().
-            release.Set();
-            Assert.True(api.DisposedEvent.Wait(TimeSpan.FromSeconds(5)));
-            Assert.Equal(1, Volatile.Read(ref api.Disposed));
-            Assert.Equal(api.ReadThreadId, api.DisposeThreadId);
-            Assert.NotEqual(Environment.CurrentManagedThreadId, api.DisposeThreadId);
-        }
-        finally
-        {
-            release.Set();
-        }
+        Assert.Equal(0, Volatile.Read(ref nvmlApi.DisposeCalls));
+        Assert.False(service.IsWakeDisposed);
+
+        // Libera a leitura bloqueada: Loop() vê cancelamento antes de chamar _nvidia.Read() e descarta NVML/_wake no finally.
+        releaseSecondPoll.Set();
+        Assert.True(nvmlDisposed.Wait(TimeSpan.FromSeconds(5)));
+
+        Assert.Equal(1, Volatile.Read(ref nvmlApi.DisposeCalls));
+        Assert.Equal(readsBeforeDispose, Volatile.Read(ref nvmlApi.ReadCalls));
+        Assert.Equal(loopThreadId, nvmlApi.InitThreadId);
+        Assert.Equal(loopThreadId, nvmlApi.DisposeThreadId);
+        Assert.NotEqual(Environment.CurrentManagedThreadId, nvmlApi.DisposeThreadId);
+        Assert.True(SpinWait.SpinUntil(() => service.IsWakeDisposed, TimeSpan.FromSeconds(5)));
     }
 }
 
@@ -4240,6 +4331,85 @@ public class AccessibilityAndNavigationTests
         Theme.Highlight(b, false);
         Assert.Equal(Theme.Raised, b.BackColor);
         Assert.Equal(Theme.Accent, Theme.FocusBorderColor(b));
+    }
+
+    [Fact]
+    public void Theme_Combo_aplica_estilo_escuro_largura_e_itens()
+    {
+        using var empty = Theme.Combo(110);
+        Assert.Equal(ComboBoxStyle.DropDownList, empty.DropDownStyle);
+        Assert.Equal(110, empty.Width);
+        Assert.Equal(Theme.Raised, empty.BackColor);
+        Assert.Equal(Theme.Fg, empty.ForeColor);
+        Assert.Equal(FlatStyle.Flat, empty.FlatStyle);
+        Assert.Equal(new Padding(4, 6, 4, 3), empty.Margin);
+        Assert.Empty(empty.Items);
+
+        using var withItems = Theme.Combo(130, "Desligada", "Toda semana");
+        Assert.Equal(130, withItems.Width);
+        Assert.Equal(["Desligada", "Toda semana"], withItems.Items.Cast<string>().ToArray());
+    }
+
+    [Fact]
+    public void Theme_Number_aplica_limites_largura_padrao_e_largura_customizada()
+    {
+        using var def = Theme.Number(60, 105);
+        Assert.Equal(60, def.Minimum);
+        Assert.Equal(105, def.Maximum);
+        Assert.Equal(64, def.Width);
+        Assert.Equal(Theme.Raised, def.BackColor);
+        Assert.Equal(Theme.Fg, def.ForeColor);
+        Assert.Equal(BorderStyle.FixedSingle, def.BorderStyle);
+        Assert.Equal(new Padding(4, 6, 4, 3), def.Margin);
+
+        using var narrow = Theme.Number(0, 59, width: 52);
+        Assert.Equal(0, narrow.Minimum);
+        Assert.Equal(59, narrow.Maximum);
+        Assert.Equal(52, narrow.Width);
+    }
+
+    [Fact]
+    public void Theme_Check_Caption_e_Row_aplicam_padroes_e_estado_marcado()
+    {
+        using var uncheckedBox = Theme.Check("Desmarcado");
+        Assert.Equal("Desmarcado", uncheckedBox.Text);
+        Assert.True(uncheckedBox.AutoSize);
+        Assert.False(uncheckedBox.Checked);
+        Assert.Equal(new Padding(12, 2, 3, 2), uncheckedBox.Margin);
+
+        using var checkedBox = Theme.Check("Marcado", @checked: true);
+        Assert.True(checkedBox.Checked);
+
+        var caption = Theme.Caption("Rótulo");
+        Assert.Equal("Rótulo", caption.Text);
+        Assert.True(caption.AutoSize);
+        Assert.Equal(Theme.Fg, caption.ForeColor);
+        Assert.Equal(new Padding(4, 9, 4, 0), caption.Margin);
+
+        var childCheck = Theme.Check("Item");
+        using var row = Theme.Row(caption, childCheck);
+        Assert.True(row.AutoSize);
+        Assert.False(row.WrapContents);
+        Assert.Equal(new Padding(8, 0, 0, 0), row.Margin);
+        Assert.Equal(2, row.Controls.Count);
+        Assert.Same(caption, row.Controls[0]);
+        Assert.Same(childCheck, row.Controls[1]);
+    }
+
+    [Fact]
+    public void Theme_UiFont_preserva_tamanho_estilo_unidade_e_familia_esperada()
+    {
+        using var pt = Theme.UiFont(9.75f);
+        Assert.Equal(9.75f, pt.Size);
+        Assert.Equal(FontStyle.Regular, pt.Style);
+        Assert.Equal(GraphicsUnit.Point, pt.Unit);
+        Assert.Contains(pt.Name, new[] { "Segoe UI Variable", "Segoe UI" });
+
+        using var px = Theme.UiFont(13f, FontStyle.Bold, GraphicsUnit.Pixel);
+        Assert.Equal(13f, px.Size);
+        Assert.Equal(FontStyle.Bold, px.Style);
+        Assert.Equal(GraphicsUnit.Pixel, px.Unit);
+        Assert.Contains(px.Name, new[] { "Segoe UI Variable", "Segoe UI" });
     }
 
     [Theory]

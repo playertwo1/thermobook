@@ -118,8 +118,7 @@ internal sealed class FlyoutForm : FloatingForm
         // (e antes do primeiro SetLines, Font é a DefaultFont compartilhada).
         if (_font is null || _scale != scale)
         {
-            var f = new Font("Segoe UI Variable", 13 * scale, FontStyle.Regular, GraphicsUnit.Pixel);
-            if (f.Name != "Segoe UI Variable") { f.Dispose(); f = new Font("Segoe UI", 13 * scale, FontStyle.Regular, GraphicsUnit.Pixel); }
+            var f = Theme.UiFont(13 * scale, FontStyle.Regular, GraphicsUnit.Pixel);
             var prev = _font;
             _font = f;
             Font = f;

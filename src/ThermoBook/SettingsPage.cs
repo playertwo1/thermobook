@@ -36,7 +36,7 @@ internal sealed class SettingsPage : UserControl
         Theme.ApplyDarkExplorer(list);
 
         list.Controls.Add(Theme.Header("Pílula"));
-        Pill = Check("Mostrar a pílula flutuante");
+        Pill = Theme.Check("Mostrar a pílula flutuante");
         Pill.CheckedChanged += (_, _) => Change(s => s with { ShowPill = Pill.Checked });
         list.Controls.Add(Pill);
         list.Controls.Add(Theme.Note("Some sozinha quando um app está em tela cheia. Arraste para mudar de borda."));
@@ -47,24 +47,24 @@ internal sealed class SettingsPage : UserControl
         HotkeyApply.Click += (_, _) => ApplyHotkey();
         Hotkey.KeyDown += (_, e) => { if (e.KeyCode == Keys.Enter) { ApplyHotkey(); e.SuppressKeyPress = true; } };
         HotkeyStatus = new Label { AutoSize = true, ForeColor = Theme.Muted, Margin = new Padding(8, 10, 3, 0) };
-        var hotkeyRow = Row(Hotkey, HotkeyApply, HotkeyStatus);
+        var hotkeyRow = Theme.Row(Hotkey, HotkeyApply, HotkeyStatus);
         list.Controls.Add(hotkeyRow);
         list.Controls.Add(Theme.Note("Ctrl, Alt, Shift ou Win + uma letra, número ou F1–F24. Exemplo: Ctrl+Alt+Shift+D. Vazio desliga o atalho."));
 
         list.Controls.Add(Theme.Header("Alerta de temperatura"));
-        AlertCelsius = Number(60, 105);
+        AlertCelsius = Theme.Number(60, 105);
         AlertCelsius.AccessibleName = "Temperatura limite do alerta em graus Celsius";
-        AlertSeconds = Number(5, 600);
+        AlertSeconds = Theme.Number(5, 600);
         AlertSeconds.AccessibleName = "Duração do alerta em segundos";
         AlertCelsius.ValueChanged += (_, _) => Change(s => s with { AlertCelsius = (double)AlertCelsius.Value });
         AlertSeconds.ValueChanged += (_, _) => Change(s => s with { AlertSeconds = (int)AlertSeconds.Value });
-        list.Controls.Add(Row(Caption("Avisar acima de"), AlertCelsius, Caption("°C por"), AlertSeconds, Caption("segundos seguidos")));
-        AutoCool = Check("No aviso, trocar sozinho para o modo Frio");
+        list.Controls.Add(Theme.Row(Theme.Caption("Avisar acima de"), AlertCelsius, Theme.Caption("°C por"), AlertSeconds, Theme.Caption("segundos seguidos")));
+        AutoCool = Theme.Check("No aviso, trocar sozinho para o modo Frio");
         AutoCool.CheckedChanged += (_, _) => Change(s => s with { AutoCool = AutoCool.Checked });
         list.Controls.Add(AutoCool);
 
         list.Controls.Add(Theme.Header("Modo automático"));
-        AutoOn = Check("Trocar de modo sozinho");
+        AutoOn = Theme.Check("Trocar de modo sozinho");
         AutoOn.CheckedChanged += (_, _) => ChangeRules(r => r with { Enabled = AutoOn.Checked });
         list.Controls.Add(AutoOn);
         OnBattery = ModeBox(true);
@@ -73,7 +73,7 @@ internal sealed class SettingsPage : UserControl
         OnAc.AccessibleName = "Modo na tomada";
         OnBattery.SelectedIndexChanged += (_, _) => ChangeRules(r => r with { OnBattery = ModeOf(OnBattery) });
         OnAc.SelectedIndexChanged += (_, _) => ChangeRules(r => r with { OnAc = ModeOf(OnAc) });
-        list.Controls.Add(Row(Caption("Na bateria:"), OnBattery, Caption("Na tomada:"), OnAc));
+        list.Controls.Add(Theme.Row(Theme.Caption("Na bateria:"), OnBattery, Theme.Caption("Na tomada:"), OnAc));
         Programs = new ListBox { Width = 330, Height = 84, BackColor = Theme.Raised, ForeColor = Theme.Fg, BorderStyle = BorderStyle.FixedSingle, Margin = new Padding(12, 6, 3, 3), AccessibleName = "Regras por programa" };
         Theme.ApplyDarkExplorer(Programs);
         Programs.KeyDown += (_, e) => { if (e.KeyCode == Keys.Delete) RemoveProgram(); };
@@ -88,19 +88,19 @@ internal sealed class SettingsPage : UserControl
         ProgramAdd.Click += (_, _) => AddProgram();
         ProgramRemove = Theme.Button("Remover");
         ProgramRemove.Click += (_, _) => RemoveProgram();
-        list.Controls.Add(Row(ProgramName, Caption("→"), ProgramMode, ProgramAdd, ProgramRemove));
+        list.Controls.Add(Theme.Row(ProgramName, Theme.Caption("→"), ProgramMode, ProgramAdd, ProgramRemove));
         list.Controls.Add(Theme.Note("Programa aberto vence tomada/bateria; o primeiro da lista vale. Escreva o nome do .exe ou abra a lista para escolher um processo aberto. Trocar o modo à mão vale até as regras pedirem outro."));
 
         list.Controls.Add(Theme.Header("Histórico"));
-        History = Check("Gravar o histórico (um minuto por linha, 30 dias)");
+        History = Theme.Check("Gravar o histórico (um minuto por linha, 30 dias)");
         History.CheckedChanged += (_, _) => Change(s => s with { History = History.Checked });
         list.Controls.Add(History);
         list.Controls.Add(Theme.Note("Arquivos CSV em %AppData%\\ThermoBook\\historico, um por dia. Abrem direto no Excel."));
 
         list.Controls.Add(Theme.Header("Atualizações"));
-        CheckUpdates = Check("Procurar versão nova ao abrir e uma vez por dia");
+        CheckUpdates = Theme.Check("Procurar versão nova ao abrir e uma vez por dia");
         CheckUpdates.CheckedChanged += (_, _) => Change(s => s with { CheckUpdates = CheckUpdates.Checked });
-        UpdateBeta = Check("Receber também versões beta (pré-lançamento)");
+        UpdateBeta = Theme.Check("Receber também versões beta (pré-lançamento)");
         UpdateBeta.CheckedChanged += (_, _) => Change(s => s with { UpdateBeta = UpdateBeta.Checked });
         list.Controls.AddRange([CheckUpdates, UpdateBeta]);
         UpdateStatus = new Label { AutoSize = true, MaximumSize = new Size(640, 0), ForeColor = Theme.Muted, Margin = new Padding(12, 4, 3, 2) };
@@ -112,7 +112,7 @@ internal sealed class SettingsPage : UserControl
         ShowUpdate(null);
 
         list.Controls.Add(Theme.Header("Inicialização"));
-        Startup = Check("Iniciar com o Windows");
+        Startup = Theme.Check("Iniciar com o Windows");
         Startup.CheckedChanged += (_, _) => { if (!_syncing) setStartup(Startup.Checked); };
         list.Controls.Add(Startup);
 
@@ -163,8 +163,7 @@ internal sealed class SettingsPage : UserControl
     /// <summary>Caixa de modos; com <paramref name="none"/>, o primeiro item é "(nenhum)" (sem regra).</summary>
     private static ComboBox ModeBox(bool none)
     {
-        var box = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 110, BackColor = Theme.Raised, ForeColor = Theme.Fg, FlatStyle = FlatStyle.Flat, Margin = new Padding(4, 6, 4, 3) };
-        Theme.ApplyDarkComboBox(box);
+        var box = Theme.Combo(110);
         if (none) box.Items.Add("(nenhum)");
         foreach (var m in PowerService.Modes) box.Items.Add(m.Name);
         return box;
@@ -223,23 +222,5 @@ internal sealed class SettingsPage : UserControl
         string? error = _change(s => s with { Hotkey = text });
         HotkeyStatus.Text = error ?? (text.Length == 0 ? "Atalho desligado." : "Atalho registrado.");
         Hotkey.Text = _shown.Hotkey; // o que ficou valendo (o anterior, se o novo falhou)
-    }
-
-    private static CheckBox Check(string text) => new() { Text = text, AutoSize = true, Margin = new Padding(12, 2, 3, 2) };
-
-    private static Label Caption(string text) => new() { Text = text, AutoSize = true, ForeColor = Theme.Fg, Margin = new Padding(4, 9, 4, 0) };
-
-    private static NumericUpDown Number(int min, int max)
-    {
-        var n = new NumericUpDown { Minimum = min, Maximum = max, Width = 64, BackColor = Theme.Raised, ForeColor = Theme.Fg, BorderStyle = BorderStyle.FixedSingle, Margin = new Padding(4, 6, 4, 3) };
-        Theme.ApplyDarkExplorer(n);
-        return n;
-    }
-
-    private static FlowLayoutPanel Row(params Control[] controls)
-    {
-        var row = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = new Padding(8, 0, 0, 0) };
-        row.Controls.AddRange(controls);
-        return row;
     }
 }

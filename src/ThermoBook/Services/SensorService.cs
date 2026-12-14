@@ -63,21 +63,26 @@ internal sealed partial class SensorService : IDisposable
     private readonly Thread _thread;
     private readonly AutoResetEvent _wake = new(false);
     private readonly CancellationTokenSource _cts = new();
-    private readonly WmiSession _wmi = new();
+    private readonly WmiSessions _wmi = new();
     private readonly Func<bool, CancellationToken, Snapshot> _readSnapshot;
     private readonly int _joinTimeoutMs;
-    private int _disposed;
     private volatile bool _uiVisible = true;
     private volatile Snapshot? _latest;
     private readonly NvidiaSensor _nvidia;
+    private int _disposed;
+    private int _wakeCleanup; // 0 = ativo, 1 = posse transferida para Loop(), 2 = Loop() já encerrou
 
     public Snapshot? Latest => _latest;
     public string? LastError { get; private set; }
     internal bool IsWakeDisposed => _wake.SafeWaitHandle.IsClosed;
 
-    public SensorService() : this(null, null, DefaultJoinTimeoutMs) { }
+    public SensorService() : this((Func<bool, CancellationToken, Snapshot>?)null, null, DefaultJoinTimeoutMs) { }
 
-    /// <summary>Só nos testes: injeta leitor, sensor NVIDIA e tempo limite de espera no encerramento.</summary>
+    /// <summary>Só nos testes: injeta leitor simples (sem token), sensor NVIDIA e tempo limite de espera no encerramento.</summary>
+    internal SensorService(Func<bool, Snapshot> readSnapshot, NvidiaSensor nvidia, int joinTimeoutMs = DefaultJoinTimeoutMs)
+        : this((uiVisible, _) => readSnapshot(uiVisible), nvidia, joinTimeoutMs) { }
+
+    /// <summary>Só nos testes: injeta leitor cancelável, sensor NVIDIA e tempo limite de espera no encerramento.</summary>
     internal SensorService(
         Func<bool, CancellationToken, Snapshot>? readSnapshot,
         NvidiaSensor? nvidia = null,
@@ -122,9 +127,9 @@ internal sealed partial class SensorService : IDisposable
                 sw.Restart();
                 try
                 {
-                    var snap = _readSnapshot(_uiVisible, token);
+                    var snapshot = _readSnapshot(_uiVisible, token);
                     if (token.IsCancellationRequested) break;
-                    _latest = snap with { GpuTemp = _nvidia.Read() }; // NVML só nesta thread
+                    _latest = snapshot with { GpuTemp = _nvidia.Read() }; // NVML só nesta thread
                     LastError = null;
                 }
                 catch (OperationCanceledException) when (token.IsCancellationRequested)
@@ -133,44 +138,56 @@ internal sealed partial class SensorService : IDisposable
                 }
                 catch (Exception ex)
                 {
-                    _wmi.Reset();
+                    _wmi.ResetAll();
                     LastError = ex.Message;
                 }
                 if (token.IsCancellationRequested) break;
-                if (WaitHandle.WaitAny(waitHandles, RemainingWaitMs(_uiVisible, sw.ElapsedMilliseconds)) == 0)
+                try
+                {
+                    if (WaitHandle.WaitAny(waitHandles, RemainingWaitMs(_uiVisible, sw.ElapsedMilliseconds)) == 0)
+                        break;
+                }
+                catch (ObjectDisposedException)
+                {
                     break;
+                }
             }
         }
         finally
         {
             _nvidia.Dispose(); // a NVML é sempre fechada pela mesma thread que a lê
+            // Se Dispose() expirou no Join e transferiu a posse (1), descartamos _wake e _cts aqui.
+            if (Interlocked.CompareExchange(ref _wakeCleanup, 2, 0) == 1)
+            {
+                _wake.Dispose();
+                _cts.Dispose();
+            }
         }
     }
 
-    public static Snapshot Read(bool uiVisible = true) => Read(new WmiSession(), uiVisible, CancellationToken.None);
+    public static Snapshot Read(bool uiVisible = true) => Read(new WmiSessions(), uiVisible, CancellationToken.None);
 
-    private static Snapshot Read(WmiSession wmi, bool uiVisible, CancellationToken cancellationToken = default)
+    private static Snapshot Read(WmiSessions wmi, bool uiVisible, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        wmi.Connect(); // conecta uma vez antes das consultas paralelas
         return ReadCore(
             uiVisible,
-            readCpu: () => wmi.First(
+            readCpu: () => wmi.Cpu.First(
                 "SELECT PercentProcessorTime, PercentProcessorPerformance, ProcessorFrequency FROM Win32_PerfFormattedData_Counters_ProcessorInformation WHERE Name='_Total'",
                 o => new CpuSample(D(o["PercentProcessorTime"]), D(o["PercentProcessorPerformance"]), D(o["ProcessorFrequency"]))),
-            readGpuEngines: () => wmi.Query(
+            readGpuEngines: () => wmi.GpuEngines.Query(
                 GpuEngineWql,
                 o => ((string)(o["Name"] ?? ""), D(o["UtilizationPercentage"]))),
-            readGpuMemory: () => wmi.Query(
+            readGpuMemory: () => wmi.GpuMemory.Query(
                 "SELECT DedicatedUsage, SharedUsage FROM Win32_PerfFormattedData_GPUPerformanceCounters_GPUAdapterMemory",
                 o => D(o["DedicatedUsage"]) + D(o["SharedUsage"])),
             readMemory: ReadMemory,
-            readDisk: () => wmi.First(
+            readDisk: () => wmi.Disk.First(
                 "SELECT PercentIdleTime, DiskReadBytesPersec, DiskWriteBytesPersec FROM Win32_PerfFormattedData_PerfDisk_PhysicalDisk WHERE Name='_Total'",
                 o => new DiskSample(D(o["PercentIdleTime"]), D(o["DiskReadBytesPersec"]), D(o["DiskWriteBytesPersec"]))),
             readCFree: () => CDriveCache.Get(DateTime.UtcNow),
             // HighPrecisionTemperature vem em décimos de Kelvin.
-            readThermal: () => wmi.Query(
+            readThermal: () => wmi.Thermal.Query(
                 "SELECT HighPrecisionTemperature FROM Win32_PerfFormattedData_Counters_ThermalZoneInformation",
                 o => D(o["HighPrecisionTemperature"])),
             cancellationToken: cancellationToken);
@@ -186,16 +203,18 @@ internal sealed partial class SensorService : IDisposable
         Func<DiskSample?> readDisk,
         Func<double> readCFree,
         Func<IEnumerable<double>> readThermal,
+        Action? onTaskScheduled = null,
         CancellationToken cancellationToken = default)
     {
         var snapshot = ReadParallel(
             readCpu,
             () => readGpuEngines().ToList(),
-            uiVisible ? () => readGpuMemory().ToList() : () => [],
-            uiVisible ? readDisk : () => null,
+            uiVisible ? () => readGpuMemory().ToList() : null,
+            uiVisible ? readDisk : null,
             () => readThermal().ToList(),
             readMemory,
             readCFree,
+            onTaskScheduled,
             cancellationToken);
 
         return uiVisible
@@ -212,20 +231,25 @@ internal sealed partial class SensorService : IDisposable
     internal static Snapshot ReadParallel(
         Func<CpuSample?> readCpu,
         Func<List<(string Name, double Util)>> readGpuEngines,
-        Func<List<double>> readGpuMemory,
-        Func<DiskSample?> readDisk,
+        Func<List<double>>? readGpuMemory,
+        Func<DiskSample?>? readDisk,
         Func<List<double>> readThermal,
         Func<MemorySample?> readMemory,
         Func<double> readCFree,
+        Action? onTaskScheduled = null,
         CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
 
-        var cpuTask = Task.Run(readCpu, cancellationToken);
-        var enginesTask = Task.Run(readGpuEngines, cancellationToken);
-        var gpuMemTask = Task.Run(readGpuMemory, cancellationToken);
-        var diskTask = Task.Run(readDisk, cancellationToken);
-        var tempsTask = Task.Run(readThermal, cancellationToken);
+        var cpuTask = Schedule(readCpu, onTaskScheduled, cancellationToken);
+        var enginesTask = Schedule(readGpuEngines, onTaskScheduled, cancellationToken);
+        var gpuMemTask = readGpuMemory is not null
+            ? Schedule(readGpuMemory, onTaskScheduled, cancellationToken)
+            : Task.FromResult<List<double>>([]);
+        var diskTask = readDisk is not null
+            ? Schedule(readDisk, onTaskScheduled, cancellationToken)
+            : Task.FromResult<DiskSample?>(null);
+        var tempsTask = Schedule(readThermal, onTaskScheduled, cancellationToken);
 
         var memory = readMemory();
         double cFree = readCFree();
@@ -249,6 +273,12 @@ internal sealed partial class SensorService : IDisposable
             diskTask.Result,
             cFree,
             tempsTask.Result);
+    }
+
+    private static Task<T> Schedule<T>(Func<T> work, Action? onTaskScheduled, CancellationToken cancellationToken)
+    {
+        onTaskScheduled?.Invoke();
+        return Task.Run(work, cancellationToken);
     }
 
     /// <summary>Converte leituras brutas em <see cref="Snapshot"/>; consultas vazias degradam para zero sem lançar exceção.</summary>
@@ -298,11 +328,38 @@ internal sealed partial class SensorService : IDisposable
         ReturnImmediately = true,
     };
 
-    /// <summary>Mantém um único <see cref="ManagementScope"/> conectado, reconectando só após falha; seguro para consultas paralelas.</summary>
+    /// <summary>Indica se um erro WMI é transitório e justifica descartar o <see cref="ManagementScope"/> para reconectar.</summary>
+    internal static bool ShouldResetScope(ManagementStatus status) => status is not (
+        ManagementStatus.InvalidClass or
+        ManagementStatus.NotFound or
+        ManagementStatus.InvalidQuery or
+        ManagementStatus.NotSupported);
+
+    /// <summary>Cinco sessões WMI isoladas (uma por consulta paralela) para evitar compartilhamento de <see cref="ManagementScope"/> entre threads.</summary>
+    private sealed class WmiSessions
+    {
+        public WmiSession Cpu { get; } = new();
+        public WmiSession GpuEngines { get; } = new();
+        public WmiSession GpuMemory { get; } = new();
+        public WmiSession Disk { get; } = new();
+        public WmiSession Thermal { get; } = new();
+
+        public void ResetAll()
+        {
+            Cpu.Reset();
+            GpuEngines.Reset();
+            GpuMemory.Reset();
+            Disk.Reset();
+            Thermal.Reset();
+        }
+    }
+
+    /// <summary>Mantém um <see cref="ManagementScope"/> dedicado a uma consulta, reconectando apenas em falhas transitórias.</summary>
     private sealed class WmiSession
     {
         private readonly object _gate = new();
         private ManagementScope? _scope;
+        private volatile bool _disabled;
 
         public ManagementScope Connect()
         {
@@ -318,6 +375,7 @@ internal sealed partial class SensorService : IDisposable
 
         public List<T> Query<T>(string wql, Func<ManagementBaseObject, T> project)
         {
+            if (_disabled) return [];
             try
             {
                 using var searcher = new ManagementObjectSearcher(Connect(), new ObjectQuery(wql), CreateFastEnumerationOptions());
@@ -332,15 +390,21 @@ internal sealed partial class SensorService : IDisposable
                 }
                 return list;
             }
-            catch (Exception ex) when (ex is ManagementException or COMException)
+            catch (ManagementException ex)
+            {
+                HandleManagementException(ex);
+                return []; // classe inexistente nesta máquina (ex.: VM sem contadores de GPU): só esse cartão fica zerado
+            }
+            catch (COMException)
             {
                 Reset();
-                return []; // classe inexistente nesta máquina (ex.: VM sem contadores de GPU): só esse cartão fica zerado
+                return [];
             }
         }
 
         public T? First<T>(string wql, Func<ManagementBaseObject, T> project) where T : struct
         {
+            if (_disabled) return null;
             try
             {
                 using var searcher = new ManagementObjectSearcher(Connect(), new ObjectQuery(wql), CreateFastEnumerationOptions());
@@ -354,11 +418,24 @@ internal sealed partial class SensorService : IDisposable
                 }
                 return null;
             }
-            catch (Exception ex) when (ex is ManagementException or COMException)
+            catch (ManagementException ex)
+            {
+                HandleManagementException(ex);
+                return null;
+            }
+            catch (COMException)
             {
                 Reset();
                 return null;
             }
+        }
+
+        private void HandleManagementException(ManagementException ex)
+        {
+            if (ex.ErrorCode == ManagementStatus.InvalidClass)
+                _disabled = true;
+            else if (ShouldResetScope(ex.ErrorCode))
+                Reset();
         }
 
         public void Reset()
@@ -396,10 +473,16 @@ internal sealed partial class SensorService : IDisposable
         _cts.Cancel();
         if (_thread.Join(_joinTimeoutMs))
         {
+            // Thread já encerrou (e descartou _nvidia no finally): descartamos _wake e _cts aqui.
             _wake.Dispose();
             _cts.Dispose();
         }
-        // Se o join expirar, a thread de fundo ainda pode usar _wake/_cts/_nvidia e fecha a NVML no finally de Loop().
+        else if (Interlocked.CompareExchange(ref _wakeCleanup, 1, 0) == 2)
+        {
+            // Join expirou, mas Loop() já passou pelo finally: descartamos _wake e _cts agora.
+            _wake.Dispose();
+            _cts.Dispose();
+        }
     }
 
     [StructLayout(LayoutKind.Sequential)]

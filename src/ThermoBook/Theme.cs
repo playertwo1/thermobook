@@ -52,6 +52,51 @@ internal static partial class Theme
     public static Label Note(string text) =>
         new() { Text = text, AutoSize = true, ForeColor = Muted, MaximumSize = new Size(640, 0), Margin = new Padding(3, 0, 3, 6) };
 
+    public static Label Caption(string text) =>
+        new() { Text = text, AutoSize = true, ForeColor = Fg, Margin = new Padding(4, 9, 4, 0) };
+
+    public static CheckBox Check(string text, bool @checked = false) =>
+        new() { Text = text, AutoSize = true, Checked = @checked, Margin = new Padding(12, 2, 3, 2) };
+
+    public static ComboBox Combo(int width, params string[] items)
+    {
+        var box = new ComboBox
+        {
+            DropDownStyle = ComboBoxStyle.DropDownList, Width = width, BackColor = Raised, ForeColor = Fg,
+            FlatStyle = FlatStyle.Flat, Margin = new Padding(4, 6, 4, 3),
+        };
+        ApplyDarkComboBox(box);
+        if (items.Length > 0) box.Items.AddRange(items);
+        return box;
+    }
+
+    public static NumericUpDown Number(int min, int max, int width = 64)
+    {
+        var n = new NumericUpDown
+        {
+            Minimum = min, Maximum = max, Width = width, BackColor = Raised, ForeColor = Fg,
+            BorderStyle = BorderStyle.FixedSingle, Margin = new Padding(4, 6, 4, 3),
+        };
+        ApplyDarkExplorer(n);
+        return n;
+    }
+
+    public static FlowLayoutPanel Row(params Control[] controls)
+    {
+        var row = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = new Padding(8, 0, 0, 0) };
+        row.Controls.AddRange(controls);
+        return row;
+    }
+
+    /// <summary>Cria fonte em Segoe UI Variable (Win11), descartando-a antes de cair para Segoe UI quando indisponível.</summary>
+    public static Font UiFont(float size, FontStyle style = FontStyle.Regular, GraphicsUnit unit = GraphicsUnit.Point)
+    {
+        var f = new Font("Segoe UI Variable", size, style, unit);
+        if (f.Name == "Segoe UI Variable") return f;
+        f.Dispose();
+        return new Font("Segoe UI", size, style, unit);
+    }
+
     /// <summary>Aplica o tema AMOLED (fundo preto, texto claro, separadores escuros e check em <see cref="Accent"/>) ao menu de contexto.</summary>
     public static void StyleMenu(ContextMenuStrip menu)
     {

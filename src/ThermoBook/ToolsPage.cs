@@ -67,7 +67,7 @@ internal sealed class ToolsPage : UserControl
         Theme.ApplyDarkExplorer(_list);
         _list.Controls.Add(Theme.Header("Limpeza"));
         _list.Controls.Add(Theme.Note("Temporários, relatórios de erro, cache do Windows Update e cache DNS. Itens em uso são pulados. Pede permissão de administrador."));
-        Recycle = Check("Também esvaziar a Lixeira (não tem volta)", @checked: false);
+        Recycle = Theme.Check("Também esvaziar a Lixeira (não tem volta)", @checked: false);
         _list.Controls.Add(Recycle);
         _clean = Theme.Button("Limpar agora (administrador)");
         _clean.Margin = new Padding(12, 6, 3, 6);
@@ -76,20 +76,20 @@ internal sealed class ToolsPage : UserControl
 
         _list.Controls.Add(Theme.Header("Limpeza automática"));
         _list.Controls.Add(Theme.Note("Roda sozinha pelo Agendador de Tarefas, só na tomada, sem esvaziar a Lixeira. Ligar e desligar pedem administrador (uma vez). Guarda uma cópia do app em Arquivos de Programas."));
-        ScheduleKind = Combo(130, "Desligada", "Toda semana", "Todo mês");
+        ScheduleKind = Theme.Combo(130, "Desligada", "Toda semana", "Todo mês");
         ScheduleKind.AccessibleName = "Frequência da limpeza automática";
-        ScheduleDay = Combo(130);
+        ScheduleDay = Theme.Combo(130);
         ScheduleDay.AccessibleName = "Dia da limpeza automática";
-        ScheduleHour = Number(0, 23);
+        ScheduleHour = Theme.Number(0, 23, width: 52);
         ScheduleHour.AccessibleName = "Hora da limpeza automática";
-        ScheduleMinute = Number(0, 59);
+        ScheduleMinute = Theme.Number(0, 59, width: 52);
         ScheduleMinute.AccessibleName = "Minuto da limpeza automática";
         ScheduleKind.SelectedIndexChanged += (_, _) => { if (!_syncing) FillDays(); };
         ScheduleApply = Theme.Button("Salvar agendamento (administrador)");
         ScheduleApply.Click += async (_, _) => await ApplyScheduleAsync();
-        _scheduleAt = Caption("às");
-        _scheduleColon = Caption(":");
-        _list.Controls.Add(Row(ScheduleKind, ScheduleDay, _scheduleAt, ScheduleHour, _scheduleColon, ScheduleMinute));
+        _scheduleAt = Theme.Caption("às");
+        _scheduleColon = Theme.Caption(":");
+        _list.Controls.Add(Theme.Row(ScheduleKind, ScheduleDay, _scheduleAt, ScheduleHour, _scheduleColon, ScheduleMinute));
         ScheduleApply.Margin = new Padding(12, 6, 3, 3);
         _list.Controls.Add(ScheduleApply);
         ScheduleLast = new Label { AutoSize = true, MaximumSize = new Size(640, 0), ForeColor = Theme.Muted, Margin = new Padding(12, 2, 3, 6) };
@@ -101,13 +101,13 @@ internal sealed class ToolsPage : UserControl
             _list.Controls.Add(Theme.Header(group.Key));
             foreach (var t in group)
             {
-                var box = Check(t.Label, @checked: true);
+                var box = Theme.Check(t.Label, @checked: true);
                 TweakBoxes[t] = box;
                 _list.Controls.Add(box);
             }
         }
         _list.Controls.Add(Theme.Header("Disco"));
-        Trim = Check("TRIM nos SSDs (administrador)", @checked: true);
+        Trim = Theme.Check("TRIM nos SSDs (administrador)", @checked: true);
         _list.Controls.Add(Trim);
         _list.Controls.Add(Theme.Header("Apps pré-instalados"));
         _appsNote = Theme.Note("Procurando apps...");
@@ -129,30 +129,6 @@ internal sealed class ToolsPage : UserControl
         Controls.Add(bottom);
         RefreshApplied();
         ResumeLayout();
-    }
-
-    private static ComboBox Combo(int width, params string[] items)
-    {
-        var box = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = width, BackColor = Theme.Raised, ForeColor = Theme.Fg, FlatStyle = FlatStyle.Flat, Margin = new Padding(4, 6, 4, 3) };
-        Theme.ApplyDarkComboBox(box);
-        box.Items.AddRange(items);
-        return box;
-    }
-
-    private static NumericUpDown Number(int min, int max)
-    {
-        var n = new NumericUpDown { Minimum = min, Maximum = max, Width = 52, BackColor = Theme.Raised, ForeColor = Theme.Fg, BorderStyle = BorderStyle.FixedSingle, Margin = new Padding(4, 6, 4, 3) };
-        Theme.ApplyDarkExplorer(n);
-        return n;
-    }
-
-    private static Label Caption(string text) => new() { Text = text, AutoSize = true, ForeColor = Theme.Fg, Margin = new Padding(4, 9, 4, 0) };
-
-    private static FlowLayoutPanel Row(params Control[] controls)
-    {
-        var row = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = new Padding(8, 0, 0, 0) };
-        row.Controls.AddRange(controls);
-        return row;
     }
 
     /// <summary>Dias da lista conforme a frequência: dias da semana (semanal) ou 1–28 (mensal); vazia e desligada se "Desligada".</summary>
@@ -230,9 +206,6 @@ internal sealed class ToolsPage : UserControl
         ShowSchedule(); // volta ao que ficou valendo (se cancelou ou falhou, o anterior)
     }
 
-    private static CheckBox Check(string text, bool @checked) =>
-        new() { Text = text, AutoSize = true, Checked = @checked, Margin = new Padding(12, 2, 3, 2) };
-
     // Roda só quando a aba aparece pela primeira vez: abrir o painel não lista apps nem consulta o Defender.
     protected override async void OnLoad(EventArgs e)
     {
@@ -258,7 +231,7 @@ internal sealed class ToolsPage : UserControl
         AppBoxes.Clear();
         foreach (var app in apps)
         {
-            var box = Check(app.DisplayName, @checked: false);
+            var box = Theme.Check(app.DisplayName, @checked: false);
             AppBoxes.Add((app, box));
             _list.Controls.Add(box);
         }
