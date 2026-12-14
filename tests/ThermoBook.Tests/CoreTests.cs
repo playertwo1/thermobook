@@ -347,6 +347,24 @@ public class MainFormTests
     }
 
     [Fact]
+    public void Push_ignora_mesma_referencia_de_Snapshot_sem_duplicar_pontos_nem_reler_bateria()
+    {
+        using var form = Painel();
+        var s1 = new Snapshot(25, 2.4, 95, 10, 8, 2, 1e9, 8e9, 32e9, 5, 1e6, 2e6, 400e9, [55]);
+        form.Push(s1);
+        form.Push(s1);
+        form.Push(s1);
+
+        Assert.Equal(1, form.MinCardHistoryCount);
+        Assert.Equal(1, form.PowerStatusReadCount);
+
+        var s2 = s1 with { CpuUse = 30 };
+        form.Push(s2);
+        Assert.Equal(2, form.MinCardHistoryCount);
+        Assert.Equal(2, form.PowerStatusReadCount);
+    }
+
+    [Fact]
     public void Close_from_another_program_only_hides()
     {
         // Regressão: WM_CLOSE sem SC_CLOSE chega como TaskManagerClosing; o painel era descartado e o "abrir" seguinte derrubava o app.
@@ -943,6 +961,175 @@ public class SensorServiceTests
         Assert.Equal(200.0, cache.Get(t0.AddSeconds(30)));
         Assert.Equal(2, reads);
     }
+
+    [Fact]
+    public void GpuAggregator_mantem_mesmo_resultado_quando_instancias_com_utilizacao_zero_sao_omitidas()
+    {
+        const string luid = "luid_0x00000000_0x00012ADC_phys_0";
+        (string Name, double Util)[] allInstances =
+        [
+            ($"pid_100_{luid}_eng_0_engtype_3D", 0),
+            ($"pid_101_{luid}_eng_0_engtype_3D", 12),
+            ($"pid_102_{luid}_eng_0_engtype_3D", 18),
+            ($"pid_200_{luid}_eng_1_engtype_3D", 0),
+            ($"pid_300_{luid}_eng_2_engtype_VideoDecode", 0),
+            ($"pid_301_{luid}_eng_2_engtype_VideoDecode", 45),
+            ($"pid_400_{luid}_eng_3_engtype_Copy", 0),
+        ];
+
+        var withZeros = GpuAggregator.Aggregate(allInstances);
+        var onlyActive = GpuAggregator.Aggregate(allInstances.Where(i => i.Util > 0));
+
+        Assert.Equal(withZeros, onlyActive);
+
+        // Todas zeradas também produzem (0, 0, 0) com ou sem filtro.
+        (string Name, double Util)[] allIdle =
+        [
+            ($"pid_100_{luid}_eng_0_engtype_3D", 0),
+            ($"pid_300_{luid}_eng_2_engtype_VideoDecode", 0),
+        ];
+        Assert.Equal(GpuAggregator.Aggregate(allIdle), GpuAggregator.Aggregate(allIdle.Where(i => i.Util > 0)));
+    }
+
+    [Fact]
+    public void ReadParallel_executa_consultas_em_paralelo_e_preserva_campos_do_Snapshot()
+    {
+        int started = 0;
+        using var twoRunning = new ManualResetEventSlim(false);
+        void SyncParallel()
+        {
+            if (Interlocked.Increment(ref started) >= 2)
+                twoRunning.Set();
+            Assert.True(twoRunning.Wait(TimeSpan.FromSeconds(5)), "As consultas WMI não executaram em paralelo.");
+        }
+
+        var cpu = new CpuSample(42, 115, 2400);
+        List<(string Name, double Util)> engines =
+        [
+            ("pid_10_luid_0x0_eng_0_engtype_3D", 28),
+            ("pid_20_luid_0x0_eng_1_engtype_VideoDecode", 54),
+        ];
+        List<double> gpuMem = [256e6, 1.2e9];
+        var memory = new MemorySample(16e9, 6e9);
+        var disk = new DiskSample(75, 4e6, 2e6);
+        const double cFree = 180e9;
+        List<double> rawTemps = [3332, 3382]; // 60 °C e 65 °C
+
+        var actual = SensorService.ReadParallel(
+            readCpu: () => { SyncParallel(); return cpu; },
+            readGpuEngines: () => { SyncParallel(); return engines; },
+            readGpuMemory: () => { SyncParallel(); return gpuMem; },
+            readDisk: () => { SyncParallel(); return disk; },
+            readThermal: () => { SyncParallel(); return rawTemps; },
+            readMemory: () => memory,
+            readCFree: () => cFree);
+
+        var expected = SensorService.MapSnapshot(cpu, engines, gpuMem, memory, disk, cFree, rawTemps);
+
+        Assert.Equal(5, started);
+        Assert.Equal(expected.CpuUse, actual.CpuUse);
+        Assert.Equal(expected.CpuGHz, actual.CpuGHz);
+        Assert.Equal(expected.CpuPerf, actual.CpuPerf);
+        Assert.Equal(expected.Gpu, actual.Gpu);
+        Assert.Equal(expected.Gpu3D, actual.Gpu3D);
+        Assert.Equal(expected.GpuVideo, actual.GpuVideo);
+        Assert.Equal(expected.GpuMem, actual.GpuMem);
+        Assert.Equal(expected.RamUsed, actual.RamUsed);
+        Assert.Equal(expected.RamTotal, actual.RamTotal);
+        Assert.Equal(expected.DiskActive, actual.DiskActive);
+        Assert.Equal(expected.DiskRead, actual.DiskRead);
+        Assert.Equal(expected.DiskWrite, actual.DiskWrite);
+        Assert.Equal(expected.CFree, actual.CFree);
+        Assert.Equal(expected.Temps, actual.Temps);
+        Assert.Equal(expected.GpuTemp, actual.GpuTemp);
+    }
+
+    [Fact]
+    public void ReadParallel_isola_consulta_vazia_sem_afetar_demais_campos()
+    {
+        var actual = SensorService.ReadParallel(
+            readCpu: () => new CpuSample(30, 100, 2000),
+            readGpuEngines: () => [],
+            readGpuMemory: () => [],
+            readDisk: () => new DiskSample(90, 1e6, 5e5),
+            readThermal: () => [],
+            readMemory: () => new MemorySample(16e9, 8e9),
+            readCFree: () => 100e9);
+
+        Assert.Equal(30, actual.CpuUse);
+        Assert.Equal(0, actual.Gpu);
+        Assert.Equal(0, actual.GpuMem);
+        Assert.Equal(10, actual.DiskActive);
+        Assert.Empty(actual.Temps);
+        Assert.Equal(8e9, actual.RamUsed);
+    }
+
+    [Theory]
+    [InlineData(true, 0, 1000)]
+    [InlineData(true, 350, 650)]
+    [InlineData(true, 950, 100)]
+    [InlineData(true, 2500, 100)]
+    [InlineData(false, 400, 1600)]
+    [InlineData(false, 3000, 100)]
+    [InlineData(true, -50, 1000)]
+    public void RemainingWaitMs_compensa_duracao_da_leitura_com_piso_de_100ms(bool uiVisible, long elapsedMs, int expectedWaitMs)
+    {
+        Assert.Equal(expectedWaitMs, SensorService.RemainingWaitMs(uiVisible, elapsedMs));
+    }
+
+    [Fact]
+    public void Opcoes_WMI_e_filtro_GPU_estao_configurados_para_leitura_rapida()
+    {
+        var opts = SensorService.CreateFastEnumerationOptions();
+        Assert.False(opts.Rewindable);
+        Assert.True(opts.ReturnImmediately);
+        Assert.Contains("WHERE UtilizationPercentage > 0", SensorService.GpuEngineWql);
+    }
+
+    [Fact]
+    public void ReadCore_pula_memoria_GPU_e_disco_quando_UI_esta_oculta()
+    {
+        int cpuCalls = 0, gpuEngineCalls = 0, gpuMemCalls = 0, diskCalls = 0, thermalCalls = 0;
+
+        var hidden = SensorService.ReadCore(
+            uiVisible: false,
+            readCpu: () => { cpuCalls++; return new CpuSample(30, 100, 2400); },
+            readGpuEngines: () => { gpuEngineCalls++; return [("pid_1_luid_0x0_eng_0_engtype_3D", 12)]; },
+            readGpuMemory: () => { gpuMemCalls++; return [2e9]; },
+            readMemory: () => new MemorySample(32e9, 16e9),
+            readDisk: () => { diskCalls++; return new DiskSample(80, 1e6, 2e6); },
+            readCFree: () => 100e9,
+            readThermal: () => { thermalCalls++; return [3282]; });
+
+        Assert.Equal(1, cpuCalls);
+        Assert.Equal(1, gpuEngineCalls);
+        Assert.Equal(0, gpuMemCalls);
+        Assert.Equal(0, diskCalls);
+        Assert.Equal(1, thermalCalls);
+        Assert.Equal(0, hidden.GpuMem);
+        Assert.Equal(0, hidden.DiskActive);
+        Assert.Equal(30, hidden.CpuUse);
+        Assert.Equal(12, hidden.Gpu);
+        Assert.Equal([55.0], hidden.Temps);
+
+        var visible = SensorService.ReadCore(
+            uiVisible: true,
+            readCpu: () => { cpuCalls++; return new CpuSample(30, 100, 2400); },
+            readGpuEngines: () => { gpuEngineCalls++; return [("pid_1_luid_0x0_eng_0_engtype_3D", 12)]; },
+            readGpuMemory: () => { gpuMemCalls++; return [2e9]; },
+            readMemory: () => new MemorySample(32e9, 16e9),
+            readDisk: () => { diskCalls++; return new DiskSample(80, 1e6, 2e6); },
+            readCFree: () => 100e9,
+            readThermal: () => { thermalCalls++; return [3282]; });
+
+        Assert.Equal(2, cpuCalls);
+        Assert.Equal(2, gpuEngineCalls);
+        Assert.Equal(1, gpuMemCalls);
+        Assert.Equal(1, diskCalls);
+        Assert.Equal(2, thermalCalls);
+        Assert.Equal(2e9, visible.GpuMem);
+        Assert.Equal(20, visible.DiskActive);
+    }
 }
 
 public class PowerServiceTests
@@ -979,10 +1166,7 @@ public class PowerServiceTests
     [
         [PowerService.SubProcessor, PowerService.ProcThrottleMin], [PowerService.SubProcessor, PowerService.ProcThrottleMax],
         [PowerService.SubProcessor, PowerService.PerfBoostMode], [PowerService.SubProcessor, PowerService.PerfEpp],
-        [PowerService.SubProcessor, PowerService.PerfEpp1], [PowerService.SubProcessor, PowerService.CpMinCores],
-        [PowerService.SubProcessor, PowerService.CpMaxCores], [PowerService.SubProcessor, PowerService.CpIncreaseTime],
-        [PowerService.SubProcessor, PowerService.CpDecreaseTime], [PowerService.SubProcessor, PowerService.PerfIncreaseThreshold],
-        [PowerService.SubProcessor, PowerService.PerfDecreaseThreshold], [PowerService.SubDisk, PowerService.DiskIdle],
+        [PowerService.SubProcessor, PowerService.CpMinCores], [PowerService.SubDisk, PowerService.DiskIdle],
     ];
 
     [Theory]
@@ -993,6 +1177,53 @@ public class PowerServiceTests
         if (v is null) return; // ausente neste hardware: ignorado
         Assert.True(PowerService.Write(sub, setting, v.Value.Ac, v.Value.Dc));
         Assert.Equal(v, PowerService.Read(sub, setting));
+    }
+
+    [Fact]
+    public void ReadCurrentState_consulta_plano_ativo_uma_vez_e_le_so_AC()
+    {
+        var expectedScheme = Guid.NewGuid();
+        foreach (var mode in PowerService.Modes)
+        {
+            int schemeCalls = 0;
+            var readSettings = new List<(Guid Scheme, Guid Sub, Guid Setting)>();
+            var values = new Dictionary<Guid, uint>
+            {
+                [PowerService.PerfBoostMode] = mode.Turbo,
+                [PowerService.ProcThrottleMax] = mode.CpuMax,
+                [PowerService.PerfEpp] = mode.Epp,
+                [PowerService.ProcThrottleMin] = mode.CpuMinAc,
+            };
+
+            var state = PowerService.ReadCurrentState(
+                activeScheme: () => { schemeCalls++; return expectedScheme; },
+                readAc: (scheme, sub, setting) =>
+                {
+                    readSettings.Add((scheme, sub, setting));
+                    return values.TryGetValue(setting, out var v) ? v : null;
+                });
+
+            Assert.Equal(1, schemeCalls);
+            Assert.Equal(4, readSettings.Count);
+            Assert.All(readSettings, r =>
+            {
+                Assert.Equal(expectedScheme, r.Scheme);
+                Assert.Equal(PowerService.SubProcessor, r.Sub);
+            });
+            Assert.Equal(
+                [PowerService.PerfBoostMode, PowerService.ProcThrottleMax, PowerService.PerfEpp, PowerService.ProcThrottleMin],
+                readSettings.Select(r => r.Setting));
+            Assert.Same(mode, state.Mode);
+            Assert.Equal(PowerService.Match(state.Turbo, state.Limit, state.Epp, state.CpuMin), state.Mode);
+        }
+
+        // Quando todas as configurações estão ausentes, degrada para os mesmos padrões de GetTurbo/GetLimit/Match.
+        var missing = PowerService.ReadCurrentState(() => expectedScheme, (_, _, _) => null);
+        Assert.Equal(0u, missing.Turbo);
+        Assert.Equal(100u, missing.Limit);
+        Assert.Null(missing.Epp);
+        Assert.Null(missing.CpuMin);
+        Assert.Null(missing.Mode);
     }
 
     [Fact]
@@ -3961,3 +4192,85 @@ public class WinFormsLifecycleTests
         form.Dispose();
     }
 }
+
+public class BackgroundTimersTests
+{
+    [Fact]
+    public void Politica_pausa_timers_quando_recursos_estao_desligados()
+    {
+        Assert.False(BackgroundTimers.ShouldPollProcesses(new Settings(Auto: null)));
+        Assert.False(BackgroundTimers.ShouldPollProcesses(new Settings(Auto: new AutoRules(Enabled: false, Programs: [new("ffmpeg", "Frio")]))));
+        Assert.False(BackgroundTimers.ShouldPollProcesses(new Settings(Auto: new AutoRules(Enabled: true, Programs: []))));
+        Assert.True(BackgroundTimers.ShouldPollProcesses(new Settings(Auto: new AutoRules(Enabled: true, Programs: [new("ffmpeg", "Frio")]))));
+
+        Assert.False(BackgroundTimers.ShouldRecordHistory(new Settings(History: false)));
+        Assert.True(BackgroundTimers.ShouldRecordHistory(new Settings(History: true)));
+
+        Assert.Equal((Timeout.Infinite, Timeout.Infinite), BackgroundTimers.Schedule(false, 0, 5000));
+        Assert.Equal((0, 5000), BackgroundTimers.Schedule(true, 0, 5000));
+        Assert.Equal((Timeout.Infinite, Timeout.Infinite), BackgroundTimers.Schedule(false, 1000, 1000));
+        Assert.Equal((1000, 1000), BackgroundTimers.Schedule(true, 1000, 1000));
+    }
+
+    [Fact]
+    public void Apply_pausa_e_retoma_timer_real_somente_quando_estado_muda()
+    {
+        int ticks = 0;
+        using var fired = new ManualResetEventSlim(false);
+        bool active = false;
+        var (due, period) = BackgroundTimers.Schedule(active, 0, 25);
+        using var timer = new System.Threading.Timer(_ =>
+        {
+            Interlocked.Increment(ref ticks);
+            fired.Set();
+        }, null, due, period);
+
+        Thread.Sleep(60);
+        Assert.Equal(0, Volatile.Read(ref ticks));
+
+        Assert.False(BackgroundTimers.Apply(timer, ref active, enabled: false, 0, 25));
+        Assert.True(BackgroundTimers.Apply(timer, ref active, enabled: true, 0, 25));
+        Assert.True(fired.Wait(1000));
+        Assert.True(Volatile.Read(ref ticks) >= 1);
+
+        Assert.True(BackgroundTimers.Apply(timer, ref active, enabled: false, 0, 25));
+        Thread.Sleep(40);
+        int pausedCount = Volatile.Read(ref ticks);
+        Thread.Sleep(80);
+        Assert.Equal(pausedCount, Volatile.Read(ref ticks));
+    }
+
+    [Fact]
+    public async Task TryRunExclusive_descarta_chamadas_sobrepostas_e_libera_apos_termino_ou_erro()
+    {
+        int busy = 0;
+        int runs = 0;
+        using var entered = new ManualResetEventSlim(false);
+        using var release = new ManualResetEventSlim(false);
+
+        var first = Task.Run(() => BackgroundTimers.TryRunExclusive(ref busy, () =>
+        {
+            Interlocked.Increment(ref runs);
+            entered.Set();
+            release.Wait(2000);
+        }));
+
+        Assert.True(entered.Wait(1000));
+        bool overlapped = BackgroundTimers.TryRunExclusive(ref busy, () => Interlocked.Increment(ref runs));
+        Assert.False(overlapped);
+        Assert.Equal(1, Volatile.Read(ref runs));
+
+        release.Set();
+        Assert.True(await first);
+
+        // Após terminar (mesmo com exceção), a próxima execução volta a ser aceita.
+        Assert.Throws<InvalidOperationException>(() =>
+            BackgroundTimers.TryRunExclusive(ref busy, () => throw new InvalidOperationException("falha simulada")));
+
+        bool afterError = BackgroundTimers.TryRunExclusive(ref busy, () => Interlocked.Increment(ref runs));
+        Assert.True(afterError);
+        Assert.Equal(2, Volatile.Read(ref runs));
+    }
+}
+
+
