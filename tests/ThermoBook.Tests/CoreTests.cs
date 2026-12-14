@@ -1,4 +1,5 @@
 using System.Drawing;
+using System.Management;
 using System.Windows.Forms;
 using ThermoBook.Services;
 
@@ -1222,6 +1223,166 @@ public class SensorServiceTests
         Assert.Equal(20, visible.DiskActive);
         Assert.Equal(1e6, visible.DiskRead);
         Assert.Equal(2e6, visible.DiskWrite);
+    }
+
+    [Theory]
+    [InlineData(ManagementStatus.InvalidClass, false)]
+    [InlineData(ManagementStatus.NotFound, false)]
+    [InlineData(ManagementStatus.InvalidQuery, false)]
+    [InlineData(ManagementStatus.NotSupported, false)]
+    [InlineData(ManagementStatus.Failed, true)]
+    [InlineData(ManagementStatus.CallCanceled, true)]
+    [InlineData(ManagementStatus.TransportFailure, true)]
+    [InlineData(ManagementStatus.Timedout, true)]
+    [InlineData(ManagementStatus.ProviderFailure, true)]
+    [InlineData(ManagementStatus.ServerTooBusy, true)]
+    public void ShouldResetScope_classifica_erros_permanentes_e_transitorios(ManagementStatus status, bool expected)
+    {
+        Assert.Equal(expected, SensorService.ShouldResetScope(status));
+    }
+
+    [Fact]
+    public void ReadCore_nao_agenda_tarefas_no_ThreadPool_para_consultas_puladas_com_UI_oculta()
+    {
+        int hiddenScheduled = 0;
+        var hidden = SensorService.ReadCore(
+            uiVisible: false,
+            readCpu: () => new CpuSample(25, 100, 2400),
+            readGpuEngines: () => [("pid_1_luid_0x0_eng_0_engtype_3D", 10)],
+            readGpuMemory: () => [2e9],
+            readMemory: () => new MemorySample(32e9, 16e9),
+            readDisk: () => new DiskSample(80, 1e6, 2e6),
+            readCFree: () => 100e9,
+            readThermal: () => [3282],
+            onTaskScheduled: () => Interlocked.Increment(ref hiddenScheduled));
+
+        Assert.Equal(3, hiddenScheduled);
+        Assert.True(double.IsNaN(hidden.GpuMem));
+        Assert.True(double.IsNaN(hidden.DiskActive));
+
+        int visibleScheduled = 0;
+        var visible = SensorService.ReadCore(
+            uiVisible: true,
+            readCpu: () => new CpuSample(25, 100, 2400),
+            readGpuEngines: () => [("pid_1_luid_0x0_eng_0_engtype_3D", 10)],
+            readGpuMemory: () => [2e9],
+            readMemory: () => new MemorySample(32e9, 16e9),
+            readDisk: () => new DiskSample(80, 1e6, 2e6),
+            readCFree: () => 100e9,
+            readThermal: () => [3282],
+            onTaskScheduled: () => Interlocked.Increment(ref visibleScheduled));
+
+        Assert.Equal(5, visibleScheduled);
+        Assert.Equal(2e9, visible.GpuMem);
+        Assert.Equal(20, visible.DiskActive);
+
+        int nullDelegatesScheduled = 0;
+        var directNull = SensorService.ReadParallel(
+            readCpu: () => new CpuSample(25, 100, 2400),
+            readGpuEngines: () => [],
+            readGpuMemory: null,
+            readDisk: null,
+            readThermal: () => [],
+            readMemory: () => new MemorySample(16e9, 8e9),
+            readCFree: () => 50e9,
+            onTaskScheduled: () => Interlocked.Increment(ref nullDelegatesScheduled));
+
+        Assert.Equal(3, nullDelegatesScheduled);
+        Assert.Equal(0, directNull.GpuMem);
+        Assert.Equal(0, directNull.DiskActive);
+    }
+
+    private sealed class TrackingNvmlApi(ManualResetEventSlim disposedEvent) : INvmlApi
+    {
+        public int InitCalls;
+        public int ReadCalls;
+        public int DisposeCalls;
+        public int InitThreadId;
+        public int DisposeThreadId;
+
+        public int Init()
+        {
+            Interlocked.Increment(ref InitCalls);
+            InitThreadId = Environment.CurrentManagedThreadId;
+            return 0;
+        }
+
+        public int DeviceCount(out uint count)
+        {
+            Interlocked.Increment(ref ReadCalls);
+            count = 1;
+            return 0;
+        }
+
+        public int Temperature(uint index, out uint celsius)
+        {
+            celsius = 62;
+            return 0;
+        }
+
+        public void Dispose()
+        {
+            Interlocked.Increment(ref DisposeCalls);
+            DisposeThreadId = Environment.CurrentManagedThreadId;
+            disposedEvent.Set();
+        }
+    }
+
+    [Fact]
+    public void Dispose_com_timeout_no_Join_e_idempotente_e_descarta_NVML_so_na_thread_de_fundo()
+    {
+        using var firstPollDone = new ManualResetEventSlim(false);
+        using var blockedInSecondPoll = new ManualResetEventSlim(false);
+        using var releaseSecondPoll = new ManualResetEventSlim(false);
+        using var nvmlDisposed = new ManualResetEventSlim(false);
+
+        var nvmlApi = new TrackingNvmlApi(nvmlDisposed);
+        int pollCount = 0;
+        int loopThreadId = 0;
+
+        var service = new SensorService(
+            readSnapshot: _ =>
+            {
+                loopThreadId = Environment.CurrentManagedThreadId;
+                int n = Interlocked.Increment(ref pollCount);
+                if (n == 1)
+                {
+                    firstPollDone.Set();
+                }
+                else
+                {
+                    blockedInSecondPoll.Set();
+                    releaseSecondPoll.Wait(TimeSpan.FromSeconds(5));
+                }
+                return new Snapshot(10, 2.4, 100, 5, 5, 0, 0, 8e9, 16e9, 0, 0, 0, 100e9, [50]);
+            },
+            nvidia: new NvidiaSensor(() => nvmlApi),
+            joinTimeoutMs: 50);
+
+        Assert.True(firstPollDone.Wait(TimeSpan.FromSeconds(5)));
+        // Acorda a segunda coleta imediatamente e aguarda a thread bloquear dentro dela.
+        service.SetUiVisible(false);
+        service.SetUiVisible(true);
+        Assert.True(blockedInSecondPoll.Wait(TimeSpan.FromSeconds(5)));
+
+        int readsBeforeDispose = Volatile.Read(ref nvmlApi.ReadCalls);
+
+        // Dispose expira no Join(50), não deve lançar nem descartar a NVML enquanto a thread está viva.
+        service.Dispose();
+        service.Dispose(); // idempotente
+        service.SetUiVisible(true); // chamada concorrente/pós-Dispose não lança
+
+        Assert.Equal(0, Volatile.Read(ref nvmlApi.DisposeCalls));
+
+        // Libera a leitura bloqueada: Loop() vê _stop antes de chamar _nvidia.Read() e descarta NVML no finally.
+        releaseSecondPoll.Set();
+        Assert.True(nvmlDisposed.Wait(TimeSpan.FromSeconds(5)));
+
+        Assert.Equal(1, Volatile.Read(ref nvmlApi.DisposeCalls));
+        Assert.Equal(readsBeforeDispose, Volatile.Read(ref nvmlApi.ReadCalls));
+        Assert.Equal(loopThreadId, nvmlApi.InitThreadId);
+        Assert.Equal(loopThreadId, nvmlApi.DisposeThreadId);
+        Assert.NotEqual(Environment.CurrentManagedThreadId, nvmlApi.DisposeThreadId);
     }
 }
 
