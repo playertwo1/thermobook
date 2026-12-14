@@ -44,8 +44,12 @@ internal sealed partial class MainForm : Form
 
     internal int MinCardHistoryCount => Math.Min(Math.Min(_temp.HistoryCount, _cpu.HistoryCount),
         Math.Min(Math.Min(_gpu.HistoryCount, _ram.HistoryCount), Math.Min(_disk.HistoryCount, _bat.HistoryCount)));
+    internal int DiskHistoryCount => _disk.HistoryCount;
     internal string TempValueText => _temp.ValueText;
     internal string CpuValueText => _cpu.ValueText;
+    internal string DiskValueText => _disk.ValueText;
+    internal string DiskDetailText => _disk.DetailText;
+    internal string GpuDetailText => _gpu.DetailText;
     internal string StatusText => _status.Text;
     internal int TotalGraphInvalidations => _temp.GraphInvalidationCount + _cpu.GraphInvalidationCount +
         _gpu.GraphInvalidationCount + _ram.GraphInvalidationCount + _disk.GraphInvalidationCount + _bat.GraphInvalidationCount;
@@ -405,7 +409,7 @@ internal sealed partial class MainForm : Form
         _cpu.Render($"{s.CpuUse:0}%", $"{s.CpuGHz:0.00} GHz  ({s.CpuPerf:0}% da base{(s.InTurbo ? ", em turbo" : "")})");
         _gpu.Render($"{s.Gpu:0}%", $"3D {s.Gpu3D:0}%   Vídeo {s.GpuVideo:0}%   Mem {Bytes(s.GpuMem)}" + (s.GpuTemp is { } g ? $"   {g:0} °C" : ""));
         _ram.Render($"{s.RamPercent:0}%", $"{Bytes(s.RamUsed)} de {Bytes(s.RamTotal)} em uso");
-        _disk.Render($"{s.DiskActive:0}%", $"Ler {Bytes(s.DiskRead)}/s  Gravar {Bytes(s.DiskWrite)}/s  C: {Bytes(s.CFree)} livre");
+        _disk.Render(double.IsFinite(s.DiskActive) ? $"{s.DiskActive:0}%" : "--", $"Ler {Rate(s.DiskRead)}  Gravar {Rate(s.DiskWrite)}  C: {Bytes(s.CFree)} livre");
 
         if (power.BatteryChargeStatus.HasFlag(BatteryChargeStatus.NoSystemBattery))
             _bat.Render("--", "Sem bateria");
@@ -431,12 +435,14 @@ internal sealed partial class MainForm : Form
         _limit.Value = (int)Math.Clamp(limit, 50, 100);
     }
 
-    public static string Bytes(double b) => b switch
+    public static string Bytes(double b) => !double.IsFinite(b) ? "–" : b switch
     {
         >= 1 << 30 => $"{b / (1 << 30):N1} GB",
         >= 1 << 20 => $"{b / (1 << 20):N1} MB",
         _ => $"{b / 1024:N0} KB",
     };
+
+    private static string Rate(double bytesPerSec) => double.IsFinite(bytesPerSec) ? $"{Bytes(bytesPerSec)}/s" : "–";
 
     public static string TempState(double celsius) => celsius switch
     {
@@ -542,11 +548,13 @@ internal sealed partial class MainForm : Form
         public Color CardColor => _color;
         public int HistoryCount => _history.Count;
         public string ValueText => _value.Text;
+        public string DetailText => _detail.Text;
         public int GraphInvalidationCount => _graph.InvalidationCount;
         public Control GraphControl => _graph;
 
         public void Record(double v)
         {
+            if (!double.IsFinite(v)) return;
             _history.Add(v);
             if (_history.Count > HistoryLength) _history.RemoveAt(0);
         }

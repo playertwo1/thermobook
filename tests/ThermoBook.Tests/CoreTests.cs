@@ -261,6 +261,7 @@ public class MainFormTests
     [InlineData(512.0 * 1024, "512 KB")]
     [InlineData(1.5 * 1024 * 1024, "1,5 MB")]
     [InlineData(31.94 * 1024 * 1024 * 1024, "31,9 GB")]
+    [InlineData(double.NaN, "–")]
     public void Formats_bytes(double bytes, string expected)
     {
         System.Globalization.CultureInfo.CurrentCulture = new("pt-BR");
@@ -362,6 +363,50 @@ public class MainFormTests
         form.Push(s2);
         Assert.Equal(2, form.MinCardHistoryCount);
         Assert.Equal(2, form.PowerStatusReadCount);
+    }
+
+    [Fact]
+    public void Leituras_ocultas_com_NaN_preservam_historico_de_disco_e_mostram_indisponivel_ao_abrir()
+    {
+        System.Globalization.CultureInfo.CurrentCulture = new("pt-BR");
+        using var form = Painel();
+
+        // Leituras visíveis gravam amostras reais no buffer do disco.
+        for (int i = 1; i <= 3; i++)
+            form.Push(new Snapshot(20 + i, 2.5, 100, 10, 8, 2, 2e9, 8e9, 32e9, 15 + i, 1e6, 2e6, 400e9, [50]));
+
+        Assert.Equal(3, form.DiskHistoryCount);
+
+        // Leituras em modo oculto emitem NaN nas métricas omitidas: o buffer de disco não cresce nem descarta amostras reais.
+        for (int i = 0; i < 65; i++)
+            form.Push(new Snapshot(30, 2.4, 95, 12, 10, 2, double.NaN, 8e9, 32e9, double.NaN, double.NaN, double.NaN, 400e9, [55]));
+
+        Assert.Equal(3, form.DiskHistoryCount);
+
+        form.Show();
+        Assert.Equal("--", form.DiskValueText);
+        Assert.Contains("Ler –", form.DiskDetailText);
+        Assert.Contains("Gravar –", form.DiskDetailText);
+        Assert.DoesNotContain("0 KB/s", form.DiskDetailText);
+        Assert.DoesNotContain("NaN", form.DiskDetailText);
+        Assert.Contains("Mem –", form.GpuDetailText);
+        Assert.DoesNotContain("0 KB", form.GpuDetailText);
+        Assert.DoesNotContain("NaN", form.GpuDetailText);
+    }
+
+    [Fact]
+    public void Abrir_com_apenas_leituras_ocultas_mantem_disco_vazio_e_mostra_tracos()
+    {
+        using var form = Painel();
+        form.Push(new Snapshot(30, 2.4, 95, 12, 10, 2, double.NaN, 8e9, 32e9, double.NaN, double.NaN, double.NaN, 400e9, [55]));
+
+        Assert.Equal(0, form.DiskHistoryCount);
+
+        form.Show();
+        Assert.Equal("--", form.DiskValueText);
+        Assert.Contains("Ler –", form.DiskDetailText);
+        Assert.Contains("Gravar –", form.DiskDetailText);
+        Assert.Contains("Mem –", form.GpuDetailText);
     }
 
     [Fact]
@@ -1143,11 +1188,20 @@ public class SensorServiceTests
         Assert.Equal(0, gpuMemCalls);
         Assert.Equal(0, diskCalls);
         Assert.Equal(1, thermalCalls);
-        Assert.Equal(0, hidden.GpuMem);
-        Assert.Equal(0, hidden.DiskActive);
+        Assert.True(double.IsNaN(hidden.GpuMem));
+        Assert.True(double.IsNaN(hidden.DiskActive));
+        Assert.True(double.IsNaN(hidden.DiskRead));
+        Assert.True(double.IsNaN(hidden.DiskWrite));
         Assert.Equal(30, hidden.CpuUse);
         Assert.Equal(12, hidden.Gpu);
         Assert.Equal([55.0], hidden.Temps);
+
+        // Consumidores da UI tratam o snapshot oculto como indisponível (sem 0% nem NaN).
+        var pill = PillState.From(hidden);
+        Assert.Null(pill.Disk);
+        var flyoutLines = FlyoutText.Lines(hidden, null, false);
+        Assert.Contains(flyoutLines, l => l.Text == "Disco: –");
+        Assert.DoesNotContain("NaN", string.Join("\n", flyoutLines.Select(l => l.Text)));
 
         var visible = SensorService.ReadCore(
             uiVisible: true,
@@ -1166,6 +1220,8 @@ public class SensorServiceTests
         Assert.Equal(2, thermalCalls);
         Assert.Equal(2e9, visible.GpuMem);
         Assert.Equal(20, visible.DiskActive);
+        Assert.Equal(1e6, visible.DiskRead);
+        Assert.Equal(2e6, visible.DiskWrite);
     }
 }
 
