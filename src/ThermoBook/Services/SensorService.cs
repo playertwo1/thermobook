@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Management;
 using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
@@ -51,6 +52,10 @@ internal sealed partial class SensorService : IDisposable
 {
     internal const int ActivePollIntervalMs = 1000;
     internal const int IdlePollIntervalMs = 2000;
+    internal const int MinPollWaitMs = 100;
+    internal const string CimV2Namespace = @"\\.\root\cimv2";
+    internal const string GpuEngineWql =
+        "SELECT Name, UtilizationPercentage FROM Win32_PerfFormattedData_GPUPerformanceCounters_GPUEngine WHERE UtilizationPercentage > 0";
 
     private static readonly DiskSpaceCache CDriveCache = new(TimeSpan.FromSeconds(30), ReadCDriveFreeBytes);
 
@@ -72,6 +77,13 @@ internal sealed partial class SensorService : IDisposable
 
     internal static int PollIntervalMs(bool uiVisible) => uiVisible ? ActivePollIntervalMs : IdlePollIntervalMs;
 
+    internal static int RemainingWaitMs(bool uiVisible, long elapsedMs)
+    {
+        int interval = PollIntervalMs(uiVisible);
+        long remaining = interval - Math.Max(0L, elapsedMs);
+        return (int)Math.Max(MinPollWaitMs, remaining);
+    }
+
     /// <summary>Informa se alguma janela (painel, pílula ou flyout) está visível para ajustar o intervalo de coleta.</summary>
     public void SetUiVisible(bool visible)
     {
@@ -85,8 +97,10 @@ internal sealed partial class SensorService : IDisposable
 
     private void Loop()
     {
+        var sw = new Stopwatch();
         while (!_stop)
         {
+            sw.Restart();
             try
             {
                 _latest = Read() with { GpuTemp = _nvidia.Read() }; // NVML só nesta thread
@@ -97,38 +111,67 @@ internal sealed partial class SensorService : IDisposable
                 LastError = ex.Message;
             }
             if (_stop) break;
-            _wake.WaitOne(PollIntervalMs(_uiVisible));
+            _wake.WaitOne(RemainingWaitMs(_uiVisible, sw.ElapsedMilliseconds));
         }
     }
 
     public static Snapshot Read()
     {
-        var cpu = First(
-            "SELECT PercentProcessorTime, PercentProcessorPerformance, ProcessorFrequency FROM Win32_PerfFormattedData_Counters_ProcessorInformation WHERE Name='_Total'",
-            o => new CpuSample(D(o["PercentProcessorTime"]), D(o["PercentProcessorPerformance"]), D(o["ProcessorFrequency"])));
+        var scope = CreateConnectedScope();
+        return ReadParallel(
+            readCpu: () => First(
+                scope,
+                "SELECT PercentProcessorTime, PercentProcessorPerformance, ProcessorFrequency FROM Win32_PerfFormattedData_Counters_ProcessorInformation WHERE Name='_Total'",
+                o => new CpuSample(D(o["PercentProcessorTime"]), D(o["PercentProcessorPerformance"]), D(o["ProcessorFrequency"]))),
+            readGpuEngines: () => Query(
+                scope,
+                GpuEngineWql,
+                o => ((string)(o["Name"] ?? ""), D(o["UtilizationPercentage"]))),
+            readGpuMemory: () => Query(
+                scope,
+                "SELECT DedicatedUsage, SharedUsage FROM Win32_PerfFormattedData_GPUPerformanceCounters_GPUAdapterMemory",
+                o => D(o["DedicatedUsage"]) + D(o["SharedUsage"])),
+            readDisk: () => First(
+                scope,
+                "SELECT PercentIdleTime, DiskReadBytesPersec, DiskWriteBytesPersec FROM Win32_PerfFormattedData_PerfDisk_PhysicalDisk WHERE Name='_Total'",
+                o => new DiskSample(D(o["PercentIdleTime"]), D(o["DiskReadBytesPersec"]), D(o["DiskWriteBytesPersec"]))),
+            readThermal: () => Query(
+                scope,
+                // HighPrecisionTemperature vem em décimos de Kelvin.
+                "SELECT HighPrecisionTemperature FROM Win32_PerfFormattedData_Counters_ThermalZoneInformation",
+                o => D(o["HighPrecisionTemperature"])),
+            readMemory: ReadMemory,
+            readCFree: () => CDriveCache.Get(DateTime.UtcNow));
+    }
 
-        var engines = Query(
-            "SELECT Name, UtilizationPercentage FROM Win32_PerfFormattedData_GPUPerformanceCounters_GPUEngine",
-            o => ((string)(o["Name"] ?? ""), D(o["UtilizationPercentage"])));
+    internal static Snapshot ReadParallel(
+        Func<CpuSample?> readCpu,
+        Func<List<(string Name, double Util)>> readGpuEngines,
+        Func<List<double>> readGpuMemory,
+        Func<DiskSample?> readDisk,
+        Func<List<double>> readThermal,
+        Func<MemorySample?> readMemory,
+        Func<double> readCFree)
+    {
+        var cpuTask = Task.Run(readCpu);
+        var enginesTask = Task.Run(readGpuEngines);
+        var gpuMemTask = Task.Run(readGpuMemory);
+        var diskTask = Task.Run(readDisk);
+        var tempsTask = Task.Run(readThermal);
 
-        var gpuMemSamples = Query(
-            "SELECT DedicatedUsage, SharedUsage FROM Win32_PerfFormattedData_GPUPerformanceCounters_GPUAdapterMemory",
-            o => D(o["DedicatedUsage"]) + D(o["SharedUsage"]));
+        var memory = readMemory();
+        double cFree = readCFree();
 
-        var memory = ReadMemory();
+        Task.WhenAll(cpuTask, enginesTask, gpuMemTask, diskTask, tempsTask).GetAwaiter().GetResult();
 
-        var disk = First(
-            "SELECT PercentIdleTime, DiskReadBytesPersec, DiskWriteBytesPersec FROM Win32_PerfFormattedData_PerfDisk_PhysicalDisk WHERE Name='_Total'",
-            o => new DiskSample(D(o["PercentIdleTime"]), D(o["DiskReadBytesPersec"]), D(o["DiskWriteBytesPersec"])));
-
-        double cFree = CDriveCache.Get(DateTime.UtcNow);
-
-        // HighPrecisionTemperature vem em décimos de Kelvin.
-        var rawTemps = Query(
-            "SELECT HighPrecisionTemperature FROM Win32_PerfFormattedData_Counters_ThermalZoneInformation",
-            o => D(o["HighPrecisionTemperature"]));
-
-        return MapSnapshot(cpu, engines, gpuMemSamples, memory, disk, cFree, rawTemps);
+        return MapSnapshot(
+            cpuTask.Result,
+            enginesTask.Result,
+            gpuMemTask.Result,
+            memory,
+            diskTask.Result,
+            cFree,
+            tempsTask.Result);
     }
 
     /// <summary>Converte leituras brutas em <see cref="Snapshot"/>; consultas vazias degradam para zero sem lançar exceção.</summary>
@@ -172,11 +215,24 @@ internal sealed partial class SensorService : IDisposable
             GpuTemp: gpuTemp);
     }
 
-    private static List<T> Query<T>(string wql, Func<ManagementBaseObject, T> project)
+    internal static System.Management.EnumerationOptions CreateFastEnumerationOptions() => new()
+    {
+        Rewindable = false,
+        ReturnImmediately = true,
+    };
+
+    private static ManagementScope CreateConnectedScope()
+    {
+        var scope = new ManagementScope(CimV2Namespace);
+        scope.Connect();
+        return scope;
+    }
+
+    private static List<T> Query<T>(ManagementScope scope, string wql, Func<ManagementBaseObject, T> project)
     {
         try
         {
-            using var searcher = new ManagementObjectSearcher(wql);
+            using var searcher = new ManagementObjectSearcher(scope, new ObjectQuery(wql), CreateFastEnumerationOptions());
             using var results = searcher.Get();
             var list = new List<T>();
             foreach (ManagementBaseObject obj in results)
@@ -194,11 +250,11 @@ internal sealed partial class SensorService : IDisposable
         }
     }
 
-    private static T? First<T>(string wql, Func<ManagementBaseObject, T> project) where T : struct
+    private static T? First<T>(ManagementScope scope, string wql, Func<ManagementBaseObject, T> project) where T : struct
     {
         try
         {
-            using var searcher = new ManagementObjectSearcher(wql);
+            using var searcher = new ManagementObjectSearcher(scope, new ObjectQuery(wql), CreateFastEnumerationOptions());
             using var results = searcher.Get();
             foreach (ManagementBaseObject obj in results)
             {
