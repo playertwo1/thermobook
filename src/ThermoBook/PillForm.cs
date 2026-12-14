@@ -62,17 +62,9 @@ internal sealed class PillForm : FloatingForm
         // Tamanhos em pixels de 96 DPI escalados pelo DPI do monitor (PerMonitorV2 no csproj).
         float k = _scale = DeviceDpi / 96f;
         Relayout();
-        _font = MakeFont();
+        _font = Theme.UiFont(13 * _scale, FontStyle.Bold, GraphicsUnit.Pixel);
         Font = _font;
         SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
-    }
-
-    private Font MakeFont()
-    {
-        var f = new Font("Segoe UI Variable", 13 * _scale, FontStyle.Bold, GraphicsUnit.Pixel);
-        if (f.Name == "Segoe UI Variable") return f;
-        f.Dispose();
-        return new Font("Segoe UI", 13 * _scale, FontStyle.Bold, GraphicsUnit.Pixel);
     }
 
     private (Size Vertical, Size Horizontal) Sizes() =>
@@ -107,7 +99,7 @@ internal sealed class PillForm : FloatingForm
         if (nextScale != _scale)
         {
             _scale = nextScale;
-            var next = MakeFont();
+            var next = Theme.UiFont(13 * _scale, FontStyle.Bold, GraphicsUnit.Pixel);
             var prev = _font;
             _font = next;
             Font = next; // atribui a nova antes de descartar a anterior

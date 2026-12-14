@@ -8,8 +8,7 @@ namespace ThermoBook;
 /// </summary>
 internal sealed class QuickPanel : FloatingForm
 {
-    private static readonly Color Bg = Theme.Bg, Raised = Theme.Raised, Accent = Theme.Accent,
-        Fg = Theme.Fg, Muted = Theme.Muted, HoverBg = Theme.Border;
+    private static readonly Color Bg = Theme.Bg, Fg = Theme.Fg, Muted = Theme.Muted;
 
     private readonly Dictionary<PowerMode, Button> _modeButtons = [];
     private readonly Button[][] _navRows;
@@ -35,7 +34,7 @@ internal sealed class QuickPanel : FloatingForm
         Padding = new Padding(10); // mantém o TableLayoutPanel longe da borda de 1 px e dos cantos de 14 px
         MinimumSize = new Size(280, 0);
 
-        _baseFont = CreatePointFont(9.75f);
+        _baseFont = Theme.UiFont(9.75f);
         _smallFont = new Font(_baseFont.FontFamily, 9f, FontStyle.Regular, GraphicsUnit.Point);
         _captionFont = new Font(_baseFont.FontFamily, 8.25f, FontStyle.Regular, GraphicsUnit.Point);
         Font = _baseFont;
@@ -112,14 +111,6 @@ internal sealed class QuickPanel : FloatingForm
         ResumeLayout(true);
     }
 
-    private static Font CreatePointFont(float sizePt)
-    {
-        var f = new Font("Segoe UI Variable", sizePt, FontStyle.Regular, GraphicsUnit.Point);
-        if (f.Name == "Segoe UI Variable") return f;
-        f.Dispose();
-        return new Font("Segoe UI", sizePt, FontStyle.Regular, GraphicsUnit.Point);
-    }
-
     protected override void OnDpiChanged(DpiChangedEventArgs e)
     {
         base.OnDpiChanged(e);
@@ -144,28 +135,15 @@ internal sealed class QuickPanel : FloatingForm
 
     private static Button MakeButton(string text, Size minSize, Padding margin, int tabIndex, Font? font = null)
     {
-        var b = new Button
-        {
-            Text = text,
-            Dock = DockStyle.Fill,
-            AutoSize = true,
-            AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            MinimumSize = minSize,
-            Margin = margin,
-            Padding = new Padding(4),
-            FlatStyle = FlatStyle.Flat,
-            BackColor = Raised,
-            ForeColor = Fg,
-            UseVisualStyleBackColor = false,
-            TabStop = true,
-            TabIndex = tabIndex,
-        };
+        var b = Theme.Button(text);
+        b.Dock = DockStyle.Fill;
+        b.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+        b.MinimumSize = minSize;
+        b.Margin = margin;
+        b.Padding = new Padding(4);
+        b.TabStop = true;
+        b.TabIndex = tabIndex;
         if (font is not null) b.Font = font;
-        b.FlatAppearance.BorderSize = 0;
-        b.FlatAppearance.MouseOverBackColor = HoverBg;
-        // Anel de foco visível para o teclado (em Accent, ou Fg se o botão já estiver selecionado em Accent).
-        b.GotFocus += (_, _) => { b.FlatAppearance.BorderSize = 2; b.FlatAppearance.BorderColor = Theme.FocusBorderColor(b); };
-        b.LostFocus += (_, _) => b.FlatAppearance.BorderSize = 0;
         return b;
     }
 
@@ -174,9 +152,9 @@ internal sealed class QuickPanel : FloatingForm
     {
         _currentMode = current;
         _modeCaption.Text = auto ? "Modo de energia · automático" : "Modo de energia";
-        foreach (var (m, b) in _modeButtons) Highlight(b, m == current);
+        foreach (var (m, b) in _modeButtons) Theme.Highlight(b, m == current);
         _background.Text = background ? "Segundo\nplano ligado" : "Segundo\nplano desligado";
-        Highlight(_background, background);
+        Theme.Highlight(_background, background);
     }
 
     /// <summary>Coloca o foco inicial no botão do modo ativo (ou no primeiro modo quando Personalizado).</summary>
@@ -198,14 +176,6 @@ internal sealed class QuickPanel : FloatingForm
         Keys.Down => (Math.Min(rowLengths.Length - 1, row + 1), Math.Min(col, rowLengths[Math.Min(rowLengths.Length - 1, row + 1)] - 1)),
         _ => (row, col),
     };
-
-    private static void Highlight(Button b, bool on)
-    {
-        b.BackColor = on ? Accent : Raised;
-        b.ForeColor = on ? Color.Black : Fg; // preto sobre o azul: contraste muito melhor que branco
-        b.FlatAppearance.MouseOverBackColor = on ? Accent : HoverBg;
-        if (b.Focused) b.FlatAppearance.BorderColor = Theme.FocusBorderColor(b);
-    }
 
     protected override void OnDeactivate(EventArgs e)
     {

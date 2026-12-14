@@ -3816,6 +3816,85 @@ public class AccessibilityAndNavigationTests
         Assert.Equal(Theme.Accent, Theme.FocusBorderColor(b));
     }
 
+    [Fact]
+    public void Theme_Combo_aplica_estilo_escuro_largura_e_itens()
+    {
+        using var empty = Theme.Combo(110);
+        Assert.Equal(ComboBoxStyle.DropDownList, empty.DropDownStyle);
+        Assert.Equal(110, empty.Width);
+        Assert.Equal(Theme.Raised, empty.BackColor);
+        Assert.Equal(Theme.Fg, empty.ForeColor);
+        Assert.Equal(FlatStyle.Flat, empty.FlatStyle);
+        Assert.Equal(new Padding(4, 6, 4, 3), empty.Margin);
+        Assert.Empty(empty.Items);
+
+        using var withItems = Theme.Combo(130, "Desligada", "Toda semana");
+        Assert.Equal(130, withItems.Width);
+        Assert.Equal(["Desligada", "Toda semana"], withItems.Items.Cast<string>().ToArray());
+    }
+
+    [Fact]
+    public void Theme_Number_aplica_limites_largura_padrao_e_largura_customizada()
+    {
+        using var def = Theme.Number(60, 105);
+        Assert.Equal(60, def.Minimum);
+        Assert.Equal(105, def.Maximum);
+        Assert.Equal(64, def.Width);
+        Assert.Equal(Theme.Raised, def.BackColor);
+        Assert.Equal(Theme.Fg, def.ForeColor);
+        Assert.Equal(BorderStyle.FixedSingle, def.BorderStyle);
+        Assert.Equal(new Padding(4, 6, 4, 3), def.Margin);
+
+        using var narrow = Theme.Number(0, 59, width: 52);
+        Assert.Equal(0, narrow.Minimum);
+        Assert.Equal(59, narrow.Maximum);
+        Assert.Equal(52, narrow.Width);
+    }
+
+    [Fact]
+    public void Theme_Check_Caption_e_Row_aplicam_padroes_e_estado_marcado()
+    {
+        using var uncheckedBox = Theme.Check("Desmarcado");
+        Assert.Equal("Desmarcado", uncheckedBox.Text);
+        Assert.True(uncheckedBox.AutoSize);
+        Assert.False(uncheckedBox.Checked);
+        Assert.Equal(new Padding(12, 2, 3, 2), uncheckedBox.Margin);
+
+        using var checkedBox = Theme.Check("Marcado", @checked: true);
+        Assert.True(checkedBox.Checked);
+
+        var caption = Theme.Caption("Rótulo");
+        Assert.Equal("Rótulo", caption.Text);
+        Assert.True(caption.AutoSize);
+        Assert.Equal(Theme.Fg, caption.ForeColor);
+        Assert.Equal(new Padding(4, 9, 4, 0), caption.Margin);
+
+        var childCheck = Theme.Check("Item");
+        using var row = Theme.Row(caption, childCheck);
+        Assert.True(row.AutoSize);
+        Assert.False(row.WrapContents);
+        Assert.Equal(new Padding(8, 0, 0, 0), row.Margin);
+        Assert.Equal(2, row.Controls.Count);
+        Assert.Same(caption, row.Controls[0]);
+        Assert.Same(childCheck, row.Controls[1]);
+    }
+
+    [Fact]
+    public void Theme_UiFont_preserva_tamanho_estilo_unidade_e_familia_esperada()
+    {
+        using var pt = Theme.UiFont(9.75f);
+        Assert.Equal(9.75f, pt.Size);
+        Assert.Equal(FontStyle.Regular, pt.Style);
+        Assert.Equal(GraphicsUnit.Point, pt.Unit);
+        Assert.Contains(pt.Name, new[] { "Segoe UI Variable", "Segoe UI" });
+
+        using var px = Theme.UiFont(13f, FontStyle.Bold, GraphicsUnit.Pixel);
+        Assert.Equal(13f, px.Size);
+        Assert.Equal(FontStyle.Bold, px.Style);
+        Assert.Equal(GraphicsUnit.Pixel, px.Unit);
+        Assert.Contains(px.Name, new[] { "Segoe UI Variable", "Segoe UI" });
+    }
+
     [Theory]
     [InlineData(0, 0, Keys.Right, 0, 1)]
     [InlineData(0, 2, Keys.Right, 0, 2)]
