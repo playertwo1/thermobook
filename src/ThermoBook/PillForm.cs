@@ -46,20 +46,33 @@ internal sealed class PillForm : FloatingForm
     private Orientation _orientation = Orientation.Vertical;
     private PillItem[] _items = [];
     private float _scale = 1f;
+    private Font? _font;
+    private readonly StringFormat _fmt = new(StringFormat.GenericTypographic)
+    {
+        Alignment = StringAlignment.Center,
+        LineAlignment = StringAlignment.Center,
+        FormatFlags = StringFormatFlags.NoWrap,
+    };
+    private readonly Dictionary<Color, SolidBrush> _brushes = [];
+    private Pen? _ringPen;
+    private float _ringPenWidth;
 
     public PillForm()
     {
         // Tamanhos em pixels de 96 DPI escalados pelo DPI do monitor (PerMonitorV2 no csproj).
         float k = _scale = DeviceDpi / 96f;
         Relayout();
-        Font = MakeFont();
+        _font = MakeFont();
+        Font = _font;
         SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
     }
 
     private Font MakeFont()
     {
         var f = new Font("Segoe UI Variable", 13 * _scale, FontStyle.Bold, GraphicsUnit.Pixel);
-        return f.Name == "Segoe UI Variable" ? f : new Font("Segoe UI", 13 * _scale, FontStyle.Bold, GraphicsUnit.Pixel);
+        if (f.Name == "Segoe UI Variable") return f;
+        f.Dispose();
+        return new Font("Segoe UI", 13 * _scale, FontStyle.Bold, GraphicsUnit.Pixel);
     }
 
     private (Size Vertical, Size Horizontal) Sizes() =>
@@ -90,8 +103,16 @@ internal sealed class PillForm : FloatingForm
     protected override void OnDpiChanged(DpiChangedEventArgs e)
     {
         base.OnDpiChanged(e);
-        _scale = e.DeviceDpiNew / 96f;
-        Font = MakeFont(); // não descarta a anterior: o WinForms ainda pode referenciá-la (vazamento mínimo, só em troca de DPI)
+        float nextScale = e.DeviceDpiNew / 96f;
+        if (nextScale != _scale)
+        {
+            _scale = nextScale;
+            var next = MakeFont();
+            var prev = _font;
+            _font = next;
+            Font = next; // atribui a nova antes de descartar a anterior
+            prev?.Dispose();
+        }
         Relayout();
         SnapToEdge();
         Invalidate();
@@ -147,6 +168,15 @@ internal sealed class PillForm : FloatingForm
     {
         if (disposing) SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
         base.Dispose(disposing);
+        if (!disposing) return;
+        _fmt.Dispose();
+        foreach (var b in _brushes.Values) b.Dispose();
+        _brushes.Clear();
+        _ringPen?.Dispose();
+        _ringPen = null;
+        _ringPenWidth = 0f;
+        _font?.Dispose();
+        _font = null;
     }
 
     [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
@@ -183,6 +213,29 @@ internal sealed class PillForm : FloatingForm
         Invalidate();
     }
 
+    private SolidBrush BrushFor(Color color)
+    {
+        if (!_brushes.TryGetValue(color, out var brush))
+        {
+            brush = new SolidBrush(color);
+            _brushes[color] = brush;
+        }
+        return brush;
+    }
+
+    private Pen RingPen()
+    {
+        float width = Math.Max(1f, _scale);
+        if (_ringPen is null || _ringPenWidth != width)
+        {
+            var next = new Pen(Fg, width);
+            _ringPen?.Dispose();
+            _ringPen = next;
+            _ringPenWidth = width;
+        }
+        return _ringPen;
+    }
+
     protected override void OnPaint(PaintEventArgs e)
     {
         var g = e.Graphics;
@@ -191,14 +244,12 @@ internal sealed class PillForm : FloatingForm
         var st = _state ?? new PillState(null, null, null, null, null);
         int?[] values = [st.Temp, st.Cpu, st.Gpu, st.Ram, st.Disk];
         Color[] colors = [st.Temp is { } t ? TrayIconRenderer.TempColor(t) : Muted, CpuColor, GpuColor, RamColor, DiskColor];
-        using var fmt = new StringFormat(StringFormat.GenericTypographic)
-            { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap };
         for (int i = 0; i < values.Length; i++)
         {
             var item = _items[i];
             string text = values[i] is { } v ? (i == PillLayout.Temp ? $"{v}°" : v.ToString()) : "–";
-            using (var brush = new SolidBrush(values[i] is null ? Muted : i == PillLayout.Temp ? colors[i] : Fg))
-                g.DrawString(text, Font, brush, item.Value, fmt);
+            var brush = BrushFor(values[i] is null ? Muted : i == PillLayout.Temp ? colors[i] : Fg);
+            g.DrawString(text, Font, brush, item.Value, _fmt);
             if (item.Meter is { } m) DrawMeter(g, m, values[i], colors[i]);
         }
         DrawModeDot(g, _items[PillLayout.Mode].Value);
@@ -206,27 +257,24 @@ internal sealed class PillForm : FloatingForm
 
     private void DrawMeter(Graphics g, Rectangle m, int? percent, Color color)
     {
-        using (var track = new SolidBrush(Track)) g.FillRectangle(track, m);
+        g.FillRectangle(BrushFor(Track), m);
         if (percent is not { } p) return;
         double f = Math.Clamp(p, 0, 100) / 100.0;
         bool lying = _orientation == Orientation.Vertical; // deitado na vertical; em pé na horizontal
         var fill = lying
             ? new Rectangle(m.X, m.Y, (int)Math.Round(m.Width * f), m.Height)
             : new Rectangle(m.X, m.Bottom - (int)Math.Round(m.Height * f), m.Width, (int)Math.Round(m.Height * f));
-        using var brush = new SolidBrush(color);
-        g.FillRectangle(brush, fill);
+        g.FillRectangle(BrushFor(color), fill);
     }
 
     private void DrawModeDot(Graphics g, Rectangle dot)
     {
-        using (var brush = new SolidBrush(_mode is null ? Muted : ModeColor(_mode.Name)))
-            g.FillEllipse(brush, dot);
+        g.FillEllipse(BrushFor(_mode is null ? Muted : ModeColor(_mode.Name)), dot);
         if (!_background) return;
         // Anel ao redor: lembrete de que a tampa não suspende.
         int grow = (int)Math.Round(3 * _scale);
         var ring = Rectangle.Inflate(dot, grow, grow);
-        using var pen = new Pen(Fg, Math.Max(1f, _scale));
-        g.DrawEllipse(pen, ring);
+        g.DrawEllipse(RingPen(), ring);
     }
 
     // Sem vermelho nem laranja: essas cores são só de temperatura e alertas (DESIGN.md).
