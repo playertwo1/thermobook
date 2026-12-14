@@ -153,7 +153,9 @@ internal sealed partial class SensorService : IDisposable
         Func<MemorySample?> readMemory,
         Func<DiskSample?> readDisk,
         Func<double> readCFree,
-        Func<IEnumerable<double>> readThermal) => ReadParallel(
+        Func<IEnumerable<double>> readThermal)
+    {
+        var snapshot = ReadParallel(
             readCpu,
             () => readGpuEngines().ToList(),
             uiVisible ? () => readGpuMemory().ToList() : () => [],
@@ -161,6 +163,17 @@ internal sealed partial class SensorService : IDisposable
             () => readThermal().ToList(),
             readMemory,
             readCFree);
+
+        return uiVisible
+            ? snapshot
+            : snapshot with
+            {
+                GpuMem = double.NaN,
+                DiskActive = double.NaN,
+                DiskRead = double.NaN,
+                DiskWrite = double.NaN,
+            };
+    }
 
     internal static Snapshot ReadParallel(
         Func<CpuSample?> readCpu,
