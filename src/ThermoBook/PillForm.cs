@@ -290,6 +290,7 @@ internal sealed class PillForm : FloatingForm
     /// <summary>Texto lido pelo leitor de tela para cada linha.</summary>
     internal static string RowName(int index, PillState? st, PowerMode? mode, bool background, bool auto = false)
     {
+        if (index < 0 || index >= RowNames.Length) return string.Empty;
         int? v = index switch { PillLayout.Temp => st?.Temp, PillLayout.Cpu => st?.Cpu, PillLayout.Gpu => st?.Gpu, PillLayout.Ram => st?.Ram, PillLayout.Disk => st?.Disk, _ => null };
         return index switch
         {
@@ -304,14 +305,17 @@ internal sealed class PillForm : FloatingForm
     private sealed class PillAccessible(PillForm form) : ControlAccessibleObject(form)
     {
         public override int GetChildCount() => PillLayout.ItemCount;
-        public override AccessibleObject GetChild(int index) => new RowAccessible(this, form, index);
+        public override AccessibleObject? GetChild(int index) =>
+            index >= 0 && index < PillLayout.ItemCount ? new RowAccessible(this, form, index) : null;
     }
 
     private sealed class RowAccessible(AccessibleObject parent, PillForm form, int index) : AccessibleObject
     {
-        public override string Name { get => RowName(index, form._state, form._mode, form._background, form.Auto); set { } }
+        public override string? Name { get => RowName(index, form._state, form._mode, form._background, form.Auto); set { } }
         public override AccessibleRole Role => AccessibleRole.StaticText;
         public override AccessibleObject Parent => parent;
-        public override Rectangle Bounds => form.RectangleToScreen(form._items[index].Row);
+        public override Rectangle Bounds => !form.IsDisposed && index >= 0 && index < form._items.Length
+            ? form.RectangleToScreen(form._items[index].Row)
+            : Rectangle.Empty;
     }
 }
