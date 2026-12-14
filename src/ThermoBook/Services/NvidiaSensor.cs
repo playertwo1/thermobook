@@ -83,6 +83,7 @@ internal sealed class NvmlApi : INvmlApi
     private readonly HandleFn _handle;
     private readonly TempFn _temp;
     private bool _started;
+    private int _disposed;
 
     private NvmlApi(IntPtr lib)
     {
@@ -130,6 +131,7 @@ internal sealed class NvmlApi : INvmlApi
 
     public void Dispose()
     {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         if (_started) { _shutdown(); _started = false; }
         NativeLibrary.Free(_lib);
     }
