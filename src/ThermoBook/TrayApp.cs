@@ -194,6 +194,7 @@ internal sealed class TrayApp : ApplicationContext
     private void ShowPanel(PanelTab? tab = null)
     {
         if (IsExiting || _panel.IsDisposed) return;
+        _sensors.SetUiVisible(true);
         if (tab is { } t) _panel.ShowTab(t);
         RefreshPowerState(syncControls: true);
         _panel.Show();
@@ -479,6 +480,7 @@ internal sealed class TrayApp : ApplicationContext
         if (show == _pill.Visible) return;
         if (show)
         {
+            _sensors.SetUiVisible(true);
             if (_sensors.Latest is { } s) _pill.Push(s);
             _pill.Show();
         }
