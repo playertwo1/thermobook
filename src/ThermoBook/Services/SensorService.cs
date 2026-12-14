@@ -53,6 +53,7 @@ internal sealed partial class SensorService : IDisposable
     internal const int ActivePollIntervalMs = 1000;
     internal const int IdlePollIntervalMs = 2000;
     internal const int MinPollWaitMs = 100;
+    internal const int DefaultJoinTimeoutMs = 2000;
     internal const string CimV2Namespace = @"\\.\root\cimv2";
     internal const string GpuEngineWql =
         "SELECT Name, UtilizationPercentage FROM Win32_PerfFormattedData_GPUPerformanceCounters_GPUEngine WHERE UtilizationPercentage > 0";
@@ -61,17 +62,30 @@ internal sealed partial class SensorService : IDisposable
 
     private readonly Thread _thread;
     private readonly AutoResetEvent _wake = new(false);
+    private readonly CancellationTokenSource _cts = new();
     private readonly WmiSession _wmi = new();
-    private volatile bool _stop;
+    private readonly Func<bool, CancellationToken, Snapshot> _readSnapshot;
+    private readonly int _joinTimeoutMs;
+    private int _disposed;
     private volatile bool _uiVisible = true;
     private volatile Snapshot? _latest;
-    private readonly NvidiaSensor _nvidia = new();
+    private readonly NvidiaSensor _nvidia;
 
     public Snapshot? Latest => _latest;
     public string? LastError { get; private set; }
+    internal bool IsWakeDisposed => _wake.SafeWaitHandle.IsClosed;
 
-    public SensorService()
+    public SensorService() : this(null, null, DefaultJoinTimeoutMs) { }
+
+    /// <summary>Só nos testes: injeta leitor, sensor NVIDIA e tempo limite de espera no encerramento.</summary>
+    internal SensorService(
+        Func<bool, CancellationToken, Snapshot>? readSnapshot,
+        NvidiaSensor? nvidia = null,
+        int joinTimeoutMs = DefaultJoinTimeoutMs)
     {
+        _readSnapshot = readSnapshot ?? ((uiVisible, ct) => Read(_wmi, uiVisible, ct));
+        _nvidia = nvidia ?? new NvidiaSensor();
+        _joinTimeoutMs = joinTimeoutMs;
         _thread = new Thread(Loop) { IsBackground = true, Name = "ThermoBook sensores", Priority = ThreadPriority.BelowNormal };
         _thread.Start();
     }
@@ -90,7 +104,7 @@ internal sealed partial class SensorService : IDisposable
     {
         bool wasVisible = _uiVisible;
         _uiVisible = visible;
-        if (visible && !wasVisible)
+        if (visible && !wasVisible && Volatile.Read(ref _disposed) == 0)
         {
             try { _wake.Set(); } catch (ObjectDisposedException) { }
         }
@@ -98,29 +112,46 @@ internal sealed partial class SensorService : IDisposable
 
     private void Loop()
     {
+        var token = _cts.Token;
+        var waitHandles = new WaitHandle[] { token.WaitHandle, _wake };
         var sw = new Stopwatch();
-        while (!_stop)
+        try
         {
-            sw.Restart();
-            try
+            while (!token.IsCancellationRequested)
             {
-                _latest = Read(_wmi, _uiVisible) with { GpuTemp = _nvidia.Read() }; // NVML só nesta thread
-                LastError = null;
+                sw.Restart();
+                try
+                {
+                    var snap = _readSnapshot(_uiVisible, token);
+                    if (token.IsCancellationRequested) break;
+                    _latest = snap with { GpuTemp = _nvidia.Read() }; // NVML só nesta thread
+                    LastError = null;
+                }
+                catch (OperationCanceledException) when (token.IsCancellationRequested)
+                {
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    _wmi.Reset();
+                    LastError = ex.Message;
+                }
+                if (token.IsCancellationRequested) break;
+                if (WaitHandle.WaitAny(waitHandles, RemainingWaitMs(_uiVisible, sw.ElapsedMilliseconds)) == 0)
+                    break;
             }
-            catch (Exception ex)
-            {
-                _wmi.Reset();
-                LastError = ex.Message;
-            }
-            if (_stop) break;
-            _wake.WaitOne(RemainingWaitMs(_uiVisible, sw.ElapsedMilliseconds));
+        }
+        finally
+        {
+            _nvidia.Dispose(); // a NVML é sempre fechada pela mesma thread que a lê
         }
     }
 
-    public static Snapshot Read(bool uiVisible = true) => Read(new WmiSession(), uiVisible);
+    public static Snapshot Read(bool uiVisible = true) => Read(new WmiSession(), uiVisible, CancellationToken.None);
 
-    private static Snapshot Read(WmiSession wmi, bool uiVisible)
+    private static Snapshot Read(WmiSession wmi, bool uiVisible, CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         wmi.Connect(); // conecta uma vez antes das consultas paralelas
         return ReadCore(
             uiVisible,
@@ -141,7 +172,8 @@ internal sealed partial class SensorService : IDisposable
             // HighPrecisionTemperature vem em décimos de Kelvin.
             readThermal: () => wmi.Query(
                 "SELECT HighPrecisionTemperature FROM Win32_PerfFormattedData_Counters_ThermalZoneInformation",
-                o => D(o["HighPrecisionTemperature"])));
+                o => D(o["HighPrecisionTemperature"])),
+            cancellationToken: cancellationToken);
     }
 
     /// <summary>Executa a coleta em paralelo, omitindo memória de GPU e disco quando nenhuma janela está visível.</summary>
@@ -153,14 +185,16 @@ internal sealed partial class SensorService : IDisposable
         Func<MemorySample?> readMemory,
         Func<DiskSample?> readDisk,
         Func<double> readCFree,
-        Func<IEnumerable<double>> readThermal) => ReadParallel(
+        Func<IEnumerable<double>> readThermal,
+        CancellationToken cancellationToken = default) => ReadParallel(
             readCpu,
             () => readGpuEngines().ToList(),
             uiVisible ? () => readGpuMemory().ToList() : () => [],
             uiVisible ? readDisk : () => null,
             () => readThermal().ToList(),
             readMemory,
-            readCFree);
+            readCFree,
+            cancellationToken);
 
     internal static Snapshot ReadParallel(
         Func<CpuSample?> readCpu,
@@ -169,18 +203,30 @@ internal sealed partial class SensorService : IDisposable
         Func<DiskSample?> readDisk,
         Func<List<double>> readThermal,
         Func<MemorySample?> readMemory,
-        Func<double> readCFree)
+        Func<double> readCFree,
+        CancellationToken cancellationToken = default)
     {
-        var cpuTask = Task.Run(readCpu);
-        var enginesTask = Task.Run(readGpuEngines);
-        var gpuMemTask = Task.Run(readGpuMemory);
-        var diskTask = Task.Run(readDisk);
-        var tempsTask = Task.Run(readThermal);
+        cancellationToken.ThrowIfCancellationRequested();
+
+        var cpuTask = Task.Run(readCpu, cancellationToken);
+        var enginesTask = Task.Run(readGpuEngines, cancellationToken);
+        var gpuMemTask = Task.Run(readGpuMemory, cancellationToken);
+        var diskTask = Task.Run(readDisk, cancellationToken);
+        var tempsTask = Task.Run(readThermal, cancellationToken);
 
         var memory = readMemory();
         double cFree = readCFree();
 
-        Task.WhenAll(cpuTask, enginesTask, gpuMemTask, diskTask, tempsTask).GetAwaiter().GetResult();
+        var all = Task.WhenAll(cpuTask, enginesTask, gpuMemTask, diskTask, tempsTask);
+        try
+        {
+            all.WaitAsync(cancellationToken).GetAwaiter().GetResult();
+        }
+        catch (OperationCanceledException)
+        {
+            _ = all.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously);
+            throw;
+        }
 
         return MapSnapshot(
             cpuTask.Result,
@@ -333,11 +379,14 @@ internal sealed partial class SensorService : IDisposable
 
     public void Dispose()
     {
-        _stop = true;
-        _wake.Set();
-        _thread.Join(2000); // a NVML só pode ser fechada depois que a thread de leitura parar
-        _nvidia.Dispose();
-        _wake.Dispose();
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        _cts.Cancel();
+        if (_thread.Join(_joinTimeoutMs))
+        {
+            _wake.Dispose();
+            _cts.Dispose();
+        }
+        // Se o join expirar, a thread de fundo ainda pode usar _wake/_cts/_nvidia e fecha a NVML no finally de Loop().
     }
 
     [StructLayout(LayoutKind.Sequential)]

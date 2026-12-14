@@ -1130,6 +1130,153 @@ public class SensorServiceTests
         Assert.Equal(2e9, visible.GpuMem);
         Assert.Equal(20, visible.DiskActive);
     }
+
+    [Fact]
+    public async Task ReadParallel_interrompe_prontamente_quando_cancelado()
+    {
+        using var cts = new CancellationTokenSource();
+        using var started = new ManualResetEventSlim(false);
+        using var release = new ManualResetEventSlim(false);
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var cancelTask = Task.Run(() =>
+        {
+            Assert.True(started.Wait(TimeSpan.FromSeconds(5)));
+            cts.Cancel();
+        });
+
+        try
+        {
+            Assert.ThrowsAny<OperationCanceledException>(() => SensorService.ReadParallel(
+                readCpu: () =>
+                {
+                    started.Set();
+                    release.Wait(TimeSpan.FromSeconds(10));
+                    return new CpuSample(10, 100, 2000);
+                },
+                readGpuEngines: () => [],
+                readGpuMemory: () => [],
+                readDisk: () => null,
+                readThermal: () => [],
+                readMemory: () => null,
+                readCFree: () => 0,
+                cancellationToken: cts.Token));
+
+            Assert.True(sw.ElapsedMilliseconds < 2000, $"Cancelamento demorou demais: {sw.ElapsedMilliseconds} ms");
+        }
+        finally
+        {
+            release.Set();
+            await cancelTask;
+        }
+    }
+
+    private sealed class TrackingNvmlApi : INvmlApi
+    {
+        public int Disposed;
+        public int ReadThreadId;
+        public int DisposeThreadId;
+        public readonly ManualResetEventSlim DisposedEvent = new(false);
+
+        public int Init() => 0;
+
+        public int DeviceCount(out uint count)
+        {
+            ReadThreadId = Environment.CurrentManagedThreadId;
+            count = 1;
+            return 0;
+        }
+
+        public int Temperature(uint index, out uint celsius)
+        {
+            celsius = 62;
+            return 0;
+        }
+
+        public void Dispose()
+        {
+            DisposeThreadId = Environment.CurrentManagedThreadId;
+            Interlocked.Increment(ref Disposed);
+            DisposedEvent.Set();
+        }
+    }
+
+    [Fact]
+    public void Dispose_encerra_prontamente_fecha_NVML_na_thread_de_fundo_e_e_idempotente()
+    {
+        var api = new TrackingNvmlApi();
+        using var firstReadDone = new ManualResetEventSlim(false);
+        var sample = new Snapshot(10, 2.0, 100, 5, 5, 0, 0, 4e9, 16e9, 0, 0, 0, 100e9, [50]);
+
+        var svc = new SensorService(
+            readSnapshot: (_, ct) =>
+            {
+                ct.ThrowIfCancellationRequested();
+                firstReadDone.Set();
+                return sample;
+            },
+            nvidia: new NvidiaSensor(() => api),
+            joinTimeoutMs: 2000);
+
+        Assert.True(firstReadDone.Wait(TimeSpan.FromSeconds(5)));
+        Assert.True(SpinWait.SpinUntil(() => svc.Latest is { GpuTemp: 62 }, TimeSpan.FromSeconds(5)));
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        svc.Dispose();
+        svc.Dispose(); // idempotente
+        sw.Stop();
+
+        Assert.True(sw.ElapsedMilliseconds < 1500, $"Dispose demorou demais: {sw.ElapsedMilliseconds} ms");
+        Assert.Equal(1, Volatile.Read(ref api.Disposed));
+        Assert.Equal(api.ReadThreadId, api.DisposeThreadId);
+        Assert.NotEqual(Environment.CurrentManagedThreadId, api.DisposeThreadId);
+        Assert.True(svc.IsWakeDisposed);
+    }
+
+    [Fact]
+    public void Dispose_com_leitor_travado_alem_do_timeout_nao_libera_NVML_nem_wake_na_thread_chamadora()
+    {
+        var api = new TrackingNvmlApi();
+        using var stalled = new ManualResetEventSlim(false);
+        using var release = new ManualResetEventSlim(false);
+        int calls = 0;
+        var sample = new Snapshot(10, 2.0, 100, 5, 5, 0, 0, 4e9, 16e9, 0, 0, 0, 100e9, [50]);
+
+        var svc = new SensorService(
+            readSnapshot: (_, _) =>
+            {
+                if (Interlocked.Increment(ref calls) == 1)
+                    return sample; // primeira leitura inicializa a NVML
+                stalled.Set();
+                release.Wait(TimeSpan.FromSeconds(10)); // simula consulta WMI travada que ignora cancelamento
+                return sample;
+            },
+            nvidia: new NvidiaSensor(() => api),
+            joinTimeoutMs: 120);
+
+        try
+        {
+            Assert.True(stalled.Wait(TimeSpan.FromSeconds(5)));
+
+            svc.Dispose();
+            svc.Dispose(); // segunda chamada também deve ser segura
+
+            // Como o join expirou enquanto a thread de fundo ainda roda, NVML e _wake não podem ser liberados pela thread chamadora.
+            Assert.Equal(0, Volatile.Read(ref api.Disposed));
+            Assert.False(svc.IsWakeDisposed);
+
+            // Ao destravar o leitor, a própria thread de fundo fecha a NVML no finally de Loop().
+            release.Set();
+            Assert.True(api.DisposedEvent.Wait(TimeSpan.FromSeconds(5)));
+            Assert.Equal(1, Volatile.Read(ref api.Disposed));
+            Assert.Equal(api.ReadThreadId, api.DisposeThreadId);
+            Assert.NotEqual(Environment.CurrentManagedThreadId, api.DisposeThreadId);
+        }
+        finally
+        {
+            release.Set();
+        }
+    }
 }
 
 public class PowerServiceTests
@@ -3073,6 +3220,41 @@ public class UpdateServiceTests
         Assert.True(UpdateService.Due(agora.AddHours(-24), agora));
         Assert.True(UpdateService.Due(agora.AddHours(2), agora)); // relógio voltou: não fica sem verificar
     }
+
+    private sealed class BlockingHandler : HttpMessageHandler
+    {
+        public readonly TaskCompletionSource RequestStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            RequestStarted.TrySetResult();
+            await Task.Delay(Timeout.Infinite, cancellationToken);
+            return new HttpResponseMessage(System.Net.HttpStatusCode.OK);
+        }
+    }
+
+    [Fact]
+    public async Task CheckAsync_cancelado_aborta_prontamente_sem_aplicar_resultado_na_UI()
+    {
+        using var cts = new CancellationTokenSource();
+        var handler = new BlockingHandler();
+        bool uiUpdated = false;
+
+        var checkTask = Task.Run(async () =>
+        {
+            var info = await UpdateService.CheckAsync("0.2.0", includeBeta: false, handler: handler, cancel: cts.Token);
+            if (!cts.IsCancellationRequested)
+                uiUpdated = info is not null;
+            return info;
+        });
+
+        await handler.RequestStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        cts.Cancel();
+
+        var result = await checkTask.WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.Null(result);
+        Assert.False(uiUpdated);
+    }
 }
 
 public class NvidiaSensorTests
@@ -3225,6 +3407,117 @@ public class NvidiaSensorTests
         var t = s.Read();
         Assert.True(t is null or (> 0 and < 150));
     }
+
+    private sealed class StrictConcurrentNvml : INvmlApi
+    {
+        private int _activeReads;
+        private int _disposed;
+        public int DisposedCount => Volatile.Read(ref _disposed);
+        public int OverlapViolations;
+
+        public int Init() => 0;
+
+        public int DeviceCount(out uint count)
+        {
+            if (Volatile.Read(ref _disposed) != 0) Interlocked.Increment(ref OverlapViolations);
+            Interlocked.Increment(ref _activeReads);
+            try
+            {
+                Thread.SpinWait(50);
+                count = 1;
+                return 0;
+            }
+            finally
+            {
+                Interlocked.Decrement(ref _activeReads);
+            }
+        }
+
+        public int Temperature(uint index, out uint celsius)
+        {
+            if (Volatile.Read(ref _disposed) != 0) Interlocked.Increment(ref OverlapViolations);
+            Interlocked.Increment(ref _activeReads);
+            try
+            {
+                Thread.SpinWait(50);
+                celsius = 64;
+                return 0;
+            }
+            finally
+            {
+                Interlocked.Decrement(ref _activeReads);
+            }
+        }
+
+        public void Dispose()
+        {
+            if (Volatile.Read(ref _activeReads) != 0) Interlocked.Increment(ref OverlapViolations);
+            Interlocked.Increment(ref _disposed);
+        }
+    }
+
+    [Fact]
+    public async Task Read_e_Dispose_concorrentes_nunca_lancam_nem_fazem_double_free()
+    {
+        for (int round = 0; round < 40; round++)
+        {
+            var api = new StrictConcurrentNvml();
+            var sensor = new NvidiaSensor(() => api);
+            using var gate = new ManualResetEventSlim(false);
+
+            var reader = Task.Run(() =>
+            {
+                gate.Wait();
+                for (int i = 0; i < 10; i++)
+                {
+                    var t = sensor.Read();
+                    Assert.True(t is null or 64.0);
+                }
+            });
+
+            var disposer1 = Task.Run(() => { gate.Wait(); sensor.Dispose(); });
+            var disposer2 = Task.Run(() => { gate.Wait(); sensor.Dispose(); });
+
+            gate.Set();
+            await Task.WhenAll(reader, disposer1, disposer2);
+            sensor.Dispose(); // Dispose repetido após encerramento continua seguro
+
+            Assert.Equal(0, Volatile.Read(ref api.OverlapViolations));
+            Assert.InRange(api.DisposedCount, 0, 1);
+            Assert.Null(sensor.Read());
+        }
+    }
+
+    [Fact]
+    public async Task NvmlApi_Dispose_repetido_e_concorrente_chama_shutdown_e_free_no_maximo_uma_vez()
+    {
+        int shutdowns = 0, frees = 0;
+        var api = new NvmlApi(
+            init: () => 0,
+            shutdown: () => Interlocked.Increment(ref shutdowns),
+            freeLib: () => Interlocked.Increment(ref frees));
+
+        Assert.Equal(0, api.Init());
+
+        var tasks = Enumerable.Range(0, 8).Select(_ => Task.Run(api.Dispose)).ToArray();
+        await Task.WhenAll(tasks);
+        api.Dispose();
+
+        Assert.Equal(1, shutdowns);
+        Assert.Equal(1, frees);
+
+        // Quando Init() falhou ou não rodou, nvmlShutdown não é chamado, mas NativeLibrary.Free roda uma única vez.
+        int shutdownsNotStarted = 0, freesNotStarted = 0;
+        var notStarted = new NvmlApi(
+            init: () => 9,
+            shutdown: () => Interlocked.Increment(ref shutdownsNotStarted),
+            freeLib: () => Interlocked.Increment(ref freesNotStarted));
+        Assert.Equal(9, notStarted.Init());
+        notStarted.Dispose();
+        notStarted.Dispose();
+        Assert.Equal(0, shutdownsNotStarted);
+        Assert.Equal(1, freesNotStarted);
+    }
 }
 
 public class UpdateInstallerTests : IDisposable
@@ -3370,6 +3663,46 @@ public class UpdateInstallerTests : IDisposable
         pagina.CheckUpdates.Checked = false;
         pagina.UpdateBeta.Checked = true;
         Assert.Equal(new Settings(CheckUpdates: false, UpdateBeta: true), salvas[^1]);
+    }
+
+    private sealed class CancellableDownloadHandler : HttpMessageHandler
+    {
+        public readonly TaskCompletionSource Started = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Started.TrySetResult();
+            await Task.Delay(Timeout.Infinite, cancellationToken);
+            return new HttpResponseMessage(System.Net.HttpStatusCode.OK);
+        }
+    }
+
+    [Fact]
+    public async Task DownloadAsync_cancelado_aborta_limpa_parcial_e_nao_inicia_instalador()
+    {
+        using var cts = new CancellationTokenSource();
+        var handler = new CancellableDownloadHandler();
+        bool installerStarted = false;
+        bool uiTouchedAfterCancel = false;
+
+        var downloadTask = Task.Run(async () =>
+        {
+            var r = await UpdateInstaller.DownloadAsync(Info(), _dir, progress: null, handler: handler, cancel: cts.Token);
+            if (cts.IsCancellationRequested)
+                return r;
+            if (r.Path is not null) installerStarted = true;
+            uiTouchedAfterCancel = true;
+            return r;
+        });
+
+        await handler.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        cts.Cancel();
+
+        var result = await downloadTask.WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.Null(result.Path);
+        Assert.False(installerStarted);
+        Assert.False(uiTouchedAfterCancel);
+        Assert.False(Directory.Exists(_dir) && Directory.GetFiles(_dir, "*.part").Length > 0);
     }
 }
 
@@ -4271,6 +4604,107 @@ public class BackgroundTimersTests
         bool afterError = BackgroundTimers.TryRunExclusive(ref busy, () => Interlocked.Increment(ref runs));
         Assert.True(afterError);
         Assert.Equal(2, Volatile.Read(ref runs));
+    }
+
+    [Fact]
+    public async Task DrainAll_drena_timer_de_historico_antes_do_Flush_sem_gravacoes_tardias()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "thermobook-tests", "drain-hist-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var history = new HistoryWriter(dir);
+            var sampleTime = new DateTime(2026, 11, 18, 12, 30, 0);
+            int exiting = 0;
+            int busy = 0;
+            int writesAfterFlush = 0;
+            int flushed = 0;
+            using var entered = new ManualResetEventSlim(false);
+            using var release = new ManualResetEventSlim(false);
+
+            var timer = new System.Threading.Timer(_ =>
+            {
+                if (Volatile.Read(ref exiting) != 0) return;
+                BackgroundTimers.TryRunExclusive(ref busy, () =>
+                {
+                    entered.Set();
+                    release.Wait(TimeSpan.FromSeconds(5));
+                    if (Volatile.Read(ref flushed) != 0)
+                        Interlocked.Increment(ref writesAfterFlush);
+                    history.Add(sampleTime, new HistorySample(65, 30, 15, double.NaN, 50, "Eficiência"));
+                });
+            }, null, 0, 10);
+
+            Assert.True(entered.Wait(TimeSpan.FromSeconds(5)));
+
+            // Inicia a drenagem enquanto o callback ainda está em execução; ela só termina depois que o callback concluir.
+            Interlocked.Exchange(ref exiting, 1);
+            var drainTask = Task.Run(() => BackgroundTimers.DrainAll([timer], [], totalTimeoutMs: 2000));
+
+            await Task.Delay(50);
+            Assert.False(drainTask.IsCompleted);
+
+            release.Set();
+            Assert.True(await drainTask.WaitAsync(TimeSpan.FromSeconds(5)));
+
+            Interlocked.Exchange(ref flushed, 1);
+            history.Flush();
+            await Task.Delay(60);
+
+            Assert.Equal(0, Volatile.Read(ref writesAfterFlush));
+            var lines = File.ReadAllLines(history.PathFor(sampleTime));
+            Assert.Equal(2, lines.Length); // cabeçalho + 1 minuto fechado no Flush
+            Assert.StartsWith("2026-11-18 12:30;65,0;", lines[1]);
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, true);
+        }
+    }
+
+    [Fact]
+    public async Task DrainAll_drena_wait_handle_e_respeita_orcamento_quando_callback_trava()
+    {
+        using var signal = new AutoResetEvent(false);
+        using var waitEntered = new ManualResetEventSlim(false);
+        using var waitRelease = new ManualResetEventSlim(false);
+        var registered = ThreadPool.RegisterWaitForSingleObject(signal, (_, _) =>
+        {
+            waitEntered.Set();
+            waitRelease.Wait(TimeSpan.FromSeconds(5));
+        }, null, Timeout.Infinite, executeOnlyOnce: false);
+
+        signal.Set();
+        Assert.True(waitEntered.Wait(TimeSpan.FromSeconds(5)));
+
+        var drainOkTask = Task.Run(() => BackgroundTimers.DrainAll([], [registered], totalTimeoutMs: 2000));
+        await Task.Delay(40);
+        Assert.False(drainOkTask.IsCompleted);
+        waitRelease.Set();
+        Assert.True(await drainOkTask.WaitAsync(TimeSpan.FromSeconds(5)));
+
+        // Callback travado além do orçamento retorna false dentro do limite sem travar nem lançar exceção ao terminar depois.
+        using var stuckEntered = new ManualResetEventSlim(false);
+        using var stuckRelease = new ManualResetEventSlim(false);
+        var stuckTimer = new System.Threading.Timer(_ =>
+        {
+            stuckEntered.Set();
+            stuckRelease.Wait(TimeSpan.FromSeconds(5));
+        }, null, 0, Timeout.Infinite);
+
+        try
+        {
+            Assert.True(stuckEntered.Wait(TimeSpan.FromSeconds(5)));
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            bool drained = BackgroundTimers.DrainAll([stuckTimer], [], totalTimeoutMs: 120);
+            sw.Stop();
+
+            Assert.False(drained);
+            Assert.True(sw.ElapsedMilliseconds < 1000, $"DrainAll ultrapassou o limite esperado: {sw.ElapsedMilliseconds} ms");
+        }
+        finally
+        {
+            stuckRelease.Set();
+        }
     }
 }
 
