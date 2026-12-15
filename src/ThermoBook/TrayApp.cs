@@ -48,10 +48,14 @@ internal sealed class TrayApp : ApplicationContext
     private readonly System.Threading.Timer _historyTimer;
     private bool _historyTimerActive;
     private int _recordingHistory;
+    private readonly CancellationTokenSource _shutdown = new();
+    private int _exiting;
     private Snapshot? _lastPushedSnapshot;
     private volatile string _modeName = "";
     private DateTime _pruned;
     private volatile string[] _running = []; // nomes dos processos abertos, lidos a cada 5 s fora da thread da interface
+
+    private bool IsExiting => Volatile.Read(ref _exiting) != 0;
 
     public TrayApp(SettingsStore store, WaitHandle openPanelSignal, bool showPanel)
     {
@@ -69,7 +73,7 @@ internal sealed class TrayApp : ApplicationContext
         _panel.MonitorVisibilityChanged += SyncSensorPolling;
         _ = _panel.Handle; // cria a janela (escondida) para o BeginInvoke do sinal de outra instância
         _openPanelWait = ThreadPool.RegisterWaitForSingleObject(openPanelSignal,
-            (_, _) => _panel.BeginInvoke(() => ShowPanel()), null, Timeout.Infinite, executeOnlyOnce: false);
+            (_, _) => PostToUi(() => ShowPanel()), null, Timeout.Infinite, executeOnlyOnce: false);
 
         Theme.StyleMenu(_menu);
         _status = new ToolStripMenuItem("Lendo sensores...") { Enabled = false };
@@ -165,15 +169,37 @@ internal sealed class TrayApp : ApplicationContext
     private SensorDemand CurrentSensorDemand =>
         SensorService.ComputeDemand(_panel.IsMonitorVisible, _pill.Visible, _flyout.IsActive);
 
-    private void SyncSensorPolling() => _sensors.SetDemand(CurrentSensorDemand);
+    private void SyncSensorPolling()
+    {
+        if (IsExiting) return;
+        _sensors.SetDemand(CurrentSensorDemand);
+    }
 
     private static int IconSize => SystemInformation.SmallIconSize.Width;
 
     private static PowerMode Cold => PowerService.ModeByName("Frio")!;
 
+    private void PostToUi(Action action)
+    {
+        if (IsExiting || _panel.IsDisposed || !_panel.IsHandleCreated) return;
+        try
+        {
+            _panel.BeginInvoke(() =>
+            {
+                if (IsExiting || _panel.IsDisposed) return;
+                action();
+            });
+        }
+        catch (Exception ex) when (ex is ObjectDisposedException or InvalidOperationException)
+        {
+            // O app já está encerrando ou o painel foi descartado.
+        }
+    }
+
     /// <param name="tab">null mantém a aba em que o painel estava.</param>
     private void ShowPanel(PanelTab? tab = null)
     {
+        if (IsExiting || _panel.IsDisposed) return;
         if (tab is { } t) _panel.ShowTab(t);
         if (_panel.Tab == PanelTab.Monitor)
             _sensors.SetDemand(SensorService.ComputeDemand(monitorVisible: true, _pill.Visible, _flyout.IsActive));
@@ -273,6 +299,7 @@ internal sealed class TrayApp : ApplicationContext
 
     private void SyncBackgroundTimers()
     {
+        if (IsExiting) return;
         bool pollProcesses = BackgroundTimers.ShouldPollProcesses(_settings);
         if (BackgroundTimers.Apply(_processTimer, ref _processTimerActive, pollProcesses, 0, BackgroundTimers.ProcessPollPeriodMs) && !pollProcesses)
             _running = [];
@@ -343,25 +370,30 @@ internal sealed class TrayApp : ApplicationContext
     /// <summary>Thread do timer: procura versão nova se ligado e se já passou um dia; o resultado volta para a interface.</summary>
     private async Task CheckForUpdateAsync()
     {
+        if (IsExiting) return;
+        var token = _shutdown.Token;
         try
         {
             var s = _settings;
             if (!s.CheckUpdates || _installing || !UpdateService.Due(s.LastUpdateCheck, DateTime.Now)) return;
-            var info = await UpdateService.CheckAsync(Application.ProductVersion, s.UpdateBeta);
-            _panel.BeginInvoke(() => OnUpdateChecked(info));
+            var info = await UpdateService.CheckAsync(Application.ProductVersion, s.UpdateBeta, cancel: token);
+            if (IsExiting || token.IsCancellationRequested) return;
+            PostToUi(() => OnUpdateChecked(info));
         }
-        catch (Exception ex) { Debug.WriteLine(ex); } // nunca derruba o app (BeginInvoke falha se saiu no meio)
+        catch (OperationCanceledException) when (IsExiting || token.IsCancellationRequested) { }
+        catch (Exception ex) { Debug.WriteLine(ex); } // nunca derruba o app
     }
 
     private void OnUpdateChecked(UpdateInfo? info)
     {
+        if (IsExiting || _panel.IsDisposed) return;
         _update = info;
         var next = _settings with { LastUpdateCheck = DateTime.Now };
         bool notify = info is not null && info.Tag != next.NotifiedVersion;
         if (notify) next = next with { NotifiedVersion = info!.Tag };
         SaveSettings(next);
         ShowUpdate();
-        if (!notify) return;
+        if (!notify || IsExiting) return;
         _alertBalloonShown = false;
         _updateBalloonShown = true;
         _tray.ShowBalloonTip(10_000, "ThermoBook: atualização disponível", $"A versão {info!.Version} saiu. Clique aqui para atualizar.", ToolTipIcon.Info);
@@ -378,14 +410,21 @@ internal sealed class TrayApp : ApplicationContext
 
     private async Task InstallUpdateAsync()
     {
-        if (_update is not { } info || _installing) return;
+        if (IsExiting || _panel.IsDisposed || _update is not { } info || _installing) return;
         if (MessageBox.Show($"Instalar o ThermoBook {info.Version} agora?\n\nO app baixa o instalador, confere o SHA-256 e fecha para atualizar; depois volta sozinho. Suas configurações ficam.",
                 "ThermoBook", MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
+        if (IsExiting || _panel.IsDisposed) return;
+        var token = _shutdown.Token;
         _installing = true;
         _updateItem.Enabled = false;
         _tray.ShowBalloonTip(5000, "ThermoBook", "Baixando a atualização...", ToolTipIcon.Info);
         _updateBalloonShown = false;
-        var result = await UpdateInstaller.DownloadAsync(info, UpdateInstaller.DefaultDir);
+        var result = await UpdateInstaller.DownloadAsync(info, UpdateInstaller.DefaultDir, cancel: token);
+        if (IsExiting || token.IsCancellationRequested || _panel.IsDisposed)
+        {
+            _installing = false;
+            return;
+        }
         if (result.Path is { } path && UpdateInstaller.Start(path))
         {
             ExitThread(); // o instalador abre o app de novo no fim
@@ -399,8 +438,10 @@ internal sealed class TrayApp : ApplicationContext
     /// <summary>Thread do timer (nunca a da interface): soma a última leitura ao minuto e grava quando ele fecha.</summary>
     private void RecordHistory()
     {
+        if (IsExiting) return;
         BackgroundTimers.TryRunExclusive(ref _recordingHistory, () =>
         {
+            if (IsExiting) return;
             try
             {
                 if (!_settings.History || _sensors.Latest is not { } s) return;
@@ -415,6 +456,7 @@ internal sealed class TrayApp : ApplicationContext
     /// <summary>Thread do timer: só lista processos se alguma regra de programa estiver valendo.</summary>
     private void PollProcesses()
     {
+        if (IsExiting) return;
         try
         {
             if (_settings.Auto is not { Enabled: true, Programs.Count: > 0 }) { _running = []; return; }
@@ -475,6 +517,7 @@ internal sealed class TrayApp : ApplicationContext
 
     private void OnTick()
     {
+        if (IsExiting || _panel.IsDisposed) return;
         // Só atualiza o que é mostrado (ex.: modo trocado nas Configurações do Windows vira "Personalizado"); a reaplicação vem do PlanWatcher.
         if (++_ticks % 5 == 0) RefreshPowerState();
         if (_ticks % 2 == 0) UpdatePillVisibility();
@@ -532,6 +575,7 @@ internal sealed class TrayApp : ApplicationContext
 
     private void ShowError(string message)
     {
+        if (IsExiting || _panel.IsDisposed) return;
         _alertBalloonShown = false;
         _updateBalloonShown = false;
         _tray.ShowBalloonTip(5000, "ThermoBook", message, ToolTipIcon.Error);
@@ -539,15 +583,22 @@ internal sealed class TrayApp : ApplicationContext
 
     protected override void ExitThreadCore()
     {
+        if (Interlocked.Exchange(ref _exiting, 1) != 0)
+        {
+            base.ExitThreadCore();
+            return;
+        }
+
+        _shutdown.Cancel();
         _timer.Stop();
         _timer.Dispose();
-        _processTimer.Dispose();
-        _historyTimer.Dispose();
-        _updateTimer.Dispose();
+        BackgroundTimers.DrainAll(
+            timers: [_processTimer, _historyTimer, _updateTimer],
+            waitHandles: [_openPanelWait],
+            totalTimeoutMs: BackgroundTimers.ShutdownDrainTimeoutMs);
         _history.Flush(); // o minuto em andamento não se perde ao sair
         _planWatcher.Dispose();
         _hotkeyWindow.Dispose();
-        _openPanelWait.Unregister(null);
         _tray.Visible = false;
         _tray.Dispose();
         _panel.Dispose();
@@ -558,6 +609,7 @@ internal sealed class TrayApp : ApplicationContext
         _menuBoldFont.Dispose();
         _sensors.Dispose();
         _icon.Dispose();
+        _shutdown.Dispose();
         base.ExitThreadCore();
     }
 
