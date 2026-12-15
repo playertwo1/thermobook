@@ -892,6 +892,36 @@ public class PillTests
     }
 
     [Fact]
+    public void Nome_acessivel_da_pilula_combina_titulo_e_resumo_ao_vivo()
+    {
+        using var form = new PillForm();
+        _ = form.Handle;
+        Assert.False(string.IsNullOrWhiteSpace(form.Text));
+        Assert.Equal(form.Text, form.AccessibleName);
+
+        var snap1 = Snap(cpu: 13, gpu: 2, ramUsed: 61, temp: 54);
+        var mode1 = PowerService.ModeByName("Frio");
+        form.Push(snap1);
+        form.SetMode(mode1, background: true);
+
+        var ao = form.AccessibilityObject;
+        Assert.NotNull(ao.Name);
+        Assert.StartsWith(form.Text, ao.Name);
+        var st1 = PillState.From(snap1);
+        for (int i = 0; i < PillLayout.ItemCount; i++)
+            Assert.Contains(PillForm.RowName(i, st1, mode1, background: true), ao.Name);
+
+        var snap2 = Snap(cpu: 77, gpu: 48, ramUsed: 82, temp: 81);
+        var mode2 = PowerService.ModeByName("Economia");
+        form.Push(snap2);
+        form.SetMode(mode2, background: false, auto: true);
+
+        var st2 = PillState.From(snap2);
+        for (int i = 0; i < PillLayout.ItemCount; i++)
+            Assert.Contains(PillForm.RowName(i, st2, mode2, background: false, auto: true), ao.Name);
+    }
+
+    [Fact]
     public void Janela_acompanha_a_orientacao()
     {
         using var form = new PillForm();
@@ -4302,6 +4332,116 @@ public class AccessibilityAndNavigationTests
         Assert.Null(ao.GetChild(-1));
         Assert.Null(ao.GetChild(lines.Count));
     }
+
+    private static IEnumerable<T> Descendants<T>(Control root) where T : Control
+    {
+        foreach (Control c in root.Controls)
+        {
+            if (c is T match) yield return match;
+            foreach (var inner in Descendants<T>(c)) yield return inner;
+        }
+    }
+
+    [Fact]
+    public void Theme_Highlight_atualiza_AccessibleName_sem_perder_AccessibleDescription()
+    {
+        using var b = Theme.Button("Frio");
+        b.AccessibleDescription = "Menos calor e ventoinha mais calma.";
+
+        Theme.Highlight(b, true);
+        Assert.Equal("Frio, selecionado", b.AccessibleName);
+        Assert.Equal("Menos calor e ventoinha mais calma.", b.AccessibleDescription);
+
+        // Idempotente: chamar novamente não duplica o sufixo.
+        Theme.Highlight(b, true);
+        Assert.Equal("Frio, selecionado", b.AccessibleName);
+
+        Theme.Highlight(b, false);
+        Assert.Equal("Frio", b.AccessibleName);
+        Assert.Equal("Menos calor e ventoinha mais calma.", b.AccessibleDescription);
+    }
+
+    [Fact]
+    public void MainForm_controles_avancados_e_botoes_ativos_expoem_acessibilidade()
+    {
+        using var form = new MainForm(_ => { }, (_, _) => { }, openFan: null, new Panel(), new Panel(), _ => []);
+
+        var turbo = Assert.Single(Descendants<ComboBox>(form));
+        var limit = Assert.Single(Descendants<TrackBar>(form));
+        Assert.False(string.IsNullOrWhiteSpace(turbo.AccessibleName));
+        Assert.False(string.IsNullOrWhiteSpace(limit.AccessibleName));
+        Assert.Equal("Turbo Boost", turbo.AccessibleName);
+        Assert.Equal("Limite da CPU em porcentagem", limit.AccessibleName);
+
+        var live = Descendants<Button>(form).Single(b => b.Text == "Ao vivo");
+        var day = Descendants<Button>(form).Single(b => b.Text == "24 h");
+        Assert.Equal("Ao vivo, selecionado", live.AccessibleName);
+        Assert.Equal("24 h", day.AccessibleName);
+
+        form.SetDayMode(true);
+        Assert.Equal("Ao vivo", live.AccessibleName);
+        Assert.Equal("24 h, selecionado", day.AccessibleName);
+
+        form.SetDayMode(false);
+        Assert.Equal("Ao vivo, selecionado", live.AccessibleName);
+        Assert.Equal("24 h", day.AccessibleName);
+
+        var frio = PowerService.ModeByName("Frio")!;
+        form.ShowPower(frio.Turbo, frio.CpuMax, frio, syncControls: true);
+        foreach (var m in PowerService.Modes)
+        {
+            var btn = Descendants<Button>(form).Single(b => b.Text == m.Name);
+            Assert.Equal(m == frio ? $"{m.Name}, selecionado" : m.Name, btn.AccessibleName);
+            Assert.Equal(m.Description, btn.AccessibleDescription);
+        }
+
+        form.ShowPower(1, 85, current: null, syncControls: true);
+        foreach (var m in PowerService.Modes)
+        {
+            var btn = Descendants<Button>(form).Single(b => b.Text == m.Name);
+            Assert.Equal(m.Name, btn.AccessibleName);
+            Assert.Equal(m.Description, btn.AccessibleDescription);
+        }
+    }
+
+    [Fact]
+    public void QuickPanel_expoe_nome_da_janela_descricoes_e_estado_selecionado()
+    {
+        using var panel = new QuickPanel(_ => { }, () => { }, () => { }, () => { }, () => { });
+        Assert.False(string.IsNullOrWhiteSpace(panel.Text));
+        Assert.Equal(panel.Text, panel.AccessibleName);
+
+        var buttons = Descendants<Button>(panel).ToList();
+        foreach (var m in PowerService.Modes)
+        {
+            var btn = buttons.Single(b => b.Text == m.Name);
+            Assert.Equal(m.Description, btn.AccessibleDescription);
+        }
+
+        var background = buttons.Single(b => b.Text.StartsWith("Segundo"));
+        var tools = buttons.Single(b => b.Text == "Ferramentas");
+        Assert.Equal("Tampa fechada e inatividade não suspendem o PC.", background.AccessibleDescription);
+        Assert.Equal("Limpeza e otimização (abre o painel completo na aba Ferramentas)", tools.AccessibleDescription);
+
+        var frio = PowerService.ModeByName("Frio")!;
+        panel.SetState(frio, background: true);
+        foreach (var m in PowerService.Modes)
+        {
+            var btn = buttons.Single(b => b.Text == m.Name);
+            Assert.Equal(m == frio ? $"{m.Name}, selecionado" : m.Name, btn.AccessibleName);
+            Assert.Equal(m.Description, btn.AccessibleDescription);
+        }
+        Assert.Equal("Segundo plano ligado, selecionado", background.AccessibleName);
+        Assert.Equal("Tampa fechada e inatividade não suspendem o PC.", background.AccessibleDescription);
+
+        panel.SetState(null, background: false);
+        foreach (var m in PowerService.Modes)
+        {
+            var btn = buttons.Single(b => b.Text == m.Name);
+            Assert.Equal(m.Name, btn.AccessibleName);
+        }
+        Assert.Equal("Segundo plano desligado", background.AccessibleName);
+    }
 }
 
 public class ThemeTests
@@ -4347,6 +4487,53 @@ public class ThemeTests
         Assert.Equal(Theme.Border, table.SeparatorDark);
         Assert.Equal(Theme.Bg, table.SeparatorLight);
         Assert.Equal(Theme.Raised, table.MenuItemSelected);
+    }
+
+    private sealed class FakeMenuItem : ToolStripMenuItem
+    {
+        private readonly bool _selected;
+        public FakeMenuItem(string text, bool selected, bool enabled = true) : base(text)
+        {
+            _selected = selected;
+            Enabled = enabled;
+            Size = new Size(120, 24);
+        }
+        public override bool Selected => _selected;
+    }
+
+    [Fact]
+    public void DarkMenuRenderer_desenha_borda_de_foco_Accent_de_2px_com_preenchimento_Raised()
+    {
+        var renderer = new Theme.DarkMenuRenderer();
+
+        using (var bmp = new Bitmap(120, 24))
+        using (var g = Graphics.FromImage(bmp))
+        using (var item = new FakeMenuItem("Frio", selected: true, enabled: true))
+        {
+            g.Clear(Theme.Bg);
+            renderer.DrawMenuItemBackground(new ToolStripItemRenderEventArgs(g, item));
+
+            Assert.Equal(Theme.Accent.ToArgb(), bmp.GetPixel(60, 0).ToArgb());
+            Assert.Equal(Theme.Accent.ToArgb(), bmp.GetPixel(60, 1).ToArgb());
+            Assert.Equal(Theme.Accent.ToArgb(), bmp.GetPixel(2, 12).ToArgb());
+            Assert.Equal(Theme.Accent.ToArgb(), bmp.GetPixel(3, 12).ToArgb());
+            Assert.Equal(Theme.Accent.ToArgb(), bmp.GetPixel(117, 12).ToArgb());
+            Assert.Equal(Theme.Accent.ToArgb(), bmp.GetPixel(60, 22).ToArgb());
+            Assert.Equal(Theme.Raised.ToArgb(), bmp.GetPixel(60, 12).ToArgb());
+            Assert.Equal(Theme.Bg.ToArgb(), bmp.GetPixel(0, 12).ToArgb());
+        }
+
+        foreach (var (selected, enabled) in new[] { (false, true), (true, false) })
+        {
+            using var bmp = new Bitmap(120, 24);
+            using var g = Graphics.FromImage(bmp);
+            using var item = new FakeMenuItem("Frio", selected, enabled);
+            g.Clear(Theme.Bg);
+            renderer.DrawMenuItemBackground(new ToolStripItemRenderEventArgs(g, item));
+
+            Assert.Equal(Theme.Bg.ToArgb(), bmp.GetPixel(60, 0).ToArgb());
+            Assert.Equal(Theme.Bg.ToArgb(), bmp.GetPixel(60, 12).ToArgb());
+        }
     }
 
     [Fact]

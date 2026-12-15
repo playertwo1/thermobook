@@ -44,6 +44,8 @@ internal static partial class Theme
         b.ForeColor = on ? Color.Black : Fg;
         b.FlatAppearance.MouseOverBackColor = on ? Accent : Border;
         if (b.Focused) b.FlatAppearance.BorderColor = FocusBorderColor(b);
+        string baseName = b.Text.Replace("\r\n", " ").Replace('\n', ' ').Trim();
+        if (baseName.Length > 0) b.AccessibleName = on ? $"{baseName}, selecionado" : baseName;
     }
 
     public static Label Header(string text) =>
@@ -163,9 +165,11 @@ internal static partial class Theme
         {
             if (!e.Item.Selected || !e.Item.Enabled) return;
             var rect = new Rectangle(2, 0, Math.Max(0, e.Item.Width - 4), Math.Max(0, e.Item.Height - 1));
+            if (rect.Width <= 0 || rect.Height <= 0) return;
             using var fill = new SolidBrush(Raised);
-            using var border = new Pen(Border);
             e.Graphics.FillRectangle(fill, rect);
+            if (rect.Width < 2 || rect.Height < 2) return;
+            using var border = new Pen(Accent, 2f) { Alignment = PenAlignment.Inset };
             e.Graphics.DrawRectangle(border, rect);
         }
 

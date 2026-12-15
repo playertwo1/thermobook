@@ -26,6 +26,8 @@ internal sealed class QuickPanel : FloatingForm
     public QuickPanel(Action<PowerMode> applyMode, Action toggleBackground, Action turnOffDisplay, Action openFull, Action openTools)
     {
         SuspendLayout();
+        Text = "Painel rápido do ThermoBook";
+        AccessibleName = "Painel rápido do ThermoBook";
         // Tamanhos em pixels de 96 DPI; o WinForms escala para o DPI do monitor (PerMonitorV2 no csproj).
         AutoScaleDimensions = new SizeF(96, 96);
         AutoScaleMode = AutoScaleMode.Dpi;
@@ -67,6 +69,7 @@ internal sealed class QuickPanel : FloatingForm
             var m = PowerService.Modes[i];
             var b = MakeButton(m.Name, new Size(84, 36), new Padding(2), tabIndex++);
             b.Click += (_, _) => applyMode(m);
+            b.AccessibleDescription = m.Description;
             _tip.SetToolTip(b, m.Description);
             _modeButtons[m] = b;
             modeGrid[i] = b;
@@ -79,15 +82,19 @@ internal sealed class QuickPanel : FloatingForm
 
         var actionMinSize = new Size(84, 52);
         var actionMargin = new Padding(2);
+        const string backgroundTip = "Tampa fechada e inatividade não suspendem o PC.";
         _background = MakeButton("Segundo plano", actionMinSize, actionMargin, tabIndex++, _smallFont);
         _background.Click += (_, _) => toggleBackground();
-        _tip.SetToolTip(_background, "Tampa fechada e inatividade não suspendem o PC.");
+        _background.AccessibleDescription = backgroundTip;
+        _tip.SetToolTip(_background, backgroundTip);
 
         var screen = MakeButton("Desligar tela", actionMinSize, actionMargin, tabIndex++, _smallFont);
         screen.Click += (_, _) => { Hide(); turnOffDisplay(); };
 
+        const string toolsTip = "Limpeza e otimização (abre o painel completo na aba Ferramentas)";
         var tools = MakeButton("Ferramentas", actionMinSize, actionMargin, tabIndex++, _smallFont);
-        _tip.SetToolTip(tools, "Limpeza e otimização (abre o painel completo na aba Ferramentas)");
+        tools.AccessibleDescription = toolsTip;
+        _tip.SetToolTip(tools, toolsTip);
         tools.Click += (_, _) => { Hide(); openTools(); };
 
         layout.Controls.Add(_background, 0, 4);
