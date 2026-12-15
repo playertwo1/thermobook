@@ -132,8 +132,16 @@ internal sealed partial class SensorService : IDisposable
     internal SensorService(
         Func<bool, CancellationToken, Snapshot> readSnapshot,
         NvidiaSensor? nvidia = null,
-        int joinTimeoutMs = DefaultJoinTimeoutMs,
-        Action<Snapshot>? onSnapshot = null)
+        int joinTimeoutMs = DefaultJoinTimeoutMs)
+        : this((demand, ct) => readSnapshot(demand != SensorDemand.None, ct), nvidia, joinTimeoutMs, initialDemand: SensorDemand.All, onSnapshot: null)
+    { }
+
+    /// <summary>Só nos testes: injeta leitor cancelável legado (booleano) com callback de publicação.</summary>
+    internal SensorService(
+        Func<bool, CancellationToken, Snapshot> readSnapshot,
+        NvidiaSensor? nvidia,
+        int joinTimeoutMs,
+        Action<Snapshot>? onSnapshot)
         : this((demand, ct) => readSnapshot(demand != SensorDemand.None, ct), nvidia, joinTimeoutMs, initialDemand: SensorDemand.All, onSnapshot: onSnapshot)
     { }
 
@@ -141,8 +149,16 @@ internal sealed partial class SensorService : IDisposable
     internal SensorService(
         Func<bool, Snapshot> readSnapshot,
         NvidiaSensor nvidia,
-        int joinTimeoutMs = DefaultJoinTimeoutMs,
-        Action<Snapshot>? onSnapshot = null)
+        int joinTimeoutMs = DefaultJoinTimeoutMs)
+        : this((demand, _) => readSnapshot(demand != SensorDemand.None), nvidia, joinTimeoutMs, initialDemand: SensorDemand.All, onSnapshot: null)
+    { }
+
+    /// <summary>Só nos testes: injeta leitor simples legado (booleano) com callback de publicação.</summary>
+    internal SensorService(
+        Func<bool, Snapshot> readSnapshot,
+        NvidiaSensor nvidia,
+        int joinTimeoutMs,
+        Action<Snapshot>? onSnapshot)
         : this((demand, _) => readSnapshot(demand != SensorDemand.None), nvidia, joinTimeoutMs, initialDemand: SensorDemand.All, onSnapshot: onSnapshot)
     { }
 

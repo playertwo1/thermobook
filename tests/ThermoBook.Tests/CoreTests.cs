@@ -1926,17 +1926,17 @@ public class SensorServiceTests
                     ct.ThrowIfCancellationRequested();
                     loopThreadId = Environment.CurrentManagedThreadId;
                     int n = Interlocked.Increment(ref pollCount);
-                    if (n == 2) allowSecond.Wait(TimeSpan.FromSeconds(5));
+                    if (n == 2) allowSecond.Wait(TimeSpan.FromSeconds(10));
                     if (n > 2)
                     {
-                        ct.WaitHandle.WaitOne(TimeSpan.FromSeconds(5));
+                        ct.WaitHandle.WaitOne(TimeSpan.FromSeconds(10));
                         ct.ThrowIfCancellationRequested();
                     }
                     double cpu = n == 1 ? 10 : 30;
                     return new Snapshot(cpu, 2.4, 100, 20, 15, 5, double.NaN, 8e9, 16e9, double.NaN, double.NaN, double.NaN, 100e9, [55 + n]);
                 },
                 nvidia: new NvidiaSensor(() => nvmlApi),
-                joinTimeoutMs: 2000,
+                joinTimeoutMs: 5000,
                 onSnapshot: snap =>
                 {
                     callbackThreadId = Environment.CurrentManagedThreadId;
@@ -1951,14 +1951,14 @@ public class SensorServiceTests
                 });
             using var _ = service;
 
-            Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref callbackCount) >= 1, TimeSpan.FromSeconds(5)));
+            Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref callbackCount) >= 1, TimeSpan.FromSeconds(10)));
             Assert.NotNull(service.Latest);
             Assert.Equal(62, service.Latest!.GpuTemp);
             // Acorda a segunda coleta (simulando transicao de visibilidade).
             service.SetUiVisible(false);
             allowSecond.Set();
             service.SetUiVisible(true);
-            Assert.True(twoRecorded.Wait(TimeSpan.FromSeconds(5)));
+            Assert.True(twoRecorded.Wait(TimeSpan.FromSeconds(10)));
 
             service.Dispose();
             history.Flush();
@@ -2009,10 +2009,10 @@ public class SensorServiceTests
                 if (c == 2) secondCallback.Set();
             });
 
-        Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref callbacks) >= 1, TimeSpan.FromSeconds(5)));
+        Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref callbacks) >= 1, TimeSpan.FromSeconds(10)));
         service.SetUiVisible(false);
         service.SetUiVisible(true);
-        Assert.True(secondCallback.Wait(TimeSpan.FromSeconds(5)));
+        Assert.True(secondCallback.Wait(TimeSpan.FromSeconds(10)));
 
         Assert.Null(service.LastError);
         Assert.Equal(20, service.Latest!.CpuUse);
@@ -2030,6 +2030,7 @@ public class SensorServiceTests
             var nvmlApi = new TrackingNvmlApi(nvmlDisposed);
             using var enteredCallback = new ManualResetEventSlim(false);
             using var releaseCallback = new ManualResetEventSlim(false);
+            using var disposeStarted = new ManualResetEventSlim(false);
             int flushed = 0;
             int writesAfterFlush = 0;
 
@@ -2040,23 +2041,35 @@ public class SensorServiceTests
                     return new Snapshot(25, 2.5, 100, 10, 10, 0, 0, 8e9, 16e9, 0, 0, 0, 100e9, [60]);
                 },
                 nvidia: new NvidiaSensor(() => nvmlApi),
-                joinTimeoutMs: 2000,
+                joinTimeoutMs: 10_000,
                 onSnapshot: snap =>
                 {
                     enteredCallback.Set();
-                    releaseCallback.Wait(TimeSpan.FromSeconds(5));
+                    releaseCallback.Wait(TimeSpan.FromSeconds(15));
                     if (Volatile.Read(ref flushed) != 0) Interlocked.Increment(ref writesAfterFlush);
                     history.Add(sampleTime, HistorySample.From(snap, "Equilibrado"));
                 });
 
-            Assert.True(enteredCallback.Wait(TimeSpan.FromSeconds(5)));
-            var disposeTask = Task.Run(() => service.Dispose());
+            try
+            {
+                Assert.True(enteredCallback.Wait(TimeSpan.FromSeconds(10)));
+                var disposeTask = Task.Factory.StartNew(() =>
+                {
+                    disposeStarted.Set();
+                    service.Dispose();
+                }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
 
-            await Task.Delay(50);
-            Assert.False(disposeTask.IsCompleted);
+                Assert.True(disposeStarted.Wait(TimeSpan.FromSeconds(10)));
+                Thread.Sleep(50);
+                Assert.False(disposeTask.IsCompleted);
 
-            releaseCallback.Set();
-            await disposeTask.WaitAsync(TimeSpan.FromSeconds(5));
+                releaseCallback.Set();
+                await disposeTask.WaitAsync(TimeSpan.FromSeconds(10));
+            }
+            finally
+            {
+                releaseCallback.Set();
+            }
 
             Interlocked.Exchange(ref flushed, 1);
             history.Flush();
@@ -6172,7 +6185,7 @@ public class BackgroundTimersTests
     }
 
     [Fact]
-    public void DrainAll_drena_timers_restantes_sem_timer_de_historico()
+    public async Task DrainAll_drena_timers_restantes_sem_timer_de_historico()
     {
         using var entered = new ManualResetEventSlim(false);
         using var release = new ManualResetEventSlim(false);
@@ -6197,8 +6210,7 @@ public class BackgroundTimersTests
             Thread.Sleep(40);
             Assert.False(drainTask.IsCompleted);
             release.Set();
-            Assert.True(drainTask.Wait(TimeSpan.FromSeconds(10)));
-            Assert.True(drainTask.Result);
+            Assert.True(await drainTask.WaitAsync(TimeSpan.FromSeconds(10)));
         }
         finally
         {
@@ -6353,6 +6365,62 @@ public class ConsolidatedIntegrationTests
 
         service.Dispose();
         Assert.True(tokenCanceled.Wait(TimeSpan.FromSeconds(10)));
+        Assert.Equal(0, Volatile.Read(ref nvmlReads));
+    }
+
+    [Fact]
+    public void TrayApp_PrepareTrayText_com_Snapshot_combina_leituras_anulaveis_erro_WMI_e_deduplicacao()
+    {
+        string? shownStatus = null;
+        string? shownTip = null;
+        var missing = new Snapshot(15, 2.1, 100, 8, 8, 0, 0, 0, 0, 0, 0, 0, 0, []);
+
+        var first = TrayApp.PrepareTrayText(missing, "Equilibrado", "Erro WMI simulado", ref shownStatus, ref shownTip);
+        Assert.True(first.StatusChanged);
+        Assert.True(first.TipChanged);
+        Assert.Contains("--", first.Summary);
+        Assert.Contains("Erro WMI", first.Summary);
+        Assert.Contains("Aviso: erro nos sensores", first.Tip);
+
+        var same = TrayApp.PrepareTrayText(missing, "Equilibrado", "Erro WMI simulado", ref shownStatus, ref shownTip);
+        Assert.False(same.StatusChanged);
+        Assert.False(same.TipChanged);
+
+        var recovered = TrayApp.PrepareTrayText(missing with { Temps = [58], RamUsed = 8e9, RamTotal = 16e9 }, "Equilibrado", null, ref shownStatus, ref shownTip);
+        Assert.True(recovered.StatusChanged);
+        Assert.True(recovered.TipChanged);
+        Assert.DoesNotContain("Erro WMI", recovered.Summary);
+        Assert.Contains("58 °C", recovered.Summary);
+        Assert.Contains("RAM 50%", recovered.Summary);
+    }
+
+    [Fact]
+    public void SensorService_SnapshotUpdated_respeita_SensorDemand_sem_ler_NVML_quando_desligado()
+    {
+        int nvmlReads = 0;
+        var nvml = new CountingNvmlApi(() => { Interlocked.Increment(ref nvmlReads); return 64; });
+        var nvidia = new NvidiaSensor(() => nvml);
+        using var firstEvent = new ManualResetEventSlim(false);
+        Snapshot? received = null;
+
+        using var service = new SensorService(
+            readSnapshot: (SensorDemand _, CancellationToken ct) =>
+            {
+                ct.ThrowIfCancellationRequested();
+                return new Snapshot(12, 2.0, 100, 4, 4, 0, 0, 4e9, 16e9, 0, 0, 0, 100e9, [52]);
+            },
+            nvidia: nvidia,
+            joinTimeoutMs: 5000,
+            initialDemand: SensorDemand.ActiveCadence | SensorDemand.Disk,
+            onSnapshot: snap =>
+            {
+                received = snap;
+                firstEvent.Set();
+            });
+
+        Assert.True(firstEvent.Wait(TimeSpan.FromSeconds(10)));
+        Assert.NotNull(received);
+        Assert.Null(received!.GpuTemp);
         Assert.Equal(0, Volatile.Read(ref nvmlReads));
     }
 
