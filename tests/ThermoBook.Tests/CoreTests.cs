@@ -5209,6 +5209,31 @@ public class ThemeTests
     }
 
     [Fact]
+    public void Theme_Header_reutiliza_fonte_estatica_e_preserva_estilo_apos_descarte()
+    {
+        using var first = Theme.Header("Seção 1");
+        using var second = Theme.Header("Seção 2");
+
+        Assert.Same(first.Font, second.Font);
+        Assert.Equal("Seção 1", first.Text);
+        Assert.Equal("Seção 2", second.Text);
+        Assert.True(first.AutoSize);
+        Assert.Equal("Segoe UI Semibold", first.Font.FontFamily.Name);
+        Assert.Equal(11f, first.Font.Size);
+        Assert.Equal(Theme.Fg, first.ForeColor);
+        Assert.Equal(new Padding(0, 10, 0, 4), first.Margin);
+
+        first.Dispose();
+
+        Assert.Equal("Segoe UI Semibold", second.Font.FontFamily.Name);
+        Assert.Equal(11f, second.Font.Size);
+        Assert.True(second.Font.Height > 0);
+
+        using var third = Theme.Header("Seção 3");
+        Assert.Same(second.Font, third.Font);
+    }
+
+    [Fact]
     public void MainForm_cartoes_do_Monitor_usam_tokens_do_DESIGN_md_e_titulo_GPU_neutro()
     {
         using var form = new MainForm(_ => { }, (_, _) => { }, openFan: null, new Panel(), new Panel());

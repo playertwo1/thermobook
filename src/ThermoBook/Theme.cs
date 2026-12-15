@@ -17,6 +17,7 @@ internal static partial class Theme
     internal const string DarkExplorerTheme = "DarkMode_Explorer";
 
     private static readonly DarkMenuRenderer MenuRenderer = new();
+    private static readonly Font HeaderFont = new("Segoe UI Semibold", 11f);
 
     /// <summary>Cor do anel de foco: <see cref="Accent"/> normalmente, ou <see cref="Fg"/> quando o botão já está destacado em <see cref="Accent"/>.</summary>
     internal static Color FocusBorderColor(Button b) => b.BackColor == Accent ? Fg : Accent;
@@ -49,7 +50,7 @@ internal static partial class Theme
     }
 
     public static Label Header(string text) =>
-        new() { Text = text, AutoSize = true, Font = new Font("Segoe UI Semibold", 11f), ForeColor = Fg, Margin = new Padding(0, 10, 0, 4) };
+        new() { Text = text, AutoSize = true, Font = HeaderFont, ForeColor = Fg, Margin = new Padding(0, 10, 0, 4) };
 
     public static Label Note(string text) =>
         new() { Text = text, AutoSize = true, ForeColor = Muted, MaximumSize = new Size(640, 0), Margin = new Padding(3, 0, 3, 6) };
