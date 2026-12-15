@@ -2,8 +2,8 @@ using ThermoBook.Services;
 
 namespace ThermoBook;
 
-/// <summary>Uma linha do flyout; <paramref name="Temp"/> != null pinta o texto pela cor de temperatura.</summary>
-internal readonly record struct FlyoutLine(string Text, double? Temp = null);
+/// <summary>Uma linha do flyout; <paramref name="Temp"/> != null pinta pela cor de temperatura e <paramref name="IsWarning"/> pinta em cor de aviso.</summary>
+internal readonly record struct FlyoutLine(string Text, double? Temp = null, bool IsWarning = false);
 
 /// <summary>Texto do flyout (DESIGN.md): o detalhe que não cabe na pílula.</summary>
 internal static class FlyoutText
@@ -30,10 +30,10 @@ internal static class FlyoutText
         return l;
     }
 
-    public static List<FlyoutLine> Lines(Snapshot s, PowerMode? mode, bool background, bool auto = false, TopApps? top = null)
+    public static List<FlyoutLine> Lines(Snapshot s, PowerMode? mode, bool background, bool auto = false, TopApps? top = null, string? sensorError = null)
     {
         var l = new List<FlyoutLine>();
-        if (s.Temps.Length == 0) l.Add(new("Temperatura: indisponível"));
+        if (s.TempMax is null) l.Add(new("Temperatura: indisponível"));
         else
             for (int i = 0; i < s.Temps.Length; i++)
             {
@@ -44,10 +44,12 @@ internal static class FlyoutText
         l.Add(new($"CPU: {Pct(s.CpuUse)} · {s.CpuGHz:0.00} GHz{(s.InTurbo ? " · em turbo" : "")}"));
         l.Add(new($"GPU: 3D {Pct(s.Gpu3D)} · vídeo {Pct(s.GpuVideo)}"));
         if (s.GpuTemp is { } g) l.Add(new($"GPU NVIDIA: {g:0} °C, {Heat(g)}", g));
-        l.Add(new(s.RamTotal > 0 ? $"RAM: {MainForm.Bytes(s.RamUsed)} de {MainForm.Bytes(s.RamTotal)}" : "RAM: indisponível"));
+        l.Add(new(s.RamPercent is not null ? $"RAM: {MainForm.Bytes(s.RamUsed)} de {MainForm.Bytes(s.RamTotal)}" : "RAM: indisponível"));
         l.Add(new($"Disco: {Pct(s.DiskActive)}"));
         l.Add(new($"Modo: {mode?.Name ?? "Personalizado"}{(auto ? " · automático" : "")}"));
         l.Add(new($"Segundo plano: {(background ? "ligado" : "desligado")}"));
+        if (!string.IsNullOrWhiteSpace(sensorError))
+            l.Add(new($"Sensores: erro na leitura ({sensorError.Trim()})", IsWarning: true));
         l.AddRange(AppLines(top));
         return l;
     }
@@ -142,7 +144,9 @@ internal sealed class FlyoutForm : FloatingForm
         int textWidth = Math.Max(0, ClientSize.Width - 2 * pad);
         for (int i = 0; i < _lines.Count; i++)
         {
-            var color = _lines[i].Temp is { } t ? TrayIconRenderer.TempColor(t) : Fg;
+            var color = _lines[i].Temp is { } t ? TrayIconRenderer.TempColor(t)
+                : _lines[i].IsWarning ? Theme.TempWarm
+                : Fg;
             var rect = new Rectangle(pad, pad + i * lineH, textWidth, lineH);
             TextRenderer.DrawText(e.Graphics, _lines[i].Text, Font, rect, color, DrawFlags);
         }
@@ -197,6 +201,7 @@ internal sealed class PillFlyout : IDisposable
     private readonly System.Windows.Forms.Timer _show = new() { Interval = 300 }, _hide = new() { Interval = 150 };
     private readonly ProcessSampler _sampler = new();
     private Snapshot? _latest;
+    private string? _sensorError;
 
     public PillFlyout(PillForm pill)
     {
@@ -205,25 +210,35 @@ internal sealed class PillFlyout : IDisposable
         pill.MouseLeave += (_, _) => { _show.Stop(); if (_form.Visible) _hide.Start(); else _sampler.Stop(); };
         pill.MouseDown += (_, _) => Hide(); // arrastar ou clicar fecha o flyout
         pill.VisibleChanged += (_, _) => { if (!pill.Visible) Hide(); };
-        _show.Tick += (_, _) => { _show.Stop(); if (pill.Visible && _latest is not null) ShowNow(); };
+        _show.Tick += (_, _) => { _show.Stop(); if (pill.Visible && (_latest is not null || !string.IsNullOrWhiteSpace(_sensorError))) ShowNow(); };
         _hide.Tick += (_, _) => { _hide.Stop(); _form.Hide(); _sampler.Stop(); };
     }
 
     public bool IsVisible => _form.Visible;
 
-    public void Update(Snapshot s)
+    public void Update(Snapshot s, string? sensorError = null)
     {
         _latest = s;
+        _sensorError = sensorError;
+        if (_form.Visible) Refresh();
+    }
+
+    public void UpdateError(string? sensorError)
+    {
+        _sensorError = sensorError;
         if (_form.Visible) Refresh();
     }
 
     private void Refresh()
     {
-        if (_latest is null) return;
+        if (_latest is null && string.IsNullOrWhiteSpace(_sensorError)) return;
         float scale = _pill.DeviceDpi / 96f;
         var area = Screen.FromControl(_pill).WorkingArea;
         int maxWidth = FlyoutForm.ComputeMaxWidth(scale, area.Width);
-        _form.SetLines(FlyoutText.Lines(_latest, _pill.Mode, _pill.Background, _pill.Auto, _sampler.Latest), scale, maxWidth);
+        List<FlyoutLine> lines = _latest is not null
+            ? FlyoutText.Lines(_latest, _pill.Mode, _pill.Background, _pill.Auto, _sampler.Latest, _sensorError)
+            : [new($"Sensores: erro na leitura ({_sensorError!.Trim()})", IsWarning: true)];
+        _form.SetLines(lines, scale, maxWidth);
         _form.Location = FlyoutPlacement.Place(_pill.Bounds, _pill.PillOrientation, _form.Size, area, (int)Math.Round(GapLogical * scale));
     }
 

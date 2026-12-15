@@ -9,9 +9,9 @@ namespace ThermoBook;
 internal readonly record struct PillState(int? Temp, int? Cpu, int? Gpu, int? Ram, int? Disk)
 {
     public static PillState From(Snapshot s) => new(
-        s.Temps.Length > 0 ? Round(s.TempMax) : null, Round(s.CpuUse), Round(s.Gpu), s.RamTotal > 0 ? Round(s.RamPercent) : null, Round(s.DiskActive));
+        Round(s.TempMax), Round(s.CpuUse), Round(s.Gpu), Round(s.RamPercent), Round(s.DiskActive));
 
-    private static int? Round(double v) => double.IsFinite(v) ? (int)Math.Round(v) : null;
+    private static int? Round(double? v) => v is { } d && double.IsFinite(d) ? (int)Math.Round(d) : null;
 }
 
 /// <summary>
