@@ -163,6 +163,7 @@ internal sealed partial class MainForm : Form
         {
             DropDownStyle = ComboBoxStyle.DropDownList, BackColor = CardBg, ForeColor = Fg,
             Width = 190, Margin = new Padding(4, 8, 14, 0),
+            AccessibleName = "Turbo Boost",
         };
         // Tema escuro nativo só nos controles que precisam: o modo escuro global do WinForms apaga as cores das bordas dos perfis.
         Theme.ApplyDarkComboBox(_turbo);
@@ -175,6 +176,7 @@ internal sealed partial class MainForm : Form
         {
             Minimum = 50, Maximum = 100, SmallChange = 5, LargeChange = 10, TickFrequency = 10,
             AutoSize = false, Width = 200, Height = 34, BackColor = Bg, Margin = new Padding(4, 6, 0, 0),
+            AccessibleName = "Limite da CPU em porcentagem",
         };
         var limitLabel = Lbl("100%", Fg);
         limitLabel.AutoSize = false;

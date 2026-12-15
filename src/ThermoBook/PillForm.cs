@@ -59,6 +59,8 @@ internal sealed class PillForm : FloatingForm
 
     public PillForm()
     {
+        Text = "Pílula do ThermoBook";
+        AccessibleName = "Pílula do ThermoBook";
         // Tamanhos em pixels de 96 DPI escalados pelo DPI do monitor (PerMonitorV2 no csproj).
         float k = _scale = DeviceDpi / 96f;
         Relayout();
@@ -296,6 +298,20 @@ internal sealed class PillForm : FloatingForm
 
     private sealed class PillAccessible(PillForm form) : ControlAccessibleObject(form)
     {
+        // O UI Automation (Narrador) não percorre os filhos virtuais abaixo; o resumo ao vivo precisa estar no nome.
+        public override string? Name
+        {
+            get
+            {
+                string title = string.IsNullOrWhiteSpace(form.AccessibleName) ? form.Text : form.AccessibleName;
+                var parts = new string[PillLayout.ItemCount + 1];
+                parts[0] = title;
+                for (int i = 0; i < PillLayout.ItemCount; i++)
+                    parts[i + 1] = RowName(i, form._state, form._mode, form._background, form.Auto);
+                return string.Join(". ", parts);
+            }
+            set { }
+        }
         public override int GetChildCount() => PillLayout.ItemCount;
         public override AccessibleObject? GetChild(int index) =>
             index >= 0 && index < PillLayout.ItemCount ? new RowAccessible(this, form, index) : null;
