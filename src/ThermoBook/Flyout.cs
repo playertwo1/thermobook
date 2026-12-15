@@ -202,19 +202,34 @@ internal sealed class PillFlyout : IDisposable
     private readonly ProcessSampler _sampler = new();
     private Snapshot? _latest;
     private string? _sensorError;
+    private bool _wasActive;
+
+    /// <summary>Disparado quando o flyout entra/sai de aquecimento por hover ou abre/fecha.</summary>
+    internal event Action? ActivityChanged;
 
     public PillFlyout(PillForm pill)
     {
         _pill = pill;
-        pill.MouseEnter += (_, _) => { _hide.Stop(); if (!_form.Visible) _show.Start(); _sampler.Start(); };
-        pill.MouseLeave += (_, _) => { _show.Stop(); if (_form.Visible) _hide.Start(); else _sampler.Stop(); };
+        pill.MouseEnter += (_, _) => { _hide.Stop(); if (!_form.Visible) _show.Start(); _sampler.Start(); NotifyActivityChanged(); };
+        pill.MouseLeave += (_, _) => { _show.Stop(); if (_form.Visible) _hide.Start(); else _sampler.Stop(); NotifyActivityChanged(); };
         pill.MouseDown += (_, _) => Hide(); // arrastar ou clicar fecha o flyout
         pill.VisibleChanged += (_, _) => { if (!pill.Visible) Hide(); };
-        _show.Tick += (_, _) => { _show.Stop(); if (pill.Visible && (_latest is not null || !string.IsNullOrWhiteSpace(_sensorError))) ShowNow(); };
-        _hide.Tick += (_, _) => { _hide.Stop(); _form.Hide(); _sampler.Stop(); };
+        _show.Tick += (_, _) => { _show.Stop(); if (pill.Visible && (_latest is not null || !string.IsNullOrWhiteSpace(_sensorError))) ShowNow(); NotifyActivityChanged(); };
+        _hide.Tick += (_, _) => { _hide.Stop(); _form.Hide(); _sampler.Stop(); NotifyActivityChanged(); };
     }
 
     public bool IsVisible => _form.Visible;
+
+    /// <summary>Indica se o flyout está visível ou em aquecimento de hover na pílula (pede leitura de NVML).</summary>
+    public bool IsActive => _form.Visible || _show.Enabled;
+
+    private void NotifyActivityChanged()
+    {
+        bool active = IsActive;
+        if (active == _wasActive) return;
+        _wasActive = active;
+        ActivityChanged?.Invoke();
+    }
 
     public void Update(Snapshot s, string? sensorError = null)
     {
@@ -254,6 +269,7 @@ internal sealed class PillFlyout : IDisposable
         _hide.Stop();
         _form.Hide();
         _sampler.Stop();
+        NotifyActivityChanged();
     }
 
     public void Dispose()

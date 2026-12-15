@@ -38,10 +38,14 @@ internal sealed partial class MainForm : Form
     private string? _sensorError;
     private bool _dirty;
     private FormWindowState _lastWindowState = FormWindowState.Normal;
+    private bool _wasMonitorVisible;
 
     public PanelTab Tab { get; private set; }
 
-    private bool IsMonitorVisible => Visible && WindowState != FormWindowState.Minimized && Tab == PanelTab.Monitor;
+    internal bool IsMonitorVisible => Visible && WindowState != FormWindowState.Minimized && Tab == PanelTab.Monitor;
+
+    /// <summary>Disparado quando <see cref="IsMonitorVisible"/> muda (troca de aba, exibir/ocultar ou minimizar/restaurar).</summary>
+    internal event Action? MonitorVisibilityChanged;
 
     internal int MinCardHistoryCount => Math.Min(Math.Min(_temp.HistoryCount, _cpu.HistoryCount),
         Math.Min(Math.Min(_gpu.HistoryCount, _ram.HistoryCount), Math.Min(_disk.HistoryCount, _bat.HistoryCount)));
@@ -301,6 +305,15 @@ internal sealed partial class MainForm : Form
         }
         ActiveControl = _tabButtons[(int)tab]; // o anel de foco acompanha a aba, mesmo quando ela é aberta pelo painel rápido
         if (tab == PanelTab.Monitor) RefreshMonitor();
+        NotifyMonitorVisibilityChanged();
+    }
+
+    private void NotifyMonitorVisibilityChanged()
+    {
+        bool now = IsMonitorVisible;
+        if (now == _wasMonitorVisible) return;
+        _wasMonitorVisible = now;
+        MonitorVisibilityChanged?.Invoke();
     }
 
     /// <summary>Calcula o índice da aba seguinte para as setas, Home e End na faixa de abas.</summary>
@@ -364,6 +377,7 @@ internal sealed partial class MainForm : Form
     {
         base.OnVisibleChanged(e);
         if (Visible) RefreshMonitor();
+        NotifyMonitorVisibilityChanged();
     }
 
     protected override void OnResize(EventArgs e)
@@ -373,6 +387,7 @@ internal sealed partial class MainForm : Form
         if (_lastWindowState == FormWindowState.Minimized && state != FormWindowState.Minimized)
             RefreshMonitor();
         _lastWindowState = state;
+        NotifyMonitorVisibilityChanged();
     }
 
     /// <summary>Acrescenta uma leitura aos cartões. Com o painel escondido, minimizado ou fora da aba Monitor, guarda só o histórico numérico.</summary>
