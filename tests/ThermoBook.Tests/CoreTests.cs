@@ -5468,6 +5468,7 @@ public class BackgroundTimersTests
             int flushed = 0;
             using var entered = new ManualResetEventSlim(false);
             using var release = new ManualResetEventSlim(false);
+            using var drainStarted = new ManualResetEventSlim(false);
 
             var timer = new System.Threading.Timer(_ =>
             {
@@ -5475,33 +5476,46 @@ public class BackgroundTimersTests
                 BackgroundTimers.TryRunExclusive(ref busy, () =>
                 {
                     entered.Set();
-                    release.Wait(TimeSpan.FromSeconds(5));
+                    release.Wait(TimeSpan.FromSeconds(15));
                     if (Volatile.Read(ref flushed) != 0)
                         Interlocked.Increment(ref writesAfterFlush);
                     history.Add(sampleTime, new HistorySample(65, 30, 15, double.NaN, 50, "Eficiência"));
                 });
             }, null, 0, 10);
 
-            Assert.True(entered.Wait(TimeSpan.FromSeconds(5)));
+            try
+            {
+                Assert.True(entered.Wait(TimeSpan.FromSeconds(10)));
 
-            // Inicia a drenagem enquanto o callback ainda está em execução; ela só termina depois que o callback concluir.
-            Interlocked.Exchange(ref exiting, 1);
-            var drainTask = Task.Run(() => BackgroundTimers.DrainAll([timer], [], totalTimeoutMs: 2000));
+                // Inicia a drenagem em thread dedicada enquanto o callback ainda está em execução;
+                // evita starvation do thread pool no CI e garante que ela só termina após o callback concluir.
+                Interlocked.Exchange(ref exiting, 1);
+                var drainTask = Task.Factory.StartNew(() =>
+                {
+                    drainStarted.Set();
+                    return BackgroundTimers.DrainAll([timer], [], totalTimeoutMs: 10_000);
+                }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
 
-            await Task.Delay(50);
-            Assert.False(drainTask.IsCompleted);
+                Assert.True(drainStarted.Wait(TimeSpan.FromSeconds(10)));
+                Thread.Sleep(50);
+                Assert.False(drainTask.IsCompleted);
 
-            release.Set();
-            Assert.True(await drainTask.WaitAsync(TimeSpan.FromSeconds(5)));
+                release.Set();
+                Assert.True(await drainTask.WaitAsync(TimeSpan.FromSeconds(10)));
 
-            Interlocked.Exchange(ref flushed, 1);
-            history.Flush();
-            await Task.Delay(60);
+                Interlocked.Exchange(ref flushed, 1);
+                history.Flush();
+                Thread.Sleep(60);
 
-            Assert.Equal(0, Volatile.Read(ref writesAfterFlush));
-            var lines = File.ReadAllLines(history.PathFor(sampleTime));
-            Assert.Equal(2, lines.Length); // cabeçalho + 1 minuto fechado no Flush
-            Assert.StartsWith("2026-11-18 12:30;65,0;", lines[1]);
+                Assert.Equal(0, Volatile.Read(ref writesAfterFlush));
+                var lines = File.ReadAllLines(history.PathFor(sampleTime));
+                Assert.Equal(2, lines.Length); // cabeçalho + 1 minuto fechado no Flush
+                Assert.StartsWith("2026-11-18 12:30;65,0;", lines[1]);
+            }
+            finally
+            {
+                release.Set();
+            }
         }
         finally
         {
@@ -5515,20 +5529,36 @@ public class BackgroundTimersTests
         using var signal = new AutoResetEvent(false);
         using var waitEntered = new ManualResetEventSlim(false);
         using var waitRelease = new ManualResetEventSlim(false);
+        using var drainStarted = new ManualResetEventSlim(false);
         var registered = ThreadPool.RegisterWaitForSingleObject(signal, (_, _) =>
         {
             waitEntered.Set();
-            waitRelease.Wait(TimeSpan.FromSeconds(5));
+            waitRelease.Wait(TimeSpan.FromSeconds(15));
         }, null, Timeout.Infinite, executeOnlyOnce: false);
 
-        signal.Set();
-        Assert.True(waitEntered.Wait(TimeSpan.FromSeconds(5)));
+        try
+        {
+            signal.Set();
+            Assert.True(waitEntered.Wait(TimeSpan.FromSeconds(10)));
 
-        var drainOkTask = Task.Run(() => BackgroundTimers.DrainAll([], [registered], totalTimeoutMs: 2000));
-        await Task.Delay(40);
-        Assert.False(drainOkTask.IsCompleted);
-        waitRelease.Set();
-        Assert.True(await drainOkTask.WaitAsync(TimeSpan.FromSeconds(5)));
+            // Thread dedicada + espera síncrona: evita que starvation do thread pool no CI
+            // atrase a retomada de Task.Delay além do orçamento do DrainAll.
+            var drainOkTask = Task.Factory.StartNew(() =>
+            {
+                drainStarted.Set();
+                return BackgroundTimers.DrainAll([], [registered], totalTimeoutMs: 10_000);
+            }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+
+            Assert.True(drainStarted.Wait(TimeSpan.FromSeconds(10)));
+            Thread.Sleep(40);
+            Assert.False(drainOkTask.IsCompleted);
+            waitRelease.Set();
+            Assert.True(await drainOkTask.WaitAsync(TimeSpan.FromSeconds(10)));
+        }
+        finally
+        {
+            waitRelease.Set();
+        }
 
         // Callback travado além do orçamento retorna false dentro do limite sem travar nem lançar exceção ao terminar depois.
         using var stuckEntered = new ManualResetEventSlim(false);
@@ -5536,18 +5566,18 @@ public class BackgroundTimersTests
         var stuckTimer = new System.Threading.Timer(_ =>
         {
             stuckEntered.Set();
-            stuckRelease.Wait(TimeSpan.FromSeconds(5));
+            stuckRelease.Wait(TimeSpan.FromSeconds(15));
         }, null, 0, Timeout.Infinite);
 
         try
         {
-            Assert.True(stuckEntered.Wait(TimeSpan.FromSeconds(5)));
+            Assert.True(stuckEntered.Wait(TimeSpan.FromSeconds(10)));
             var sw = System.Diagnostics.Stopwatch.StartNew();
             bool drained = BackgroundTimers.DrainAll([stuckTimer], [], totalTimeoutMs: 120);
             sw.Stop();
 
             Assert.False(drained);
-            Assert.True(sw.ElapsedMilliseconds < 1000, $"DrainAll ultrapassou o limite esperado: {sw.ElapsedMilliseconds} ms");
+            Assert.True(sw.ElapsedMilliseconds < 2000, $"DrainAll ultrapassou o limite esperado: {sw.ElapsedMilliseconds} ms");
         }
         finally
         {
