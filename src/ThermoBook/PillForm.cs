@@ -20,7 +20,7 @@ internal readonly record struct PillState(int? Temp, int? Cpu, int? Gpu, int? Ra
 /// </summary>
 internal sealed class PillForm : FloatingForm
 {
-    private static readonly Color Bg = Theme.Bg, Border = Theme.Border, Fg = Theme.Fg;
+    private static readonly Color Fg = Theme.Fg;
 
     private static readonly Color Muted = Theme.Muted, Track = Theme.Border,
         CpuColor = Theme.Cpu, GpuColor = Theme.Gpu, RamColor = Theme.Ram, DiskColor = Theme.Disk;
@@ -62,7 +62,7 @@ internal sealed class PillForm : FloatingForm
         Text = "Pílula do ThermoBook";
         AccessibleName = "Pílula do ThermoBook";
         // Tamanhos em pixels de 96 DPI escalados pelo DPI do monitor (PerMonitorV2 no csproj).
-        float k = _scale = DeviceDpi / 96f;
+        _scale = DeviceDpi / 96f;
         Relayout();
         _font = Theme.UiFont(13 * _scale, FontStyle.Bold, GraphicsUnit.Pixel);
         Font = _font;

@@ -72,10 +72,6 @@ internal static partial class PowerService
 
     public static uint GetTurbo() => Read(SubProcessor, PerfBoostMode)?.Ac ?? 0;
     public static uint GetLimit() => Read(SubProcessor, ProcThrottleMax)?.Ac ?? 100;
-    public static uint? GetEpp() => Read(SubProcessor, PerfEpp)?.Ac;
-
-    /// <summary>Modo cujos valores batem com o plano ativo, ou null se for uma combinação personalizada.</summary>
-    public static uint? GetCpuMin() => Read(SubProcessor, ProcThrottleMin)?.Ac;
 
     /// <summary>Lê turbo, limite, EPP, CPU mínima (apenas AC) e resolve o modo ativo com uma única consulta ao plano ativo.</summary>
     public static PowerState ReadCurrentState() => ReadCurrentState(ActiveScheme, ReadPlanAc);
