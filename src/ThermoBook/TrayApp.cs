@@ -33,6 +33,8 @@ internal sealed class TrayApp : ApplicationContext
     private readonly System.Windows.Forms.Timer _timer = new() { Interval = 1000 };
     private Icon _icon;
     private double? _shownTemp;
+    private string? _shownStatus;
+    private string? _shownTip;
     private string _profileLabel = "?";
     private uint? _turbo;
     private int _ticks;
@@ -53,7 +55,7 @@ internal sealed class TrayApp : ApplicationContext
     private Snapshot? _lastPushedSnapshot;
     private volatile string _modeName = "";
     private DateTime _pruned;
-    private volatile string[] _running = []; // nomes dos processos abertos, lidos a cada 5 s fora da thread da interface
+    private volatile IReadOnlySet<string> _running = AutoMode.EmptyProcessSet; // nomes normalizados dos processos abertos, lidos a cada 5 s fora da thread da interface
 
     private bool IsExiting => Volatile.Read(ref _exiting) != 0;
 
@@ -295,7 +297,7 @@ internal sealed class TrayApp : ApplicationContext
         if (IsExiting) return;
         bool pollProcesses = BackgroundTimers.ShouldPollProcesses(_settings);
         if (BackgroundTimers.Apply(_processTimer, ref _processTimerActive, pollProcesses, 0, BackgroundTimers.ProcessPollPeriodMs) && !pollProcesses)
-            _running = [];
+            _running = AutoMode.EmptyProcessSet;
         BackgroundTimers.Apply(_historyTimer, ref _historyTimerActive, BackgroundTimers.ShouldRecordHistory(_settings),
             BackgroundTimers.HistoryRecordPeriodMs, BackgroundTimers.HistoryRecordPeriodMs);
     }
@@ -452,9 +454,9 @@ internal sealed class TrayApp : ApplicationContext
         if (IsExiting) return;
         try
         {
-            if (_settings.Auto is not { Enabled: true, Programs.Count: > 0 }) { _running = []; return; }
+            if (_settings.Auto is not { Enabled: true, Programs.Count: > 0 }) { _running = AutoMode.EmptyProcessSet; return; }
             var processes = Process.GetProcesses();
-            try { _running = processes.Select(p => p.ProcessName).ToArray(); }
+            try { _running = AutoMode.NormalizeSet(processes.Select(p => p.ProcessName)); }
             finally { foreach (var p in processes) p.Dispose(); }
         }
         catch (Exception ex) { Debug.WriteLine(ex); } // exceção no timer derrubaria o app
@@ -560,10 +562,28 @@ internal sealed class TrayApp : ApplicationContext
             _shownTemp = temp;
         }
 
-        string summary = $"{temp:0} °C · CPU {s.CpuUse:0}% · GPU {s.Gpu:0}% · RAM {s.RamPercent:0}%";
-        _status.Text = summary;
-        string tip = $"ThermoBook - {temp:0} °C\nCPU {s.CpuUse:0}% · GPU {s.Gpu:0}% · RAM {s.RamPercent:0}%\nPerfil: {_profileLabel}";
-        _tray.Text = tip.Length > 127 ? tip[..127] : tip; // limite do Windows para o tooltip
+        var (statusChanged, summary, tipChanged, tip) = PrepareTrayText(
+            temp, s.CpuUse, s.Gpu, s.RamPercent, _profileLabel, ref _shownStatus, ref _shownTip);
+        if (statusChanged) _status.Text = summary;
+        if (tipChanged) _tray.Text = tip;
+    }
+
+    /// <summary>Formata o status e o tooltip da bandeja (limitado a 127 caracteres) e indica o que mudou em relação ao que já está exibido.</summary>
+    internal static (bool StatusChanged, string Summary, bool TipChanged, string Tip) PrepareTrayText(
+        double temp, double cpuUse, double gpuUse, double ramPercent, string profileLabel,
+        ref string? shownStatus, ref string? shownTip)
+    {
+        string summary = $"{temp:0} °C · CPU {cpuUse:0}% · GPU {gpuUse:0}% · RAM {ramPercent:0}%";
+        string tip = $"ThermoBook - {temp:0} °C\nCPU {cpuUse:0}% · GPU {gpuUse:0}% · RAM {ramPercent:0}%\nPerfil: {profileLabel}";
+        if (tip.Length > 127) tip = tip[..127]; // limite do Windows para o tooltip
+
+        bool statusChanged = !string.Equals(shownStatus, summary, StringComparison.Ordinal);
+        if (statusChanged) shownStatus = summary;
+
+        bool tipChanged = !string.Equals(shownTip, tip, StringComparison.Ordinal);
+        if (tipChanged) shownTip = tip;
+
+        return (statusChanged, summary, tipChanged, tip);
     }
 
     private void ShowError(string message)

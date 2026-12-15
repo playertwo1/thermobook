@@ -563,20 +563,34 @@ internal sealed partial class MainForm : Form
         {
             _value.Text = value;
             _detail.Text = detail;
-            if (color is { } c) _value.ForeColor = _color = c;
+            bool colorChanged = false;
+            if (color is { } c)
+            {
+                colorChanged = c != _color;
+                _value.ForeColor = _color = c;
+            }
             AccessibleName = $"{_title}: {value}";
             AccessibleDescription = detail;
-            UpdateGraphAccessible();
-            _graph.InvalidateGraph();
+            if (_dayPoints is null)
+            {
+                UpdateGraphAccessible();
+                _graph.InvalidateGraph();
+            }
+            else if (colorChanged)
+            {
+                _graph.InvalidateGraph();
+            }
         }
 
         private List<(DateTime Time, double Value)>? _dayPoints;
+        private List<List<(DateTime Time, double Value)>>? _daySegments;
         private DateTime _dayNow;
 
         /// <summary>Série das últimas 24 h até <paramref name="now"/>; null volta ao gráfico ao vivo.</summary>
         public void ShowDay(List<(DateTime, double)>? points, DateTime now)
         {
             _dayPoints = points;
+            _daySegments = points is { Count: > 0 } ? HistoryReader.Segments(points) : null;
             _dayNow = now;
             UpdateGraphAccessible();
             _graph.InvalidateGraph();
@@ -623,7 +637,7 @@ internal sealed partial class MainForm : Form
             float X(DateTime t) => (float)(Math.Clamp((t - from).TotalMinutes / (24 * 60.0), 0, 1) * w);
             float Y(double v) => (float)(h - 1 - Math.Clamp((v - _min) / (_max - _min), 0, 1) * (h - 3));
             var (pen, fill) = SeriesTools();
-            foreach (var seg in HistoryReader.Segments(_dayPoints))
+            foreach (var seg in _daySegments ?? [])
             {
                 var pts = seg.Select(p => new PointF(X(p.Time), Y(p.Value))).ToArray();
                 if (pts.Length == 1) { g.FillEllipse(fill, pts[0].X - 2, pts[0].Y - 2, 4, 4); continue; }

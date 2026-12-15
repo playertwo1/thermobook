@@ -25,13 +25,34 @@ internal sealed class AutoMode
     /// <summary>O modo que as regras querem desde a última <see cref="Decide"/>; null se desligado ou sem regra.</summary>
     public PowerMode? Wanted => _active ? _last : null;
 
+    /// <summary>Conjunto vazio de nomes de processos já normalizados.</summary>
+    public static IReadOnlySet<string> EmptyProcessSet { get; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Normaliza os nomes dos processos (remove espaços e ".exe") uma única vez para consultas em O(1).</summary>
+    public static IReadOnlySet<string> NormalizeSet(IEnumerable<string> running)
+    {
+        var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var name in running)
+            set.Add(Normalize(name));
+        return set;
+    }
+
     /// <summary>O modo que as regras querem agora, ou null se nenhuma regra vale.</summary>
     public static PowerMode? Target(AutoRules rules, bool onAc, bool hot, IEnumerable<string> running)
     {
         if (hot) return PowerService.ModeByName("Frio");
-        var names = running.Select(Normalize).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        foreach (var rule in rules.Programs ?? [])
-            if (names.Contains(Normalize(rule.Process)) && PowerService.ModeByName(rule.Mode) is { } mode) return mode;
+        if (rules.Programs is not { Count: > 0 })
+            return PowerService.ModeByName(onAc ? rules.OnAc : rules.OnBattery);
+        return Target(rules, onAc, hot, NormalizeSet(running));
+    }
+
+    /// <summary>O modo que as regras querem agora usando processos já normalizados por <see cref="NormalizeSet"/>.</summary>
+    public static PowerMode? Target(AutoRules rules, bool onAc, bool hot, IReadOnlySet<string> running)
+    {
+        if (hot) return PowerService.ModeByName("Frio");
+        if (rules.Programs is { Count: > 0 } programs)
+            foreach (var rule in programs)
+                if (running.Contains(Normalize(rule.Process)) && PowerService.ModeByName(rule.Mode) is { } mode) return mode;
         return PowerService.ModeByName(onAc ? rules.OnAc : rules.OnBattery);
     }
 
@@ -43,7 +64,22 @@ internal sealed class AutoMode
             _active = false; // ao religar, aplica de novo o que as regras querem
             return null;
         }
-        var target = Target(rules, onAc, hot, running);
+        return ApplyTarget(Target(rules, onAc, hot, running));
+    }
+
+    /// <returns>O modo a aplicar agora usando processos já normalizados por <see cref="NormalizeSet"/>, ou null para não mexer.</returns>
+    public PowerMode? Decide(AutoRules? rules, bool onAc, bool hot, IReadOnlySet<string> running)
+    {
+        if (rules is not { Enabled: true })
+        {
+            _active = false; // ao religar, aplica de novo o que as regras querem
+            return null;
+        }
+        return ApplyTarget(Target(rules, onAc, hot, running));
+    }
+
+    private PowerMode? ApplyTarget(PowerMode? target)
+    {
         bool changed = !_active || target != _last;
         _active = true;
         _last = target;

@@ -4170,6 +4170,57 @@ public class AutoModeTests
         Assert.Equal(new ProgramRule("ffmpeg", "Frio"), Assert.Single(d.Programs!));
     }
 
+    [Fact]
+    public void NormalizeSet_e_sobrecargas_IReadOnlySet_batem_com_IEnumerable()
+    {
+        var casos = new (bool Tomada, bool Quente, string[] Abertos)[]
+        {
+            (false, false, []),
+            (true, false, []),
+            (true, false, ["explorer", "ffmpeg"]),
+            (false, false, [" FFMPEG.EXE "]),
+            (true, false, ["handbrake.exe"]),
+            (true, false, ["handbrake", "ffmpeg"]),
+            (true, true, ["handbrake"]),
+        };
+
+        foreach (var (tomada, quente, abertos) in casos)
+        {
+            var conjunto = abertos.Length == 0 ? AutoMode.EmptyProcessSet : AutoMode.NormalizeSet(abertos);
+            Assert.Equal(
+                Nome(AutoMode.Target(Regras, tomada, quente, abertos)),
+                Nome(AutoMode.Target(Regras, tomada, quente, conjunto)));
+        }
+
+        var auto = new AutoMode();
+        Assert.Equal("Equilibrado", Nome(auto.Decide(Regras, true, false, AutoMode.EmptyProcessSet)));
+        Assert.Null(auto.Decide(Regras, true, false, AutoMode.EmptyProcessSet));
+        var comFfmpeg = AutoMode.NormalizeSet(["  FFMPEG.EXE  "]);
+        Assert.Equal("Frio", Nome(auto.Decide(Regras, true, false, comFfmpeg)));
+        Assert.Null(auto.Decide(Regras, false, false, comFfmpeg));
+        Assert.Equal("Economia", Nome(auto.Decide(Regras, false, false, AutoMode.EmptyProcessSet)));
+        Assert.Null(auto.Decide(Regras with { Enabled = false }, false, false, AutoMode.EmptyProcessSet));
+        Assert.Equal("Economia", Nome(auto.Decide(Regras, false, false, AutoMode.EmptyProcessSet)));
+    }
+
+    [Fact]
+    public void Target_sem_regras_de_programa_retorna_antes_de_ler_processos()
+    {
+        static IEnumerable<string> NuncaIterar()
+        {
+            throw new InvalidOperationException("Não deveria iterar processos sem regras de programa.");
+#pragma warning disable CS0162
+            yield break;
+#pragma warning restore CS0162
+        }
+
+        var semProgramasNull = new AutoRules(Enabled: true, OnBattery: "Economia", OnAc: "Equilibrado", Programs: null);
+        var semProgramasVazio = new AutoRules(Enabled: true, OnBattery: "Economia", OnAc: "Equilibrado", Programs: []);
+
+        Assert.Equal("Equilibrado", Nome(AutoMode.Target(semProgramasNull, onAc: true, hot: false, NuncaIterar())));
+        Assert.Equal("Economia", Nome(AutoMode.Target(semProgramasVazio, onAc: false, hot: false, NuncaIterar())));
+    }
+
     private static string TempFile() => Path.Combine(Path.GetTempPath(), "thermobook-tests", Guid.NewGuid() + ".json");
 
     [Fact]
@@ -4539,6 +4590,84 @@ public class AccessibilityAndNavigationTests
         Assert.Contains("últimas 24 horas", form.TempGraph.AccessibleName);
         Assert.Contains("mínimo 55 °C", form.TempGraph.AccessibilityObject.Description);
         Assert.Contains("máximo 68 °C", form.TempGraph.AccessibilityObject.Description);
+    }
+
+    [Fact]
+    public void MainForm_DayMode_Push_so_invalida_graficos_ao_vivo_e_temperatura_ao_mudar_faixa()
+    {
+        using var form = new MainForm(_ => { }, (_, _) => { }, openFan: null, new Panel(), new Panel(), _ => []);
+        form.Show();
+
+        form.Push(new Snapshot(40, 3.0, 105, 12, 12, 0, 2e9, 16e9, 32e9, 15, 1e6, 2e6, 300e9, [65, 62]));
+        form.SetDayMode(true);
+        var now = new DateTime(2026, 11, 18, 12, 0, 0);
+        form.ApplyDay([new(now.AddMinutes(-5), 55, 25, 10, 40), new(now, 68, 60, 12, 45)], now);
+
+        string? dayTempAccessibleName = form.TempGraph.AccessibleName;
+        string? dayCpuAccessibleName = form.CpuGraph.AccessibleName;
+
+        // Mesma faixa de cor da temperatura (< 75 °C): só Disco e Bateria (ao vivo) invalidam.
+        int beforeSameColor = form.TotalGraphInvalidations;
+        form.Push(new Snapshot(45, 3.1, 108, 18, 18, 0, 2e9, 17e9, 32e9, 25, 1e6, 2e6, 300e9, [70, 66]));
+        Assert.Equal(beforeSameColor + 2, form.TotalGraphInvalidations);
+        Assert.Equal("70 °C", form.TempValueText);
+        Assert.Equal(dayTempAccessibleName, form.TempGraph.AccessibleName);
+        Assert.Equal(dayCpuAccessibleName, form.CpuGraph.AccessibleName);
+
+        // Cruzou 75 °C (TempOk -> TempWarm): Disco, Bateria e Temperatura invalidam, preservando resumo de 24 h.
+        int beforeWarm = form.TotalGraphInvalidations;
+        form.Push(new Snapshot(55, 3.4, 115, 30, 30, 0, 2e9, 18e9, 32e9, 30, 1e6, 2e6, 300e9, [78, 74]));
+        Assert.Equal(beforeWarm + 3, form.TotalGraphInvalidations);
+        Assert.Equal(Theme.TempWarm, form.TempCardMeta.Color);
+        Assert.Equal(dayTempAccessibleName, form.TempGraph.AccessibleName);
+
+        // Cruzou 90 °C (TempWarm -> TempHot): invalida Temperatura junto dos 2 cartões ao vivo.
+        int beforeHot = form.TotalGraphInvalidations;
+        form.Push(new Snapshot(80, 3.6, 120, 50, 50, 0, 2e9, 20e9, 32e9, 35, 1e6, 2e6, 300e9, [92, 88]));
+        Assert.Equal(beforeHot + 3, form.TotalGraphInvalidations);
+        Assert.Equal(Theme.TempHot, form.TempCardMeta.Color);
+        Assert.Equal(dayTempAccessibleName, form.TempGraph.AccessibleName);
+
+        // Permaneceu acima de 90 °C (TempHot -> TempHot): volta a invalidar apenas Disco e Bateria.
+        int beforeStillHot = form.TotalGraphInvalidations;
+        form.Push(new Snapshot(82, 3.6, 120, 52, 52, 0, 2e9, 20e9, 32e9, 36, 1e6, 2e6, 300e9, [94, 90]));
+        Assert.Equal(beforeStillHot + 2, form.TotalGraphInvalidations);
+        Assert.Equal(dayTempAccessibleName, form.TempGraph.AccessibleName);
+    }
+
+    [Fact]
+    public void TrayApp_PrepareTrayText_pula_escritas_quando_texto_nao_muda_e_respeita_limite_de_127()
+    {
+        string? shownStatus = null;
+        string? shownTip = null;
+
+        var first = TrayApp.PrepareTrayText(65, 20.1, 10.2, 45.3, "Equilibrado", ref shownStatus, ref shownTip);
+        Assert.True(first.StatusChanged);
+        Assert.True(first.TipChanged);
+        Assert.Equal("65 °C · CPU 20% · GPU 10% · RAM 45%", first.Summary);
+        Assert.Equal("ThermoBook - 65 °C\nCPU 20% · GPU 10% · RAM 45%\nPerfil: Equilibrado", first.Tip);
+
+        // Valores que arredondam para o mesmo texto não devem disparar escrita.
+        var unchanged = TrayApp.PrepareTrayText(65, 20.4, 10.1, 45.4, "Equilibrado", ref shownStatus, ref shownTip);
+        Assert.False(unchanged.StatusChanged);
+        Assert.False(unchanged.TipChanged);
+
+        // Mudança apenas no rótulo do perfil atualiza só o tooltip da bandeja.
+        var profileChanged = TrayApp.PrepareTrayText(65, 20.4, 10.1, 45.4, "Frio · automático", ref shownStatus, ref shownTip);
+        Assert.False(profileChanged.StatusChanged);
+        Assert.True(profileChanged.TipChanged);
+        Assert.Contains("Perfil: Frio · automático", profileChanged.Tip);
+
+        // Tooltip maior que 127 caracteres é cortado antes da comparação.
+        string longProfile = new('A', 140);
+        var clipped = TrayApp.PrepareTrayText(65, 20.4, 10.1, 45.4, longProfile, ref shownStatus, ref shownTip);
+        Assert.False(clipped.StatusChanged);
+        Assert.True(clipped.TipChanged);
+        Assert.Equal(127, clipped.Tip.Length);
+
+        var clippedAgain = TrayApp.PrepareTrayText(65, 20.4, 10.1, 45.4, longProfile + "BBB", ref shownStatus, ref shownTip);
+        Assert.False(clippedAgain.StatusChanged);
+        Assert.False(clippedAgain.TipChanged);
     }
 
     [Fact]
