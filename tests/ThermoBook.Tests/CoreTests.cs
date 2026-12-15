@@ -3232,18 +3232,28 @@ public class TweaksTests
     private static readonly BloatApp[] Apps = [new("A", "App A", "A_1"), new("B", "App B", "B_1")];
 
     [Fact]
-    public async Task Apps_vem_desmarcados_e_nenhum_e_removido_sem_marcar()
+    public async Task Abrir_ToolsPage_deixa_tudo_desmarcado_e_rodape_so_com_Defender()
     {
         using var raiz = new Raiz();
         List<string> elevadas = [], removidos = [], perguntas = [];
         using var tela = Tela(raiz, elevadas, removidos, confirma: true, perguntas);
         tela.ShowApps(Apps);
 
+        Assert.All(tela.TweakBoxes.Values, b => Assert.False(b.Checked));
+        Assert.False(tela.Trim.Checked);
+        Assert.False(tela.Recycle.Checked);
         Assert.All(tela.AppBoxes, a => Assert.False(a.Box.Checked));
-        await tela.ApplyAsync();
+        Assert.Same(tela.DefenderLabel, Assert.Single(tela.BottomBar.Controls.Cast<Control>()));
+
+        await tela.ApplyTweaksAsync();
+        Assert.Equal("Nada marcado.", tela.TweaksStatus.Text);
+        Assert.Empty(elevadas);
+
+        await tela.RemoveAppsAsync();
+        Assert.Equal("Nenhum app marcado.", tela.AppsStatus.Text);
         Assert.Empty(removidos);
         Assert.Empty(perguntas);
-        Assert.Equal(["otimizacao-entrega-trim"], elevadas);
+        Assert.Empty(elevadas);
     }
 
     // ---- limpeza automática (14.2) ----
@@ -3314,6 +3324,7 @@ public class TweaksTests
         await tela.ApplyScheduleAsync();
         Assert.Equal(["limpeza-agendar:semanal:3:8:30"], elevadas);
         Assert.Equal(new CleanupSchedule(ScheduleFrequency.Weekly, 3, 8, 30), ag.Salva);
+        Assert.Equal("Limpeza agendada.", tela.ScheduleStatus.Text);
     }
 
     [Fact]
@@ -3341,6 +3352,7 @@ public class TweaksTests
         await tela.ApplyScheduleAsync();
         Assert.Equal(anterior, ag.Salva);
         Assert.Equal(1, tela.ScheduleKind.SelectedIndex); // voltou ao que está valendo
+        Assert.Equal("Cancelado", tela.ScheduleStatus.Text);
     }
 
     [Fact]
@@ -3364,6 +3376,7 @@ public class TweaksTests
         using var tela = TelaAgenda(raiz, new(), elevadas);
         await tela.ApplyScheduleAsync();
         Assert.Empty(elevadas);
+        Assert.Equal("A limpeza automática já está desligada.", tela.ScheduleStatus.Text);
     }
 
     [Fact]
@@ -3379,7 +3392,7 @@ public class TweaksTests
     }
 
     [Fact]
-    public async Task Remove_so_o_marcado_depois_de_confirmar()
+    public async Task Remove_so_o_marcado_depois_de_confirmar_sem_tocar_registro_nem_UAC()
     {
         using var raiz = new Raiz();
         List<string> elevadas = [], removidos = [], perguntas = [];
@@ -3387,9 +3400,12 @@ public class TweaksTests
         tela.ShowApps(Apps);
         tela.AppBoxes[1].Box.Checked = true;
 
-        await tela.ApplyAsync();
+        await tela.RemoveAppsAsync();
         Assert.Equal(["B_1"], removidos);
         Assert.Contains(ToolsPage.RemoveWarning, Assert.Single(perguntas));
+        Assert.Empty(elevadas);
+        Assert.All(Tweaks.All, t => Assert.Null(raiz.Valor(t)));
+        Assert.Contains("Removido: App B.", tela.AppsStatus.Text);
     }
 
     [Fact]
@@ -3401,7 +3417,7 @@ public class TweaksTests
         tela.ShowApps(Apps);
         tela.AppBoxes[0].Box.Checked = true;
 
-        await tela.ApplyAsync();
+        await tela.RemoveAppsAsync();
         Assert.Empty(removidos);
         Assert.Empty(elevadas);
         Assert.Null(raiz.Valor(Tweaks.All[0]));
@@ -3418,6 +3434,7 @@ public class TweaksTests
         await tela.CleanAsync();
         Assert.Equal(["limpeza"], elevadas);
         Assert.Empty(perguntas);
+        Assert.Equal("ok", tela.CleanStatus.Text);
     }
 
     [Theory]
@@ -3439,18 +3456,144 @@ public class TweaksTests
     public async Task Tela_aplica_e_desfaz_os_ajustes_da_conta_sem_UAC()
     {
         using var raiz = new Raiz();
-        List<string> elevadas = [], removidos = [];
-        using var tela = Tela(raiz, elevadas, removidos, confirma: true);
+        List<string> elevadas = [], removidos = [], perguntas = [];
+        using var tela = Tela(raiz, elevadas, removidos, confirma: true, perguntas);
         foreach (var (t, box) in tela.TweakBoxes) box.Checked = !t.Machine;
         tela.Trim.Checked = false;
 
-        await tela.ApplyAsync();
+        await tela.ApplyTweaksAsync();
         Assert.Empty(elevadas);
         Assert.All(Tweaks.All.Where(t => !t.Machine), t => Assert.Equal(t.Value, raiz.Valor(t)));
+        Assert.All(Tweaks.All.Where(t => !t.Machine), t =>
+        {
+            Assert.EndsWith("(aplicado)", tela.TweakBoxes[t].Text);
+            Assert.False(tela.TweakBoxes[t].Checked);
+        });
 
         await tela.UndoAsync();
+        Assert.Single(perguntas);
+        Assert.Contains("Não pede permissão de administrador", perguntas[0]);
         Assert.Empty(elevadas); // nada de máquina no backup: não pede UAC
         Assert.All(Tweaks.All, t => Assert.Null(raiz.Valor(t)));
+        Assert.All(Tweaks.All.Where(t => !t.Machine), t => Assert.DoesNotContain("(aplicado)", tela.TweakBoxes[t].Text));
+    }
+
+    [Fact]
+    public async Task Marcar_nao_aplicados_marca_so_HKCU_pendentes_sem_elevados()
+    {
+        using var raiz = new Raiz();
+        List<string> elevadas = [], removidos = [];
+        using var tela = Tela(raiz, elevadas, removidos, confirma: true);
+        var primeiro = Tweaks.All.First(t => !t.Machine);
+        tela.TweakBoxes[primeiro].Checked = true;
+        await tela.ApplyTweaksAsync();
+
+        tela.SelectUnappliedTweaks();
+
+        Assert.False(tela.TweakBoxes[primeiro].Checked);
+        Assert.All(Tweaks.All.Where(t => !t.Machine && t != primeiro), t => Assert.True(tela.TweakBoxes[t].Checked));
+        Assert.All(Tweaks.All.Where(t => t.Machine), t => Assert.False(tela.TweakBoxes[t].Checked));
+        Assert.False(tela.Trim.Checked);
+        Assert.Empty(elevadas);
+    }
+
+    [Fact]
+    public async Task Desfazer_seletivo_reverte_so_marcados_e_so_usa_UAC_com_ajuste_de_maquina()
+    {
+        using var raiz = new Raiz();
+        List<string> elevadas = [], removidos = [], perguntas = [];
+        using var tela = Tela(raiz, elevadas, removidos, confirma: true, perguntas);
+
+        var hkcu = Tweaks.All.Where(t => !t.Machine).Take(2).ToArray();
+        var machine = Tweaks.All.First(t => t.Machine);
+        tela.TweakBoxes[hkcu[0]].Checked = true;
+        tela.TweakBoxes[hkcu[1]].Checked = true;
+        await tela.ApplyTweaksAsync();
+        Assert.True(Tweaks.ApplyMachine(raiz.Key));
+
+        // Marca só o primeiro ajuste HKCU aplicado: não deve desfazer o segundo nem pedir UAC
+        tela.TweakBoxes[hkcu[0]].Checked = true;
+        await tela.UndoAsync();
+        Assert.Single(perguntas);
+        Assert.Empty(elevadas);
+        Assert.Null(raiz.Valor(hkcu[0]));
+        Assert.Equal(hkcu[1].Value, raiz.Valor(hkcu[1]));
+        Assert.False(tela.TweakBoxes[hkcu[0]].Checked);
+
+        // Marca o ajuste de máquina aplicado: deve confirmar com aviso de UAC e chamar otimizacao-desfazer
+        tela.TweakBoxes[machine].Checked = true;
+        await tela.UndoAsync();
+        Assert.Equal(2, perguntas.Count);
+        Assert.Contains("administrador", perguntas[1]);
+        Assert.Equal(["otimizacao-desfazer"], elevadas);
+        Assert.False(tela.TweakBoxes[machine].Checked);
+    }
+
+    [Fact]
+    public async Task Desfazer_sem_marcados_pede_confirmacao_e_respeita_cancelamento()
+    {
+        using var raiz = new Raiz();
+        List<string> elevadas = [], removidos = [], perguntas = [];
+        bool confirma = false;
+        using var tela = new ToolsPage(new(), _ => { }, raiz.Key,
+            elevated: task => { elevadas.Add(task); return Task.FromResult(new TaskReport(TaskOutcome.Ok, "ok")); },
+            listApps: () => [], removeApp: n => { removidos.Add(n); return Task.CompletedTask; },
+            defenderStatus: () => "", confirm: q => { perguntas.Add(q); return confirma; });
+
+        // Sem nenhum backup: não pergunta nada nem chama UAC
+        await tela.UndoAsync();
+        Assert.Empty(perguntas);
+        Assert.Equal("Nenhum ajuste aplicado para desfazer.", tela.TweaksStatus.Text);
+
+        var primeiro = Tweaks.All.First(t => !t.Machine);
+        tela.TweakBoxes[primeiro].Checked = true;
+        await tela.ApplyTweaksAsync();
+        Assert.True(Tweaks.ApplyMachine(raiz.Key));
+
+        // Cancelar confirmação mantém tudo aplicado e não chama UAC
+        await tela.UndoAsync();
+        Assert.Single(perguntas);
+        Assert.Contains("administrador", perguntas[0]);
+        Assert.Equal(primeiro.Value, raiz.Valor(primeiro));
+        Assert.Empty(elevadas);
+
+        // Confirmar reverte HKCU e chama otimizacao-desfazer
+        confirma = true;
+        await tela.UndoAsync();
+        Assert.Null(raiz.Valor(primeiro));
+        Assert.Equal(["otimizacao-desfazer"], elevadas);
+    }
+
+    [Fact]
+    public async Task Limpeza_e_agendamento_mostram_Trabalhando_e_desabilitam_botoes_enquanto_rodam()
+    {
+        using var raiz = new Raiz();
+        var pendente = new TaskCompletionSource<TaskReport>();
+        CleanupSchedule? salva = null;
+        using var tela = new ToolsPage(new(), _ => { }, raiz.Key,
+            elevated: _ => pendente.Task,
+            listApps: () => [], removeApp: _ => Task.CompletedTask, defenderStatus: () => "", confirm: _ => true,
+            getSchedule: () => salva, setSchedule: s => salva = s, readLog: () => null);
+
+        Button[] acoes = [tela.CleanButton, tela.ScheduleApply, tela.ApplyTweaksButton, tela.UndoTweaksButton, tela.SelectUnappliedButton, tela.RemoveAppsButton];
+
+        var limpeza = tela.CleanAsync();
+        Assert.Equal("Trabalhando...", tela.CleanStatus.Text);
+        Assert.All(acoes, b => Assert.False(b.Enabled));
+        pendente.SetResult(new(TaskOutcome.Ok, "1,2 GB liberados"));
+        await limpeza;
+        Assert.Equal("1,2 GB liberados", tela.CleanStatus.Text);
+        Assert.All(acoes, b => Assert.True(b.Enabled));
+
+        pendente = new();
+        tela.ScheduleKind.SelectedIndex = 1;
+        var agendamento = tela.ApplyScheduleAsync();
+        Assert.Equal("Trabalhando...", tela.ScheduleStatus.Text);
+        Assert.All(acoes, b => Assert.False(b.Enabled));
+        pendente.SetResult(new(TaskOutcome.Ok, "Agendamento salvo."));
+        await agendamento;
+        Assert.Equal("Agendamento salvo.", tela.ScheduleStatus.Text);
+        Assert.All(acoes, b => Assert.True(b.Enabled));
     }
 }
 
