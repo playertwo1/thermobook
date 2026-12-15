@@ -518,16 +518,23 @@ internal sealed class TrayApp : ApplicationContext
         RunAutoMode();
         UpdateIcon(force: false);
 
+        var error = _sensors.LastError;
+        _panel.SetSensorError(error);
+
         var s = _sensors.Latest;
-        if (s is null) return;
+        if (s is null)
+        {
+            _flyout.UpdateError(error);
+            return;
+        }
         if (!ReferenceEquals(s, _lastPushedSnapshot))
         {
             _lastPushedSnapshot = s;
             _panel.Push(s);
         }
         if (_pill.Visible) _pill.Push(s);
-        _flyout.Update(s);
-        if (_alert.Check(s.TempMax, DateTime.Now)) OnOverheat(s.TempMax);
+        _flyout.Update(s, error);
+        if (s.TempMax is { } temp && _alert.Check(temp, DateTime.Now)) OnOverheat(temp);
     }
 
     private void OnOverheat(double celsius)
@@ -548,9 +555,9 @@ internal sealed class TrayApp : ApplicationContext
     private void UpdateIcon(bool force)
     {
         var s = _sensors.Latest;
-        if (s is null) return;
+        var error = _sensors.LastError;
 
-        double temp = Math.Round(s.TempMax);
+        double? temp = s?.TempMax is { } t ? Math.Round(t) : null;
         if (force || temp != _shownTemp)
         {
             var old = _icon;
@@ -560,10 +567,43 @@ internal sealed class TrayApp : ApplicationContext
             _shownTemp = temp;
         }
 
-        string summary = $"{temp:0} °C · CPU {s.CpuUse:0}% · GPU {s.Gpu:0}% · RAM {s.RamPercent:0}%";
-        _status.Text = summary;
-        string tip = $"ThermoBook - {temp:0} °C\nCPU {s.CpuUse:0}% · GPU {s.Gpu:0}% · RAM {s.RamPercent:0}%\nPerfil: {_profileLabel}";
-        _tray.Text = tip.Length > 127 ? tip[..127] : tip; // limite do Windows para o tooltip
+        var (statusText, tipText) = FormatTrayStatus(s, _profileLabel, error);
+        _status.Text = statusText;
+        _tray.Text = tipText;
+    }
+
+    /// <summary>Monta o resumo do menu e o tooltip da bandeja (máx. 127 caracteres), cobrindo sensores ausentes e erros WMI.</summary>
+    internal static (string StatusText, string TooltipText) FormatTrayStatus(Snapshot? s, string profileLabel, string? sensorError)
+    {
+        bool hasError = !string.IsNullOrWhiteSpace(sensorError);
+        string status, tip;
+
+        if (s is null)
+        {
+            if (hasError)
+            {
+                status = "Erro ao ler sensores (WMI)";
+                tip = $"ThermoBook - Erro nos sensores\n{sensorError!.Trim()}\nPerfil: {profileLabel}";
+            }
+            else
+            {
+                status = "Lendo sensores...";
+                tip = "ThermoBook";
+            }
+        }
+        else
+        {
+            string tempText = s.TempMax is { } t ? $"{Math.Round(t):0} °C" : "--";
+            string ramText = s.RamPercent is { } r ? $"{r:0}%" : "--";
+            string summary = $"{tempText} · CPU {s.CpuUse:0}% · GPU {s.Gpu:0}% · RAM {ramText}";
+            status = hasError ? $"{summary} · Erro WMI" : summary;
+            tip = hasError
+                ? $"ThermoBook - {tempText}\nCPU {s.CpuUse:0}% · GPU {s.Gpu:0}% · RAM {ramText}\nAviso: erro nos sensores\nPerfil: {profileLabel}"
+                : $"ThermoBook - {tempText}\nCPU {s.CpuUse:0}% · GPU {s.Gpu:0}% · RAM {ramText}\nPerfil: {profileLabel}";
+        }
+
+        if (tip.Length > 127) tip = tip[..127]; // limite do Windows para o tooltip
+        return (status, tip);
     }
 
     private void ShowError(string message)

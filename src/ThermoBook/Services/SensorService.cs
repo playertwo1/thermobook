@@ -13,8 +13,8 @@ internal sealed record Snapshot(
     double DiskActive, double DiskRead, double DiskWrite, double CFree,
     double[] Temps, double? GpuTemp = null)
 {
-    public double TempMax => Temps.Length > 0 ? Temps.Max() : 0;
-    public double RamPercent => RamTotal > 0 ? RamUsed / RamTotal * 100 : 0;
+    public double? TempMax => Temps.Length > 0 ? Temps.Max() : null;
+    public double? RamPercent => RamTotal > 0 ? RamUsed / RamTotal * 100 : null;
     public bool InTurbo => CpuPerf > 101;
 }
 
@@ -68,12 +68,13 @@ internal sealed partial class SensorService : IDisposable
     private readonly int _joinTimeoutMs;
     private volatile bool _uiVisible = true;
     private volatile Snapshot? _latest;
+    private volatile string? _lastError;
     private readonly NvidiaSensor _nvidia;
     private int _disposed;
     private int _wakeCleanup; // 0 = ativo, 1 = posse transferida para Loop(), 2 = Loop() já encerrou
 
     public Snapshot? Latest => _latest;
-    public string? LastError { get; private set; }
+    public string? LastError => _lastError;
     internal bool IsWakeDisposed => _wake.SafeWaitHandle.IsClosed;
 
     public SensorService() : this((Func<bool, CancellationToken, Snapshot>?)null, null, DefaultJoinTimeoutMs) { }
@@ -130,7 +131,7 @@ internal sealed partial class SensorService : IDisposable
                     var snapshot = _readSnapshot(_uiVisible, token);
                     if (token.IsCancellationRequested) break;
                     _latest = snapshot with { GpuTemp = _nvidia.Read() }; // NVML só nesta thread
-                    LastError = null;
+                    _lastError = _wmi.ActiveError(_uiVisible);
                 }
                 catch (OperationCanceledException) when (token.IsCancellationRequested)
                 {
@@ -139,7 +140,7 @@ internal sealed partial class SensorService : IDisposable
                 catch (Exception ex)
                 {
                     _wmi.ResetAll();
-                    LastError = ex.Message;
+                    _lastError = FormatLoopError(ex);
                 }
                 if (token.IsCancellationRequested) break;
                 try
@@ -335,14 +336,55 @@ internal sealed partial class SensorService : IDisposable
         ManagementStatus.InvalidQuery or
         ManagementStatus.NotSupported);
 
-    /// <summary>Cinco sessões WMI isoladas (uma por consulta paralela) para evitar compartilhamento de <see cref="ManagementScope"/> entre threads.</summary>
-    private sealed class WmiSessions
+    /// <summary>Transforma erros de coleta em mensagem curta em português, sem pilha técnica nem código COM bruto.</summary>
+    internal static string FormatLoopError(Exception ex) => ex switch
     {
-        public WmiSession Cpu { get; } = new();
-        public WmiSession GpuEngines { get; } = new();
-        public WmiSession GpuMemory { get; } = new();
-        public WmiSession Disk { get; } = new();
-        public WmiSession Thermal { get; } = new();
+        ManagementException mex => FormatWmiStatusError("sensores", mex.ErrorCode),
+        COMException => "Falha de comunicação WMI ao ler sensores.",
+        _ => FirstLine(ex.Message) is { Length: > 0 } msg ? msg : "Falha ao ler sensores.",
+    };
+
+    internal static string FormatWmiStatusError(string sensorName, ManagementStatus status) => status switch
+    {
+        ManagementStatus.AccessDenied => $"Sem permissão para ler {sensorName} via WMI.",
+        ManagementStatus.Timedout => $"Tempo esgotado ao ler {sensorName} via WMI.",
+        ManagementStatus.ServerTooBusy => $"Serviço WMI ocupado ao ler {sensorName}.",
+        ManagementStatus.TransportFailure or ManagementStatus.ProviderFailure or ManagementStatus.Failed =>
+            $"Falha de comunicação WMI ao ler {sensorName}.",
+        _ => $"Falha ao ler {sensorName} via WMI ({status}).",
+    };
+
+    private static string FirstLine(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return string.Empty;
+        int nl = text.IndexOfAny(['\r', '\n']);
+        return (nl >= 0 ? text[..nl] : text).Trim();
+    }
+
+    /// <summary>Cinco sessões WMI isoladas (uma por consulta paralela) para evitar compartilhamento de <see cref="ManagementScope"/> entre threads.</summary>
+    internal sealed class WmiSessions
+    {
+        public WmiSession Cpu { get; } = new("CPU");
+        public WmiSession GpuEngines { get; } = new("GPU");
+        public WmiSession GpuMemory { get; } = new("memória da GPU");
+        public WmiSession Disk { get; } = new("disco");
+        public WmiSession Thermal { get; } = new("temperatura");
+
+        public string? ActiveError(bool includeUiOnlySensors)
+        {
+            WmiSession[] active = includeUiOnlySensors
+                ? [Thermal, Cpu, GpuEngines, GpuMemory, Disk]
+                : [Thermal, Cpu, GpuEngines];
+
+            List<string>? errors = null;
+            foreach (var session in active)
+            {
+                if (session.LastError is not { Length: > 0 } err) continue;
+                errors ??= [];
+                if (!errors.Contains(err)) errors.Add(err);
+            }
+            return errors is null ? null : string.Join(" ", errors);
+        }
 
         public void ResetAll()
         {
@@ -355,11 +397,16 @@ internal sealed partial class SensorService : IDisposable
     }
 
     /// <summary>Mantém um <see cref="ManagementScope"/> dedicado a uma consulta, reconectando apenas em falhas transitórias.</summary>
-    private sealed class WmiSession
+    internal sealed class WmiSession(string sensorName = "sensores")
     {
         private readonly object _gate = new();
         private ManagementScope? _scope;
         private volatile bool _disabled;
+        private volatile string? _lastError;
+
+        public string SensorName { get; } = sensorName;
+        public bool IsDisabled => _disabled;
+        public string? LastError => _lastError;
 
         public ManagementScope Connect()
         {
@@ -388,16 +435,17 @@ internal sealed partial class SensorService : IDisposable
                         list.Add(project(obj));
                     }
                 }
+                ClearError();
                 return list;
             }
             catch (ManagementException ex)
             {
                 HandleManagementException(ex);
-                return []; // classe inexistente nesta máquina (ex.: VM sem contadores de GPU): só esse cartão fica zerado
+                return []; // classe inexistente nesta máquina (ex.: VM sem contadores de GPU): só esse cartão fica sem leitura
             }
             catch (COMException)
             {
-                Reset();
+                RecordComError();
                 return [];
             }
         }
@@ -413,9 +461,11 @@ internal sealed partial class SensorService : IDisposable
                 {
                     using (obj)
                     {
+                        ClearError();
                         return project(obj);
                     }
                 }
+                ClearError();
                 return null;
             }
             catch (ManagementException ex)
@@ -425,18 +475,35 @@ internal sealed partial class SensorService : IDisposable
             }
             catch (COMException)
             {
-                Reset();
+                RecordComError();
                 return null;
             }
         }
 
-        private void HandleManagementException(ManagementException ex)
+        private void HandleManagementException(ManagementException ex) => RecordManagementError(ex.ErrorCode);
+
+        internal void RecordManagementError(ManagementStatus status)
         {
-            if (ex.ErrorCode == ManagementStatus.InvalidClass)
+            if (status == ManagementStatus.InvalidClass)
+            {
                 _disabled = true;
-            else if (ShouldResetScope(ex.ErrorCode))
-                Reset();
+                _lastError = null;
+            }
+            else
+            {
+                if (ShouldResetScope(status))
+                    Reset();
+                _lastError = FormatWmiStatusError(SensorName, status);
+            }
         }
+
+        internal void RecordComError()
+        {
+            Reset();
+            _lastError = $"Falha de comunicação WMI ao ler {SensorName}.";
+        }
+
+        internal void ClearError() => _lastError = null;
 
         public void Reset()
         {

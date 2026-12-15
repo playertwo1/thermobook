@@ -411,6 +411,58 @@ public class MainFormTests
     }
 
     [Fact]
+    public void Sensores_ausentes_mostram_tracos_em_cinza_e_nao_gravam_zero_no_grafico()
+    {
+        using var form = Painel();
+        form.Show();
+
+        var semSensores = new Snapshot(25, 2.4, 95, 10, 8, 2, 1e9, 0, 0, 5, 1e6, 2e6, 400e9, []);
+        form.Push(semSensores);
+
+        Assert.Equal(0, form.TempHistoryCount);
+        Assert.Equal(0, form.RamHistoryCount);
+        Assert.Equal("--", form.TempValueText);
+        Assert.Equal("Sensor indisponível", form.TempDetailText);
+        Assert.Equal(Theme.Muted, form.TempCardMeta.Color);
+        Assert.Equal("--", form.RamValueText);
+        Assert.Equal("Leitura indisponível", form.RamDetailText);
+        Assert.Equal(Theme.Muted, form.RamCardMeta.Color);
+
+        // Quando os sensores voltam, o cartão restaura a cor e volta a gravar pontos.
+        var normal = semSensores with { Temps = [55], RamUsed = 16e9, RamTotal = 32e9 };
+        form.Push(normal);
+
+        Assert.Equal(1, form.TempHistoryCount);
+        Assert.Equal(1, form.RamHistoryCount);
+        Assert.Equal("55 °C", form.TempValueText);
+        Assert.Equal(Theme.TempOk, form.TempCardMeta.Color);
+        Assert.Equal("50%", form.RamValueText);
+        Assert.Equal(Theme.Ram, form.RamCardMeta.Color);
+    }
+
+    [Fact]
+    public void SetSensorError_mostra_aviso_em_ambar_com_tooltip_e_limpa_ao_recuperar()
+    {
+        using var form = Painel();
+        form.Show();
+
+        form.SetSensorError("Tempo esgotado ao ler temperatura via WMI.");
+        Assert.Equal(Theme.TempWarm, form.StatusColor);
+        Assert.Equal("Aviso: erro ao ler sensores (WMI)", form.StatusText);
+        Assert.Equal("Tempo esgotado ao ler temperatura via WMI.", form.StatusToolTip);
+
+        form.Push(new Snapshot(20, 2.4, 95, 5, 5, 0, 1e9, 8e9, 16e9, 3, 1e5, 2e5, 200e9, [50]));
+        Assert.Equal(Theme.TempWarm, form.StatusColor);
+        Assert.Contains("Aviso: erro ao ler sensores (WMI)", form.StatusText);
+        Assert.Contains("Última leitura", form.StatusText);
+
+        form.SetSensorError(null);
+        Assert.Equal(Theme.Muted, form.StatusColor);
+        Assert.Contains("Atualizado", form.StatusText);
+        Assert.True(string.IsNullOrEmpty(form.StatusToolTip));
+    }
+
+    [Fact]
     public void Close_from_another_program_only_hides()
     {
         // Regressão: WM_CLOSE sem SC_CLOSE chega como TaskManagerClosing; o painel era descartado e o "abrir" seguinte derrubava o app.
@@ -979,6 +1031,33 @@ public class TrayIconRendererTests
         Assert.True(Colored(0, size / 4) > 0, "primeiro dígito ausente");
         Assert.True(Colored(size * 3 / 4, size) > 0, "segundo dígito ausente");
     }
+
+    [Fact]
+    public void FormatTrayStatus_formata_tracos_para_sensores_ausentes_e_erros_WMI_inclusive_sem_snapshot()
+    {
+        var (initStatus, initTip) = TrayApp.FormatTrayStatus(null, "Equilibrado", null);
+        Assert.Equal("Lendo sensores...", initStatus);
+        Assert.Equal("ThermoBook", initTip);
+
+        var (errNoSnapStatus, errNoSnapTip) = TrayApp.FormatTrayStatus(null, "Equilibrado", "Tempo esgotado ao ler temperatura via WMI.");
+        Assert.Equal("Erro ao ler sensores (WMI)", errNoSnapStatus);
+        Assert.Contains("Erro nos sensores", errNoSnapTip);
+        Assert.Contains("Tempo esgotado", errNoSnapTip);
+        Assert.True(errNoSnapTip.Length <= 127);
+
+        var missing = new Snapshot(12, 2.0, 90, 5, 5, 0, 1e9, 0, 0, 2, 0, 0, 100e9, []);
+        var (missingStatus, missingTip) = TrayApp.FormatTrayStatus(missing, "Frio", null);
+        Assert.Equal("-- · CPU 12% · GPU 5% · RAM --", missingStatus);
+        Assert.DoesNotContain("0 °C", missingStatus);
+        Assert.DoesNotContain("RAM 0%", missingStatus);
+        Assert.Contains("ThermoBook - --", missingTip);
+        Assert.Contains("RAM --", missingTip);
+
+        var (errSnapStatus, errSnapTip) = TrayApp.FormatTrayStatus(missing, new string('A', 140), "Falha WMI");
+        Assert.Contains("Erro WMI", errSnapStatus);
+        Assert.Contains("Aviso: erro nos sensores", errSnapTip);
+        Assert.Equal(127, errSnapTip.Length);
+    }
 }
 
 public class SensorServiceTests
@@ -1014,13 +1093,13 @@ public class SensorServiceTests
         Assert.Equal(0, s.GpuMem);
         Assert.Equal(0, s.RamUsed);
         Assert.Equal(0, s.RamTotal);
-        Assert.Equal(0, s.RamPercent);
+        Assert.Null(s.RamPercent);
         Assert.Equal(0, s.DiskActive);
         Assert.Equal(0, s.DiskRead);
         Assert.Equal(0, s.DiskWrite);
         Assert.Equal(0, s.CFree);
         Assert.Empty(s.Temps);
-        Assert.Equal(0, s.TempMax);
+        Assert.Null(s.TempMax);
         Assert.Null(s.GpuTemp);
     }
 
@@ -1490,6 +1569,79 @@ public class SensorServiceTests
         Assert.Equal(loopThreadId, nvmlApi.DisposeThreadId);
         Assert.NotEqual(Environment.CurrentManagedThreadId, nvmlApi.DisposeThreadId);
         Assert.True(SpinWait.SpinUntil(() => service.IsWakeDisposed, TimeSpan.FromSeconds(5)));
+    }
+
+    [Fact]
+    public void Snapshot_TempMax_e_RamPercent_retornam_null_quando_ausentes_e_valor_quando_presentes()
+    {
+        var semDados = new Snapshot(10, 2.0, 90, 5, 5, 0, 0, 0, 0, 0, 0, 0, 0, []);
+        Assert.Null(semDados.TempMax);
+        Assert.Null(semDados.RamPercent);
+
+        var comDados = semDados with { Temps = [52, 68, 61], RamUsed = 12e9, RamTotal = 24e9 };
+        Assert.Equal(68.0, comDados.TempMax);
+        Assert.Equal(50.0, comDados.RamPercent);
+    }
+
+    [Fact]
+    public void WmiSession_registra_erros_transitorios_e_COM_desabilita_InvalidClass_e_limpa_ao_recuperar()
+    {
+        var sessions = new SensorService.WmiSessions();
+        Assert.Null(sessions.ActiveError(includeUiOnlySensors: true));
+
+        sessions.Thermal.RecordManagementError(ManagementStatus.Timedout);
+        Assert.False(sessions.Thermal.IsDisabled);
+        Assert.Equal("Tempo esgotado ao ler temperatura via WMI.", sessions.Thermal.LastError);
+        Assert.Equal("Tempo esgotado ao ler temperatura via WMI.", sessions.ActiveError(includeUiOnlySensors: false));
+
+        sessions.Disk.RecordComError();
+        Assert.Equal("Falha de comunicação WMI ao ler disco.", sessions.Disk.LastError);
+        Assert.DoesNotContain("disco", sessions.ActiveError(includeUiOnlySensors: false)!);
+        Assert.Contains("disco", sessions.ActiveError(includeUiOnlySensors: true)!);
+
+        sessions.Thermal.ClearError();
+        sessions.Disk.ClearError();
+        Assert.Null(sessions.ActiveError(includeUiOnlySensors: true));
+
+        sessions.GpuEngines.RecordManagementError(ManagementStatus.InvalidClass);
+        Assert.True(sessions.GpuEngines.IsDisabled);
+        Assert.Null(sessions.GpuEngines.LastError);
+        Assert.Null(sessions.ActiveError(includeUiOnlySensors: true));
+    }
+
+    [Fact]
+    public void SensorService_LastError_propaga_falha_e_limpa_na_leitura_seguinte()
+    {
+        using var failed = new ManualResetEventSlim(false);
+        using var recovered = new ManualResetEventSlim(false);
+        int call = 0;
+
+        using var service = new SensorService(
+            readSnapshot: _ =>
+            {
+                if (Interlocked.Increment(ref call) == 1)
+                {
+                    failed.Set();
+                    throw new InvalidOperationException("Falha simulada no WMI\ndetalhe interno");
+                }
+                recovered.Set();
+                return new Snapshot(10, 2.4, 100, 5, 5, 0, 0, 8e9, 16e9, 0, 0, 0, 100e9, [50]);
+            },
+            nvidia: new NvidiaSensor(() => null),
+            joinTimeoutMs: 500);
+
+        Assert.True(failed.Wait(TimeSpan.FromSeconds(5)));
+        SpinWait.SpinUntil(() => service.LastError is not null, TimeSpan.FromSeconds(2));
+        Assert.Equal("Falha simulada no WMI", service.LastError);
+
+        // Acorda o loop para a segunda leitura bem-sucedida.
+        service.SetUiVisible(false);
+        service.SetUiVisible(true);
+
+        Assert.True(recovered.Wait(TimeSpan.FromSeconds(5)));
+        SpinWait.SpinUntil(() => service.Latest is not null && service.LastError is null, TimeSpan.FromSeconds(2));
+        Assert.NotNull(service.Latest);
+        Assert.Null(service.LastError);
     }
 }
 
@@ -2038,6 +2190,18 @@ public class FlyoutTests
     {
         var lines = FlyoutText.Lines(Snap([54.0]) with { RamTotal = 0 }, null, false);
         Assert.Contains(lines, l => l.Text == "RAM: indisponível");
+    }
+
+    [Fact]
+    public void Erro_WMI_aparece_como_aviso_no_flyout_e_some_quando_limpo()
+    {
+        var comErro = FlyoutText.Lines(Snap([54.0]), null, false, sensorError: "Tempo esgotado ao ler temperatura via WMI.");
+        var aviso = Assert.Single(comErro, l => l.IsWarning);
+        Assert.Contains("Sensores: erro na leitura", aviso.Text);
+        Assert.Contains("Tempo esgotado", aviso.Text);
+
+        var semErro = FlyoutText.Lines(Snap([54.0]), null, false, sensorError: null);
+        Assert.DoesNotContain(semErro, l => l.IsWarning);
     }
 
     [Fact]

@@ -35,6 +35,7 @@ internal sealed partial class MainForm : Form
     private DateTime _dayLoaded;
     private Snapshot? _latest;
     private DateTime _latestAt;
+    private string? _sensorError;
     private bool _dirty;
     private FormWindowState _lastWindowState = FormWindowState.Normal;
 
@@ -45,12 +46,19 @@ internal sealed partial class MainForm : Form
     internal int MinCardHistoryCount => Math.Min(Math.Min(_temp.HistoryCount, _cpu.HistoryCount),
         Math.Min(Math.Min(_gpu.HistoryCount, _ram.HistoryCount), Math.Min(_disk.HistoryCount, _bat.HistoryCount)));
     internal int DiskHistoryCount => _disk.HistoryCount;
+    internal int TempHistoryCount => _temp.HistoryCount;
+    internal int RamHistoryCount => _ram.HistoryCount;
     internal string TempValueText => _temp.ValueText;
+    internal string TempDetailText => _temp.DetailText;
     internal string CpuValueText => _cpu.ValueText;
+    internal string RamValueText => _ram.ValueText;
+    internal string RamDetailText => _ram.DetailText;
     internal string DiskValueText => _disk.ValueText;
     internal string DiskDetailText => _disk.DetailText;
     internal string GpuDetailText => _gpu.DetailText;
     internal string StatusText => _status.Text;
+    internal Color StatusColor => _status.ForeColor;
+    internal string? StatusToolTip => _tip.GetToolTip(_status);
     internal int TotalGraphInvalidations => _temp.GraphInvalidationCount + _cpu.GraphInvalidationCount +
         _gpu.GraphInvalidationCount + _ram.GraphInvalidationCount + _disk.GraphInvalidationCount + _bat.GraphInvalidationCount;
     internal int PowerStatusReadCount { get; private set; }
@@ -374,10 +382,10 @@ internal sealed partial class MainForm : Form
         _latest = s;
         _latestAt = DateTime.Now;
 
-        _temp.Record(s.TempMax);
+        _temp.Record(s.TempMax ?? double.NaN);
         _cpu.Record(s.CpuUse);
         _gpu.Record(s.Gpu);
-        _ram.Record(s.RamPercent);
+        _ram.Record(s.RamPercent ?? double.NaN);
         _disk.Record(s.DiskActive);
 
         PowerStatusReadCount++;
@@ -403,14 +411,31 @@ internal sealed partial class MainForm : Form
         RenderSnapshot(s, SystemInformation.PowerStatus);
     }
 
+    /// <summary>Atualiza o aviso de erro dos sensores na barra de status do painel (null limpa o aviso).</summary>
+    public void SetSensorError(string? error)
+    {
+        string? normalized = string.IsNullOrWhiteSpace(error) ? null : error.Trim();
+        if (_sensorError == normalized) return;
+        _sensorError = normalized;
+        UpdateStatusBar();
+    }
+
     private void RenderSnapshot(Snapshot s, PowerStatus power)
     {
         _dirty = false;
-        double t = s.TempMax;
-        _temp.Render($"{t:0} °C", $"Sensores: {string.Join(" / ", s.Temps.Select(x => $"{x:0}°"))}  ({TempState(t)})", TrayIconRenderer.TempColor(t));
+        if (s.TempMax is { } t)
+            _temp.Render($"{t:0} °C", $"Sensores: {string.Join(" / ", s.Temps.Select(x => $"{x:0}°"))}  ({TempState(t)})", TrayIconRenderer.TempColor(t));
+        else
+            _temp.Render("--", "Sensor indisponível", Theme.Muted);
+
         _cpu.Render($"{s.CpuUse:0}%", $"{s.CpuGHz:0.00} GHz  ({s.CpuPerf:0}% da base{(s.InTurbo ? ", em turbo" : "")})");
         _gpu.Render($"{s.Gpu:0}%", $"3D {s.Gpu3D:0}%   Vídeo {s.GpuVideo:0}%   Mem {Bytes(s.GpuMem)}" + (s.GpuTemp is { } g ? $"   {g:0} °C" : ""));
-        _ram.Render($"{s.RamPercent:0}%", $"{Bytes(s.RamUsed)} de {Bytes(s.RamTotal)} em uso");
+
+        if (s.RamPercent is { } ramPct)
+            _ram.Render($"{ramPct:0}%", $"{Bytes(s.RamUsed)} de {Bytes(s.RamTotal)} em uso", Theme.Ram);
+        else
+            _ram.Render("--", "Leitura indisponível", Theme.Muted);
+
         _disk.Render(double.IsFinite(s.DiskActive) ? $"{s.DiskActive:0}%" : "--", $"Ler {Rate(s.DiskRead)}  Gravar {Rate(s.DiskWrite)}  C: {Bytes(s.CFree)} livre");
 
         if (power.BatteryChargeStatus.HasFlag(BatteryChargeStatus.NoSystemBattery))
@@ -423,7 +448,26 @@ internal sealed partial class MainForm : Form
         }
 
         if (DayMode && DateTime.Now - _dayLoaded > TimeSpan.FromMinutes(1)) LoadDay(); // uma linha nova por minuto
-        _status.Text = $"Atualizado {_latestAt:HH:mm:ss}   |   Ventoinha: controlada pelo firmware Samsung (sem leitura de RPM no Windows)";
+        UpdateStatusBar();
+    }
+
+    private void UpdateStatusBar()
+    {
+        if (_sensorError is { } err)
+        {
+            _status.ForeColor = Theme.TempWarm;
+            _status.Text = _latest is not null
+                ? $"Aviso: erro ao ler sensores (WMI)   |   Última leitura {_latestAt:HH:mm:ss}"
+                : "Aviso: erro ao ler sensores (WMI)";
+            _tip.SetToolTip(_status, err);
+            return;
+        }
+
+        _status.ForeColor = Dim;
+        _tip.SetToolTip(_status, null);
+        _status.Text = _latest is not null
+            ? $"Atualizado {_latestAt:HH:mm:ss}   |   Ventoinha: controlada pelo firmware Samsung (sem leitura de RPM no Windows)"
+            : "Coletando dados...";
     }
 
     /// <param name="syncControls">false durante a leitura periódica, para não desfazer o que o usuário está escolhendo.</param>
