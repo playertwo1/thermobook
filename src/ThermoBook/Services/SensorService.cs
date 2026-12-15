@@ -76,21 +76,26 @@ internal sealed partial class SensorService : IDisposable
     public string? LastError { get; private set; }
     internal bool IsWakeDisposed => _wake.SafeWaitHandle.IsClosed;
 
+    /// <summary>Disparado na thread de sensores logo após <see cref="Latest"/> receber uma nova leitura.</summary>
+    public event Action<Snapshot>? SnapshotUpdated;
+
     public SensorService() : this((Func<bool, CancellationToken, Snapshot>?)null, null, DefaultJoinTimeoutMs) { }
 
     /// <summary>Só nos testes: injeta leitor simples (sem token), sensor NVIDIA e tempo limite de espera no encerramento.</summary>
-    internal SensorService(Func<bool, Snapshot> readSnapshot, NvidiaSensor nvidia, int joinTimeoutMs = DefaultJoinTimeoutMs)
-        : this((uiVisible, _) => readSnapshot(uiVisible), nvidia, joinTimeoutMs) { }
+    internal SensorService(Func<bool, Snapshot> readSnapshot, NvidiaSensor nvidia, int joinTimeoutMs = DefaultJoinTimeoutMs, Action<Snapshot>? onSnapshot = null)
+        : this((uiVisible, _) => readSnapshot(uiVisible), nvidia, joinTimeoutMs, onSnapshot) { }
 
     /// <summary>Só nos testes: injeta leitor cancelável, sensor NVIDIA e tempo limite de espera no encerramento.</summary>
     internal SensorService(
         Func<bool, CancellationToken, Snapshot>? readSnapshot,
         NvidiaSensor? nvidia = null,
-        int joinTimeoutMs = DefaultJoinTimeoutMs)
+        int joinTimeoutMs = DefaultJoinTimeoutMs,
+        Action<Snapshot>? onSnapshot = null)
     {
         _readSnapshot = readSnapshot ?? ((uiVisible, ct) => Read(_wmi, uiVisible, ct));
         _nvidia = nvidia ?? new NvidiaSensor();
         _joinTimeoutMs = joinTimeoutMs;
+        if (onSnapshot is not null) SnapshotUpdated += onSnapshot;
         _thread = new Thread(Loop) { IsBackground = true, Name = "ThermoBook sensores", Priority = ThreadPriority.BelowNormal };
         _thread.Start();
     }
@@ -125,11 +130,13 @@ internal sealed partial class SensorService : IDisposable
             while (!token.IsCancellationRequested)
             {
                 sw.Restart();
+                Snapshot? published = null;
                 try
                 {
                     var snapshot = _readSnapshot(_uiVisible, token);
                     if (token.IsCancellationRequested) break;
-                    _latest = snapshot with { GpuTemp = _nvidia.Read() }; // NVML só nesta thread
+                    published = snapshot with { GpuTemp = _nvidia.Read() }; // NVML só nesta thread
+                    _latest = published;
                     LastError = null;
                 }
                 catch (OperationCanceledException) when (token.IsCancellationRequested)
@@ -140,6 +147,18 @@ internal sealed partial class SensorService : IDisposable
                 {
                     _wmi.ResetAll();
                     LastError = ex.Message;
+                }
+                if (token.IsCancellationRequested) break;
+                if (published is not null)
+                {
+                    try
+                    {
+                        SnapshotUpdated?.Invoke(published);
+                    }
+                    catch (Exception ex)
+                    {
+                        Debug.WriteLine(ex);
+                    }
                 }
                 if (token.IsCancellationRequested) break;
                 try

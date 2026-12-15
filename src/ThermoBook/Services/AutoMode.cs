@@ -25,6 +25,14 @@ internal sealed class AutoMode
     /// <summary>O modo que as regras querem desde a última <see cref="Decide"/>; null se desligado ou sem regra.</summary>
     public PowerMode? Wanted => _active ? _last : null;
 
+    /// <summary>Desativa o estado interno; ao religar, aplica de novo o que as regras querem. Devolve true se <see cref="Wanted"/> estava definido.</summary>
+    public bool Reset()
+    {
+        bool hadWanted = Wanted is not null;
+        _active = false;
+        return hadWanted;
+    }
+
     /// <summary>O modo que as regras querem agora, ou null se nenhuma regra vale.</summary>
     public static PowerMode? Target(AutoRules rules, bool onAc, bool hot, IEnumerable<string> running)
     {

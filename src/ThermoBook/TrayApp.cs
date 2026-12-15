@@ -30,12 +30,13 @@ internal sealed class TrayApp : ApplicationContext
     private bool _fullscreenApp;
     private readonly PlanWatcher _planWatcher;
     private readonly HotkeyWindow _hotkeyWindow;
-    private readonly System.Windows.Forms.Timer _timer = new() { Interval = 1000 };
+    private readonly System.Windows.Forms.Timer _timer = new() { Interval = SensorService.ActivePollIntervalMs };
     private Icon _icon;
     private double? _shownTemp;
     private string _profileLabel = "?";
     private uint? _turbo;
-    private int _ticks;
+    private readonly UiTickScheduler _tickScheduler = new(Environment.TickCount64);
+    private bool _menuOpen;
     private bool _alertBalloonShown; // o clique no balão só troca de perfil se o balão for o do alerta
     private readonly AutoMode _auto = new();
     private readonly System.Threading.Timer _processTimer;
@@ -45,9 +46,6 @@ internal sealed class TrayApp : ApplicationContext
     private System.Threading.Timer _updateTimer = null!;
     private bool _updateBalloonShown, _installing;
     private readonly HistoryWriter _history = new(HistoryWriter.DefaultDir);
-    private readonly System.Threading.Timer _historyTimer;
-    private bool _historyTimerActive;
-    private int _recordingHistory;
     private readonly CancellationTokenSource _shutdown = new();
     private int _exiting;
     private Snapshot? _lastPushedSnapshot;
@@ -128,6 +126,19 @@ internal sealed class TrayApp : ApplicationContext
         _menu.Items.Add(new ToolStripSeparator());
         _menu.Items.Add("Sair", null, (_, _) => ExitThread());
         _menu.ShowItemToolTips = true;
+        _menu.Opening += (_, _) =>
+        {
+            if (IsExiting || _panel.IsDisposed) return;
+            _menuOpen = true;
+            RefreshPowerState();
+            SyncSensorPolling();
+        };
+        _menu.Closed += (_, _) =>
+        {
+            if (IsExiting || _panel.IsDisposed) return;
+            _menuOpen = false;
+            SyncSensorPolling();
+        };
 
         _icon = TrayIconRenderer.Render(null, IconSize, BackgroundMode.IsOn(_settings));
         _tray = new NotifyIcon { Icon = _icon, Text = "ThermoBook", ContextMenuStrip = _menu, Visible = true };
@@ -149,13 +160,11 @@ internal sealed class TrayApp : ApplicationContext
         if (!_hotkeyWindow.Register(_settings.Hotkey))
             ShowError($"Não consegui registrar o atalho {_settings.Hotkey} (já em uso ou inválido). O ThermoBook segue sem ele.");
         RefreshPowerState(syncControls: true);
+        _sensors.SnapshotUpdated += RecordHistory;
         UpdatePillVisibility();
         _processTimerActive = BackgroundTimers.ShouldPollProcesses(_settings);
         var (procDue, procPeriod) = BackgroundTimers.Schedule(_processTimerActive, 0, BackgroundTimers.ProcessPollPeriodMs);
         _processTimer = new System.Threading.Timer(_ => PollProcesses(), null, procDue, procPeriod);
-        _historyTimerActive = BackgroundTimers.ShouldRecordHistory(_settings);
-        var (histDue, histPeriod) = BackgroundTimers.Schedule(_historyTimerActive, BackgroundTimers.HistoryRecordPeriodMs, BackgroundTimers.HistoryRecordPeriodMs);
-        _historyTimer = new System.Threading.Timer(_ => RecordHistory(), null, histDue, histPeriod);
         // Primeira procura 30 s depois de abrir (não disputa a partida); depois confere de hora em hora se já passou um dia.
         _updateTimer = new System.Threading.Timer(_ => _ = CheckForUpdateAsync(), null, 30_000, 3_600_000);
         _timer.Tick += (_, _) => OnTick();
@@ -165,9 +174,15 @@ internal sealed class TrayApp : ApplicationContext
     }
 
     private bool IsAnyUiVisible =>
-        (_panel.Visible && _panel.WindowState != FormWindowState.Minimized) || _pill.Visible || _flyout.IsVisible;
+        (_panel.Visible && _panel.WindowState != FormWindowState.Minimized) || _pill.Visible || _flyout.IsVisible || _menuOpen;
 
-    private void SyncSensorPolling() => _sensors.SetUiVisible(IsAnyUiVisible);
+    private void SyncSensorPolling()
+    {
+        bool visible = IsAnyUiVisible;
+        _sensors.SetUiVisible(visible);
+        int interval = SensorService.PollIntervalMs(visible);
+        if (_timer.Interval != interval) _timer.Interval = interval;
+    }
 
     private static int IconSize => SystemInformation.SmallIconSize.Width;
 
@@ -296,8 +311,6 @@ internal sealed class TrayApp : ApplicationContext
         bool pollProcesses = BackgroundTimers.ShouldPollProcesses(_settings);
         if (BackgroundTimers.Apply(_processTimer, ref _processTimerActive, pollProcesses, 0, BackgroundTimers.ProcessPollPeriodMs) && !pollProcesses)
             _running = [];
-        BackgroundTimers.Apply(_historyTimer, ref _historyTimerActive, BackgroundTimers.ShouldRecordHistory(_settings),
-            BackgroundTimers.HistoryRecordPeriodMs, BackgroundTimers.HistoryRecordPeriodMs);
     }
 
     private void SetStartup(bool on)
@@ -331,6 +344,7 @@ internal sealed class TrayApp : ApplicationContext
     /// <summary>Única leitura do sistema para a interface: lê o plano ativo e publica em <see cref="_modeState"/>.</summary>
     private void RefreshPowerState(bool syncControls = false)
     {
+        _tickScheduler.MarkPowerRefreshed(Environment.TickCount64);
         try
         {
             var power = PowerService.ReadCurrentState();
@@ -428,22 +442,18 @@ internal sealed class TrayApp : ApplicationContext
         _updateItem.Enabled = true;
     }
 
-    /// <summary>Thread do timer (nunca a da interface): soma a última leitura ao minuto e grava quando ele fecha.</summary>
-    private void RecordHistory()
+    /// <summary>Thread de sensores (nunca a da interface): soma cada leitura nova ao minuto e grava quando ele fecha.</summary>
+    private void RecordHistory(Snapshot s)
     {
         if (IsExiting) return;
-        BackgroundTimers.TryRunExclusive(ref _recordingHistory, () =>
+        try
         {
-            if (IsExiting) return;
-            try
-            {
-                if (!_settings.History || _sensors.Latest is not { } s) return;
-                var now = DateTime.Now;
-                if (_pruned != now.Date) { _pruned = now.Date; _history.Prune(now); }
-                _history.Add(now, HistorySample.From(s, _modeName));
-            }
-            catch (Exception ex) { Debug.WriteLine(ex); } // exceção no timer derrubaria o app
-        });
+            if (!_settings.History) return;
+            var now = DateTime.Now;
+            if (_pruned != now.Date) { _pruned = now.Date; _history.Prune(now); }
+            _history.Add(now, HistorySample.From(s, _modeName));
+        }
+        catch (Exception ex) { Debug.WriteLine(ex); } // exceção na gravação não derruba o loop de sensores
     }
 
     /// <summary>Thread do timer: só lista processos se alguma regra de programa estiver valendo.</summary>
@@ -463,6 +473,11 @@ internal sealed class TrayApp : ApplicationContext
     /// <summary>Aplica o modo que as regras pedem, só quando o pedido muda (troca manual vale até lá).</summary>
     private void RunAutoMode()
     {
+        if (_settings.Auto is not { Enabled: true })
+        {
+            if (_auto.Reset()) RefreshPowerState(); // limpa o selo "automático" uma única vez ao desligar
+            return;
+        }
         // Unknown (desktop sem bateria) conta como tomada.
         bool onAc = SystemInformation.PowerStatus.PowerLineStatus != PowerLineStatus.Offline;
         bool hot = _settings.AutoCool && _alert.Active;
@@ -475,11 +490,23 @@ internal sealed class TrayApp : ApplicationContext
     /// <summary>Pílula visível se o usuário quer e nenhum app em tela cheia (jogo, vídeo, apresentação) está na frente.</summary>
     private void UpdatePillVisibility()
     {
+        if (!_settings.ShowPill)
+        {
+            _fullscreenApp = false;
+            if (_pill.Visible)
+            {
+                _pill.Hide();
+                SyncSensorPolling();
+            }
+            return;
+        }
+        _tickScheduler.MarkFullscreenChecked(Environment.TickCount64);
         _fullscreenApp = FullscreenGuard.IsFullscreenAppActive();
-        bool show = _settings.ShowPill && !_fullscreenApp;
+        bool show = !_fullscreenApp;
         if (show == _pill.Visible) return;
         if (show)
         {
+            if (!IsAnyUiVisible) RefreshPowerState();
             _sensors.SetUiVisible(true);
             if (_sensors.Latest is { } s) _pill.Push(s);
             _pill.Show();
@@ -511,18 +538,19 @@ internal sealed class TrayApp : ApplicationContext
     private void OnTick()
     {
         if (IsExiting || _panel.IsDisposed) return;
-        // Só atualiza o que é mostrado (ex.: modo trocado nas Configurações do Windows vira "Personalizado"); a reaplicação vem do PlanWatcher.
-        if (++_ticks % 5 == 0) RefreshPowerState();
-        if (_ticks % 2 == 0) UpdatePillVisibility();
+        long nowMs = Environment.TickCount64;
+        if (_tickScheduler.ShouldCheckFullscreen(_settings.ShowPill, nowMs)) UpdatePillVisibility();
         SyncSensorPolling();
+        // Só atualiza o que é mostrado quando alguma janela está visível; a reaplicação vem do PlanWatcher.
+        if (_tickScheduler.ShouldRefreshPower(IsAnyUiVisible, nowMs)) RefreshPowerState();
         RunAutoMode();
-        UpdateIcon(force: false);
 
         var s = _sensors.Latest;
         if (s is null) return;
         if (!ReferenceEquals(s, _lastPushedSnapshot))
         {
             _lastPushedSnapshot = s;
+            UpdateIcon(force: false, s);
             _panel.Push(s);
         }
         if (_pill.Visible) _pill.Push(s);
@@ -545,9 +573,9 @@ internal sealed class TrayApp : ApplicationContext
         _tray.ShowBalloonTip(10_000, "ThermoBook: temperatura alta", text, ToolTipIcon.Warning);
     }
 
-    private void UpdateIcon(bool force)
+    private void UpdateIcon(bool force, Snapshot? snapshot = null)
     {
-        var s = _sensors.Latest;
+        var s = snapshot ?? _sensors.Latest;
         if (s is null) return;
 
         double temp = Math.Round(s.TempMax);
@@ -585,8 +613,10 @@ internal sealed class TrayApp : ApplicationContext
         _shutdown.Cancel();
         _timer.Stop();
         _timer.Dispose();
+        _sensors.SnapshotUpdated -= RecordHistory;
+        _sensors.Dispose(); // encerra a thread de sensores antes de dar Flush no histórico
         BackgroundTimers.DrainAll(
-            timers: [_processTimer, _historyTimer, _updateTimer],
+            timers: [_processTimer, _updateTimer],
             waitHandles: [_openPanelWait],
             totalTimeoutMs: BackgroundTimers.ShutdownDrainTimeoutMs);
         _history.Flush(); // o minuto em andamento não se perde ao sair
@@ -600,7 +630,6 @@ internal sealed class TrayApp : ApplicationContext
         _pill.Dispose();
         _menu.Dispose();
         _menuBoldFont.Dispose();
-        _sensors.Dispose();
         _icon.Dispose();
         _shutdown.Dispose();
         base.ExitThreadCore();
