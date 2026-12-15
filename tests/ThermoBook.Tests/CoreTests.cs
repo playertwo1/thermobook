@@ -5556,4 +5556,85 @@ public class BackgroundTimersTests
     }
 }
 
+public class ConsolidatedIntegrationTests
+{
+    [Fact]
+    public void WmiSessions_ActiveError_por_SensorDemand_filtra_GpuMemory_e_Disk_separadamente()
+    {
+        var sessions = new SensorService.WmiSessions();
+        sessions.GpuMemory.RecordComError();
+        sessions.Disk.RecordManagementError(System.Management.ManagementStatus.Timedout);
+
+        Assert.Null(sessions.ActiveError(SensorDemand.None));
+        Assert.Null(sessions.ActiveError(SensorDemand.ActiveCadence));
+
+        var diskOnly = sessions.ActiveError(SensorDemand.ActiveCadence | SensorDemand.Disk);
+        Assert.NotNull(diskOnly);
+        Assert.Contains("disco", diskOnly);
+        Assert.DoesNotContain("memória da GPU", diskOnly);
+
+        var gpuMemOnly = sessions.ActiveError(SensorDemand.ActiveCadence | SensorDemand.GpuMemory);
+        Assert.NotNull(gpuMemOnly);
+        Assert.Contains("memória da GPU", gpuMemOnly);
+        Assert.DoesNotContain("disco", gpuMemOnly);
+
+        var all = sessions.ActiveError(SensorDemand.All);
+        Assert.NotNull(all);
+        Assert.Contains("memória da GPU", all);
+        Assert.Contains("disco", all);
+    }
+
+    [Fact]
+    public void SensorService_com_demanda_e_cancelamento_respeita_NvidiaTemp_e_encerra_ao_cancelar()
+    {
+        int nvmlReads = 0;
+        using var readStarted = new ManualResetEventSlim(false);
+        using var tokenCanceled = new ManualResetEventSlim(false);
+        var nvml = new CountingNvmlApi(() => { Interlocked.Increment(ref nvmlReads); return 61; });
+        var nvidia = new NvidiaSensor(() => nvml);
+
+        var service = new SensorService(
+            readSnapshot: (demand, ct) =>
+            {
+                if (demand.HasFlag(SensorDemand.NvidiaTemp))
+                {
+                    readStarted.Set();
+                    ct.WaitHandle.WaitOne(TimeSpan.FromSeconds(5));
+                    if (ct.IsCancellationRequested)
+                    {
+                        tokenCanceled.Set();
+                        ct.ThrowIfCancellationRequested();
+                    }
+                }
+                return new Snapshot(10, 2.0, 100, 5, 5, 0, 0, 4, 16, 0, 0, 0, 100, [50]);
+            },
+            nvidia: nvidia,
+            joinTimeoutMs: 2000,
+            initialDemand: SensorDemand.ActiveCadence | SensorDemand.Disk);
+
+        // Sem NvidiaTemp, NVML não é lida.
+        Assert.True(SpinWait.SpinUntil(() => service.Latest is not null, TimeSpan.FromSeconds(5)));
+        Assert.Equal(0, Volatile.Read(ref nvmlReads));
+        Assert.Null(service.Latest!.GpuTemp);
+
+        // Ao ativar NvidiaTemp, a thread acorda e recebe o CancellationToken que é cancelado em Dispose().
+        service.SetDemand(SensorDemand.All);
+        Assert.True(readStarted.Wait(TimeSpan.FromSeconds(5)));
+
+        service.Dispose();
+        Assert.True(tokenCanceled.Wait(TimeSpan.FromSeconds(2)));
+        Assert.Equal(0, Volatile.Read(ref nvmlReads));
+    }
+
+    private sealed class CountingNvmlApi(Func<uint> readTemp) : INvmlApi
+    {
+        private int _disposeCalls;
+        public int DisposeCalls => Volatile.Read(ref _disposeCalls);
+        public int Init() => 0;
+        public int DeviceCount(out uint count) { count = 1; return 0; }
+        public int Temperature(uint index, out uint celsius) { celsius = readTemp(); return 0; }
+        public void Dispose() => Interlocked.Increment(ref _disposeCalls);
+    }
+}
+
 
