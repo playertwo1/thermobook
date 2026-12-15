@@ -89,22 +89,36 @@ internal sealed partial class MainForm : Form
         else foreach (var c in new[] { _temp, _cpu, _gpu, _ram, _disk, _bat }) c.ShowDay(null, default);
     }
 
+    /// <summary>Última leitura assíncrona do histórico de 24 h (exposta para testes aguardarem o término).</summary>
+    internal Task LastDayLoadTask { get; private set; } = Task.CompletedTask;
+
     /// <summary>Lê os CSVs fora da thread da interface e entrega o resultado a <see cref="ApplyDay"/>.</summary>
     private void LoadDay()
     {
         var now = DateTime.Now;
         _dayLoaded = now;
-        Task.Run(() => _readHistory(now)).ContinueWith(t =>
+        LastDayLoadTask = Task.Run(() => _readHistory(now)).ContinueWith(t =>
         {
             if (t.IsFaulted || IsDisposed || !IsHandleCreated) return;
-            try { BeginInvoke(() => ApplyDay(t.Result, now)); } catch (InvalidOperationException) { } // fechou no meio
+            try
+            {
+                BeginInvoke(() =>
+                {
+                    if (IsDisposed) return;
+                    ApplyDay(t.Result, now);
+                });
+            }
+            catch (Exception ex) when (ex is ObjectDisposedException or InvalidOperationException)
+            {
+                // O painel já foi descartado ou perdeu o handle durante a leitura do histórico.
+            }
         });
     }
 
     /// <summary>Entrega a série de cada cartão que tem histórico (disco e bateria continuam ao vivo).</summary>
     internal void ApplyDay(IReadOnlyList<HistoryPoint> points, DateTime now)
     {
-        if (!DayMode) return; // o usuário voltou ao vivo antes de a leitura terminar
+        if (IsDisposed || !DayMode) return; // descartado ou o usuário voltou ao vivo antes de a leitura terminar
         List<(DateTime, double)> Of(Func<HistoryPoint, double> f) => [.. points.Select(p => (p.Time, f(p)))];
         _temp.ShowDay(Of(p => p.Temp), now);
         _cpu.ShowDay(Of(p => p.Cpu), now);
