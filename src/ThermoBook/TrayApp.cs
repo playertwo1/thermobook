@@ -43,6 +43,7 @@ internal sealed class TrayApp : ApplicationContext
     private UpdateInfo? _update;
     private ToolStripMenuItem _updateItem = null!;
     private System.Threading.Timer _updateTimer = null!;
+    private Task _updateCheckTask = Task.CompletedTask;
     private bool _updateBalloonShown, _installing;
     private readonly HistoryWriter _history = new(HistoryWriter.DefaultDir);
     private readonly System.Threading.Timer _historyTimer;
@@ -157,7 +158,7 @@ internal sealed class TrayApp : ApplicationContext
         var (histDue, histPeriod) = BackgroundTimers.Schedule(_historyTimerActive, BackgroundTimers.HistoryRecordPeriodMs, BackgroundTimers.HistoryRecordPeriodMs);
         _historyTimer = new System.Threading.Timer(_ => RecordHistory(), null, histDue, histPeriod);
         // Primeira procura 30 s depois de abrir (não disputa a partida); depois confere de hora em hora se já passou um dia.
-        _updateTimer = new System.Threading.Timer(_ => _ = CheckForUpdateAsync(), null, 30_000, 3_600_000);
+        _updateTimer = new System.Threading.Timer(_ => StartUpdateCheck(), null, 30_000, 3_600_000);
         _timer.Tick += (_, _) => OnTick();
         _timer.Start();
         if (showPanel) ShowPanel();
@@ -360,22 +361,66 @@ internal sealed class TrayApp : ApplicationContext
         _quick.SetState(s.Mode, s.Background, s.Auto);
     }
 
-    /// <summary>Thread do timer: procura versão nova se ligado e se já passou um dia; o resultado volta para a interface.</summary>
-    private async Task CheckForUpdateAsync()
+    /// <summary>Thread do timer: inicia a procura de atualização e guarda a tarefa ativa para drenagem no encerramento.</summary>
+    private void StartUpdateCheck()
     {
         if (IsExiting) return;
-        var token = _shutdown.Token;
+        if (!Volatile.Read(ref _updateCheckTask).IsCompleted) return;
+        Volatile.Write(ref _updateCheckTask, CheckForUpdateAsync());
+    }
+
+    /// <summary>Thread do timer: procura versão nova se ligado e se já passou um dia; o resultado volta para a interface.</summary>
+    private Task CheckForUpdateAsync() => RunUpdateCheckAsync(
+        () => IsExiting,
+        _shutdown,
+        () => _settings,
+        () => _installing,
+        (s, token) => UpdateService.CheckAsync(Application.ProductVersion, s.UpdateBeta, cancel: token),
+        info => PostToUi(() => OnUpdateChecked(info)));
+
+    /// <summary>Executa a procura de atualização respeitando o encerramento e tolerando descarte do <see cref="CancellationTokenSource"/>.</summary>
+    internal static async Task RunUpdateCheckAsync(
+        Func<bool> isExiting,
+        CancellationTokenSource shutdown,
+        Func<Settings> getSettings,
+        Func<bool> isInstalling,
+        Func<Settings, CancellationToken, Task<UpdateInfo?>> checkAsync,
+        Action<UpdateInfo?> onChecked,
+        DateTime? now = null)
+    {
+        if (isExiting()) return;
+        CancellationToken token = default;
         try
         {
-            var s = _settings;
-            if (!s.CheckUpdates || _installing || !UpdateService.Due(s.LastUpdateCheck, DateTime.Now)) return;
-            var info = await UpdateService.CheckAsync(Application.ProductVersion, s.UpdateBeta, cancel: token);
-            if (IsExiting || token.IsCancellationRequested) return;
-            PostToUi(() => OnUpdateChecked(info));
+            token = shutdown.Token;
+            var s = getSettings();
+            if (!s.CheckUpdates || isInstalling() || !UpdateService.Due(s.LastUpdateCheck, now ?? DateTime.Now)) return;
+            var info = await checkAsync(s, token).ConfigureAwait(false);
+            if (isExiting() || token.IsCancellationRequested) return;
+            onChecked(info);
         }
-        catch (OperationCanceledException) when (IsExiting || token.IsCancellationRequested) { }
+        catch (ObjectDisposedException) when (isExiting()) { }
+        catch (OperationCanceledException) when (isExiting() || token.IsCancellationRequested) { }
         catch (Exception ex) { Debug.WriteLine(ex); } // nunca derruba o app
     }
+
+    /// <summary>Aguarda uma tarefa de fundo concluir dentro do orçamento limite do encerramento.</summary>
+    internal static bool WaitTask(Task? task, int timeoutMs = BackgroundTimers.ShutdownDrainTimeoutMs)
+    {
+        if (task is null || task.IsCompleted) return true;
+        try
+        {
+            return task.Wait(Math.Max(0, timeoutMs));
+        }
+        catch (AggregateException)
+        {
+            return true; // a tarefa terminou com cancelamento ou falha
+        }
+    }
+
+    /// <summary>Só descarta o <see cref="CancellationTokenSource"/> se nenhuma rotina assíncrona ainda puder ler o token.</summary>
+    internal static bool ShouldDisposeShutdown(bool timersDrained, bool updateCheckDrained, bool installing) =>
+        timersDrained && updateCheckDrained && !installing;
 
     private void OnUpdateChecked(UpdateInfo? info)
     {
@@ -585,10 +630,13 @@ internal sealed class TrayApp : ApplicationContext
         _shutdown.Cancel();
         _timer.Stop();
         _timer.Dispose();
-        BackgroundTimers.DrainAll(
+        var drainSw = Stopwatch.StartNew();
+        bool timersDrained = BackgroundTimers.DrainAll(
             timers: [_processTimer, _historyTimer, _updateTimer],
             waitHandles: [_openPanelWait],
             totalTimeoutMs: BackgroundTimers.ShutdownDrainTimeoutMs);
+        int remainingMs = (int)Math.Max(0, BackgroundTimers.ShutdownDrainTimeoutMs - drainSw.ElapsedMilliseconds);
+        bool updateCheckDrained = WaitTask(Volatile.Read(ref _updateCheckTask), remainingMs);
         _history.Flush(); // o minuto em andamento não se perde ao sair
         _planWatcher.Dispose();
         _hotkeyWindow.Dispose();
@@ -602,7 +650,8 @@ internal sealed class TrayApp : ApplicationContext
         _menuBoldFont.Dispose();
         _sensors.Dispose();
         _icon.Dispose();
-        _shutdown.Dispose();
+        if (ShouldDisposeShutdown(timersDrained, updateCheckDrained, _installing))
+            _shutdown.Dispose();
         base.ExitThreadCore();
     }
 

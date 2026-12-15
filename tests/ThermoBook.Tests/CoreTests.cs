@@ -479,6 +479,50 @@ public class MainFormTests
     }
 
     [Fact]
+    public void ApplyDay_apos_descarte_ignora_sem_erro()
+    {
+        var form = PainelComHistorico(_ => []);
+        form.SetDayMode(true);
+        form.Show();
+        form.Dispose();
+
+        var agora = new DateTime(2026, 11, 18, 12, 0, 0);
+        form.ApplyDay([new(agora.AddMinutes(-5), 50, 10, 5, 40)], agora);
+        Assert.True(form.IsDisposed);
+    }
+
+    [Fact]
+    public async Task LoadDay_com_descarte_durante_leitura_conclui_sem_erro()
+    {
+        using var started = new ManualResetEventSlim(false);
+        using var release = new ManualResetEventSlim(false);
+        var agora = new DateTime(2026, 11, 18, 12, 0, 0);
+        var form = PainelComHistorico(_ =>
+        {
+            started.Set();
+            release.Wait(TimeSpan.FromSeconds(5));
+            return [new(agora.AddMinutes(-5), 50, 10, 5, 40)];
+        });
+        try
+        {
+            form.Show();
+            form.SetDayMode(true);
+            Assert.True(started.Wait(TimeSpan.FromSeconds(5)));
+
+            form.Dispose();
+            release.Set();
+
+            await form.LastDayLoadTask.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.True(form.IsDisposed);
+        }
+        finally
+        {
+            release.Set();
+            form.Dispose();
+        }
+    }
+
+    [Fact]
     public void Pasta_do_historico_abre_pelo_botao()
     {
         int abriu = 0;
@@ -778,6 +822,17 @@ public class PillTests
         form.Push(s);
         Assert.False(form.IsDisposed);
         Assert.True(form.IsHandleCreated);
+    }
+
+    [Fact]
+    public void Restore_apos_descarte_ignora_sem_erro()
+    {
+        var form = new PillForm();
+        _ = form.Handle;
+        form.Dispose();
+
+        form.Restore(null, null);
+        Assert.True(form.IsDisposed);
     }
 
     [Theory]
@@ -4968,6 +5023,85 @@ public class BackgroundTimersTests
         {
             stuckRelease.Set();
         }
+    }
+
+    [Fact]
+    public async Task RunUpdateCheckAsync_cancela_no_encerramento_e_drena_sem_notificar_nem_lancar()
+    {
+        using var shutdown = new CancellationTokenSource();
+        using var started = new ManualResetEventSlim(false);
+        int exiting = 0;
+        int notified = 0;
+
+        var checkTask = TrayApp.RunUpdateCheckAsync(
+            isExiting: () => Volatile.Read(ref exiting) != 0,
+            shutdown: shutdown,
+            getSettings: () => new Settings(CheckUpdates: true, LastUpdateCheck: null),
+            isInstalling: () => false,
+            checkAsync: async (_, token) =>
+            {
+                started.Set();
+                await Task.Delay(TimeSpan.FromSeconds(30), token);
+                return null;
+            },
+            onChecked: _ => Interlocked.Increment(ref notified));
+
+        Assert.True(started.Wait(TimeSpan.FromSeconds(5)));
+
+        Interlocked.Exchange(ref exiting, 1);
+        shutdown.Cancel();
+
+        Assert.True(TrayApp.WaitTask(checkTask, 2000));
+        await checkTask.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(0, Volatile.Read(ref notified));
+    }
+
+    [Fact]
+    public async Task RunUpdateCheckAsync_tolera_shutdown_ja_descartado_ao_sair()
+    {
+        var shutdown = new CancellationTokenSource();
+        shutdown.Cancel();
+        shutdown.Dispose();
+
+        // Simula a corrida: passa pelo primeiro isExiting() como falso e, ao ler shutdown.Token, já está saindo.
+        int checks = 0;
+        int calledCheck = 0;
+        int notified = 0;
+
+        await TrayApp.RunUpdateCheckAsync(
+            isExiting: () => Interlocked.Increment(ref checks) > 1,
+            shutdown: shutdown,
+            getSettings: () => new Settings(CheckUpdates: true, LastUpdateCheck: null),
+            isInstalling: () => false,
+            checkAsync: (_, _) =>
+            {
+                Interlocked.Increment(ref calledCheck);
+                return Task.FromResult<UpdateInfo?>(null);
+            },
+            onChecked: _ => Interlocked.Increment(ref notified));
+
+        Assert.Equal(0, calledCheck);
+        Assert.Equal(0, notified);
+    }
+
+    [Fact]
+    public void WaitTask_e_ShouldDisposeShutdown_respeitam_orcamento_e_instalacao_ativa()
+    {
+        var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        bool drained = TrayApp.WaitTask(tcs.Task, timeoutMs: 80);
+        sw.Stop();
+
+        Assert.False(drained);
+        Assert.True(sw.ElapsedMilliseconds < 1000, $"WaitTask ultrapassou o limite esperado: {sw.ElapsedMilliseconds} ms");
+
+        tcs.SetResult();
+        Assert.True(TrayApp.WaitTask(tcs.Task, timeoutMs: 500));
+
+        Assert.True(TrayApp.ShouldDisposeShutdown(timersDrained: true, updateCheckDrained: true, installing: false));
+        Assert.False(TrayApp.ShouldDisposeShutdown(timersDrained: false, updateCheckDrained: true, installing: false));
+        Assert.False(TrayApp.ShouldDisposeShutdown(timersDrained: true, updateCheckDrained: false, installing: false));
+        Assert.False(TrayApp.ShouldDisposeShutdown(timersDrained: true, updateCheckDrained: true, installing: true));
     }
 }
 
