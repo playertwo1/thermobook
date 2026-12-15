@@ -4,9 +4,9 @@ using ThermoBook.Services;
 namespace ThermoBook;
 
 /// <summary>
-/// Aba Ferramentas do painel completo: limpeza (11.2) e otimização do Windows (11.3), com itens marcáveis agrupados como o .ps1,
-/// Aplicar, Desfazer e o status do Defender no fim.
-/// Ajustes de HKCU rodam aqui, sem administrador; limpeza, Delivery Optimization e TRIM vão para o processo elevado (11.1).
+/// Aba Ferramentas do painel completo: limpeza (11.2), limpeza automática (14.2), otimização do Windows (11.3) e apps pré-instalados,
+/// cada seção com seus próprios botões e status inline, tudo desmarcado por padrão, e o status do Defender no rodapé.
+/// Ajustes de HKCU e remoção de apps rodam aqui, sem administrador; limpeza, agendamento, Delivery Optimization e TRIM vão para o processo elevado (11.1).
 /// </summary>
 internal sealed class ToolsPage : UserControl
 {
@@ -35,9 +35,22 @@ internal sealed class ToolsPage : UserControl
     internal readonly Dictionary<Tweak, CheckBox> TweakBoxes = [];
     internal readonly CheckBox Trim;
     internal readonly List<(BloatApp App, CheckBox Box)> AppBoxes = [];
-    private readonly FlowLayoutPanel _list;
-    private readonly Label _scheduleAt, _scheduleColon, _appsNote, _status, _defender;
-    private readonly Button _clean, _apply, _undo;
+    private readonly FlowLayoutPanel _list, _appsList, _bottom;
+    private readonly Label _scheduleAt, _scheduleColon, _appsNote, _defender;
+    private readonly Label _cleanStatus, _scheduleStatus, _tweaksStatus, _appsStatus;
+    private readonly Button _clean, _applyTweaks, _undoTweaks, _selectUnapplied, _removeApps;
+
+    internal Label CleanStatus => _cleanStatus;
+    internal Label ScheduleStatus => _scheduleStatus;
+    internal Label TweaksStatus => _tweaksStatus;
+    internal Label AppsStatus => _appsStatus;
+    internal Label DefenderLabel => _defender;
+    internal Control BottomBar => _bottom;
+    internal Button CleanButton => _clean;
+    internal Button ApplyTweaksButton => _applyTweaks;
+    internal Button UndoTweaksButton => _undoTweaks;
+    internal Button SelectUnappliedButton => _selectUnapplied;
+    internal Button RemoveAppsButton => _removeApps;
 
     /// <param name="root">Só nos testes: chave falsa usada no lugar de HKCU e de HKLM.</param>
     public ToolsPage(Dictionary<string, int?> backup, Action<Dictionary<string, int?>> persist, RegistryKey? root = null,
@@ -65,15 +78,19 @@ internal sealed class ToolsPage : UserControl
 
         _list = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoScroll = true, Padding = new Padding(12) };
         Theme.ApplyDarkExplorer(_list);
+
+        // Seção 1: Limpeza
         _list.Controls.Add(Theme.Header("Limpeza"));
         _list.Controls.Add(Theme.Note("Temporários, relatórios de erro, cache do Windows Update e cache DNS. Itens em uso são pulados. Pede permissão de administrador."));
         Recycle = Theme.Check("Também esvaziar a Lixeira (não tem volta)", @checked: false);
         _list.Controls.Add(Recycle);
         _clean = Theme.Button("Limpar agora (administrador)");
-        _clean.Margin = new Padding(12, 6, 3, 6);
         _clean.Click += async (_, _) => await CleanAsync();
-        _list.Controls.Add(_clean);
+        _cleanStatus = InlineStatus();
+        _list.Controls.Add(ActionRow(_clean, _cleanStatus));
+        _list.Controls.Add(Separator());
 
+        // Seção 2: Limpeza automática
         _list.Controls.Add(Theme.Header("Limpeza automática"));
         _list.Controls.Add(Theme.Note("Roda sozinha pelo Agendador de Tarefas, só na tomada, sem esvaziar a Lixeira. Ligar e desligar pedem administrador (uma vez). Guarda uma cópia do app em Arquivos de Programas."));
         ScheduleKind = Theme.Combo(130, "Desligada", "Toda semana", "Todo mês");
@@ -90,46 +107,75 @@ internal sealed class ToolsPage : UserControl
         _scheduleAt = Theme.Caption("às");
         _scheduleColon = Theme.Caption(":");
         _list.Controls.Add(Theme.Row(ScheduleKind, ScheduleDay, _scheduleAt, ScheduleHour, _scheduleColon, ScheduleMinute));
-        ScheduleApply.Margin = new Padding(12, 6, 3, 3);
-        _list.Controls.Add(ScheduleApply);
+        _scheduleStatus = InlineStatus();
+        _list.Controls.Add(ActionRow(ScheduleApply, _scheduleStatus));
         ScheduleLast = new Label { AutoSize = true, MaximumSize = new Size(640, 0), ForeColor = Theme.Muted, Margin = new Padding(12, 2, 3, 6) };
         _list.Controls.Add(ScheduleLast);
         ShowSchedule();
+        _list.Controls.Add(Separator());
 
+        // Seção 3: Otimização do Windows
+        _list.Controls.Add(Theme.Header("Otimização do Windows"));
         foreach (var group in Tweaks.All.GroupBy(t => t.Group))
         {
-            _list.Controls.Add(Theme.Header(group.Key));
+            _list.Controls.Add(SubHeader(group.Key));
             foreach (var t in group)
             {
-                var box = Theme.Check(t.Label, @checked: true);
+                var box = Theme.Check(t.Label, @checked: false);
                 TweakBoxes[t] = box;
                 _list.Controls.Add(box);
             }
         }
-        _list.Controls.Add(Theme.Header("Disco"));
-        Trim = Theme.Check("TRIM nos SSDs (administrador)", @checked: true);
+        _list.Controls.Add(SubHeader("Disco"));
+        Trim = Theme.Check("TRIM nos SSDs (administrador)", @checked: false);
         _list.Controls.Add(Trim);
+        _applyTweaks = Theme.Button("Aplicar ajustes");
+        _undoTweaks = Theme.Button("Desfazer ajustes");
+        _selectUnapplied = Theme.Button("Marcar não aplicados");
+        _applyTweaks.Click += async (_, _) => await ApplyTweaksAsync();
+        _undoTweaks.Click += async (_, _) => await UndoAsync();
+        _selectUnapplied.Click += (_, _) => SelectUnappliedTweaks();
+        _tweaksStatus = InlineStatus();
+        _list.Controls.Add(ActionRow(_applyTweaks, _undoTweaks, _selectUnapplied, _tweaksStatus));
+        _list.Controls.Add(Separator());
+
+        // Seção 4: Apps pré-instalados
         _list.Controls.Add(Theme.Header("Apps pré-instalados"));
         _appsNote = Theme.Note("Procurando apps...");
         _list.Controls.Add(_appsNote);
+        _appsList = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.TopDown, WrapContents = false, Margin = Padding.Empty };
+        _list.Controls.Add(_appsList);
+        _removeApps = Theme.Button("Remover apps selecionados");
+        _removeApps.Click += async (_, _) => await RemoveAppsAsync();
+        _appsStatus = InlineStatus();
+        _list.Controls.Add(ActionRow(_removeApps, _appsStatus));
 
-        _apply = Theme.Button("Aplicar ajustes");
-        _undo = Theme.Button("Desfazer ajustes");
-        _apply.Click += async (_, _) => await ApplyAsync();
-        _undo.Click += async (_, _) => await UndoAsync();
-        _status = new Label { AutoSize = true, MaximumSize = new Size(640, 0), Margin = new Padding(3, 8, 3, 0) };
-        _defender = new Label { AutoSize = true, MaximumSize = new Size(640, 0), ForeColor = Theme.Muted, Margin = new Padding(3, 8, 3, 0) };
-        var bottom = new FlowLayoutPanel { Dock = DockStyle.Bottom, AutoSize = true, FlowDirection = FlowDirection.LeftToRight, Padding = new Padding(12, 6, 12, 12) };
-        bottom.Controls.AddRange([_apply, _undo]);
-        bottom.SetFlowBreak(_undo, true);
-        bottom.Controls.AddRange([_status, _defender]);
-        bottom.SetFlowBreak(_status, true);
+        // Rodapé fixo: apenas status somente leitura do Defender
+        _defender = new Label { AutoSize = true, MaximumSize = new Size(640, 0), ForeColor = Theme.Muted, Margin = new Padding(3, 6, 3, 0) };
+        _bottom = new FlowLayoutPanel { Dock = DockStyle.Bottom, AutoSize = true, FlowDirection = FlowDirection.LeftToRight, Padding = new Padding(12, 6, 12, 12) };
+        _bottom.Controls.Add(_defender);
 
         Controls.Add(_list);
-        Controls.Add(bottom);
+        Controls.Add(_bottom);
         RefreshApplied();
         ResumeLayout();
     }
+
+    private static Label SubHeader(string text) =>
+        new() { Text = text, AutoSize = true, Font = new Font("Segoe UI Semibold", 9.5f), ForeColor = Theme.Fg, Margin = new Padding(8, 8, 0, 2) };
+
+    private static Label InlineStatus() =>
+        new() { AutoSize = true, MaximumSize = new Size(420, 0), ForeColor = Theme.Muted, Margin = new Padding(8, 9, 3, 3) };
+
+    private static FlowLayoutPanel ActionRow(params Control[] controls)
+    {
+        var row = new FlowLayoutPanel { AutoSize = true, WrapContents = true, MaximumSize = new Size(640, 0), Margin = new Padding(8, 6, 0, 6) };
+        row.Controls.AddRange(controls);
+        return row;
+    }
+
+    private static Panel Separator() =>
+        new() { Height = 1, Width = 620, BackColor = Theme.Border, Margin = new Padding(0, 8, 0, 2) };
 
     /// <summary>Dias da lista conforme a frequência: dias da semana (semanal) ou 1–28 (mensal); vazia e desligada se "Desligada".</summary>
     private void FillDays()
@@ -197,12 +243,15 @@ internal sealed class ToolsPage : UserControl
     {
         var chosen = ChosenSchedule();
         var current = _getSchedule();
-        if (chosen is null && current is null) { _status.Text = "A limpeza automática já está desligada."; return; }
-        SetBusy(true);
-        var report = await _elevated(chosen is null ? "limpeza-desagendar" : ElevatedTask.SchedulePrefix + chosen.Format());
-        if (report.Outcome == TaskOutcome.Ok) _setSchedule(chosen);
-        _status.Text = report.Message;
-        SetBusy(false);
+        if (chosen is null && current is null) { _scheduleStatus.Text = "A limpeza automática já está desligada."; return; }
+        SetBusy(true, _scheduleStatus);
+        try
+        {
+            var report = await _elevated(chosen is null ? "limpeza-desagendar" : ElevatedTask.SchedulePrefix + chosen.Format());
+            if (report.Outcome == TaskOutcome.Ok) _setSchedule(chosen);
+            _scheduleStatus.Text = report.Message;
+        }
+        finally { SetBusy(false); }
         ShowSchedule(); // volta ao que ficou valendo (se cancelou ou falhou, o anterior)
     }
 
@@ -226,17 +275,17 @@ internal sealed class ToolsPage : UserControl
     /// <summary>Mostra os apps encontrados, todos desmarcados.</summary>
     internal void ShowApps(IReadOnlyList<BloatApp> apps)
     {
-        _list.SuspendLayout();
-        foreach (var (_, box) in AppBoxes) { _list.Controls.Remove(box); box.Dispose(); }
+        _appsList.SuspendLayout();
+        foreach (var (_, box) in AppBoxes) { _appsList.Controls.Remove(box); box.Dispose(); }
         AppBoxes.Clear();
         foreach (var app in apps)
         {
             var box = Theme.Check(app.DisplayName, @checked: false);
             AppBoxes.Add((app, box));
-            _list.Controls.Add(box);
+            _appsList.Controls.Add(box);
         }
         _appsNote.Text = apps.Count == 0 ? "Nenhum dos apps da lista está instalado." : $"Marque só o que quiser remover. {RemoveWarning}";
-        _list.ResumeLayout();
+        _appsList.ResumeLayout();
     }
 
     /// <summary>Marca com "(aplicado)" os ajustes que estão no backup.</summary>
@@ -249,70 +298,186 @@ internal sealed class ToolsPage : UserControl
 
     private void Persist() => _persist(new(_backup));
 
+    /// <summary>Marca apenas os ajustes da conta (HKCU) ainda não aplicados, sem marcar itens que pedem administrador.</summary>
+    internal void SelectUnappliedTweaks()
+    {
+        int selected = 0;
+        foreach (var (t, box) in TweakBoxes)
+        {
+            if (t.Machine || _backup.ContainsKey(t.Key)) continue;
+            box.Checked = true;
+            selected++;
+        }
+        _tweaksStatus.Text = selected > 0
+            ? $"{selected} ajuste(s) da conta marcado(s) (sem administrador)."
+            : "Todos os ajustes da conta já estão aplicados.";
+    }
+
     /// <summary>Limpeza no processo elevado; a Lixeira só com a caixa marcada e depois de confirmar.</summary>
     internal async Task CleanAsync()
     {
         bool recycle = Recycle.Checked;
         if (recycle && !_confirm(RecycleWarning)) return;
-        SetBusy(true);
-        _status.Text = (await _elevated(recycle ? "limpeza-lixeira" : "limpeza")).Message;
-        SetBusy(false);
+        SetBusy(true, _cleanStatus);
+        try
+        {
+            _cleanStatus.Text = (await _elevated(recycle ? "limpeza-lixeira" : "limpeza")).Message;
+        }
+        finally { SetBusy(false); }
     }
 
-    internal async Task ApplyAsync()
+    /// <summary>Aplica apenas os ajustes de registro e/ou TRIM marcados; nunca mexe nos apps pré-instalados.</summary>
+    internal async Task ApplyTweaksAsync()
     {
-        var apps = AppBoxes.Where(a => a.Box.Checked).Select(a => a.App).ToList();
-        if (apps.Count > 0 && !_confirm($"Remover {apps.Count} app(s): {string.Join(", ", apps.Select(a => a.DisplayName))}?\n\n{RemoveWarning}"))
-            return;
-
-        SetBusy(true);
-        var lines = new List<string>();
-        int applied = 0;
-        foreach (var (t, box) in TweakBoxes)
-        {
-            if (t.Machine || !box.Checked) continue;
-            if (Tweaks.Apply(_userRoot, t, _backup, Persist)) applied++;
-            else lines.Add($"Não aplicado: {t.Label}.");
-        }
-        if (applied > 0) lines.Insert(0, $"{applied} ajuste(s) aplicado(s). Alguns só aparecem depois de sair e entrar na conta.");
-
+        bool hasUser = TweakBoxes.Any(x => !x.Key.Machine && x.Value.Checked);
         bool delivery = TweakBoxes.Any(x => x.Key.Machine && x.Value.Checked);
-        if (delivery || Trim.Checked)
-            lines.Add((await _elevated("otimizacao" + (delivery ? "-entrega" : "") + (Trim.Checked ? "-trim" : ""))).Message);
-
-        foreach (var app in apps)
+        bool trim = Trim.Checked;
+        if (!hasUser && !delivery && !trim)
         {
-            try
-            {
-                await _removeApp(app.FullName);
-                lines.Add($"Removido: {app.DisplayName}.");
-                var entry = AppBoxes.First(a => a.App == app);
-                AppBoxes.Remove(entry);
-                _list.Controls.Remove(entry.Box);
-                entry.Box.Dispose();
-            }
-            catch (Exception ex) { lines.Add($"Não removido: {app.DisplayName} ({ex.Message})."); }
+            _tweaksStatus.Text = "Nada marcado.";
+            return;
         }
 
-        _status.Text = lines.Count == 0 ? "Nada marcado." : string.Join(Environment.NewLine, lines);
-        RefreshApplied();
-        SetBusy(false);
+        SetBusy(true, _tweaksStatus);
+        try
+        {
+            var lines = new List<string>();
+            int applied = 0;
+            foreach (var (t, box) in TweakBoxes)
+            {
+                if (t.Machine || !box.Checked) continue;
+                if (Tweaks.Apply(_userRoot, t, _backup, Persist))
+                {
+                    applied++;
+                    box.Checked = false;
+                }
+                else lines.Add($"Não aplicado: {t.Label}.");
+            }
+            if (applied > 0) lines.Insert(0, $"{applied} ajuste(s) aplicado(s). Alguns só aparecem depois de sair e entrar na conta.");
+
+            if (delivery || trim)
+            {
+                var report = await _elevated("otimizacao" + (delivery ? "-entrega" : "") + (trim ? "-trim" : ""));
+                lines.Add(report.Message);
+                if (report.Outcome == TaskOutcome.Ok)
+                {
+                    if (delivery)
+                        foreach (var (t, box) in TweakBoxes)
+                            if (t.Machine && box.Checked) box.Checked = false;
+                    if (trim) Trim.Checked = false;
+                }
+            }
+
+            _tweaksStatus.Text = lines.Count == 0 ? "Nada marcado." : string.Join(Environment.NewLine, lines);
+            RefreshApplied();
+        }
+        finally { SetBusy(false); }
     }
 
+    /// <summary>Desfaz ajustes aplicados: só os marcados (se houver) ou todos do backup, sempre com confirmação.</summary>
     internal async Task UndoAsync()
     {
-        SetBusy(true);
-        int undone = Tweaks.Undo(_userRoot, Tweaks.All.Where(t => !t.Machine), _backup, Persist);
-        var lines = new List<string> { undone > 0 ? $"{undone} ajuste(s) desfeito(s)." : "Nenhum ajuste da conta para desfazer." };
-        if (Tweaks.LoadMachineBackup(_machineRoot).Count > 0) lines.Add((await _elevated("otimizacao-desfazer")).Message);
-        _status.Text = string.Join(Environment.NewLine, lines);
-        RefreshApplied();
-        SetBusy(false);
+        var machineBackup = Tweaks.LoadMachineBackup(_machineRoot);
+        var checkedApplied = TweakBoxes
+            .Where(x => x.Value.Checked && (x.Key.Machine ? machineBackup : _backup).ContainsKey(x.Key.Key))
+            .Select(x => x.Key)
+            .ToList();
+
+        List<Tweak> userToUndo;
+        bool undoMachine;
+        if (checkedApplied.Count > 0)
+        {
+            userToUndo = checkedApplied.Where(t => !t.Machine).ToList();
+            undoMachine = checkedApplied.Any(t => t.Machine);
+            string uacNote = undoMachine
+                ? "\n\nVai pedir permissão de administrador (UAC) para desfazer o ajuste de máquina."
+                : "\n\nNão pede permissão de administrador.";
+            if (!_confirm($"Desfazer {checkedApplied.Count} ajuste(s) marcado(s)?{uacNote}"))
+                return;
+        }
+        else
+        {
+            userToUndo = Tweaks.All.Where(t => !t.Machine && _backup.ContainsKey(t.Key)).ToList();
+            undoMachine = Tweaks.All.Any(t => t.Machine && machineBackup.ContainsKey(t.Key));
+            int total = userToUndo.Count + (undoMachine ? Tweaks.All.Count(t => t.Machine && machineBackup.ContainsKey(t.Key)) : 0);
+            if (total == 0)
+            {
+                _tweaksStatus.Text = "Nenhum ajuste aplicado para desfazer.";
+                return;
+            }
+            string uacNote = undoMachine
+                ? "\n\nVai pedir permissão de administrador (UAC) para desfazer ajustes de máquina."
+                : "\n\nNão pede permissão de administrador.";
+            if (!_confirm($"Nenhum ajuste aplicado está marcado. Desfazer todos os {total} ajuste(s) aplicados?{uacNote}"))
+                return;
+        }
+
+        SetBusy(true, _tweaksStatus);
+        try
+        {
+            var lines = new List<string>();
+            if (userToUndo.Count > 0)
+            {
+                int undone = Tweaks.Undo(_userRoot, userToUndo, _backup, Persist);
+                lines.Add(undone > 0 ? $"{undone} ajuste(s) desfeito(s)." : "Nenhum ajuste da conta para desfazer.");
+                foreach (var t in userToUndo)
+                    if (!_backup.ContainsKey(t.Key) && TweakBoxes.TryGetValue(t, out var box))
+                        box.Checked = false;
+            }
+            if (undoMachine)
+            {
+                var report = await _elevated("otimizacao-desfazer");
+                lines.Add(report.Message);
+                if (report.Outcome == TaskOutcome.Ok)
+                    foreach (var (t, box) in TweakBoxes)
+                        if (t.Machine) box.Checked = false;
+            }
+
+            _tweaksStatus.Text = string.Join(Environment.NewLine, lines);
+            RefreshApplied();
+        }
+        finally { SetBusy(false); }
     }
 
-    private void SetBusy(bool busy)
+    /// <summary>Remove apenas os apps pré-instalados marcados, sem tocar em registro nem pedir administrador.</summary>
+    internal async Task RemoveAppsAsync()
     {
-        _clean.Enabled = _apply.Enabled = _undo.Enabled = ScheduleApply.Enabled = !busy; // um UAC por vez
-        if (busy) _status.Text = "Trabalhando...";
+        var apps = AppBoxes.Where(a => a.Box.Checked).Select(a => a.App).ToList();
+        if (apps.Count == 0)
+        {
+            _appsStatus.Text = "Nenhum app marcado.";
+            return;
+        }
+        if (!_confirm($"Remover {apps.Count} app(s): {string.Join(", ", apps.Select(a => a.DisplayName))}?\n\n{RemoveWarning}"))
+            return;
+
+        SetBusy(true, _appsStatus);
+        try
+        {
+            var lines = new List<string>();
+            foreach (var app in apps)
+            {
+                try
+                {
+                    await _removeApp(app.FullName);
+                    lines.Add($"Removido: {app.DisplayName}.");
+                    var entry = AppBoxes.First(a => a.App == app);
+                    AppBoxes.Remove(entry);
+                    _appsList.Controls.Remove(entry.Box);
+                    entry.Box.Dispose();
+                }
+                catch (Exception ex) { lines.Add($"Não removido: {app.DisplayName} ({ex.Message})."); }
+            }
+
+            _appsStatus.Text = string.Join(Environment.NewLine, lines);
+            if (AppBoxes.Count == 0) _appsNote.Text = "Nenhum dos apps da lista está instalado.";
+        }
+        finally { SetBusy(false); }
+    }
+
+    private void SetBusy(bool busy, Label? activeStatus = null)
+    {
+        _clean.Enabled = ScheduleApply.Enabled = _applyTweaks.Enabled = _undoTweaks.Enabled = _selectUnapplied.Enabled = _removeApps.Enabled = !busy; // um UAC por vez
+        if (busy && activeStatus is not null) activeStatus.Text = "Trabalhando...";
     }
 }
