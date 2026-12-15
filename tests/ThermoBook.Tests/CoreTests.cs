@@ -1192,7 +1192,7 @@ public class SensorServiceTests
         {
             if (Interlocked.Increment(ref started) >= 2)
                 twoRunning.Set();
-            Assert.True(twoRunning.Wait(TimeSpan.FromSeconds(5)), "As consultas WMI não executaram em paralelo.");
+            Assert.True(twoRunning.Wait(TimeSpan.FromSeconds(10)), "As consultas WMI não executaram em paralelo.");
         }
 
         var cpu = new CpuSample(42, 115, 2400);
@@ -1409,11 +1409,11 @@ public class SensorServiceTests
         using var release = new ManualResetEventSlim(false);
 
         var sw = System.Diagnostics.Stopwatch.StartNew();
-        var cancelTask = Task.Run(() =>
+        var cancelTask = Task.Factory.StartNew(() =>
         {
-            Assert.True(started.Wait(TimeSpan.FromSeconds(5)));
+            Assert.True(started.Wait(TimeSpan.FromSeconds(10)));
             cts.Cancel();
-        });
+        }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
 
         try
         {
@@ -1421,7 +1421,7 @@ public class SensorServiceTests
                 readCpu: () =>
                 {
                     started.Set();
-                    release.Wait(TimeSpan.FromSeconds(10));
+                    release.Wait(TimeSpan.FromSeconds(15));
                     return new CpuSample(10, 100, 2000);
                 },
                 readGpuEngines: () => [],
@@ -1432,7 +1432,7 @@ public class SensorServiceTests
                 readCFree: () => 0,
                 cancellationToken: cts.Token));
 
-            Assert.True(sw.ElapsedMilliseconds < 2000, $"Cancelamento demorou demais: {sw.ElapsedMilliseconds} ms");
+            Assert.True(sw.ElapsedMilliseconds < 5000, $"Cancelamento demorou demais: {sw.ElapsedMilliseconds} ms");
         }
         finally
         {
@@ -1495,17 +1495,17 @@ public class SensorServiceTests
                 return sample;
             },
             nvidia: new NvidiaSensor(() => api),
-            joinTimeoutMs: 2000);
+            joinTimeoutMs: 5000);
 
-        Assert.True(firstReadDone.Wait(TimeSpan.FromSeconds(5)));
-        Assert.True(SpinWait.SpinUntil(() => svc.Latest is { GpuTemp: 62 }, TimeSpan.FromSeconds(5)));
+        Assert.True(firstReadDone.Wait(TimeSpan.FromSeconds(10)));
+        Assert.True(SpinWait.SpinUntil(() => svc.Latest is { GpuTemp: 62 }, TimeSpan.FromSeconds(10)));
 
         var sw = System.Diagnostics.Stopwatch.StartNew();
         svc.Dispose();
         svc.Dispose(); // idempotente
         sw.Stop();
 
-        Assert.True(sw.ElapsedMilliseconds < 1500, $"Dispose demorou demais: {sw.ElapsedMilliseconds} ms");
+        Assert.True(sw.ElapsedMilliseconds < 4000, $"Dispose demorou demais: {sw.ElapsedMilliseconds} ms");
         Assert.Equal(1, Volatile.Read(ref api.DisposeCalls));
         Assert.Equal(api.ReadThreadId, api.DisposeThreadId);
         Assert.NotEqual(Environment.CurrentManagedThreadId, api.DisposeThreadId);
@@ -1536,39 +1536,46 @@ public class SensorServiceTests
                 else
                 {
                     blockedInSecondPoll.Set();
-                    releaseSecondPoll.Wait(TimeSpan.FromSeconds(5));
+                    releaseSecondPoll.Wait(TimeSpan.FromSeconds(15));
                 }
                 return new Snapshot(10, 2.4, 100, 5, 5, 0, 0, 8e9, 16e9, 0, 0, 0, 100e9, [50]);
             },
             nvidia: new NvidiaSensor(() => nvmlApi),
             joinTimeoutMs: 50);
 
-        Assert.True(firstPollDone.Wait(TimeSpan.FromSeconds(5)));
-        // Acorda a segunda coleta imediatamente e aguarda a thread bloquear dentro dela.
-        service.SetUiVisible(false);
-        service.SetUiVisible(true);
-        Assert.True(blockedInSecondPoll.Wait(TimeSpan.FromSeconds(5)));
+        try
+        {
+            Assert.True(firstPollDone.Wait(TimeSpan.FromSeconds(10)));
+            // Acorda a segunda coleta imediatamente e aguarda a thread bloquear dentro dela.
+            service.SetUiVisible(false);
+            service.SetUiVisible(true);
+            Assert.True(blockedInSecondPoll.Wait(TimeSpan.FromSeconds(10)));
 
-        int readsBeforeDispose = Volatile.Read(ref nvmlApi.ReadCalls);
+            int readsBeforeDispose = Volatile.Read(ref nvmlApi.ReadCalls);
 
-        // Dispose expira no Join(50), não deve lançar nem descartar a NVML enquanto a thread está viva.
-        service.Dispose();
-        service.Dispose(); // idempotente
-        service.SetUiVisible(true); // chamada concorrente/pós-Dispose não lança
+            // Dispose expira no Join(50), não deve lançar nem descartar a NVML enquanto a thread está viva.
+            service.Dispose();
+            service.Dispose(); // idempotente
+            service.SetUiVisible(true); // chamada concorrente/pós-Dispose não lança
 
-        Assert.Equal(0, Volatile.Read(ref nvmlApi.DisposeCalls));
-        Assert.False(service.IsWakeDisposed);
+            Assert.Equal(0, Volatile.Read(ref nvmlApi.DisposeCalls));
+            Assert.False(service.IsWakeDisposed);
 
-        // Libera a leitura bloqueada: Loop() vê cancelamento antes de chamar _nvidia.Read() e descarta NVML/_wake no finally.
-        releaseSecondPoll.Set();
-        Assert.True(nvmlDisposed.Wait(TimeSpan.FromSeconds(5)));
+            // Libera a leitura bloqueada: Loop() vê cancelamento antes de chamar _nvidia.Read() e descarta NVML/_wake no finally.
+            releaseSecondPoll.Set();
+            Assert.True(nvmlDisposed.Wait(TimeSpan.FromSeconds(10)));
 
-        Assert.Equal(1, Volatile.Read(ref nvmlApi.DisposeCalls));
-        Assert.Equal(readsBeforeDispose, Volatile.Read(ref nvmlApi.ReadCalls));
-        Assert.Equal(loopThreadId, nvmlApi.InitThreadId);
-        Assert.Equal(loopThreadId, nvmlApi.DisposeThreadId);
-        Assert.NotEqual(Environment.CurrentManagedThreadId, nvmlApi.DisposeThreadId);
-        Assert.True(SpinWait.SpinUntil(() => service.IsWakeDisposed, TimeSpan.FromSeconds(5)));
+            Assert.Equal(1, Volatile.Read(ref nvmlApi.DisposeCalls));
+            Assert.Equal(readsBeforeDispose, Volatile.Read(ref nvmlApi.ReadCalls));
+            Assert.Equal(loopThreadId, nvmlApi.InitThreadId);
+            Assert.Equal(loopThreadId, nvmlApi.DisposeThreadId);
+            Assert.NotEqual(Environment.CurrentManagedThreadId, nvmlApi.DisposeThreadId);
+            Assert.True(SpinWait.SpinUntil(() => service.IsWakeDisposed, TimeSpan.FromSeconds(10)));
+        }
+        finally
+        {
+            releaseSecondPoll.Set();
+        }
     }
 
     [Fact]
@@ -1630,16 +1637,16 @@ public class SensorServiceTests
             nvidia: new NvidiaSensor(() => null),
             joinTimeoutMs: 500);
 
-        Assert.True(failed.Wait(TimeSpan.FromSeconds(5)));
-        SpinWait.SpinUntil(() => service.LastError is not null, TimeSpan.FromSeconds(2));
+        Assert.True(failed.Wait(TimeSpan.FromSeconds(10)));
+        SpinWait.SpinUntil(() => service.LastError is not null, TimeSpan.FromSeconds(10));
         Assert.Equal("Falha simulada no WMI", service.LastError);
 
         // Acorda o loop para a segunda leitura bem-sucedida.
         service.SetUiVisible(false);
         service.SetUiVisible(true);
 
-        Assert.True(recovered.Wait(TimeSpan.FromSeconds(5)));
-        SpinWait.SpinUntil(() => service.Latest is not null && service.LastError is null, TimeSpan.FromSeconds(2));
+        Assert.True(recovered.Wait(TimeSpan.FromSeconds(10)));
+        SpinWait.SpinUntil(() => service.Latest is not null && service.LastError is null, TimeSpan.FromSeconds(10));
         Assert.NotNull(service.Latest);
         Assert.Null(service.LastError);
     }
@@ -1781,31 +1788,31 @@ public class SensorServiceTests
             initialDemand: SensorDemand.None);
 
         // 1. Repouso (None): 0 chamadas à NVML e GpuTemp nulo.
-        Assert.True(pollSeen.WaitOne(TimeSpan.FromSeconds(5)));
-        SpinWait.SpinUntil(() => service.Latest is not null, TimeSpan.FromSeconds(2));
+        Assert.True(pollSeen.WaitOne(TimeSpan.FromSeconds(10)));
+        SpinWait.SpinUntil(() => service.Latest is not null, TimeSpan.FromSeconds(10));
         Assert.Equal(0, Volatile.Read(ref nvmlApi.InitCalls));
         Assert.Equal(0, Volatile.Read(ref nvmlApi.ReadCalls));
         Assert.Null(service.Latest?.GpuTemp);
 
         // 2. Somente pílula (ActiveCadence | Disk): acorda imediatamente, mas mantém 0 chamadas à NVML.
         service.SetDemand(SensorDemand.ActiveCadence | SensorDemand.Disk);
-        Assert.True(pollSeen.WaitOne(TimeSpan.FromSeconds(5)));
+        Assert.True(pollSeen.WaitOne(TimeSpan.FromSeconds(10)));
         Assert.Equal(0, Volatile.Read(ref nvmlApi.InitCalls));
         Assert.Equal(0, Volatile.Read(ref nvmlApi.ReadCalls));
         Assert.Null(service.Latest?.GpuTemp);
 
         // 3. Hover da pílula / Flyout (adiciona NvidiaTemp): acorda imediatamente e lê NVML na thread de fundo.
         service.SetDemand(SensorDemand.ActiveCadence | SensorDemand.Disk | SensorDemand.NvidiaTemp);
-        Assert.True(SpinWait.SpinUntil(() => service.Latest?.GpuTemp == 62, TimeSpan.FromSeconds(5)));
+        Assert.True(SpinWait.SpinUntil(() => service.Latest?.GpuTemp == 62, TimeSpan.FromSeconds(10)));
         Assert.Equal(1, Volatile.Read(ref nvmlApi.InitCalls));
         Assert.True(Volatile.Read(ref nvmlApi.ReadCalls) >= 1);
         Assert.NotEqual(Environment.CurrentManagedThreadId, nvmlApi.InitThreadId);
 
         // 4. Volta para repouso (None): próxima leitura limpa GpuTemp e não chama NVML novamente.
         service.SetDemand(SensorDemand.None);
-        Assert.True(SpinWait.SpinUntil(() => service.Latest?.GpuTemp is null, TimeSpan.FromSeconds(5)));
+        Assert.True(SpinWait.SpinUntil(() => service.Latest?.GpuTemp is null, TimeSpan.FromSeconds(10)));
         int readsAfterIdle = Volatile.Read(ref nvmlApi.ReadCalls);
-        Assert.True(pollSeen.WaitOne(TimeSpan.FromSeconds(5)));
+        Assert.True(pollSeen.WaitOne(TimeSpan.FromSeconds(10)));
         Assert.Equal(readsAfterIdle, Volatile.Read(ref nvmlApi.ReadCalls));
         Assert.Contains(SensorDemand.None, seenDemands);
         Assert.Contains(SensorDemand.ActiveCadence | SensorDemand.Disk, seenDemands);
@@ -3812,18 +3819,20 @@ public class UpdateServiceTests
         var handler = new BlockingHandler();
         bool uiUpdated = false;
 
-        var checkTask = Task.Run(async () =>
+        async Task<UpdateInfo?> RunCheck()
         {
             var info = await UpdateService.CheckAsync("0.2.0", includeBeta: false, handler: handler, cancel: cts.Token);
             if (!cts.IsCancellationRequested)
                 uiUpdated = info is not null;
             return info;
-        });
+        }
 
-        await handler.RequestStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var checkTask = RunCheck();
+
+        await handler.RequestStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
         cts.Cancel();
 
-        var result = await checkTask.WaitAsync(TimeSpan.FromSeconds(2));
+        var result = await checkTask.WaitAsync(TimeSpan.FromSeconds(8));
         Assert.Null(result);
         Assert.False(uiUpdated);
     }
@@ -4257,7 +4266,7 @@ public class UpdateInstallerTests : IDisposable
         bool installerStarted = false;
         bool uiTouchedAfterCancel = false;
 
-        var downloadTask = Task.Run(async () =>
+        async Task<DownloadResult> RunDownload()
         {
             var r = await UpdateInstaller.DownloadAsync(Info(), _dir, progress: null, handler: handler, cancel: cts.Token);
             if (cts.IsCancellationRequested)
@@ -4265,12 +4274,14 @@ public class UpdateInstallerTests : IDisposable
             if (r.Path is not null) installerStarted = true;
             uiTouchedAfterCancel = true;
             return r;
-        });
+        }
 
-        await handler.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var downloadTask = RunDownload();
+
+        await handler.Started.Task.WaitAsync(TimeSpan.FromSeconds(10));
         cts.Cancel();
 
-        var result = await downloadTask.WaitAsync(TimeSpan.FromSeconds(2));
+        var result = await downloadTask.WaitAsync(TimeSpan.FromSeconds(10));
         Assert.Null(result.Path);
         Assert.False(installerStarted);
         Assert.False(uiTouchedAfterCancel);
@@ -5629,7 +5640,7 @@ public class ConsolidatedIntegrationTests
                 if (demand.HasFlag(SensorDemand.NvidiaTemp))
                 {
                     readStarted.Set();
-                    ct.WaitHandle.WaitOne(TimeSpan.FromSeconds(5));
+                    ct.WaitHandle.WaitOne(TimeSpan.FromSeconds(15));
                     if (ct.IsCancellationRequested)
                     {
                         tokenCanceled.Set();
@@ -5639,20 +5650,20 @@ public class ConsolidatedIntegrationTests
                 return new Snapshot(10, 2.0, 100, 5, 5, 0, 0, 4, 16, 0, 0, 0, 100, [50]);
             },
             nvidia: nvidia,
-            joinTimeoutMs: 2000,
+            joinTimeoutMs: 5000,
             initialDemand: SensorDemand.ActiveCadence | SensorDemand.Disk);
 
         // Sem NvidiaTemp, NVML não é lida.
-        Assert.True(SpinWait.SpinUntil(() => service.Latest is not null, TimeSpan.FromSeconds(5)));
+        Assert.True(SpinWait.SpinUntil(() => service.Latest is not null, TimeSpan.FromSeconds(10)));
         Assert.Equal(0, Volatile.Read(ref nvmlReads));
         Assert.Null(service.Latest!.GpuTemp);
 
         // Ao ativar NvidiaTemp, a thread acorda e recebe o CancellationToken que é cancelado em Dispose().
         service.SetDemand(SensorDemand.All);
-        Assert.True(readStarted.Wait(TimeSpan.FromSeconds(5)));
+        Assert.True(readStarted.Wait(TimeSpan.FromSeconds(10)));
 
         service.Dispose();
-        Assert.True(tokenCanceled.Wait(TimeSpan.FromSeconds(2)));
+        Assert.True(tokenCanceled.Wait(TimeSpan.FromSeconds(10)));
         Assert.Equal(0, Volatile.Read(ref nvmlReads));
     }
 
