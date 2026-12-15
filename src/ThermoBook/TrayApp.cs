@@ -66,6 +66,7 @@ internal sealed class TrayApp : ApplicationContext
             getSchedule: () => _settings.CleanupAuto, setSchedule: s => SaveSettings(_settings with { CleanupAuto = s }));
         _settingsPage = new SettingsPage(ChangeSettings, SetStartup, () => _ = InstallUpdateAsync());
         _panel = new MainForm(m => ApplyMode(m), (turbo, limit) => ApplyPower(turbo, limit), openFan, tools, _settingsPage);
+        _panel.MonitorVisibilityChanged += SyncSensorPolling;
         _ = _panel.Handle; // cria a janela (escondida) para o BeginInvoke do sinal de outra instância
         _openPanelWait = ThreadPool.RegisterWaitForSingleObject(openPanelSignal,
             (_, _) => _panel.BeginInvoke(() => ShowPanel()), null, Timeout.Infinite, executeOnlyOnce: false);
@@ -89,6 +90,7 @@ internal sealed class TrayApp : ApplicationContext
         _menu.Items.Add(new ToolStripMenuItem("Ferramentas...", null, (_, _) => ShowPanel(PanelTab.Tools))
             { ToolTipText = "Limpeza e otimização do Windows (abre o painel na aba Ferramentas)." });
         _flyout = new PillFlyout(_pill);
+        _flyout.ActivityChanged += SyncSensorPolling;
         _quick = new QuickPanel(m => ApplyMode(m), ToggleBackground, DisplayService.TurnOff, () => ShowPanel(), () => ShowPanel(PanelTab.Tools));
         _quick.DpiChanged += (_, _) => { if (_quick.Visible) PositionQuickPanel(); };
         _pill.Clicked += ToggleQuickPanel;
@@ -160,10 +162,10 @@ internal sealed class TrayApp : ApplicationContext
         SyncSensorPolling();
     }
 
-    private bool IsAnyUiVisible =>
-        (_panel.Visible && _panel.WindowState != FormWindowState.Minimized) || _pill.Visible || _flyout.IsVisible;
+    private SensorDemand CurrentSensorDemand =>
+        SensorService.ComputeDemand(_panel.IsMonitorVisible, _pill.Visible, _flyout.IsActive);
 
-    private void SyncSensorPolling() => _sensors.SetUiVisible(IsAnyUiVisible);
+    private void SyncSensorPolling() => _sensors.SetDemand(CurrentSensorDemand);
 
     private static int IconSize => SystemInformation.SmallIconSize.Width;
 
@@ -172,8 +174,9 @@ internal sealed class TrayApp : ApplicationContext
     /// <param name="tab">null mantém a aba em que o painel estava.</param>
     private void ShowPanel(PanelTab? tab = null)
     {
-        _sensors.SetUiVisible(true);
         if (tab is { } t) _panel.ShowTab(t);
+        if (_panel.Tab == PanelTab.Monitor)
+            _sensors.SetDemand(SensorService.ComputeDemand(monitorVisible: true, _pill.Visible, _flyout.IsActive));
         RefreshPowerState(syncControls: true);
         _panel.Show();
         if (_panel.WindowState == FormWindowState.Minimized) _panel.WindowState = FormWindowState.Normal;
@@ -442,7 +445,7 @@ internal sealed class TrayApp : ApplicationContext
         if (show == _pill.Visible) return;
         if (show)
         {
-            _sensors.SetUiVisible(true);
+            _sensors.SetDemand(SensorService.ComputeDemand(_panel.IsMonitorVisible, pillVisible: true, _flyout.IsActive));
             if (_sensors.Latest is { } s) _pill.Push(s);
             _pill.Show();
         }

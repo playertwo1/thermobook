@@ -1384,6 +1384,200 @@ public class SensorServiceTests
         Assert.Equal(loopThreadId, nvmlApi.DisposeThreadId);
         Assert.NotEqual(Environment.CurrentManagedThreadId, nvmlApi.DisposeThreadId);
     }
+
+    [Fact]
+    public void ComputeDemand_mapeia_consumidores_para_perfis_de_sensores()
+    {
+        (bool Monitor, bool Pill, bool Flyout, SensorDemand Expected)[] cases =
+        [
+            (false, false, false, SensorDemand.None),
+            (false, true, false, SensorDemand.ActiveCadence | SensorDemand.Disk),
+            (false, true, true, SensorDemand.ActiveCadence | SensorDemand.Disk | SensorDemand.NvidiaTemp),
+            (false, false, true, SensorDemand.ActiveCadence | SensorDemand.Disk | SensorDemand.NvidiaTemp),
+            (true, false, false, SensorDemand.All),
+            (true, true, false, SensorDemand.All),
+            (true, false, true, SensorDemand.All),
+            (true, true, true, SensorDemand.All),
+        ];
+
+        foreach (var (monitor, pill, flyout, expected) in cases)
+            Assert.Equal(expected, SensorService.ComputeDemand(monitor, pill, flyout));
+    }
+
+    [Fact]
+    public void ShouldWake_acorda_apenas_quando_transicao_adiciona_demanda_ou_cadencia_ativa()
+    {
+        (SensorDemand Previous, SensorDemand Next, bool ExpectedWake)[] cases =
+        [
+            (SensorDemand.None, SensorDemand.None, false),
+            (SensorDemand.None, SensorDemand.ActiveCadence | SensorDemand.Disk, true),
+            (SensorDemand.ActiveCadence | SensorDemand.Disk, SensorDemand.ActiveCadence | SensorDemand.Disk, false),
+            (SensorDemand.ActiveCadence | SensorDemand.Disk, SensorDemand.ActiveCadence | SensorDemand.Disk | SensorDemand.NvidiaTemp, true),
+            (SensorDemand.ActiveCadence | SensorDemand.Disk, SensorDemand.All, true),
+            (SensorDemand.None, SensorDemand.All, true),
+            (SensorDemand.All, SensorDemand.ActiveCadence | SensorDemand.Disk, false),
+            (SensorDemand.All, SensorDemand.None, false),
+            (SensorDemand.ActiveCadence | SensorDemand.Disk | SensorDemand.NvidiaTemp, SensorDemand.ActiveCadence | SensorDemand.Disk, false),
+        ];
+
+        foreach (var (previous, next, expectedWake) in cases)
+            Assert.Equal(expectedWake, SensorService.ShouldWake(previous, next));
+    }
+
+    [Fact]
+    public void RemainingWaitMs_por_demanda_respeita_cadencia_ativa_e_repouso()
+    {
+        (SensorDemand Demand, long ElapsedMs, int ExpectedWaitMs)[] cases =
+        [
+            (SensorDemand.None, 0, 2000),
+            (SensorDemand.None, 400, 1600),
+            (SensorDemand.ActiveCadence | SensorDemand.Disk, 0, 1000),
+            (SensorDemand.ActiveCadence | SensorDemand.Disk, 350, 650),
+            (SensorDemand.All, 950, 100),
+        ];
+
+        foreach (var (demand, elapsedMs, expectedWaitMs) in cases)
+            Assert.Equal(expectedWaitMs, SensorService.RemainingWaitMs(demand, elapsedMs));
+    }
+
+    [Fact]
+    public void ReadCore_por_demanda_separa_consultas_de_disco_e_memoria_da_GPU()
+    {
+        int idleScheduled = 0, idleGpuMem = 0, idleDisk = 0;
+        var idle = SensorService.ReadCore(
+            SensorDemand.None,
+            readCpu: () => new CpuSample(20, 100, 2400),
+            readGpuEngines: () => [("pid_1_luid_0x0_eng_0_engtype_3D", 10)],
+            readGpuMemory: () => { idleGpuMem++; return [2e9]; },
+            readMemory: () => new MemorySample(32e9, 16e9),
+            readDisk: () => { idleDisk++; return new DiskSample(75, 1e6, 2e6); },
+            readCFree: () => 100e9,
+            readThermal: () => [3282],
+            onTaskScheduled: () => Interlocked.Increment(ref idleScheduled));
+
+        Assert.Equal(3, idleScheduled);
+        Assert.Equal(0, idleGpuMem);
+        Assert.Equal(0, idleDisk);
+        Assert.True(double.IsNaN(idle.GpuMem));
+        Assert.True(double.IsNaN(idle.DiskActive));
+        Assert.True(double.IsNaN(idle.DiskRead));
+        Assert.True(double.IsNaN(idle.DiskWrite));
+
+        int pillScheduled = 0, pillGpuMem = 0, pillDisk = 0;
+        var pillOnly = SensorService.ReadCore(
+            SensorDemand.ActiveCadence | SensorDemand.Disk,
+            readCpu: () => new CpuSample(20, 100, 2400),
+            readGpuEngines: () => [("pid_1_luid_0x0_eng_0_engtype_3D", 10)],
+            readGpuMemory: () => { pillGpuMem++; return [2e9]; },
+            readMemory: () => new MemorySample(32e9, 16e9),
+            readDisk: () => { pillDisk++; return new DiskSample(75, 1e6, 2e6); },
+            readCFree: () => 100e9,
+            readThermal: () => [3282],
+            onTaskScheduled: () => Interlocked.Increment(ref pillScheduled));
+
+        Assert.Equal(4, pillScheduled);
+        Assert.Equal(0, pillGpuMem);
+        Assert.Equal(1, pillDisk);
+        Assert.True(double.IsNaN(pillOnly.GpuMem));
+        Assert.Equal(25, pillOnly.DiskActive);
+        Assert.Equal(1e6, pillOnly.DiskRead);
+        Assert.Equal(2e6, pillOnly.DiskWrite);
+        Assert.Equal(25, PillState.From(pillOnly).Disk);
+
+        int monitorScheduled = 0, monitorGpuMem = 0, monitorDisk = 0;
+        var monitor = SensorService.ReadCore(
+            SensorDemand.All,
+            readCpu: () => new CpuSample(20, 100, 2400),
+            readGpuEngines: () => [("pid_1_luid_0x0_eng_0_engtype_3D", 10)],
+            readGpuMemory: () => { monitorGpuMem++; return [2e9]; },
+            readMemory: () => new MemorySample(32e9, 16e9),
+            readDisk: () => { monitorDisk++; return new DiskSample(75, 1e6, 2e6); },
+            readCFree: () => 100e9,
+            readThermal: () => [3282],
+            onTaskScheduled: () => Interlocked.Increment(ref monitorScheduled));
+
+        Assert.Equal(5, monitorScheduled);
+        Assert.Equal(1, monitorGpuMem);
+        Assert.Equal(1, monitorDisk);
+        Assert.Equal(2e9, monitor.GpuMem);
+        Assert.Equal(25, monitor.DiskActive);
+    }
+
+    [Fact]
+    public void Loop_gating_NVML_so_consulta_quando_NvidiaTemp_esta_ativo_e_acorda_na_transicao()
+    {
+        using var nvmlDisposed = new ManualResetEventSlim(false);
+        using var pollSeen = new AutoResetEvent(false);
+        var nvmlApi = new TrackingNvmlApi(nvmlDisposed);
+        var seenDemands = new System.Collections.Concurrent.ConcurrentQueue<SensorDemand>();
+
+        using var service = new SensorService(
+            readSnapshot: demand =>
+            {
+                seenDemands.Enqueue(demand);
+                pollSeen.Set();
+                return new Snapshot(15, 2.4, 100, 8, 8, 0, double.NaN, 8e9, 16e9, double.NaN, double.NaN, double.NaN, 100e9, [52]);
+            },
+            nvidia: new NvidiaSensor(() => nvmlApi),
+            initialDemand: SensorDemand.None);
+
+        // 1. Repouso (None): 0 chamadas à NVML e GpuTemp nulo.
+        Assert.True(pollSeen.WaitOne(TimeSpan.FromSeconds(5)));
+        SpinWait.SpinUntil(() => service.Latest is not null, TimeSpan.FromSeconds(2));
+        Assert.Equal(0, Volatile.Read(ref nvmlApi.InitCalls));
+        Assert.Equal(0, Volatile.Read(ref nvmlApi.ReadCalls));
+        Assert.Null(service.Latest?.GpuTemp);
+
+        // 2. Somente pílula (ActiveCadence | Disk): acorda imediatamente, mas mantém 0 chamadas à NVML.
+        service.SetDemand(SensorDemand.ActiveCadence | SensorDemand.Disk);
+        Assert.True(pollSeen.WaitOne(TimeSpan.FromSeconds(5)));
+        Assert.Equal(0, Volatile.Read(ref nvmlApi.InitCalls));
+        Assert.Equal(0, Volatile.Read(ref nvmlApi.ReadCalls));
+        Assert.Null(service.Latest?.GpuTemp);
+
+        // 3. Hover da pílula / Flyout (adiciona NvidiaTemp): acorda imediatamente e lê NVML na thread de fundo.
+        service.SetDemand(SensorDemand.ActiveCadence | SensorDemand.Disk | SensorDemand.NvidiaTemp);
+        Assert.True(SpinWait.SpinUntil(() => service.Latest?.GpuTemp == 62, TimeSpan.FromSeconds(5)));
+        Assert.Equal(1, Volatile.Read(ref nvmlApi.InitCalls));
+        Assert.True(Volatile.Read(ref nvmlApi.ReadCalls) >= 1);
+        Assert.NotEqual(Environment.CurrentManagedThreadId, nvmlApi.InitThreadId);
+
+        // 4. Volta para repouso (None): próxima leitura limpa GpuTemp e não chama NVML novamente.
+        service.SetDemand(SensorDemand.None);
+        Assert.True(SpinWait.SpinUntil(() => service.Latest?.GpuTemp is null, TimeSpan.FromSeconds(5)));
+        int readsAfterIdle = Volatile.Read(ref nvmlApi.ReadCalls);
+        Assert.True(pollSeen.WaitOne(TimeSpan.FromSeconds(5)));
+        Assert.Equal(readsAfterIdle, Volatile.Read(ref nvmlApi.ReadCalls));
+        Assert.Contains(SensorDemand.None, seenDemands);
+        Assert.Contains(SensorDemand.ActiveCadence | SensorDemand.Disk, seenDemands);
+        Assert.Contains(SensorDemand.ActiveCadence | SensorDemand.Disk | SensorDemand.NvidiaTemp, seenDemands);
+    }
+
+    [Fact]
+    public void HistoryWriter_mantem_schema_e_celula_vazia_quando_GpuTemp_e_nulo()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "thermobook-tests", Guid.NewGuid().ToString("N"));
+        try
+        {
+            var writer = new HistoryWriter(dir);
+            var snap = new Snapshot(25, 2.4, 100, 12, 12, 0, double.NaN, 8e9, 16e9, double.NaN, double.NaN, double.NaN, 100e9, [58], GpuTemp: null);
+            var t = new DateTime(2026, 12, 14, 15, 30, 0);
+            writer.Add(t, HistorySample.From(snap, "Equilibrado"));
+            writer.Flush();
+
+            var lines = File.ReadAllLines(writer.PathFor(t));
+            Assert.Equal(2, lines.Length);
+            Assert.Equal(HistoryWriter.Header, lines[0]);
+            var cols = lines[1].Split(';');
+            Assert.Equal(7, cols.Length);
+            Assert.Equal("", cols[4]); // gpu_temperatura_c vazia quando NVML está desligada
+            Assert.Equal("Equilibrado", cols[6]);
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+    }
 }
 
 public class PowerServiceTests
@@ -4230,6 +4424,46 @@ public class AccessibilityAndNavigationTests
         SendCmdKey(form, Keys.Left);
         Assert.Equal(PanelTab.Settings, form.Tab);
         Assert.Equal("Configurações", form.ActiveControl?.Text);
+    }
+
+    [Fact]
+    public void MainForm_IsMonitorVisible_e_MonitorVisibilityChanged_acompanham_aba_visibilidade_e_minimizacao()
+    {
+        using var form = new MainForm(_ => { }, (_, _) => { }, openFan: null, new Panel(), new Panel());
+        int changes = 0;
+        form.MonitorVisibilityChanged += () => changes++;
+
+        Assert.False(form.IsMonitorVisible);
+        Assert.Equal(SensorDemand.None, SensorService.ComputeDemand(form.IsMonitorVisible, pillVisible: false, flyoutActive: false));
+
+        form.Show();
+        Assert.True(form.IsMonitorVisible);
+        Assert.Equal(1, changes);
+        Assert.Equal(SensorDemand.All, SensorService.ComputeDemand(form.IsMonitorVisible, pillVisible: false, flyoutActive: false));
+
+        foreach (var hiddenTab in new[] { PanelTab.Modes, PanelTab.Tools, PanelTab.Settings })
+        {
+            form.ShowTab(hiddenTab);
+            Assert.False(form.IsMonitorVisible);
+            Assert.Equal(SensorDemand.None, SensorService.ComputeDemand(form.IsMonitorVisible, pillVisible: false, flyoutActive: false));
+        }
+        Assert.Equal(2, changes); // só disparou uma vez ao sair da aba Monitor
+
+        form.ShowTab(PanelTab.Monitor);
+        Assert.True(form.IsMonitorVisible);
+        Assert.Equal(3, changes);
+
+        form.WindowState = FormWindowState.Minimized;
+        Assert.False(form.IsMonitorVisible);
+        Assert.Equal(4, changes);
+
+        form.WindowState = FormWindowState.Normal;
+        Assert.True(form.IsMonitorVisible);
+        Assert.Equal(5, changes);
+
+        form.Hide();
+        Assert.False(form.IsMonitorVisible);
+        Assert.Equal(6, changes);
     }
 
     [Fact]

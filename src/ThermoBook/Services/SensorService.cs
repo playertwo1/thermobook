@@ -5,6 +5,24 @@ using System.Text.RegularExpressions;
 
 namespace ThermoBook.Services;
 
+/// <summary>Quais sensores extras e cadência de coleta os consumidores visíveis pedem no momento.</summary>
+[Flags]
+internal enum SensorDemand
+{
+    /// <summary>Somente os contadores básicos de WMI (CPU, motores de GPU e zonas térmicas) a cada 2 s.</summary>
+    None = 0,
+    /// <summary>Cadência ativa de 1 s (em vez de 2 s em repouso).</summary>
+    ActiveCadence = 1 << 0,
+    /// <summary>Consulta WMI de PhysicalDisk (uso, leitura e gravação de disco).</summary>
+    Disk = 1 << 1,
+    /// <summary>Consulta WMI de GPUAdapterMemory (memória dedicada e compartilhada de GPU).</summary>
+    GpuMemory = 1 << 2,
+    /// <summary>Leitura de temperatura da GPU NVIDIA via NVML (apenas na thread de fundo).</summary>
+    NvidiaTemp = 1 << 3,
+    /// <summary>Todos os sensores e cadência ativa (ex.: aba Monitor visível ou diagnóstico).</summary>
+    All = ActiveCadence | Disk | GpuMemory | NvidiaTemp,
+}
+
 /// <summary>Uma leitura de todos os sensores.</summary>
 internal sealed record Snapshot(
     double CpuUse, double CpuGHz, double CpuPerf,
@@ -63,10 +81,10 @@ internal sealed partial class SensorService : IDisposable
     private readonly Thread _thread;
     private readonly AutoResetEvent _wake = new(false);
     private readonly WmiSessions _wmi = new();
-    private readonly Func<bool, Snapshot> _readSnapshot;
+    private readonly Func<SensorDemand, Snapshot> _readSnapshot;
     private readonly int _joinTimeoutMs;
     private volatile bool _stop;
-    private volatile bool _uiVisible = true;
+    private int _demand;
     private volatile Snapshot? _latest;
     private readonly NvidiaSensor _nvidia;
     private int _disposed;
@@ -74,37 +92,76 @@ internal sealed partial class SensorService : IDisposable
 
     public Snapshot? Latest => _latest;
     public string? LastError { get; private set; }
+    internal SensorDemand Demand => (SensorDemand)Volatile.Read(ref _demand);
 
-    public SensorService() : this(null, new NvidiaSensor(), DefaultJoinTimeoutMs) { }
+    public SensorService() : this((Func<SensorDemand, Snapshot>?)null, new NvidiaSensor(), DefaultJoinTimeoutMs, SensorDemand.None) { }
 
-    internal SensorService(Func<bool, Snapshot>? readSnapshot, NvidiaSensor nvidia, int joinTimeoutMs = DefaultJoinTimeoutMs)
+    internal SensorService(
+        Func<SensorDemand, Snapshot>? readSnapshot,
+        NvidiaSensor nvidia,
+        int joinTimeoutMs = DefaultJoinTimeoutMs,
+        SensorDemand initialDemand = SensorDemand.None)
     {
-        _readSnapshot = readSnapshot ?? (uiVisible => Read(_wmi, uiVisible));
+        _demand = (int)initialDemand;
+        _readSnapshot = readSnapshot ?? (demand => Read(_wmi, demand));
         _nvidia = nvidia;
         _joinTimeoutMs = joinTimeoutMs;
         _thread = new Thread(Loop) { IsBackground = true, Name = "ThermoBook sensores", Priority = ThreadPriority.BelowNormal };
         _thread.Start();
     }
 
-    internal static int PollIntervalMs(bool uiVisible) => uiVisible ? ActivePollIntervalMs : IdlePollIntervalMs;
+    internal SensorService(Func<bool, Snapshot>? readSnapshot, NvidiaSensor nvidia, int joinTimeoutMs = DefaultJoinTimeoutMs)
+        : this(
+            readSnapshot is null ? null : demand => readSnapshot(demand != SensorDemand.None),
+            nvidia,
+            joinTimeoutMs,
+            initialDemand: SensorDemand.All)
+    { }
 
-    internal static int RemainingWaitMs(bool uiVisible, long elapsedMs)
+    /// <summary>Calcula o perfil de coleta a partir dos consumidores de telemetria atualmente ativos.</summary>
+    internal static SensorDemand ComputeDemand(bool monitorVisible, bool pillVisible, bool flyoutActive)
     {
-        int interval = PollIntervalMs(uiVisible);
+        var demand = SensorDemand.None;
+        if (monitorVisible || pillVisible || flyoutActive)
+            demand |= SensorDemand.ActiveCadence | SensorDemand.Disk;
+        if (monitorVisible)
+            demand |= SensorDemand.GpuMemory | SensorDemand.NvidiaTemp;
+        if (flyoutActive)
+            demand |= SensorDemand.NvidiaTemp;
+        return demand;
+    }
+
+    /// <summary>Indica se a transição adiciona algum sensor novo ou troca de repouso para cadência ativa.</summary>
+    internal static bool ShouldWake(SensorDemand previous, SensorDemand next) => (next & ~previous) != SensorDemand.None;
+
+    internal static int PollIntervalMs(SensorDemand demand) =>
+        demand.HasFlag(SensorDemand.ActiveCadence) ? ActivePollIntervalMs : IdlePollIntervalMs;
+
+    internal static int PollIntervalMs(bool uiVisible) =>
+        PollIntervalMs(uiVisible ? SensorDemand.ActiveCadence : SensorDemand.None);
+
+    internal static int RemainingWaitMs(SensorDemand demand, long elapsedMs)
+    {
+        int interval = PollIntervalMs(demand);
         long remaining = interval - Math.Max(0L, elapsedMs);
         return (int)Math.Max(MinPollWaitMs, remaining);
     }
 
-    /// <summary>Informa se alguma janela (painel, pílula ou flyout) está visível para ajustar o intervalo de coleta.</summary>
-    public void SetUiVisible(bool visible)
+    internal static int RemainingWaitMs(bool uiVisible, long elapsedMs) =>
+        RemainingWaitMs(uiVisible ? SensorDemand.ActiveCadence : SensorDemand.None, elapsedMs);
+
+    /// <summary>Atualiza os sensores e a cadência exigidos pelos consumidores visíveis, acordando a coleta quando há nova demanda.</summary>
+    public void SetDemand(SensorDemand demand)
     {
-        bool wasVisible = _uiVisible;
-        _uiVisible = visible;
-        if (visible && !wasVisible)
+        var previous = (SensorDemand)Interlocked.Exchange(ref _demand, (int)demand);
+        if (ShouldWake(previous, demand))
         {
             try { _wake.Set(); } catch (ObjectDisposedException) { }
         }
     }
+
+    /// <summary>Atalho de compatibilidade: alterna entre todos os sensores ativos e modo em repouso.</summary>
+    internal void SetUiVisible(bool visible) => SetDemand(visible ? SensorDemand.All : SensorDemand.None);
 
     private void Loop()
     {
@@ -116,9 +173,11 @@ internal sealed partial class SensorService : IDisposable
                 sw.Restart();
                 try
                 {
-                    var snapshot = _readSnapshot(_uiVisible);
+                    var demand = (SensorDemand)Volatile.Read(ref _demand);
+                    var snapshot = _readSnapshot(demand);
                     if (_stop) break;
-                    _latest = snapshot with { GpuTemp = _nvidia.Read() }; // NVML só nesta thread
+                    double? gpuTemp = demand.HasFlag(SensorDemand.NvidiaTemp) ? _nvidia.Read() : null; // NVML só nesta thread e só sob demanda
+                    _latest = snapshot with { GpuTemp = gpuTemp };
                     LastError = null;
                 }
                 catch (Exception ex)
@@ -129,7 +188,8 @@ internal sealed partial class SensorService : IDisposable
                 if (_stop) break;
                 try
                 {
-                    _wake.WaitOne(RemainingWaitMs(_uiVisible, sw.ElapsedMilliseconds));
+                    var waitDemand = (SensorDemand)Volatile.Read(ref _demand);
+                    _wake.WaitOne(RemainingWaitMs(waitDemand, sw.ElapsedMilliseconds));
                 }
                 catch (ObjectDisposedException)
                 {
@@ -146,10 +206,10 @@ internal sealed partial class SensorService : IDisposable
         }
     }
 
-    public static Snapshot Read(bool uiVisible = true) => Read(new WmiSessions(), uiVisible);
+    public static Snapshot Read(SensorDemand demand = SensorDemand.All) => Read(new WmiSessions(), demand);
 
-    private static Snapshot Read(WmiSessions wmi, bool uiVisible) => ReadCore(
-        uiVisible,
+    private static Snapshot Read(WmiSessions wmi, SensorDemand demand) => ReadCore(
+        demand,
         readCpu: () => wmi.Cpu.First(
             "SELECT PercentProcessorTime, PercentProcessorPerformance, ProcessorFrequency FROM Win32_PerfFormattedData_Counters_ProcessorInformation WHERE Name='_Total'",
             o => new CpuSample(D(o["PercentProcessorTime"]), D(o["PercentProcessorPerformance"]), D(o["ProcessorFrequency"]))),
@@ -169,9 +229,9 @@ internal sealed partial class SensorService : IDisposable
             "SELECT HighPrecisionTemperature FROM Win32_PerfFormattedData_Counters_ThermalZoneInformation",
             o => D(o["HighPrecisionTemperature"])));
 
-    /// <summary>Executa a coleta em paralelo, omitindo memória de GPU e disco quando nenhuma janela está visível.</summary>
+    /// <summary>Executa a coleta em paralelo, pulando memória de GPU e/ou disco conforme a demanda ativa.</summary>
     internal static Snapshot ReadCore(
-        bool uiVisible,
+        SensorDemand demand,
         Func<CpuSample?> readCpu,
         Func<IEnumerable<(string Name, double Util)>> readGpuEngines,
         Func<IEnumerable<double>> readGpuMemory,
@@ -181,26 +241,51 @@ internal sealed partial class SensorService : IDisposable
         Func<IEnumerable<double>> readThermal,
         Action? onTaskScheduled = null)
     {
+        bool needGpuMemory = demand.HasFlag(SensorDemand.GpuMemory);
+        bool needDisk = demand.HasFlag(SensorDemand.Disk);
+
         var snapshot = ReadParallel(
             readCpu,
             () => readGpuEngines().ToList(),
-            uiVisible ? () => readGpuMemory().ToList() : null,
-            uiVisible ? readDisk : null,
+            needGpuMemory ? () => readGpuMemory().ToList() : null,
+            needDisk ? readDisk : null,
             () => readThermal().ToList(),
             readMemory,
             readCFree,
             onTaskScheduled);
 
-        return uiVisible
-            ? snapshot
-            : snapshot with
-            {
-                GpuMem = double.NaN,
-                DiskActive = double.NaN,
-                DiskRead = double.NaN,
-                DiskWrite = double.NaN,
-            };
+        if (needGpuMemory && needDisk)
+            return snapshot;
+
+        return snapshot with
+        {
+            GpuMem = needGpuMemory ? snapshot.GpuMem : double.NaN,
+            DiskActive = needDisk ? snapshot.DiskActive : double.NaN,
+            DiskRead = needDisk ? snapshot.DiskRead : double.NaN,
+            DiskWrite = needDisk ? snapshot.DiskWrite : double.NaN,
+        };
     }
+
+    internal static Snapshot ReadCore(
+        bool uiVisible,
+        Func<CpuSample?> readCpu,
+        Func<IEnumerable<(string Name, double Util)>> readGpuEngines,
+        Func<IEnumerable<double>> readGpuMemory,
+        Func<MemorySample?> readMemory,
+        Func<DiskSample?> readDisk,
+        Func<double> readCFree,
+        Func<IEnumerable<double>> readThermal,
+        Action? onTaskScheduled = null) =>
+        ReadCore(
+            uiVisible ? SensorDemand.All : SensorDemand.None,
+            readCpu,
+            readGpuEngines,
+            readGpuMemory,
+            readMemory,
+            readDisk,
+            readCFree,
+            readThermal,
+            onTaskScheduled);
 
     internal static Snapshot ReadParallel(
         Func<CpuSample?> readCpu,
