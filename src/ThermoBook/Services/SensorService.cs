@@ -96,6 +96,9 @@ internal sealed partial class SensorService : IDisposable
     internal bool IsWakeDisposed => _wake.SafeWaitHandle.IsClosed;
     internal SensorDemand Demand => (SensorDemand)Volatile.Read(ref _demand);
 
+    /// <summary>Disparado na thread de sensores logo após <see cref="Latest"/> receber uma nova leitura.</summary>
+    public event Action<Snapshot>? SnapshotUpdated;
+
     public SensorService() : this((Func<SensorDemand, CancellationToken, Snapshot>?)null, null, DefaultJoinTimeoutMs, SensorDemand.None) { }
 
     /// <summary>Só nos testes: injeta leitor cancelável por demanda, sensor NVIDIA e tempo limite de espera no encerramento.</summary>
@@ -103,12 +106,14 @@ internal sealed partial class SensorService : IDisposable
         Func<SensorDemand, CancellationToken, Snapshot>? readSnapshot,
         NvidiaSensor? nvidia = null,
         int joinTimeoutMs = DefaultJoinTimeoutMs,
-        SensorDemand initialDemand = SensorDemand.None)
+        SensorDemand initialDemand = SensorDemand.None,
+        Action<Snapshot>? onSnapshot = null)
     {
         _demand = (int)initialDemand;
         _readSnapshot = readSnapshot ?? ((demand, ct) => Read(_wmi, demand, ct));
         _nvidia = nvidia ?? new NvidiaSensor();
         _joinTimeoutMs = joinTimeoutMs;
+        if (onSnapshot is not null) SnapshotUpdated += onSnapshot;
         _thread = new Thread(Loop) { IsBackground = true, Name = "ThermoBook sensores", Priority = ThreadPriority.BelowNormal };
         _thread.Start();
     }
@@ -118,21 +123,27 @@ internal sealed partial class SensorService : IDisposable
         Func<SensorDemand, Snapshot> readSnapshot,
         NvidiaSensor nvidia,
         int joinTimeoutMs = DefaultJoinTimeoutMs,
-        SensorDemand initialDemand = SensorDemand.None)
-        : this((demand, _) => readSnapshot(demand), nvidia, joinTimeoutMs, initialDemand)
+        SensorDemand initialDemand = SensorDemand.None,
+        Action<Snapshot>? onSnapshot = null)
+        : this((demand, _) => readSnapshot(demand), nvidia, joinTimeoutMs, initialDemand, onSnapshot)
     { }
 
     /// <summary>Só nos testes: injeta leitor cancelável legado (booleano), sensor NVIDIA e tempo limite de espera no encerramento.</summary>
     internal SensorService(
         Func<bool, CancellationToken, Snapshot> readSnapshot,
         NvidiaSensor? nvidia = null,
-        int joinTimeoutMs = DefaultJoinTimeoutMs)
-        : this((demand, ct) => readSnapshot(demand != SensorDemand.None, ct), nvidia, joinTimeoutMs, initialDemand: SensorDemand.All)
+        int joinTimeoutMs = DefaultJoinTimeoutMs,
+        Action<Snapshot>? onSnapshot = null)
+        : this((demand, ct) => readSnapshot(demand != SensorDemand.None, ct), nvidia, joinTimeoutMs, initialDemand: SensorDemand.All, onSnapshot: onSnapshot)
     { }
 
     /// <summary>Só nos testes: injeta leitor simples legado (booleano), sensor NVIDIA e tempo limite de espera no encerramento.</summary>
-    internal SensorService(Func<bool, Snapshot> readSnapshot, NvidiaSensor nvidia, int joinTimeoutMs = DefaultJoinTimeoutMs)
-        : this((demand, _) => readSnapshot(demand != SensorDemand.None), nvidia, joinTimeoutMs, initialDemand: SensorDemand.All)
+    internal SensorService(
+        Func<bool, Snapshot> readSnapshot,
+        NvidiaSensor nvidia,
+        int joinTimeoutMs = DefaultJoinTimeoutMs,
+        Action<Snapshot>? onSnapshot = null)
+        : this((demand, _) => readSnapshot(demand != SensorDemand.None), nvidia, joinTimeoutMs, initialDemand: SensorDemand.All, onSnapshot: onSnapshot)
     { }
 
     /// <summary>Calcula o perfil de coleta a partir dos consumidores de telemetria atualmente ativos.</summary>
@@ -190,13 +201,15 @@ internal sealed partial class SensorService : IDisposable
             while (!token.IsCancellationRequested)
             {
                 sw.Restart();
+                Snapshot? published = null;
                 try
                 {
                     var demand = (SensorDemand)Volatile.Read(ref _demand);
                     var snapshot = _readSnapshot(demand, token);
                     if (token.IsCancellationRequested) break;
                     double? gpuTemp = demand.HasFlag(SensorDemand.NvidiaTemp) ? _nvidia.Read() : null; // NVML só nesta thread e só sob demanda
-                    _latest = snapshot with { GpuTemp = gpuTemp };
+                    published = snapshot with { GpuTemp = gpuTemp };
+                    _latest = published;
                     _lastError = _wmi.ActiveError(demand);
                 }
                 catch (OperationCanceledException) when (token.IsCancellationRequested)
@@ -207,6 +220,18 @@ internal sealed partial class SensorService : IDisposable
                 {
                     _wmi.ResetAll();
                     _lastError = FormatLoopError(ex);
+                }
+                if (token.IsCancellationRequested) break;
+                if (published is not null)
+                {
+                    try
+                    {
+                        SnapshotUpdated?.Invoke(published);
+                    }
+                    catch (Exception ex)
+                    {
+                        Debug.WriteLine(ex);
+                    }
                 }
                 if (token.IsCancellationRequested) break;
                 try

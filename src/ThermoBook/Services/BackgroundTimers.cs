@@ -89,3 +89,36 @@ internal static class BackgroundTimers
         return allDrained;
     }
 }
+
+/// <summary>
+/// Agenda verificações periódicas do timer da interface por tempo decorrido (em vez de contagem de ticks),
+/// permitindo alternar o intervalo entre 1000 ms (visível) e 2000 ms (oculto) sem alterar a cadência.
+/// </summary>
+internal sealed class UiTickScheduler(long initialTickMs)
+{
+    public const int PowerRefreshIntervalMs = 5000;
+    public const int FullscreenCheckIntervalMs = 2000;
+
+    private long _lastPowerRefreshMs = initialTickMs;
+    private long _lastFullscreenCheckMs = initialTickMs;
+
+    public bool ShouldRefreshPower(bool isAnyUiVisible, long nowMs)
+    {
+        if (!isAnyUiVisible) return false;
+        if (nowMs - _lastPowerRefreshMs < PowerRefreshIntervalMs) return false;
+        _lastPowerRefreshMs = nowMs;
+        return true;
+    }
+
+    public void MarkPowerRefreshed(long nowMs) => _lastPowerRefreshMs = nowMs;
+
+    public bool ShouldCheckFullscreen(bool showPill, long nowMs)
+    {
+        if (!showPill) return false;
+        if (nowMs - _lastFullscreenCheckMs < FullscreenCheckIntervalMs) return false;
+        _lastFullscreenCheckMs = nowMs;
+        return true;
+    }
+
+    public void MarkFullscreenChecked(long nowMs) => _lastFullscreenCheckMs = nowMs;
+}

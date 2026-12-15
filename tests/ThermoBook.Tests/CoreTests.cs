@@ -1844,6 +1844,178 @@ public class SensorServiceTests
             if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
         }
     }
+
+    [Fact]
+    public void SnapshotUpdated_dispara_uma_vez_por_coleta_na_thread_de_sensores_e_nao_duplica_historico()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "thermobook-tests", "sensor-hist-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var history = new HistoryWriter(dir);
+            var sampleTime = new DateTime(2026, 11, 18, 12, 0, 10);
+            using var nvmlDisposed = new ManualResetEventSlim(false);
+            var nvmlApi = new TrackingNvmlApi(nvmlDisposed);
+            using var twoRecorded = new ManualResetEventSlim(false);
+            using var allowSecond = new ManualResetEventSlim(false);
+
+            int pollCount = 0;
+            int callbackCount = 0;
+            int callbackThreadId = 0;
+            int loopThreadId = 0;
+            bool latestMatched = true;
+            SensorService? service = null;
+
+            service = new SensorService(
+                readSnapshot: (_, ct) =>
+                {
+                    ct.ThrowIfCancellationRequested();
+                    loopThreadId = Environment.CurrentManagedThreadId;
+                    int n = Interlocked.Increment(ref pollCount);
+                    if (n == 2) allowSecond.Wait(TimeSpan.FromSeconds(5));
+                    if (n > 2)
+                    {
+                        ct.WaitHandle.WaitOne(TimeSpan.FromSeconds(5));
+                        ct.ThrowIfCancellationRequested();
+                    }
+                    double cpu = n == 1 ? 10 : 30;
+                    return new Snapshot(cpu, 2.4, 100, 20, 15, 5, double.NaN, 8e9, 16e9, double.NaN, double.NaN, double.NaN, 100e9, [55 + n]);
+                },
+                nvidia: new NvidiaSensor(() => nvmlApi),
+                joinTimeoutMs: 2000,
+                onSnapshot: snap =>
+                {
+                    callbackThreadId = Environment.CurrentManagedThreadId;
+                    if (service is not null && !ReferenceEquals(service.Latest, snap))
+                        latestMatched = false;
+                    int c = Interlocked.Increment(ref callbackCount);
+                    if (c <= 2)
+                    {
+                        history.Add(sampleTime.AddSeconds(c * 2), HistorySample.From(snap, "Economia"));
+                        if (c == 2) twoRecorded.Set();
+                    }
+                });
+            using var _ = service;
+
+            Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref callbackCount) >= 1, TimeSpan.FromSeconds(5)));
+            Assert.NotNull(service.Latest);
+            Assert.Equal(62, service.Latest!.GpuTemp);
+            // Acorda a segunda coleta (simulando transicao de visibilidade).
+            service.SetUiVisible(false);
+            allowSecond.Set();
+            service.SetUiVisible(true);
+            Assert.True(twoRecorded.Wait(TimeSpan.FromSeconds(5)));
+
+            service.Dispose();
+            history.Flush();
+
+            Assert.True(latestMatched);
+            Assert.Equal(2, Volatile.Read(ref callbackCount));
+            Assert.Equal(loopThreadId, callbackThreadId);
+            Assert.NotEqual(Environment.CurrentManagedThreadId, callbackThreadId);
+
+            var lines = File.ReadAllLines(history.PathFor(sampleTime));
+            Assert.Equal(2, lines.Length);
+            // Temp max = 57,0; CPU avg = (10 + 30) / 2 = 20,0; GPU = 20,0; GpuTemp = 62,0; RAM = 50,0
+            Assert.Equal("2026-11-18 12:00;57,0;20,0;20,0;62,0;50,0;Economia", lines[1]);
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, true);
+        }
+    }
+
+    [Fact]
+    public void SnapshotUpdated_com_excecao_nao_derruba_loop_nem_sobrescreve_LastError()
+    {
+        using var nvmlDisposed = new ManualResetEventSlim(false);
+        var nvmlApi = new TrackingNvmlApi(nvmlDisposed);
+        using var secondCallback = new ManualResetEventSlim(false);
+        int polls = 0;
+        int callbacks = 0;
+
+        using var service = new SensorService(
+            readSnapshot: (_, ct) =>
+            {
+                ct.ThrowIfCancellationRequested();
+                int n = Interlocked.Increment(ref polls);
+                if (n > 2)
+                {
+                    ct.WaitHandle.WaitOne(TimeSpan.FromSeconds(5));
+                    ct.ThrowIfCancellationRequested();
+                }
+                return new Snapshot(10 * n, 2.0, 100, 5, 5, 0, 0, 4e9, 16e9, 0, 0, 0, 100e9, [50 + n]);
+            },
+            nvidia: new NvidiaSensor(() => nvmlApi),
+            joinTimeoutMs: 2000,
+            onSnapshot: _ =>
+            {
+                int c = Interlocked.Increment(ref callbacks);
+                if (c == 1) throw new IOException("falha simulada de disco");
+                if (c == 2) secondCallback.Set();
+            });
+
+        Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref callbacks) >= 1, TimeSpan.FromSeconds(5)));
+        service.SetUiVisible(false);
+        service.SetUiVisible(true);
+        Assert.True(secondCallback.Wait(TimeSpan.FromSeconds(5)));
+
+        Assert.Null(service.LastError);
+        Assert.Equal(20, service.Latest!.CpuUse);
+    }
+
+    [Fact]
+    public async Task Dispose_do_SensorService_espera_callback_de_historico_terminar_antes_do_Flush()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "thermobook-tests", "sensor-drain-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var history = new HistoryWriter(dir);
+            var sampleTime = new DateTime(2026, 11, 18, 13, 0, 0);
+            using var nvmlDisposed = new ManualResetEventSlim(false);
+            var nvmlApi = new TrackingNvmlApi(nvmlDisposed);
+            using var enteredCallback = new ManualResetEventSlim(false);
+            using var releaseCallback = new ManualResetEventSlim(false);
+            int flushed = 0;
+            int writesAfterFlush = 0;
+
+            var service = new SensorService(
+                readSnapshot: (_, ct) =>
+                {
+                    ct.ThrowIfCancellationRequested();
+                    return new Snapshot(25, 2.5, 100, 10, 10, 0, 0, 8e9, 16e9, 0, 0, 0, 100e9, [60]);
+                },
+                nvidia: new NvidiaSensor(() => nvmlApi),
+                joinTimeoutMs: 2000,
+                onSnapshot: snap =>
+                {
+                    enteredCallback.Set();
+                    releaseCallback.Wait(TimeSpan.FromSeconds(5));
+                    if (Volatile.Read(ref flushed) != 0) Interlocked.Increment(ref writesAfterFlush);
+                    history.Add(sampleTime, HistorySample.From(snap, "Equilibrado"));
+                });
+
+            Assert.True(enteredCallback.Wait(TimeSpan.FromSeconds(5)));
+            var disposeTask = Task.Run(() => service.Dispose());
+
+            await Task.Delay(50);
+            Assert.False(disposeTask.IsCompleted);
+
+            releaseCallback.Set();
+            await disposeTask.WaitAsync(TimeSpan.FromSeconds(5));
+
+            Interlocked.Exchange(ref flushed, 1);
+            history.Flush();
+
+            Assert.Equal(0, Volatile.Read(ref writesAfterFlush));
+            var lines = File.ReadAllLines(history.PathFor(sampleTime));
+            Assert.Equal(2, lines.Length);
+            Assert.Equal("2026-11-18 13:00;60,0;25,0;10,0;62,0;50,0;Equilibrado", lines[1]);
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, true);
+        }
+    }
 }
 
 public class PowerServiceTests
@@ -4625,6 +4797,18 @@ public class HistoryWriterTests : IDisposable
         File.WriteAllText(path, """{ "Profile": "Frio" }""");
         Assert.True(new SettingsStore(path).Load().History);
     }
+
+    [Fact]
+    public void Add_acumula_todas_as_metricas_inclusive_gpu_temp_sem_perder_precisao()
+    {
+        _w.Add(T.AddSeconds(2), new HistorySample(60, 10, 20, 50, 40, "Equilibrado"));
+        _w.Add(T.AddSeconds(4), new HistorySample(64, 30, double.NaN, 70, 60, "Equilibrado"));
+        _w.Flush();
+
+        var lines = Lines(T);
+        Assert.Equal(2, lines.Length);
+        Assert.Equal("2026-11-18 12:00;64,0;20,0;20,0;60,0;50,0;Equilibrado", lines[1]);
+    }
 }
 
 public class AutoModeTests
@@ -4758,6 +4942,21 @@ public class AutoModeTests
         Assert.True(alerta.Active);
         alerta.Check(84, t0.AddSeconds(50));
         Assert.False(alerta.Active);
+    }
+
+    [Fact]
+    public void Reset_limpa_Wanted_uma_vez_e_permite_reaplicar_ao_religar()
+    {
+        var auto = new AutoMode();
+        Assert.False(auto.Reset());
+        Assert.Equal("Equilibrado", Nome(auto.Decide(Regras, true, false, [])));
+        Assert.Equal("Equilibrado", Nome(auto.Wanted));
+
+        Assert.True(auto.Reset());
+        Assert.Null(auto.Wanted);
+        Assert.False(auto.Reset()); // chamadas repetidas com AutoMode desligado não sinalizam mudança
+
+        Assert.Equal("Equilibrado", Nome(auto.Decide(Regras, true, false, [])));
     }
 }
 
@@ -5762,6 +5961,50 @@ public class BackgroundTimersTests
         {
             stuckRelease.Set();
         }
+    }
+
+    [Fact]
+    public void UiTickScheduler_bloqueia_polls_ocultos_e_usa_tempo_decorrido()
+    {
+        var scheduler = new UiTickScheduler(initialTickMs: 1000);
+
+        // Oculto: nunca dispara RefreshPowerState nem FullscreenGuard com ShowPill = false.
+        Assert.False(scheduler.ShouldRefreshPower(isAnyUiVisible: false, nowMs: 1000 + 60_000));
+        Assert.False(scheduler.ShouldCheckFullscreen(showPill: false, nowMs: 1000 + 60_000));
+
+        // Visível: RefreshPowerState respeita 5000 ms por tempo decorrido e MarkPowerRefreshed reinicia a janela.
+        Assert.False(scheduler.ShouldRefreshPower(isAnyUiVisible: true, nowMs: 5999));
+        Assert.True(scheduler.ShouldRefreshPower(isAnyUiVisible: true, nowMs: 6000));
+        Assert.False(scheduler.ShouldRefreshPower(isAnyUiVisible: true, nowMs: 10999));
+        scheduler.MarkPowerRefreshed(nowMs: 8000);
+        Assert.False(scheduler.ShouldRefreshPower(isAnyUiVisible: true, nowMs: 12999));
+        Assert.True(scheduler.ShouldRefreshPower(isAnyUiVisible: true, nowMs: 13000));
+
+        // ShowPill = true: FullscreenGuard respeita 2000 ms tanto em ticks de 1000 ms quanto de 2000 ms.
+        Assert.False(scheduler.ShouldCheckFullscreen(showPill: true, nowMs: 2000));
+        Assert.True(scheduler.ShouldCheckFullscreen(showPill: true, nowMs: 3000));
+        Assert.True(scheduler.ShouldCheckFullscreen(showPill: true, nowMs: 5000));
+        Assert.False(scheduler.ShouldCheckFullscreen(showPill: true, nowMs: 6000));
+    }
+
+    [Fact]
+    public async Task DrainAll_drena_timers_restantes_sem_timer_de_historico()
+    {
+        using var entered = new ManualResetEventSlim(false);
+        using var release = new ManualResetEventSlim(false);
+        var processTimer = new System.Threading.Timer(_ =>
+        {
+            entered.Set();
+            release.Wait(TimeSpan.FromSeconds(5));
+        }, null, 0, Timeout.Infinite);
+        var updateTimer = new System.Threading.Timer(_ => { }, null, Timeout.Infinite, Timeout.Infinite);
+
+        Assert.True(entered.Wait(TimeSpan.FromSeconds(5)));
+        var drainTask = Task.Run(() => BackgroundTimers.DrainAll([processTimer, updateTimer], [], totalTimeoutMs: 2000));
+        await Task.Delay(40);
+        Assert.False(drainTask.IsCompleted);
+        release.Set();
+        Assert.True(await drainTask.WaitAsync(TimeSpan.FromSeconds(5)));
     }
 }
 

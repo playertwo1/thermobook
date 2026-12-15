@@ -107,12 +107,18 @@ internal sealed class HistoryWriter(string dir)
             if (_minute is { } m && minute != m) { Close(); }
             _minute = minute;
             if (double.IsFinite(sample.Temp) && (double.IsNaN(_tempMax) || sample.Temp > _tempMax)) _tempMax = sample.Temp;
-            double[] v = [sample.Cpu, sample.Gpu, sample.GpuTemp, sample.Ram];
-            for (int i = 0; i < v.Length; i++)
-                if (double.IsFinite(v[i])) { _sum[i] += v[i]; _count[i]++; }
+            Accumulate(0, sample.Cpu);
+            Accumulate(1, sample.Gpu);
+            Accumulate(2, sample.GpuTemp);
+            Accumulate(3, sample.Ram);
             _mode = sample.Mode;
             WritePending();
         }
+    }
+
+    private void Accumulate(int index, double value)
+    {
+        if (double.IsFinite(value)) { _sum[index] += value; _count[index]++; }
     }
 
     /// <summary>Fecha o minuto em andamento (ao sair do app) e tenta gravar o que sobrou.</summary>
