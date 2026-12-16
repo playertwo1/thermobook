@@ -40,10 +40,10 @@ static partial class Program
         Console.WriteLine($"""
 
             ThermoBook {Application.ProductVersion} - diagnostico
-            Temperaturas: {string.Join(" / ", s.Temps)} C (max {s.TempMax})
+            Temperaturas: {(s.TempMax is { } tMax ? $"{string.Join(" / ", s.Temps)} C (max {tMax:N0} C)" : "indisponivel")}
             CPU: {s.CpuUse:N0}% | {s.CpuGHz:N2} GHz | {s.CpuPerf:N0}% da base{(s.InTurbo ? " (turbo)" : "")}
             GPU: {s.Gpu:N0}% | 3D {s.Gpu3D:N0}% | video {s.GpuVideo:N0}% | mem {s.GpuMem / 1e9:N2} GB | temperatura {(gpuTemp is { } g ? $"{g:N0} C" : "indisponivel (sem NVIDIA)")}
-            RAM: {MainForm.Bytes(s.RamUsed)} / {MainForm.Bytes(s.RamTotal)} ({s.RamPercent:N0}%)
+            RAM: {(s.RamPercent is { } ramPct ? $"{MainForm.Bytes(s.RamUsed)} / {MainForm.Bytes(s.RamTotal)} ({ramPct:N0}%)" : "indisponivel")}
             Disco: {s.DiskActive:N0}% | ler {s.DiskRead / 1e6:N1} MB/s | gravar {s.DiskWrite / 1e6:N1} MB/s | C: livre {s.CFree / 1e9:N0} GB
             Energia: turbo {turbo} ({PowerService.TurboNames.GetValueOrDefault(turbo, "?")}), limite {limit}% -> modo {PowerService.Current()?.Name ?? "Personalizado"}
             """);

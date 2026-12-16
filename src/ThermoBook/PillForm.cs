@@ -9,9 +9,9 @@ namespace ThermoBook;
 internal readonly record struct PillState(int? Temp, int? Cpu, int? Gpu, int? Ram, int? Disk)
 {
     public static PillState From(Snapshot s) => new(
-        s.Temps.Length > 0 ? Round(s.TempMax) : null, Round(s.CpuUse), Round(s.Gpu), s.RamTotal > 0 ? Round(s.RamPercent) : null, Round(s.DiskActive));
+        Round(s.TempMax), Round(s.CpuUse), Round(s.Gpu), Round(s.RamPercent), Round(s.DiskActive));
 
-    private static int? Round(double v) => double.IsFinite(v) ? (int)Math.Round(v) : null;
+    private static int? Round(double? v) => v is { } d && double.IsFinite(d) ? (int)Math.Round(d) : null;
 }
 
 /// <summary>
@@ -20,7 +20,7 @@ internal readonly record struct PillState(int? Temp, int? Cpu, int? Gpu, int? Ra
 /// </summary>
 internal sealed class PillForm : FloatingForm
 {
-    private static readonly Color Bg = Theme.Bg, Border = Theme.Border, Fg = Theme.Fg;
+    private static readonly Color Fg = Theme.Fg;
 
     private static readonly Color Muted = Theme.Muted, Track = Theme.Border,
         CpuColor = Theme.Cpu, GpuColor = Theme.Gpu, RamColor = Theme.Ram, DiskColor = Theme.Disk;
@@ -59,8 +59,10 @@ internal sealed class PillForm : FloatingForm
 
     public PillForm()
     {
+        Text = "Pílula do ThermoBook";
+        AccessibleName = "Pílula do ThermoBook";
         // Tamanhos em pixels de 96 DPI escalados pelo DPI do monitor (PerMonitorV2 no csproj).
-        float k = _scale = DeviceDpi / 96f;
+        _scale = DeviceDpi / 96f;
         Relayout();
         _font = Theme.UiFont(13 * _scale, FontStyle.Bold, GraphicsUnit.Pixel);
         Font = _font;
@@ -76,6 +78,7 @@ internal sealed class PillForm : FloatingForm
     /// <summary>Posiciona a pílula: a salva do monitor atual, ou o canto padrão do monitor principal se ele sumiu.</summary>
     public void Restore(string? monitor, Dictionary<string, PillPosition>? positions)
     {
+        if (IsDisposed) return;
         _monitor = monitor;
         _positions = positions;
         var (v, h) = Sizes();
@@ -89,7 +92,19 @@ internal sealed class PillForm : FloatingForm
     /// <summary>Cabo desligado ou resolução trocada: a posição antiga pode estar fora de qualquer tela.</summary>
     private void OnDisplaySettingsChanged(object? sender, EventArgs e)
     {
-        if (IsHandleCreated && !IsDisposed) BeginInvoke(() => Restore(_monitor, _positions)); // o evento vem de outra thread
+        if (IsDisposed || !IsHandleCreated) return;
+        try
+        {
+            BeginInvoke(() =>
+            {
+                if (IsDisposed) return;
+                Restore(_monitor, _positions);
+            }); // o evento vem de outra thread
+        }
+        catch (Exception ex) when (ex is ObjectDisposedException or InvalidOperationException)
+        {
+            // A pílula já foi descartada ou perdeu o handle durante a troca de tela.
+        }
     }
 
     protected override void OnDpiChanged(DpiChangedEventArgs e)
@@ -296,6 +311,20 @@ internal sealed class PillForm : FloatingForm
 
     private sealed class PillAccessible(PillForm form) : ControlAccessibleObject(form)
     {
+        // O UI Automation (Narrador) não percorre os filhos virtuais abaixo; o resumo ao vivo precisa estar no nome.
+        public override string? Name
+        {
+            get
+            {
+                string title = string.IsNullOrWhiteSpace(form.AccessibleName) ? form.Text : form.AccessibleName;
+                var parts = new string[PillLayout.ItemCount + 1];
+                parts[0] = title;
+                for (int i = 0; i < PillLayout.ItemCount; i++)
+                    parts[i + 1] = RowName(i, form._state, form._mode, form._background, form.Auto);
+                return string.Join(". ", parts);
+            }
+            set { }
+        }
         public override int GetChildCount() => PillLayout.ItemCount;
         public override AccessibleObject? GetChild(int index) =>
             index >= 0 && index < PillLayout.ItemCount ? new RowAccessible(this, form, index) : null;
