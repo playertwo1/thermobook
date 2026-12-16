@@ -6,13 +6,10 @@ namespace ThermoBook.Services;
 internal static class BackgroundTimers
 {
     public const int ProcessPollPeriodMs = 5000;
-    public const int HistoryRecordPeriodMs = 1000;
     public const int ShutdownDrainTimeoutMs = 1000;
 
     public static bool ShouldPollProcesses(Settings settings) =>
         settings.Auto is { Enabled: true, Programs.Count: > 0 };
-
-    public static bool ShouldRecordHistory(Settings settings) => settings.History;
 
     /// <summary>Calcula (dueTime, period) para um <see cref="System.Threading.Timer"/>; pausado usa <see cref="Timeout.Infinite"/>.</summary>
     public static (int DueTime, int Period) Schedule(bool enabled, int dueTimeWhenEnabled, int periodWhenEnabled) =>
@@ -26,21 +23,6 @@ internal static class BackgroundTimers
         var (due, period) = Schedule(enabled, dueTimeWhenEnabled, periodWhenEnabled);
         timer.Change(due, period);
         return true;
-    }
-
-    /// <summary>Executa <paramref name="action"/> se nenhuma execução anterior estiver em andamento; chamadas sobrepostas são descartadas.</summary>
-    public static bool TryRunExclusive(ref int busy, Action action)
-    {
-        if (Interlocked.CompareExchange(ref busy, 1, 0) != 0) return false;
-        try
-        {
-            action();
-            return true;
-        }
-        finally
-        {
-            Interlocked.Exchange(ref busy, 0);
-        }
     }
 
     /// <summary>

@@ -3,6 +3,43 @@ using ThermoBook.Services;
 
 namespace ThermoBook;
 
+/// <summary>Estados visuais da seção de atualizações na aba Configurações.</summary>
+internal enum UpdateUiKind
+{
+    Disabled,
+    Idle,
+    Checking,
+    UpToDate,
+    Available,
+    CheckFailed,
+    Downloading,
+    InstallFailed,
+}
+
+/// <summary>Estado imutável exibido na seção de atualizações das Configurações.</summary>
+internal sealed record UpdateUiState(
+    UpdateUiKind Kind,
+    UpdateInfo? Info = null,
+    string? Error = null,
+    DateTime? CheckedAt = null,
+    int? ProgressPercent = null,
+    string? CurrentVersion = null)
+{
+    public static UpdateUiState Disabled() => new(UpdateUiKind.Disabled);
+    public static UpdateUiState Idle() => new(UpdateUiKind.Idle);
+    public static UpdateUiState Checking() => new(UpdateUiKind.Checking);
+    public static UpdateUiState UpToDate(DateTime? checkedAt = null, string? currentVersion = null) =>
+        new(UpdateUiKind.UpToDate, CheckedAt: checkedAt, CurrentVersion: currentVersion);
+    public static UpdateUiState Available(UpdateInfo info, DateTime? checkedAt = null) =>
+        new(UpdateUiKind.Available, Info: info, CheckedAt: checkedAt);
+    public static UpdateUiState CheckFailed(string error) =>
+        new(UpdateUiKind.CheckFailed, Error: error);
+    public static UpdateUiState Downloading(UpdateInfo info, int percent) =>
+        new(UpdateUiKind.Downloading, Info: info, ProgressPercent: Math.Clamp(percent, 0, 100));
+    public static UpdateUiState InstallFailed(UpdateInfo info, string error) =>
+        new(UpdateUiKind.InstallFailed, Info: info, Error: error);
+}
+
 /// <summary>Ícone na bandeja com a temperatura, menu de perfis, painel e alerta de temperatura.</summary>
 internal sealed class TrayApp : ApplicationContext
 {
@@ -44,8 +81,10 @@ internal sealed class TrayApp : ApplicationContext
     private readonly System.Threading.Timer _processTimer;
     private bool _processTimerActive;
     private UpdateInfo? _update;
+    private UpdateUiState _updateState = UpdateUiState.Idle();
     private ToolStripMenuItem _updateItem = null!;
     private System.Threading.Timer _updateTimer = null!;
+    private readonly object _updateCheckLock = new();
     private Task _updateCheckTask = Task.CompletedTask;
     private bool _updateBalloonShown, _installing;
     private readonly HistoryWriter _history = new(HistoryWriter.DefaultDir);
@@ -70,7 +109,8 @@ internal sealed class TrayApp : ApplicationContext
             : null;
         var tools = new ToolsPage(new(_settings.TweakBackup ?? []), b => SaveSettings(_settings with { TweakBackup = b }),
             getSchedule: () => _settings.CleanupAuto, setSchedule: s => SaveSettings(_settings with { CleanupAuto = s }));
-        _settingsPage = new SettingsPage(ChangeSettings, SetStartup, () => _ = InstallUpdateAsync());
+        _settingsPage = new SettingsPage(ChangeSettings, SetStartup, () => _ = InstallUpdateAsync(), () => StartUpdateCheck(manual: true));
+        _updateState = InitialUpdateState(_settings, DateTime.Now, Application.ProductVersion);
         _panel = new MainForm(m => ApplyMode(m), (turbo, limit) => ApplyPower(turbo, limit), openFan, tools, _settingsPage);
         _panel.MonitorVisibilityChanged += SyncSensorPolling;
         _ = _panel.Handle; // cria a janela (escondida) para o BeginInvoke do sinal de outra instância
@@ -300,20 +340,26 @@ internal sealed class TrayApp : ApplicationContext
     /// <summary>Única porta para mudar configurações (aba Configurações e menu da bandeja). Devolve o erro para mostrar, ou null.</summary>
     private string? ChangeSettings(Func<Settings, Settings> edit)
     {
-        var next = edit(_settings);
+        var previous = _settings;
+        var next = edit(previous);
         string? error = null;
-        if (next.Hotkey != _settings.Hotkey && !_hotkeyWindow.Register(next.Hotkey))
+        if (next.Hotkey != previous.Hotkey && !_hotkeyWindow.Register(next.Hotkey))
         {
             error = $"Não consegui registrar {next.Hotkey} (já em uso por outro programa). Ficou o atalho anterior.";
-            _hotkeyWindow.Register(_settings.Hotkey);
-            next = next with { Hotkey = _settings.Hotkey };
+            _hotkeyWindow.Register(previous.Hotkey);
+            next = next with { Hotkey = previous.Hotkey };
         }
-        if (next.AlertCelsius != _settings.AlertCelsius || next.AlertSeconds != _settings.AlertSeconds)
+        if (next.AlertCelsius != previous.AlertCelsius || next.AlertSeconds != previous.AlertSeconds)
             _alert = new TempAlert(next.AlertCelsius, TimeSpan.FromSeconds(next.AlertSeconds));
+        var updateChange = PrepareUpdateSettingsChange(previous, next, _installing, _update, _updateState);
+        next = updateChange.AdjustedNext;
+        _update = updateChange.NextUpdate;
+        _updateState = updateChange.NextUiState;
         SaveSettings(next);
         SyncBackgroundTimers();
         UpdatePillVisibility();
         SyncSettingsViews();
+        if (updateChange.TriggerCheck) StartUpdateCheck(manual: false);
         return error;
     }
 
@@ -386,22 +432,86 @@ internal sealed class TrayApp : ApplicationContext
         _quick.SetState(s.Mode, s.Background, s.Auto);
     }
 
-    /// <summary>Thread do timer: inicia a procura de atualização e guarda a tarefa ativa para drenagem no encerramento.</summary>
-    private void StartUpdateCheck()
+    /// <summary>Calcula o estado inicial da seção de atualizações ao abrir o app.</summary>
+    internal static UpdateUiState InitialUpdateState(Settings settings, DateTime now, string currentVersion)
     {
-        if (IsExiting) return;
-        if (!Volatile.Read(ref _updateCheckTask).IsCompleted) return;
-        Volatile.Write(ref _updateCheckTask, CheckForUpdateAsync());
+        if (!settings.CheckUpdates) return UpdateUiState.Disabled();
+        if (settings.LastUpdateCheck is { } lastCheck && !UpdateService.Due(lastCheck, now))
+            return UpdateUiState.UpToDate(lastCheck, currentVersion);
+        return UpdateUiState.Idle();
     }
 
-    /// <summary>Thread do timer: procura versão nova se ligado e se já passou um dia; o resultado volta para a interface.</summary>
-    private Task CheckForUpdateAsync() => RunUpdateCheckAsync(
+    /// <summary>Aplica as transições de estado de atualização quando o usuário alterna CheckUpdates ou UpdateBeta.</summary>
+    internal static (Settings AdjustedNext, UpdateInfo? NextUpdate, UpdateUiState NextUiState, bool TriggerCheck) PrepareUpdateSettingsChange(
+        Settings previous, Settings next, bool installing, UpdateInfo? currentUpdate, UpdateUiState currentUiState)
+    {
+        bool checkChanged = next.CheckUpdates != previous.CheckUpdates;
+        bool betaChanged = next.UpdateBeta != previous.UpdateBeta;
+        if (!checkChanged && !betaChanged)
+            return (next, currentUpdate, currentUiState, false);
+
+        var adjusted = next with { LastUpdateCheck = null };
+        if (installing)
+            return (adjusted, currentUpdate, currentUiState, false);
+
+        if (!adjusted.CheckUpdates)
+            return (adjusted, null, UpdateUiState.Disabled(), false);
+
+        // CheckUpdates foi ligado ou UpdateBeta mudou com CheckUpdates ligado: limpa cache obsoleto e dispara nova verificação.
+        return (adjusted, null, UpdateUiState.Idle(), true);
+    }
+
+    /// <summary>Aplica o resultado tipado da verificação de atualização, preservando <see cref="Settings.LastUpdateCheck"/> em falhas.</summary>
+    internal static (Settings NextSettings, bool SettingsChanged, UpdateInfo? NextUpdate, UpdateUiState UiState, bool NotifyBalloon) ApplyUpdateCheckResult(
+        Settings current, UpdateCheckResult result, DateTime now, string currentVersion, bool manual, UpdateInfo? currentUpdate)
+    {
+        switch (result.Status)
+        {
+            case UpdateCheckStatus.Available when result.Info is { } info:
+            {
+                var next = current with { LastUpdateCheck = now };
+                bool isNewVersion = info.Tag != next.NotifiedVersion;
+                bool notify = !manual && isNewVersion;
+                if (isNewVersion) next = next with { NotifiedVersion = info.Tag };
+                return (next, true, info, UpdateUiState.Available(info, now), notify);
+            }
+            case UpdateCheckStatus.UpToDate:
+            {
+                var next = current with { LastUpdateCheck = now };
+                return (next, true, null, UpdateUiState.UpToDate(now, currentVersion), false);
+            }
+            default:
+            {
+                string error = string.IsNullOrWhiteSpace(result.Error)
+                    ? "Não foi possível verificar atualizações."
+                    : result.Error;
+                return (current, false, currentUpdate, UpdateUiState.CheckFailed(error), false);
+            }
+        }
+    }
+
+    /// <summary>Inicia a procura de atualização (timer ou clique manual) e guarda a tarefa ativa para drenagem no encerramento.</summary>
+    private void StartUpdateCheck(bool manual = false)
+    {
+        if (IsExiting || _installing) return;
+        lock (_updateCheckLock)
+        {
+            if (IsExiting || _installing) return;
+            if (!Volatile.Read(ref _updateCheckTask).IsCompleted) return;
+            Volatile.Write(ref _updateCheckTask, CheckForUpdateAsync(manual));
+        }
+    }
+
+    /// <summary>Procura versão nova (respeitando intervalo diário se automático, ou imediatamente se manual); o resultado volta para a interface.</summary>
+    private Task CheckForUpdateAsync(bool manual) => RunUpdateCheckAsync(
         () => IsExiting,
         _shutdown,
         () => _settings,
         () => _installing,
         (s, token) => UpdateService.CheckAsync(Application.ProductVersion, s.UpdateBeta, cancel: token),
-        info => PostToUi(() => OnUpdateChecked(info)));
+        result => PostToUi(() => OnUpdateChecked(result, manual)),
+        manual: manual,
+        onChecking: () => PostToUi(OnUpdateChecking));
 
     /// <summary>Executa a procura de atualização respeitando o encerramento e tolerando descarte do <see cref="CancellationTokenSource"/>.</summary>
     internal static async Task RunUpdateCheckAsync(
@@ -409,9 +519,11 @@ internal sealed class TrayApp : ApplicationContext
         CancellationTokenSource shutdown,
         Func<Settings> getSettings,
         Func<bool> isInstalling,
-        Func<Settings, CancellationToken, Task<UpdateInfo?>> checkAsync,
-        Action<UpdateInfo?> onChecked,
-        DateTime? now = null)
+        Func<Settings, CancellationToken, Task<UpdateCheckResult>> checkAsync,
+        Action<UpdateCheckResult> onChecked,
+        DateTime? now = null,
+        bool manual = false,
+        Action? onChecking = null)
     {
         if (isExiting()) return;
         CancellationToken token = default;
@@ -419,10 +531,12 @@ internal sealed class TrayApp : ApplicationContext
         {
             token = shutdown.Token;
             var s = getSettings();
-            if (!s.CheckUpdates || isInstalling() || !UpdateService.Due(s.LastUpdateCheck, now ?? DateTime.Now)) return;
-            var info = await checkAsync(s, token).ConfigureAwait(false);
+            if (isInstalling()) return;
+            if (!manual && (!s.CheckUpdates || !UpdateService.Due(s.LastUpdateCheck, now ?? DateTime.Now))) return;
+            onChecking?.Invoke();
+            var result = await checkAsync(s, token).ConfigureAwait(false);
             if (isExiting() || token.IsCancellationRequested) return;
-            onChecked(info);
+            onChecked(result);
         }
         catch (ObjectDisposedException) when (isExiting()) { }
         catch (OperationCanceledException) when (isExiting() || token.IsCancellationRequested) { }
@@ -447,28 +561,46 @@ internal sealed class TrayApp : ApplicationContext
     internal static bool ShouldDisposeShutdown(bool timersDrained, bool updateCheckDrained, bool installing) =>
         timersDrained && updateCheckDrained && !installing;
 
-    private void OnUpdateChecked(UpdateInfo? info)
+    private void OnUpdateChecking()
     {
-        if (IsExiting || _panel.IsDisposed) return;
-        _update = info;
-        var next = _settings with { LastUpdateCheck = DateTime.Now };
-        bool notify = info is not null && info.Tag != next.NotifiedVersion;
-        if (notify) next = next with { NotifiedVersion = info!.Tag };
-        SaveSettings(next);
+        if (IsExiting || _panel.IsDisposed || _installing) return;
+        _updateState = UpdateUiState.Checking();
         ShowUpdate();
-        if (!notify || IsExiting) return;
-        _alertBalloonShown = false;
-        _updateBalloonShown = true;
-        _tray.ShowBalloonTip(10_000, "ThermoBook: atualização disponível", $"A versão {info!.Version} saiu. Clique aqui para atualizar.", ToolTipIcon.Info);
     }
 
-    /// <summary>Menu e aba Configurações mostram a versão nova (ou nada, se a procura está desligada).</summary>
+    private void OnUpdateChecked(UpdateCheckResult result, bool manual)
+    {
+        if (IsExiting || _panel.IsDisposed || _installing) return;
+        var applied = ApplyUpdateCheckResult(_settings, result, DateTime.Now, Application.ProductVersion, manual, _update);
+        _update = applied.NextUpdate;
+        _updateState = applied.UiState;
+        if (applied.SettingsChanged) SaveSettings(applied.NextSettings);
+        ShowUpdate();
+        if (!applied.NotifyBalloon || _update is not { } info || IsExiting) return;
+        _alertBalloonShown = false;
+        _updateBalloonShown = true;
+        _tray.ShowBalloonTip(10_000, "ThermoBook: atualização disponível", $"A versão {info.Version} saiu. Clique aqui para atualizar.", ToolTipIcon.Info);
+    }
+
+    /// <summary>Menu e aba Configurações refletem o estado atual de atualização.</summary>
     private void ShowUpdate()
     {
-        var info = _settings.CheckUpdates ? _update : null;
-        _updateItem.Visible = info is not null;
-        if (info is not null) _updateItem.Text = $"Atualizar para a versão {info.Version}...";
-        _settingsPage.ShowUpdate(info);
+        _updateItem.Visible = _update is not null;
+        if (_update is not null) _updateItem.Text = $"Atualizar para a versão {_update.Version}...";
+        _updateItem.Enabled = !_installing;
+        _settingsPage.ShowUpdate(_updateState);
+    }
+
+    private void OnUpdateProgress(UpdateInfo info, int percent)
+    {
+        if (IsExiting || _panel.IsDisposed || !_installing) return;
+        _updateState = UpdateUiState.Downloading(info, percent);
+        ShowUpdate();
+    }
+
+    private sealed class CallbackProgress(Action<int> report) : IProgress<int>
+    {
+        public void Report(int value) => report(value);
     }
 
     private async Task InstallUpdateAsync()
@@ -479,10 +611,12 @@ internal sealed class TrayApp : ApplicationContext
         if (IsExiting || _panel.IsDisposed) return;
         var token = _shutdown.Token;
         _installing = true;
-        _updateItem.Enabled = false;
+        _updateState = UpdateUiState.Downloading(info, 0);
+        ShowUpdate();
         _tray.ShowBalloonTip(5000, "ThermoBook", "Baixando a atualização...", ToolTipIcon.Info);
         _updateBalloonShown = false;
-        var result = await UpdateInstaller.DownloadAsync(info, UpdateInstaller.DefaultDir, cancel: token);
+        var progress = new CallbackProgress(pct => PostToUi(() => OnUpdateProgress(info, pct)));
+        var result = await UpdateInstaller.DownloadAsync(info, UpdateInstaller.DefaultDir, progress: progress, cancel: token);
         if (IsExiting || token.IsCancellationRequested || _panel.IsDisposed)
         {
             _installing = false;
@@ -493,9 +627,11 @@ internal sealed class TrayApp : ApplicationContext
             ExitThread(); // o instalador abre o app de novo no fim
             return;
         }
-        ShowError(result.Error ?? "Não consegui iniciar o instalador.");
+        string error = result.Error ?? "Não consegui iniciar o instalador.";
         _installing = false;
-        _updateItem.Enabled = true;
+        _updateState = UpdateUiState.InstallFailed(info, error);
+        ShowUpdate();
+        ShowError(error);
     }
 
     /// <summary>Thread de sensores (nunca a da interface): soma cada leitura nova ao minuto e grava quando ele fecha.</summary>
@@ -671,24 +807,6 @@ internal sealed class TrayApp : ApplicationContext
         ref string? shownStatus, ref string? shownTip)
     {
         var (summary, tip) = FormatTrayStatus(s, profileLabel, sensorError);
-
-        bool statusChanged = !string.Equals(shownStatus, summary, StringComparison.Ordinal);
-        if (statusChanged) shownStatus = summary;
-
-        bool tipChanged = !string.Equals(shownTip, tip, StringComparison.Ordinal);
-        if (tipChanged) shownTip = tip;
-
-        return (statusChanged, summary, tipChanged, tip);
-    }
-
-    /// <summary>Formata o status e o tooltip da bandeja (limitado a 127 caracteres) e indica o que mudou em relação ao que já está exibido.</summary>
-    internal static (bool StatusChanged, string Summary, bool TipChanged, string Tip) PrepareTrayText(
-        double temp, double cpuUse, double gpuUse, double ramPercent, string profileLabel,
-        ref string? shownStatus, ref string? shownTip)
-    {
-        string summary = $"{temp:0} °C · CPU {cpuUse:0}% · GPU {gpuUse:0}% · RAM {ramPercent:0}%";
-        string tip = $"ThermoBook - {temp:0} °C\nCPU {cpuUse:0}% · GPU {gpuUse:0}% · RAM {ramPercent:0}%\nPerfil: {profileLabel}";
-        if (tip.Length > 127) tip = tip[..127]; // limite do Windows para o tooltip
 
         bool statusChanged = !string.Equals(shownStatus, summary, StringComparison.Ordinal);
         if (statusChanged) shownStatus = summary;

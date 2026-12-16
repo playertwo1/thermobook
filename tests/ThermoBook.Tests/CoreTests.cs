@@ -1319,9 +1319,10 @@ public class SensorServiceTests
     [InlineData(false, 400, 1600)]
     [InlineData(false, 3000, 100)]
     [InlineData(true, -50, 1000)]
-    public void RemainingWaitMs_compensa_duracao_da_leitura_com_piso_de_100ms(bool uiVisible, long elapsedMs, int expectedWaitMs)
+    public void RemainingWaitMs_compensa_duracao_da_leitura_com_piso_de_100ms(bool activeCadence, long elapsedMs, int expectedWaitMs)
     {
-        Assert.Equal(expectedWaitMs, SensorService.RemainingWaitMs(uiVisible, elapsedMs));
+        var demand = activeCadence ? SensorDemand.ActiveCadence : SensorDemand.None;
+        Assert.Equal(expectedWaitMs, SensorService.RemainingWaitMs(demand, elapsedMs));
     }
 
     [Fact]
@@ -1339,7 +1340,7 @@ public class SensorServiceTests
         int cpuCalls = 0, gpuEngineCalls = 0, gpuMemCalls = 0, diskCalls = 0, thermalCalls = 0;
 
         var hidden = SensorService.ReadCore(
-            uiVisible: false,
+            demand: SensorDemand.None,
             readCpu: () => { cpuCalls++; return new CpuSample(30, 100, 2400); },
             readGpuEngines: () => { gpuEngineCalls++; return [("pid_1_luid_0x0_eng_0_engtype_3D", 12)]; },
             readGpuMemory: () => { gpuMemCalls++; return [2e9]; },
@@ -1369,7 +1370,7 @@ public class SensorServiceTests
         Assert.DoesNotContain("NaN", string.Join("\n", flyoutLines.Select(l => l.Text)));
 
         var visible = SensorService.ReadCore(
-            uiVisible: true,
+            demand: SensorDemand.All,
             readCpu: () => { cpuCalls++; return new CpuSample(30, 100, 2400); },
             readGpuEngines: () => { gpuEngineCalls++; return [("pid_1_luid_0x0_eng_0_engtype_3D", 12)]; },
             readGpuMemory: () => { gpuMemCalls++; return [2e9]; },
@@ -1410,7 +1411,7 @@ public class SensorServiceTests
     {
         int hiddenScheduled = 0;
         var hidden = SensorService.ReadCore(
-            uiVisible: false,
+            demand: SensorDemand.None,
             readCpu: () => new CpuSample(25, 100, 2400),
             readGpuEngines: () => [("pid_1_luid_0x0_eng_0_engtype_3D", 10)],
             readGpuMemory: () => [2e9],
@@ -1426,7 +1427,7 @@ public class SensorServiceTests
 
         int visibleScheduled = 0;
         var visible = SensorService.ReadCore(
-            uiVisible: true,
+            demand: SensorDemand.All,
             readCpu: () => new CpuSample(25, 100, 2400),
             readGpuEngines: () => [("pid_1_luid_0x0_eng_0_engtype_3D", 10)],
             readGpuMemory: () => [2e9],
@@ -1550,7 +1551,8 @@ public class SensorServiceTests
                 return sample;
             },
             nvidia: new NvidiaSensor(() => api),
-            joinTimeoutMs: 5000);
+            joinTimeoutMs: 5000,
+            initialDemand: SensorDemand.All);
 
         Assert.True(firstReadDone.Wait(TimeSpan.FromSeconds(10)));
         Assert.True(SpinWait.SpinUntil(() => svc.Latest is { GpuTemp: 62 }, TimeSpan.FromSeconds(10)));
@@ -1580,7 +1582,7 @@ public class SensorServiceTests
         int loopThreadId = 0;
 
         var service = new SensorService(
-            readSnapshot: _ =>
+            readSnapshot: (_, _) =>
             {
                 loopThreadId = Environment.CurrentManagedThreadId;
                 int n = Interlocked.Increment(ref pollCount);
@@ -1596,14 +1598,15 @@ public class SensorServiceTests
                 return new Snapshot(10, 2.4, 100, 5, 5, 0, 0, 8e9, 16e9, 0, 0, 0, 100e9, [50]);
             },
             nvidia: new NvidiaSensor(() => nvmlApi),
-            joinTimeoutMs: 50);
+            joinTimeoutMs: 50,
+            initialDemand: SensorDemand.All);
 
         try
         {
             Assert.True(firstPollDone.Wait(TimeSpan.FromSeconds(10)));
             // Acorda a segunda coleta imediatamente e aguarda a thread bloquear dentro dela.
-            service.SetUiVisible(false);
-            service.SetUiVisible(true);
+            service.SetDemand(SensorDemand.None);
+            service.SetDemand(SensorDemand.All);
             Assert.True(blockedInSecondPoll.Wait(TimeSpan.FromSeconds(10)));
 
             int readsBeforeDispose = Volatile.Read(ref nvmlApi.ReadCalls);
@@ -1611,7 +1614,7 @@ public class SensorServiceTests
             // Dispose expira no Join(50), não deve lançar nem descartar a NVML enquanto a thread está viva.
             service.Dispose();
             service.Dispose(); // idempotente
-            service.SetUiVisible(true); // chamada concorrente/pós-Dispose não lança
+            service.SetDemand(SensorDemand.All); // chamada concorrente/pós-Dispose não lança
 
             Assert.Equal(0, Volatile.Read(ref nvmlApi.DisposeCalls));
             Assert.False(service.IsWakeDisposed);
@@ -1649,26 +1652,26 @@ public class SensorServiceTests
     public void WmiSession_registra_erros_transitorios_e_COM_desabilita_InvalidClass_e_limpa_ao_recuperar()
     {
         var sessions = new SensorService.WmiSessions();
-        Assert.Null(sessions.ActiveError(includeUiOnlySensors: true));
+        Assert.Null(sessions.ActiveError(SensorDemand.All));
 
         sessions.Thermal.RecordManagementError(ManagementStatus.Timedout);
         Assert.False(sessions.Thermal.IsDisabled);
         Assert.Equal("Tempo esgotado ao ler temperatura via WMI.", sessions.Thermal.LastError);
-        Assert.Equal("Tempo esgotado ao ler temperatura via WMI.", sessions.ActiveError(includeUiOnlySensors: false));
+        Assert.Equal("Tempo esgotado ao ler temperatura via WMI.", sessions.ActiveError(SensorDemand.None));
 
         sessions.Disk.RecordComError();
         Assert.Equal("Falha de comunicação WMI ao ler disco.", sessions.Disk.LastError);
-        Assert.DoesNotContain("disco", sessions.ActiveError(includeUiOnlySensors: false)!);
-        Assert.Contains("disco", sessions.ActiveError(includeUiOnlySensors: true)!);
+        Assert.DoesNotContain("disco", sessions.ActiveError(SensorDemand.None)!);
+        Assert.Contains("disco", sessions.ActiveError(SensorDemand.All)!);
 
         sessions.Thermal.ClearError();
         sessions.Disk.ClearError();
-        Assert.Null(sessions.ActiveError(includeUiOnlySensors: true));
+        Assert.Null(sessions.ActiveError(SensorDemand.All));
 
         sessions.GpuEngines.RecordManagementError(ManagementStatus.InvalidClass);
         Assert.True(sessions.GpuEngines.IsDisabled);
         Assert.Null(sessions.GpuEngines.LastError);
-        Assert.Null(sessions.ActiveError(includeUiOnlySensors: true));
+        Assert.Null(sessions.ActiveError(SensorDemand.All));
     }
 
     [Fact]
@@ -1679,7 +1682,7 @@ public class SensorServiceTests
         int call = 0;
 
         using var service = new SensorService(
-            readSnapshot: _ =>
+            readSnapshot: (_, _) =>
             {
                 if (Interlocked.Increment(ref call) == 1)
                 {
@@ -1690,15 +1693,16 @@ public class SensorServiceTests
                 return new Snapshot(10, 2.4, 100, 5, 5, 0, 0, 8e9, 16e9, 0, 0, 0, 100e9, [50]);
             },
             nvidia: new NvidiaSensor(() => null),
-            joinTimeoutMs: 500);
+            joinTimeoutMs: 500,
+            initialDemand: SensorDemand.All);
 
         Assert.True(failed.Wait(TimeSpan.FromSeconds(10)));
         SpinWait.SpinUntil(() => service.LastError is not null, TimeSpan.FromSeconds(10));
         Assert.Equal("Falha simulada no WMI", service.LastError);
 
         // Acorda o loop para a segunda leitura bem-sucedida.
-        service.SetUiVisible(false);
-        service.SetUiVisible(true);
+        service.SetDemand(SensorDemand.None);
+        service.SetDemand(SensorDemand.All);
 
         Assert.True(recovered.Wait(TimeSpan.FromSeconds(10)));
         SpinWait.SpinUntil(() => service.Latest is not null && service.LastError is null, TimeSpan.FromSeconds(10));
@@ -1833,7 +1837,7 @@ public class SensorServiceTests
         var seenDemands = new System.Collections.Concurrent.ConcurrentQueue<SensorDemand>();
 
         using var service = new SensorService(
-            readSnapshot: demand =>
+            readSnapshot: (demand, _) =>
             {
                 seenDemands.Enqueue(demand);
                 pollSeen.Set();
@@ -1937,6 +1941,7 @@ public class SensorServiceTests
                 },
                 nvidia: new NvidiaSensor(() => nvmlApi),
                 joinTimeoutMs: 5000,
+                initialDemand: SensorDemand.All,
                 onSnapshot: snap =>
                 {
                     callbackThreadId = Environment.CurrentManagedThreadId;
@@ -1955,9 +1960,9 @@ public class SensorServiceTests
             Assert.NotNull(service.Latest);
             Assert.Equal(62, service.Latest!.GpuTemp);
             // Acorda a segunda coleta (simulando transicao de visibilidade).
-            service.SetUiVisible(false);
+            service.SetDemand(SensorDemand.None);
             allowSecond.Set();
-            service.SetUiVisible(true);
+            service.SetDemand(SensorDemand.All);
             Assert.True(twoRecorded.Wait(TimeSpan.FromSeconds(10)));
 
             service.Dispose();
@@ -2002,6 +2007,7 @@ public class SensorServiceTests
             },
             nvidia: new NvidiaSensor(() => nvmlApi),
             joinTimeoutMs: 2000,
+            initialDemand: SensorDemand.All,
             onSnapshot: _ =>
             {
                 int c = Interlocked.Increment(ref callbacks);
@@ -2010,8 +2016,8 @@ public class SensorServiceTests
             });
 
         Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref callbacks) >= 1, TimeSpan.FromSeconds(10)));
-        service.SetUiVisible(false);
-        service.SetUiVisible(true);
+        service.SetDemand(SensorDemand.None);
+        service.SetDemand(SensorDemand.All);
         Assert.True(secondCallback.Wait(TimeSpan.FromSeconds(10)));
 
         Assert.Null(service.LastError);
@@ -2042,6 +2048,7 @@ public class SensorServiceTests
                 },
                 nvidia: new NvidiaSensor(() => nvmlApi),
                 joinTimeoutMs: 10_000,
+                initialDemand: SensorDemand.All,
                 onSnapshot: snap =>
                 {
                     enteredCallback.Set();
@@ -3835,6 +3842,220 @@ public class TweaksTests
         Assert.Equal("Agendamento salvo.", tela.ScheduleStatus.Text);
         Assert.All(acoes, b => Assert.True(b.Enabled));
     }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("   ")]
+    [InlineData("nao-e-data")]
+    [InlineData("00000000000000.000000+000")]
+    [InlineData("20261399000000.000000+000")]
+    public void ParseDmtfDate_devolve_nulo_para_data_vazia_ou_invalida(string? dmtf) =>
+        Assert.Null(Tweaks.ParseDmtfDate(dmtf));
+
+    [Fact]
+    public void ParseDmtfDate_interpreta_data_DMTF_valida()
+    {
+        var parsed = Tweaks.ParseDmtfDate("20261115070530.000000+000");
+        Assert.NotNull(parsed);
+        Assert.Contains("Assinaturas de ", Tweaks.DescribeDefender(true, true, parsed));
+    }
+
+    [Fact]
+    public async Task LoadInitialData_com_erro_no_Defender_mostra_fallback_sem_quebrar()
+    {
+        using var raiz = new Raiz();
+        using var tela = new ToolsPage(new(), _ => { }, raiz.Key,
+            elevated: _ => Task.FromResult(new TaskReport(TaskOutcome.Ok, "ok")),
+            listApps: () => Apps,
+            removeApp: _ => Task.CompletedTask,
+            defenderStatus: () => throw new InvalidOperationException("WMI indisponível"),
+            confirm: _ => true);
+
+        await tela.LoadInitialDataAsync();
+
+        Assert.Contains("Defender", tela.DefenderLabel.Text);
+        Assert.Contains("WMI indisponível", tela.DefenderLabel.Text);
+        Assert.Equal(Apps.Length, tela.AppBoxes.Count);
+    }
+
+    [Fact]
+    public async Task LoadInitialData_apos_descarte_termina_sem_lancar()
+    {
+        using var raiz = new Raiz();
+        var iniciar = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var liberar = new ManualResetEventSlim();
+        var tela = new ToolsPage(new(), _ => { }, raiz.Key,
+            elevated: _ => Task.FromResult(new TaskReport(TaskOutcome.Ok, "ok")),
+            listApps: () => { iniciar.TrySetResult(); liberar.Wait(); return Apps; },
+            removeApp: _ => Task.CompletedTask,
+            defenderStatus: () => { liberar.Wait(); return "Defender ativo."; },
+            confirm: _ => true);
+
+        var carga = tela.LoadInitialDataAsync();
+        await iniciar.Task;
+        tela.Dispose();
+        liberar.Set();
+        await carga;
+    }
+
+    [Fact]
+    public void RunMachine_propaga_falha_de_ApplyMachine_ou_Trim()
+    {
+        bool trimChamado = false;
+        var falhaEntrega = Tweaks.RunMachine(delivery: true, trim: false,
+            applyMachine: () => false,
+            runTrim: () => { trimChamado = true; return (true, "TRIM: C: ok."); });
+        Assert.Equal(TaskOutcome.Failed, falhaEntrega.Outcome);
+        Assert.Equal("Não consegui desligar o Delivery Optimization.", falhaEntrega.Message);
+        Assert.False(trimChamado);
+
+        bool entregaChamada = false;
+        var falhaTrim = Tweaks.RunMachine(delivery: false, trim: true,
+            applyMachine: () => { entregaChamada = true; return true; },
+            runTrim: () => (false, "TRIM falhou: acesso negado"));
+        Assert.Equal(TaskOutcome.Failed, falhaTrim.Outcome);
+        Assert.Equal("TRIM falhou: acesso negado", falhaTrim.Message);
+        Assert.False(entregaChamada);
+
+        var entregaOkTrimFalhou = Tweaks.RunMachine(delivery: true, trim: true,
+            applyMachine: () => true,
+            runTrim: () => (false, "TRIM falhou: erro WMI"));
+        Assert.Equal(TaskOutcome.Failed, entregaOkTrimFalhou.Outcome);
+        Assert.Equal("Delivery Optimization desligado. TRIM falhou: erro WMI", entregaOkTrimFalhou.Message);
+
+        var entregaFalhouTrimOk = Tweaks.RunMachine(delivery: true, trim: true,
+            applyMachine: () => false,
+            runTrim: () => (true, "TRIM: C: ok."));
+        Assert.Equal(TaskOutcome.Failed, entregaFalhouTrimOk.Outcome);
+        Assert.Equal("Não consegui desligar o Delivery Optimization. TRIM: C: ok.", entregaFalhouTrimOk.Message);
+
+        var ambosOk = Tweaks.RunMachine(delivery: true, trim: true,
+            applyMachine: () => true,
+            runTrim: () => (true, "TRIM: C: ok."));
+        Assert.Equal(TaskOutcome.Ok, ambosOk.Outcome);
+        Assert.Equal("Delivery Optimization desligado. TRIM: C: ok.", ambosOk.Message);
+    }
+
+    [Fact]
+    public async Task ApplyTweaks_mantem_caixas_de_maquina_marcadas_quando_tarefa_elevada_falha()
+    {
+        using var raiz = new Raiz();
+        using var tela = new ToolsPage(new(), _ => { }, raiz.Key,
+            elevated: _ => Task.FromResult(new TaskReport(TaskOutcome.Failed, "Delivery Optimization desligado. TRIM falhou: erro WMI")),
+            listApps: () => [], removeApp: _ => Task.CompletedTask, defenderStatus: () => "", confirm: _ => true);
+
+        var machine = Tweaks.All.First(t => t.Machine);
+        tela.TweakBoxes[machine].Checked = true;
+        tela.Trim.Checked = true;
+
+        await tela.ApplyTweaksAsync();
+
+        Assert.True(tela.TweakBoxes[machine].Checked);
+        Assert.True(tela.Trim.Checked);
+        Assert.Contains("TRIM falhou", tela.TweaksStatus.Text);
+    }
+
+    [Fact]
+    public async Task Handlers_assincronos_nao_quebram_apos_Dispose_e_agendamento_persiste_em_Ok()
+    {
+        using var raiz = new Raiz();
+
+        // CleanAsync após Dispose
+        {
+            var tcs = new TaskCompletionSource<TaskReport>();
+            var tela = new ToolsPage(new(), _ => { }, raiz.Key, elevated: _ => tcs.Task,
+                listApps: () => [], removeApp: _ => Task.CompletedTask, defenderStatus: () => "", confirm: _ => true);
+            var task = tela.CleanAsync();
+            tela.Dispose();
+            tcs.SetResult(new(TaskOutcome.Ok, "ok"));
+            await task;
+        }
+
+        // ApplyScheduleAsync após Dispose: ainda chama _setSchedule(chosen) em Ok
+        {
+            var tcs = new TaskCompletionSource<TaskReport>();
+            CleanupSchedule? salva = null;
+            var tela = new ToolsPage(new(), _ => { }, raiz.Key, elevated: _ => tcs.Task,
+                listApps: () => [], removeApp: _ => Task.CompletedTask, defenderStatus: () => "", confirm: _ => true,
+                getSchedule: () => salva, setSchedule: s => salva = s, readLog: () => null);
+            tela.ScheduleKind.SelectedIndex = 1;
+            tela.ScheduleDay.SelectedIndex = 2;
+            tela.ScheduleHour.Value = 10;
+            tela.ScheduleMinute.Value = 15;
+            var task = tela.ApplyScheduleAsync();
+            tela.Dispose();
+            tcs.SetResult(new(TaskOutcome.Ok, "Agendado"));
+            await task;
+            Assert.Equal(new CleanupSchedule(ScheduleFrequency.Weekly, 2, 10, 15), salva);
+        }
+
+        // ApplyTweaksAsync após Dispose
+        {
+            var tcs = new TaskCompletionSource<TaskReport>();
+            var tela = new ToolsPage(new(), _ => { }, raiz.Key, elevated: _ => tcs.Task,
+                listApps: () => [], removeApp: _ => Task.CompletedTask, defenderStatus: () => "", confirm: _ => true);
+            tela.Trim.Checked = true;
+            var task = tela.ApplyTweaksAsync();
+            tela.Dispose();
+            tcs.SetResult(new(TaskOutcome.Ok, "ok"));
+            await task;
+        }
+
+        // UndoAsync após Dispose
+        {
+            Assert.True(Tweaks.ApplyMachine(raiz.Key));
+            var tcs = new TaskCompletionSource<TaskReport>();
+            var tela = new ToolsPage(new(), _ => { }, raiz.Key, elevated: _ => tcs.Task,
+                listApps: () => [], removeApp: _ => Task.CompletedTask, defenderStatus: () => "", confirm: _ => true);
+            var machine = Tweaks.All.First(t => t.Machine);
+            tela.TweakBoxes[machine].Checked = true;
+            var task = tela.UndoAsync();
+            tela.Dispose();
+            tcs.SetResult(new(TaskOutcome.Ok, "ok"));
+            await task;
+        }
+
+        // RemoveAppsAsync após Dispose (sucesso e erro)
+        foreach (bool falhar in new[] { false, true })
+        {
+            var tcs = new TaskCompletionSource();
+            var tela = new ToolsPage(new(), _ => { }, raiz.Key,
+                elevated: _ => Task.FromResult(new TaskReport(TaskOutcome.Ok, "ok")),
+                listApps: () => [], removeApp: _ => tcs.Task, defenderStatus: () => "", confirm: _ => true);
+            tela.ShowApps(Apps);
+            tela.AppBoxes[0].Box.Checked = true;
+            tela.AppBoxes[1].Box.Checked = true;
+            var task = tela.RemoveAppsAsync();
+            tela.Dispose();
+            if (falhar) tcs.SetException(new InvalidOperationException("em uso"));
+            else tcs.SetResult();
+            await task;
+        }
+    }
+
+    [Fact]
+    public void SubHeaders_reutilizam_a_mesma_instancia_de_Font()
+    {
+        using var raiz = new Raiz();
+        using var tela1 = Tela(raiz, [], [], confirma: true);
+        using var tela2 = Tela(raiz, [], [], confirma: true);
+
+        static Label[] SubHeaders(ToolsPage p)
+        {
+            string[] titles = [Tweaks.Privacy, Tweaks.Performance, "Disco"];
+            var list = p.Controls.OfType<FlowLayoutPanel>().First(c => c != p.BottomBar);
+            return list.Controls.OfType<Label>().Where(l => titles.Contains(l.Text)).ToArray();
+        }
+
+        var subs1 = SubHeaders(tela1);
+        var subs2 = SubHeaders(tela2);
+        Assert.Equal(3, subs1.Length);
+        Assert.Equal(3, subs2.Length);
+        var shared = subs1[0].Font;
+        Assert.All(subs1, l => Assert.Same(shared, l.Font));
+        Assert.All(subs2, l => Assert.Same(shared, l.Font));
+    }
 }
 
 public class ScheduledCleanupTests
@@ -4141,35 +4362,61 @@ public class UpdateServiceTests
     public async Task Consulta_a_API_com_user_agent_generico_e_devolve_a_atualizacao()
     {
         var fake = new Fake(_ => new(System.Net.HttpStatusCode.OK) { Content = new StringContent(List(Rel("v0.3.0"))) });
-        var info = await UpdateService.CheckAsync("0.2.0+abc123", false, fake);
-        Assert.Equal("v0.3.0", info!.Tag);
+        var result = await UpdateService.CheckAsync("0.2.0+abc123", false, fake);
+        Assert.Equal(UpdateCheckStatus.Available, result.Status);
+        Assert.Equal("v0.3.0", result.Info!.Tag);
+        Assert.Null(result.Error);
         var req = Assert.Single(fake.Requests);
         Assert.Equal(UpdateService.ReleasesUrl, req.RequestUri!.ToString());
         Assert.Equal("ThermoBook/1", req.Headers.UserAgent.ToString()); // nada do usuário, da máquina ou da versão instalada
         Assert.Null(req.Headers.Authorization);
     }
 
-    [Theory]
-    [InlineData(System.Net.HttpStatusCode.Forbidden)]  // limite de consultas
-    [InlineData(System.Net.HttpStatusCode.NotFound)]
-    [InlineData(System.Net.HttpStatusCode.InternalServerError)]
-    public async Task Erro_da_API_e_silencio(System.Net.HttpStatusCode status)
+    [Fact]
+    public async Task Sem_versao_nova_na_API_devolve_UpToDate()
     {
-        Assert.Null(await UpdateService.CheckAsync("0.2.0", true, new Fake(_ => new(status))));
+        var fake = new Fake(_ => new(System.Net.HttpStatusCode.OK) { Content = new StringContent(List(Rel("v0.2.0"))) });
+        var result = await UpdateService.CheckAsync("0.2.0", false, fake);
+        Assert.Equal(UpdateCheckStatus.UpToDate, result.Status);
+        Assert.Null(result.Info);
+        Assert.Null(result.Error);
+    }
+
+    [Theory]
+    [InlineData(System.Net.HttpStatusCode.Forbidden, "Limite de consultas")]  // limite de consultas (403)
+    [InlineData(System.Net.HttpStatusCode.NotFound, "404")]
+    [InlineData(System.Net.HttpStatusCode.InternalServerError, "500")]
+    public async Task Erro_da_API_devolve_Failed_com_motivo_em_PT_BR(System.Net.HttpStatusCode status, string esperado)
+    {
+        var result = await UpdateService.CheckAsync("0.2.0", true, new Fake(_ => new(status)));
+        Assert.Equal(UpdateCheckStatus.Failed, result.Status);
+        Assert.Null(result.Info);
+        Assert.Contains(esperado, result.Error);
     }
 
     [Fact]
-    public async Task Sem_rede_ou_json_quebrado_e_silencio()
+    public async Task Sem_rede_timeout_ou_json_quebrado_devolvem_Failed_em_PT_BR()
     {
-        Assert.Null(await UpdateService.CheckAsync("0.2.0", true, new Fake(_ => throw new HttpRequestException("sem rede"))));
-        Assert.Null(await UpdateService.CheckAsync("0.2.0", true, new Fake(_ => new(System.Net.HttpStatusCode.OK) { Content = new StringContent("{ nao e json") })));
+        var semRede = await UpdateService.CheckAsync("0.2.0", true, new Fake(_ => throw new HttpRequestException("sem rede")));
+        Assert.Equal(UpdateCheckStatus.Failed, semRede.Status);
+        Assert.Contains("conexão", semRede.Error!, StringComparison.OrdinalIgnoreCase);
+
+        var timeout = await UpdateService.CheckAsync("0.2.0", true, new Fake(_ => throw new TaskCanceledException("timeout")));
+        Assert.Equal(UpdateCheckStatus.Failed, timeout.Status);
+        Assert.Contains("Tempo esgotado", timeout.Error!, StringComparison.OrdinalIgnoreCase);
+
+        var jsonRuim = await UpdateService.CheckAsync("0.2.0", true, new Fake(_ => new(System.Net.HttpStatusCode.OK) { Content = new StringContent("{ nao e json") }));
+        Assert.Equal(UpdateCheckStatus.Failed, jsonRuim.Status);
+        Assert.Contains("inválida", jsonRuim.Error!, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
     public async Task Versao_atual_ilegivel_nem_chama_a_rede()
     {
         var fake = new Fake(_ => new(System.Net.HttpStatusCode.OK));
-        Assert.Null(await UpdateService.CheckAsync("dev", true, fake));
+        var result = await UpdateService.CheckAsync("dev", true, fake);
+        Assert.Equal(UpdateCheckStatus.Failed, result.Status);
+        Assert.False(string.IsNullOrWhiteSpace(result.Error));
         Assert.Empty(fake.Requests);
     }
 
@@ -4202,12 +4449,11 @@ public class UpdateServiceTests
         var handler = new BlockingHandler();
         bool uiUpdated = false;
 
-        async Task<UpdateInfo?> RunCheck()
+        async Task RunCheck()
         {
-            var info = await UpdateService.CheckAsync("0.2.0", includeBeta: false, handler: handler, cancel: cts.Token);
+            var result = await UpdateService.CheckAsync("0.2.0", includeBeta: false, handler: handler, cancel: cts.Token);
             if (!cts.IsCancellationRequested)
-                uiUpdated = info is not null;
-            return info;
+                uiUpdated = result.Status == UpdateCheckStatus.Available;
         }
 
         var checkTask = RunCheck();
@@ -4215,8 +4461,7 @@ public class UpdateServiceTests
         await handler.RequestStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
         cts.Cancel();
 
-        var result = await checkTask.WaitAsync(TimeSpan.FromSeconds(8));
-        Assert.Null(result);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => checkTask.WaitAsync(TimeSpan.FromSeconds(8)));
         Assert.False(uiUpdated);
     }
 }
@@ -4615,18 +4860,99 @@ public class UpdateInstallerTests : IDisposable
         List<Settings> salvas = [];
         var atual = new Settings();
         SettingsPage? pagina = null;
-        int cliques = 0;
-        pagina = new SettingsPage(edit => { atual = edit(atual); salvas.Add(atual); pagina!.Show(atual, false); return null; }, _ => { }, () => cliques++);
-        pagina.Show(atual, false); // como o TrayApp: mostra o que está salvo antes de o usuário mexer
-        Assert.True(pagina.CheckUpdates.Checked);
+        int cliquesInstalar = 0, cliquesVerificar = 0;
+        pagina = new SettingsPage(
+            edit => { atual = edit(atual); salvas.Add(atual); pagina!.Show(atual, false); return null; },
+            _ => { },
+            installUpdate: () => cliquesInstalar++,
+            checkUpdate: () => cliquesVerificar++);
+        using (pagina)
+        {
+            pagina.Show(atual, false); // como o TrayApp: mostra o que está salvo antes de o usuário mexer
+            Assert.True(pagina.CheckUpdates.Checked);
+            Assert.Equal("Ainda não verificado.", pagina.UpdateStatus.Text);
+            Assert.True(pagina.CheckNow.Enabled);
+            Assert.False(pagina.UpdateNow.Visible);
+            Assert.False(pagina.UpdateProgress.Visible);
+
+            pagina.CheckNow.PerformClick();
+            Assert.Equal(1, cliquesVerificar);
+
+            var info = new UpdateInfo(AppVersion.Parse("0.3.0")!, "v0.3.0", Url, "ThermoBook-Setup-0.3.0.exe", 1, Sha, "x");
+            pagina.ShowUpdate(UpdateUiState.Available(info));
+            Assert.Equal("Versão 0.3.0 disponível.", pagina.UpdateStatus.Text);
+            Assert.Equal(Theme.Accent, pagina.UpdateStatus.ForeColor);
+            Assert.True(pagina.UpdateNow.Visible);
+            Assert.True(pagina.UpdateNow.Enabled);
+            pagina.UpdateNow.PerformClick();
+            Assert.Equal(1, cliquesInstalar);
+
+            pagina.CheckUpdates.Checked = false;
+            pagina.UpdateBeta.Checked = true;
+            Assert.Equal(new Settings(CheckUpdates: false, UpdateBeta: true), salvas[^1]);
+        }
+    }
+
+    [Fact]
+    public void SettingsPage_ShowUpdate_renderiza_todos_os_estados_inline()
+    {
+        using var pagina = new SettingsPage(_ => null, _ => { });
+        var info = new UpdateInfo(AppVersion.Parse("0.3.0")!, "v0.3.0", Url, "ThermoBook-Setup-0.3.0.exe", 1024, Sha, "x");
+
+        pagina.ShowUpdate(UpdateUiState.Disabled());
+        Assert.Equal("Verificação automática desativada.", pagina.UpdateStatus.Text);
+        Assert.Equal(Theme.Muted, pagina.UpdateStatus.ForeColor);
+        Assert.True(pagina.CheckNow.Enabled);
+        Assert.Equal("Verificar agora", pagina.CheckNow.Text);
         Assert.False(pagina.UpdateNow.Visible);
-        pagina.ShowUpdate(new(AppVersion.Parse("0.3.0")!, "v0.3.0", Url, "ThermoBook-Setup-0.3.0.exe", 1, Sha, "x"));
-        Assert.Equal("Versão 0.3.0 disponível.", pagina.UpdateStatus.Text);
+        Assert.False(pagina.UpdateProgress.Visible);
+
+        pagina.ShowUpdate(UpdateUiState.Idle());
+        Assert.Equal("Ainda não verificado.", pagina.UpdateStatus.Text);
+        Assert.Equal(Theme.Muted, pagina.UpdateStatus.ForeColor);
+        Assert.True(pagina.CheckNow.Enabled);
+        Assert.False(pagina.UpdateNow.Visible);
+
+        pagina.ShowUpdate(UpdateUiState.Checking());
+        Assert.Equal("Verificando atualizações...", pagina.UpdateStatus.Text);
+        Assert.False(pagina.CheckNow.Enabled);
+        Assert.False(pagina.UpdateNow.Visible);
+        Assert.False(pagina.UpdateProgress.Visible);
+
+        var quando = DateTime.Today.AddHours(14).AddMinutes(30);
+        pagina.ShowUpdate(UpdateUiState.UpToDate(quando, "0.2.0+abc123"));
+        Assert.Contains("0.2.0", pagina.UpdateStatus.Text);
+        Assert.Contains("14:30", pagina.UpdateStatus.Text);
+        Assert.Equal(Theme.Muted, pagina.UpdateStatus.ForeColor);
+        Assert.True(pagina.CheckNow.Enabled);
+        Assert.False(pagina.UpdateNow.Visible);
+
+        pagina.ShowUpdate(UpdateUiState.CheckFailed("Sem conexão com a internet."));
+        Assert.Equal("Sem conexão com a internet.", pagina.UpdateStatus.Text);
+        Assert.Equal(Theme.TempHot, pagina.UpdateStatus.ForeColor);
+        Assert.Equal("Tentar novamente", pagina.CheckNow.Text);
+        Assert.True(pagina.CheckNow.Enabled);
+        Assert.False(pagina.UpdateNow.Visible);
+
+        pagina.ShowUpdate(UpdateUiState.Downloading(info, 64));
+        Assert.Equal("Versão 0.3.0 disponível · Baixando atualização... 64%", pagina.UpdateStatus.Text);
+        Assert.Equal(Theme.Accent, pagina.UpdateStatus.ForeColor);
+        Assert.True(pagina.UpdateProgress.Visible);
+        Assert.Equal(64, pagina.UpdateProgress.Percent);
+        Assert.Equal(3, pagina.UpdateProgress.Height);
+        Assert.False(pagina.CheckNow.Enabled);
         Assert.True(pagina.UpdateNow.Visible);
-        pagina.UpdateNow.PerformClick();
-        pagina.CheckUpdates.Checked = false;
-        pagina.UpdateBeta.Checked = true;
-        Assert.Equal(new Settings(CheckUpdates: false, UpdateBeta: true), salvas[^1]);
+        Assert.False(pagina.UpdateNow.Enabled);
+        Assert.Equal("Baixando 64%...", pagina.UpdateNow.Text);
+
+        pagina.ShowUpdate(UpdateUiState.InstallFailed(info, "SHA-256 inválido."));
+        Assert.Equal("SHA-256 inválido.", pagina.UpdateStatus.Text);
+        Assert.Equal(Theme.TempHot, pagina.UpdateStatus.ForeColor);
+        Assert.False(pagina.UpdateProgress.Visible);
+        Assert.True(pagina.CheckNow.Enabled);
+        Assert.True(pagina.UpdateNow.Visible);
+        Assert.True(pagina.UpdateNow.Enabled);
+        Assert.Equal("Atualizar agora", pagina.UpdateNow.Text);
     }
 
     private sealed class CancellableDownloadHandler : HttpMessageHandler
@@ -4896,62 +5222,64 @@ public class AutoModeTests
     [InlineData(true, true, new[] { "handbrake" }, "Frio")] // temperatura alta vence o programa
     public void Target_segue_a_prioridade(bool tomada, bool quente, string[] abertos, string esperado)
     {
-        Assert.Equal(esperado, Nome(AutoMode.Target(Regras, tomada, quente, abertos)));
+        Assert.Equal(esperado, Nome(AutoMode.Target(Regras, tomada, quente, AutoMode.NormalizeSet(abertos))));
     }
 
     [Fact]
     public void Regra_sem_modo_ou_com_modo_desconhecido_nao_vale()
     {
         var regras = Regras with { OnBattery = null, Programs = [new("ffmpeg", "Turbo"), new("x", "Alto")] };
-        Assert.Null(AutoMode.Target(regras, onAc: false, hot: false, ["ffmpeg"]));
-        Assert.Equal("Alto", Nome(AutoMode.Target(regras, false, false, ["ffmpeg", "x.exe"])));
+        Assert.Null(AutoMode.Target(regras, onAc: false, hot: false, AutoMode.NormalizeSet(["ffmpeg"])));
+        Assert.Equal("Alto", Nome(AutoMode.Target(regras, false, false, AutoMode.NormalizeSet(["ffmpeg", "x.exe"]))));
     }
 
     [Fact]
     public void Regras_vazias_nao_pedem_nada()
     {
         var vazias = new AutoRules(Enabled: true, OnBattery: null, OnAc: null);
-        Assert.Null(AutoMode.Target(vazias, true, false, ["ffmpeg"]));
-        Assert.Null(new AutoMode().Decide(vazias, true, false, ["ffmpeg"]));
+        var comFfmpeg = AutoMode.NormalizeSet(["ffmpeg"]);
+        Assert.Null(AutoMode.Target(vazias, true, false, comFfmpeg));
+        Assert.Null(new AutoMode().Decide(vazias, true, false, comFfmpeg));
     }
 
     [Fact]
     public void So_pede_troca_quando_o_modo_desejado_muda()
     {
         var auto = new AutoMode();
-        Assert.Equal("Equilibrado", Nome(auto.Decide(Regras, true, false, [])));
-        Assert.Null(auto.Decide(Regras, true, false, [])); // nada mudou: não reaplica (troca manual continua valendo)
-        Assert.Equal("Frio", Nome(auto.Decide(Regras, true, false, ["ffmpeg"])));
-        Assert.Null(auto.Decide(Regras, false, false, ["ffmpeg"])); // tirou da tomada, mas o programa ainda manda: Frio de novo não
-        Assert.Equal("Economia", Nome(auto.Decide(Regras, false, false, [])));
+        var comFfmpeg = AutoMode.NormalizeSet(["ffmpeg"]);
+        Assert.Equal("Equilibrado", Nome(auto.Decide(Regras, true, false, AutoMode.EmptyProcessSet)));
+        Assert.Null(auto.Decide(Regras, true, false, AutoMode.EmptyProcessSet)); // nada mudou: não reaplica (troca manual continua valendo)
+        Assert.Equal("Frio", Nome(auto.Decide(Regras, true, false, comFfmpeg)));
+        Assert.Null(auto.Decide(Regras, false, false, comFfmpeg)); // tirou da tomada, mas o programa ainda manda: Frio de novo não
+        Assert.Equal("Economia", Nome(auto.Decide(Regras, false, false, AutoMode.EmptyProcessSet)));
     }
 
     [Fact]
     public void Temperatura_alta_segura_o_frio_e_depois_volta()
     {
         var auto = new AutoMode();
-        auto.Decide(Regras, true, false, []);
-        Assert.Equal("Frio", Nome(auto.Decide(Regras, true, true, [])));
-        Assert.Equal("Equilibrado", Nome(auto.Decide(Regras, true, false, [])));
+        auto.Decide(Regras, true, false, AutoMode.EmptyProcessSet);
+        Assert.Equal("Frio", Nome(auto.Decide(Regras, true, true, AutoMode.EmptyProcessSet)));
+        Assert.Equal("Equilibrado", Nome(auto.Decide(Regras, true, false, AutoMode.EmptyProcessSet)));
     }
 
     [Fact]
     public void Desligado_nao_pede_nada_e_ao_religar_aplica_de_novo()
     {
         var auto = new AutoMode();
-        Assert.Null(auto.Decide(null, true, false, []));
-        Assert.Null(auto.Decide(Regras with { Enabled = false }, true, false, []));
-        Assert.Equal("Equilibrado", Nome(auto.Decide(Regras, true, false, [])));
-        auto.Decide(Regras with { Enabled = false }, true, false, []);
-        Assert.Equal("Equilibrado", Nome(auto.Decide(Regras, true, false, []))); // mesmo modo de antes, mas religou
+        Assert.Null(auto.Decide(null, true, false, AutoMode.EmptyProcessSet));
+        Assert.Null(auto.Decide(Regras with { Enabled = false }, true, false, AutoMode.EmptyProcessSet));
+        Assert.Equal("Equilibrado", Nome(auto.Decide(Regras, true, false, AutoMode.EmptyProcessSet)));
+        auto.Decide(Regras with { Enabled = false }, true, false, AutoMode.EmptyProcessSet);
+        Assert.Equal("Equilibrado", Nome(auto.Decide(Regras, true, false, AutoMode.EmptyProcessSet))); // mesmo modo de antes, mas religou
     }
 
     [Fact]
     public void Editar_as_regras_aplica_se_o_modo_desejado_mudar()
     {
         var auto = new AutoMode();
-        auto.Decide(Regras, true, false, []);
-        Assert.Equal("Alto", Nome(auto.Decide(Regras with { OnAc = "Alto" }, true, false, [])));
+        auto.Decide(Regras, true, false, AutoMode.EmptyProcessSet);
+        Assert.Equal("Alto", Nome(auto.Decide(Regras with { OnAc = "Alto" }, true, false, AutoMode.EmptyProcessSet)));
     }
 
     [Fact]
@@ -4965,25 +5293,23 @@ public class AutoModeTests
     }
 
     [Fact]
-    public void NormalizeSet_e_sobrecargas_IReadOnlySet_batem_com_IEnumerable()
+    public void NormalizeSet_normaliza_nomes_e_funciona_com_Target_e_Decide()
     {
-        var casos = new (bool Tomada, bool Quente, string[] Abertos)[]
+        var casos = new (bool Tomada, bool Quente, string[] Abertos, string Esperado)[]
         {
-            (false, false, []),
-            (true, false, []),
-            (true, false, ["explorer", "ffmpeg"]),
-            (false, false, [" FFMPEG.EXE "]),
-            (true, false, ["handbrake.exe"]),
-            (true, false, ["handbrake", "ffmpeg"]),
-            (true, true, ["handbrake"]),
+            (false, false, [], "Economia"),
+            (true, false, [], "Equilibrado"),
+            (true, false, ["explorer", "ffmpeg"], "Frio"),
+            (false, false, [" FFMPEG.EXE "], "Frio"),
+            (true, false, ["handbrake.exe"], "Máximo"),
+            (true, false, ["handbrake", "ffmpeg"], "Frio"),
+            (true, true, ["handbrake"], "Frio"),
         };
 
-        foreach (var (tomada, quente, abertos) in casos)
+        foreach (var (tomada, quente, abertos, esperado) in casos)
         {
             var conjunto = abertos.Length == 0 ? AutoMode.EmptyProcessSet : AutoMode.NormalizeSet(abertos);
-            Assert.Equal(
-                Nome(AutoMode.Target(Regras, tomada, quente, abertos)),
-                Nome(AutoMode.Target(Regras, tomada, quente, conjunto)));
+            Assert.Equal(esperado, Nome(AutoMode.Target(Regras, tomada, quente, conjunto)));
         }
 
         var auto = new AutoMode();
@@ -4995,24 +5321,6 @@ public class AutoModeTests
         Assert.Equal("Economia", Nome(auto.Decide(Regras, false, false, AutoMode.EmptyProcessSet)));
         Assert.Null(auto.Decide(Regras with { Enabled = false }, false, false, AutoMode.EmptyProcessSet));
         Assert.Equal("Economia", Nome(auto.Decide(Regras, false, false, AutoMode.EmptyProcessSet)));
-    }
-
-    [Fact]
-    public void Target_sem_regras_de_programa_retorna_antes_de_ler_processos()
-    {
-        static IEnumerable<string> NuncaIterar()
-        {
-            throw new InvalidOperationException("Não deveria iterar processos sem regras de programa.");
-#pragma warning disable CS0162
-            yield break;
-#pragma warning restore CS0162
-        }
-
-        var semProgramasNull = new AutoRules(Enabled: true, OnBattery: "Economia", OnAc: "Equilibrado", Programs: null);
-        var semProgramasVazio = new AutoRules(Enabled: true, OnBattery: "Economia", OnAc: "Equilibrado", Programs: []);
-
-        Assert.Equal("Equilibrado", Nome(AutoMode.Target(semProgramasNull, onAc: true, hot: false, NuncaIterar())));
-        Assert.Equal("Economia", Nome(AutoMode.Target(semProgramasVazio, onAc: false, hot: false, NuncaIterar())));
     }
 
     private static string TempFile() => Path.Combine(Path.GetTempPath(), "thermobook-tests", Guid.NewGuid() + ".json");
@@ -5068,14 +5376,14 @@ public class AutoModeTests
     {
         var auto = new AutoMode();
         Assert.False(auto.Reset());
-        Assert.Equal("Equilibrado", Nome(auto.Decide(Regras, true, false, [])));
+        Assert.Equal("Equilibrado", Nome(auto.Decide(Regras, true, false, AutoMode.EmptyProcessSet)));
         Assert.Equal("Equilibrado", Nome(auto.Wanted));
 
         Assert.True(auto.Reset());
         Assert.Null(auto.Wanted);
         Assert.False(auto.Reset()); // chamadas repetidas com AutoMode desligado não sinalizam mudança
 
-        Assert.Equal("Equilibrado", Nome(auto.Decide(Regras, true, false, [])));
+        Assert.Equal("Equilibrado", Nome(auto.Decide(Regras, true, false, AutoMode.EmptyProcessSet)));
     }
 }
 
@@ -5487,34 +5795,37 @@ public class AccessibilityAndNavigationTests
     [Fact]
     public void TrayApp_PrepareTrayText_pula_escritas_quando_texto_nao_muda_e_respeita_limite_de_127()
     {
+        static Snapshot Snap(double temp, double cpu, double gpu, double ramPercent) =>
+            new(cpu, 2.4, 100, gpu, gpu, 0, 0, ramPercent, 100, 0, 0, 0, 100e9, [temp]);
+
         string? shownStatus = null;
         string? shownTip = null;
 
-        var first = TrayApp.PrepareTrayText(65, 20.1, 10.2, 45.3, "Equilibrado", ref shownStatus, ref shownTip);
+        var first = TrayApp.PrepareTrayText(Snap(65, 20.1, 10.2, 45.3), "Equilibrado", sensorError: null, ref shownStatus, ref shownTip);
         Assert.True(first.StatusChanged);
         Assert.True(first.TipChanged);
         Assert.Equal("65 °C · CPU 20% · GPU 10% · RAM 45%", first.Summary);
         Assert.Equal("ThermoBook - 65 °C\nCPU 20% · GPU 10% · RAM 45%\nPerfil: Equilibrado", first.Tip);
 
         // Valores que arredondam para o mesmo texto não devem disparar escrita.
-        var unchanged = TrayApp.PrepareTrayText(65, 20.4, 10.1, 45.4, "Equilibrado", ref shownStatus, ref shownTip);
+        var unchanged = TrayApp.PrepareTrayText(Snap(65, 20.4, 10.1, 45.4), "Equilibrado", sensorError: null, ref shownStatus, ref shownTip);
         Assert.False(unchanged.StatusChanged);
         Assert.False(unchanged.TipChanged);
 
         // Mudança apenas no rótulo do perfil atualiza só o tooltip da bandeja.
-        var profileChanged = TrayApp.PrepareTrayText(65, 20.4, 10.1, 45.4, "Frio · automático", ref shownStatus, ref shownTip);
+        var profileChanged = TrayApp.PrepareTrayText(Snap(65, 20.4, 10.1, 45.4), "Frio · automático", sensorError: null, ref shownStatus, ref shownTip);
         Assert.False(profileChanged.StatusChanged);
         Assert.True(profileChanged.TipChanged);
         Assert.Contains("Perfil: Frio · automático", profileChanged.Tip);
 
         // Tooltip maior que 127 caracteres é cortado antes da comparação.
         string longProfile = new('A', 140);
-        var clipped = TrayApp.PrepareTrayText(65, 20.4, 10.1, 45.4, longProfile, ref shownStatus, ref shownTip);
+        var clipped = TrayApp.PrepareTrayText(Snap(65, 20.4, 10.1, 45.4), longProfile, sensorError: null, ref shownStatus, ref shownTip);
         Assert.False(clipped.StatusChanged);
         Assert.True(clipped.TipChanged);
         Assert.Equal(127, clipped.Tip.Length);
 
-        var clippedAgain = TrayApp.PrepareTrayText(65, 20.4, 10.1, 45.4, longProfile + "BBB", ref shownStatus, ref shownTip);
+        var clippedAgain = TrayApp.PrepareTrayText(Snap(65, 20.4, 10.1, 45.4), longProfile + "BBB", sensorError: null, ref shownStatus, ref shownTip);
         Assert.False(clippedAgain.StatusChanged);
         Assert.False(clippedAgain.TipChanged);
     }
@@ -5959,9 +6270,6 @@ public class BackgroundTimersTests
         Assert.False(BackgroundTimers.ShouldPollProcesses(new Settings(Auto: new AutoRules(Enabled: true, Programs: []))));
         Assert.True(BackgroundTimers.ShouldPollProcesses(new Settings(Auto: new AutoRules(Enabled: true, Programs: [new("ffmpeg", "Frio")]))));
 
-        Assert.False(BackgroundTimers.ShouldRecordHistory(new Settings(History: false)));
-        Assert.True(BackgroundTimers.ShouldRecordHistory(new Settings(History: true)));
-
         Assert.Equal((Timeout.Infinite, Timeout.Infinite), BackgroundTimers.Schedule(false, 0, 5000));
         Assert.Equal((0, 5000), BackgroundTimers.Schedule(true, 0, 5000));
         Assert.Equal((Timeout.Infinite, Timeout.Infinite), BackgroundTimers.Schedule(false, 1000, 1000));
@@ -5997,39 +6305,6 @@ public class BackgroundTimersTests
     }
 
     [Fact]
-    public async Task TryRunExclusive_descarta_chamadas_sobrepostas_e_libera_apos_termino_ou_erro()
-    {
-        int busy = 0;
-        int runs = 0;
-        using var entered = new ManualResetEventSlim(false);
-        using var release = new ManualResetEventSlim(false);
-
-        // Thread dedicada: não depende do thread pool, que pode estar ocupado por outros testes em paralelo.
-        var first = Task.Factory.StartNew(() => BackgroundTimers.TryRunExclusive(ref busy, () =>
-        {
-            Interlocked.Increment(ref runs);
-            entered.Set();
-            release.Wait(15_000);
-        }), CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
-
-        Assert.True(entered.Wait(10_000));
-        bool overlapped = BackgroundTimers.TryRunExclusive(ref busy, () => Interlocked.Increment(ref runs));
-        Assert.False(overlapped);
-        Assert.Equal(1, Volatile.Read(ref runs));
-
-        release.Set();
-        Assert.True(await first);
-
-        // Após terminar (mesmo com exceção), a próxima execução volta a ser aceita.
-        Assert.Throws<InvalidOperationException>(() =>
-            BackgroundTimers.TryRunExclusive(ref busy, () => throw new InvalidOperationException("falha simulada")));
-
-        bool afterError = BackgroundTimers.TryRunExclusive(ref busy, () => Interlocked.Increment(ref runs));
-        Assert.True(afterError);
-        Assert.Equal(2, Volatile.Read(ref runs));
-    }
-
-    [Fact]
     public async Task DrainAll_drena_timer_de_historico_antes_do_Flush_sem_gravacoes_tardias()
     {
         string dir = Path.Combine(Path.GetTempPath(), "thermobook-tests", "drain-hist-" + Guid.NewGuid().ToString("N"));
@@ -6048,14 +6323,19 @@ public class BackgroundTimersTests
             var timer = new System.Threading.Timer(_ =>
             {
                 if (Volatile.Read(ref exiting) != 0) return;
-                BackgroundTimers.TryRunExclusive(ref busy, () =>
+                if (Interlocked.CompareExchange(ref busy, 1, 0) != 0) return;
+                try
                 {
                     entered.Set();
                     release.Wait(TimeSpan.FromSeconds(15));
                     if (Volatile.Read(ref flushed) != 0)
                         Interlocked.Increment(ref writesAfterFlush);
                     history.Add(sampleTime, new HistorySample(65, 30, 15, double.NaN, 50, "Eficiência"));
-                });
+                }
+                finally
+                {
+                    Interlocked.Exchange(ref busy, 0);
+                }
             }, null, 0, 10);
 
             try
@@ -6235,7 +6515,7 @@ public class BackgroundTimersTests
             {
                 started.Set();
                 await Task.Delay(TimeSpan.FromSeconds(30), token);
-                return null;
+                return UpdateCheckResult.UpToDate();
             },
             onChecked: _ => Interlocked.Increment(ref notified));
 
@@ -6269,12 +6549,126 @@ public class BackgroundTimersTests
             checkAsync: (_, _) =>
             {
                 Interlocked.Increment(ref calledCheck);
-                return Task.FromResult<UpdateInfo?>(null);
+                return Task.FromResult(UpdateCheckResult.UpToDate());
             },
             onChecked: _ => Interlocked.Increment(ref notified));
 
         Assert.Equal(0, calledCheck);
         Assert.Equal(0, notified);
+    }
+
+    [Fact]
+    public async Task RunUpdateCheckAsync_manual_ignora_cooldown_e_CheckUpdates_desligado_e_sinaliza_checking()
+    {
+        using var shutdown = new CancellationTokenSource();
+        var agora = new DateTime(2026, 11, 18, 12, 0, 0);
+        var recente = new Settings(CheckUpdates: false, LastUpdateCheck: agora.AddMinutes(-5));
+        int checking = 0, chamou = 0;
+        UpdateCheckResult? recebido = null;
+
+        // Automático com CheckUpdates = false não faz chamada de rede.
+        await TrayApp.RunUpdateCheckAsync(
+            isExiting: () => false,
+            shutdown: shutdown,
+            getSettings: () => recente,
+            isInstalling: () => false,
+            checkAsync: (_, _) => { chamou++; return Task.FromResult(UpdateCheckResult.UpToDate()); },
+            onChecked: r => recebido = r,
+            now: agora,
+            manual: false,
+            onChecking: () => checking++);
+        Assert.Equal(0, checking);
+        Assert.Equal(0, chamou);
+        Assert.Null(recebido);
+
+        // Manual ignora CheckUpdates = false e cooldown de 24 h.
+        await TrayApp.RunUpdateCheckAsync(
+            isExiting: () => false,
+            shutdown: shutdown,
+            getSettings: () => recente,
+            isInstalling: () => false,
+            checkAsync: (_, _) => { chamou++; return Task.FromResult(UpdateCheckResult.UpToDate()); },
+            onChecked: r => recebido = r,
+            now: agora,
+            manual: true,
+            onChecking: () => checking++);
+        Assert.Equal(1, checking);
+        Assert.Equal(1, chamou);
+        Assert.Equal(UpdateCheckStatus.UpToDate, recebido?.Status);
+    }
+
+    [Fact]
+    public void ApplyUpdateCheckResult_preserva_LastUpdateCheck_em_falha_e_atualiza_em_sucesso()
+    {
+        var anterior = new DateTime(2026, 11, 17, 10, 0, 0);
+        var agora = new DateTime(2026, 11, 18, 12, 0, 0);
+        var settings = new Settings(CheckUpdates: true, LastUpdateCheck: anterior);
+
+        var falha = TrayApp.ApplyUpdateCheckResult(settings, UpdateCheckResult.Failed("Sem conexão."), agora, "0.2.0", manual: false, currentUpdate: null);
+        Assert.False(falha.SettingsChanged);
+        Assert.Equal(anterior, falha.NextSettings.LastUpdateCheck);
+        Assert.Equal(UpdateUiKind.CheckFailed, falha.UiState.Kind);
+        Assert.Equal("Sem conexão.", falha.UiState.Error);
+        Assert.False(falha.NotifyBalloon);
+
+        var emDia = TrayApp.ApplyUpdateCheckResult(settings, UpdateCheckResult.UpToDate(), agora, "0.2.0", manual: false, currentUpdate: null);
+        Assert.True(emDia.SettingsChanged);
+        Assert.Equal(agora, emDia.NextSettings.LastUpdateCheck);
+        Assert.Equal(UpdateUiKind.UpToDate, emDia.UiState.Kind);
+        Assert.Equal(agora, emDia.UiState.CheckedAt);
+        Assert.Null(emDia.NextUpdate);
+
+        var info = new UpdateInfo(AppVersion.Parse("0.3.0")!, "v0.3.0", "https://github.com/playertwo1/thermobook/releases/download/v0.3.0/ThermoBook-Setup-0.3.0.exe", "ThermoBook-Setup-0.3.0.exe", 10, null, "https://github.com/playertwo1/thermobook/releases/tag/v0.3.0");
+        var disponivel = TrayApp.ApplyUpdateCheckResult(settings, UpdateCheckResult.Available(info), agora, "0.2.0", manual: false, currentUpdate: null);
+        Assert.True(disponivel.SettingsChanged);
+        Assert.Equal(agora, disponivel.NextSettings.LastUpdateCheck);
+        Assert.Equal("v0.3.0", disponivel.NextSettings.NotifiedVersion);
+        Assert.Equal(UpdateUiKind.Available, disponivel.UiState.Kind);
+        Assert.Equal(info, disponivel.NextUpdate);
+        Assert.True(disponivel.NotifyBalloon);
+    }
+
+    [Fact]
+    public void PrepareUpdateSettingsChange_limpa_LastUpdateCheck_e_cache_e_dispara_verificacao_ao_alternar()
+    {
+        var quando = new DateTime(2026, 11, 18, 10, 0, 0);
+        var info = new UpdateInfo(AppVersion.Parse("0.3.0")!, "v0.3.0", "https://github.com/playertwo1/thermobook/releases/download/v0.3.0/ThermoBook-Setup-0.3.0.exe", "ThermoBook-Setup-0.3.0.exe", 10, null, "x");
+        var ligado = new Settings(CheckUpdates: true, UpdateBeta: false, LastUpdateCheck: quando);
+
+        // Desligar CheckUpdates limpa LastUpdateCheck e cache, mostra Disabled e não chama rede.
+        var desligou = TrayApp.PrepareUpdateSettingsChange(ligado, ligado with { CheckUpdates = false }, installing: false, info, UpdateUiState.Available(info));
+        Assert.Null(desligou.AdjustedNext.LastUpdateCheck);
+        Assert.Null(desligou.NextUpdate);
+        Assert.Equal(UpdateUiKind.Disabled, desligou.NextUiState.Kind);
+        Assert.False(desligou.TriggerCheck);
+
+        // Ligar CheckUpdates limpa LastUpdateCheck e dispara nova verificação.
+        var desligado = new Settings(CheckUpdates: false, UpdateBeta: false, LastUpdateCheck: quando);
+        var religou = TrayApp.PrepareUpdateSettingsChange(desligado, desligado with { CheckUpdates = true }, installing: false, null, UpdateUiState.Disabled());
+        Assert.Null(religou.AdjustedNext.LastUpdateCheck);
+        Assert.True(religou.TriggerCheck);
+
+        // Alternar UpdateBeta com CheckUpdates ligado limpa cache e dispara verificação.
+        var trocouCanal = TrayApp.PrepareUpdateSettingsChange(ligado, ligado with { UpdateBeta = true }, installing: false, info, UpdateUiState.Available(info));
+        Assert.Null(trocouCanal.AdjustedNext.LastUpdateCheck);
+        Assert.Null(trocouCanal.NextUpdate);
+        Assert.True(trocouCanal.TriggerCheck);
+
+        // Alternar UpdateBeta com CheckUpdates desligado não dispara chamada de rede.
+        var betaDesligado = TrayApp.PrepareUpdateSettingsChange(desligado, desligado with { UpdateBeta = true }, installing: false, null, UpdateUiState.Disabled());
+        Assert.Null(betaDesligado.AdjustedNext.LastUpdateCheck);
+        Assert.Equal(UpdateUiKind.Disabled, betaDesligado.NextUiState.Kind);
+        Assert.False(betaDesligado.TriggerCheck);
+    }
+
+    [Fact]
+    public void InitialUpdateState_mostra_Idle_antes_da_primeira_verificacao_e_Disabled_quando_desligado()
+    {
+        var agora = new DateTime(2026, 11, 18, 12, 0, 0);
+        Assert.Equal(UpdateUiKind.Idle, TrayApp.InitialUpdateState(new Settings(CheckUpdates: true, LastUpdateCheck: null), agora, "0.2.0").Kind);
+        Assert.Equal(UpdateUiKind.Idle, TrayApp.InitialUpdateState(new Settings(CheckUpdates: true, LastUpdateCheck: agora.AddDays(-2)), agora, "0.2.0").Kind);
+        Assert.Equal(UpdateUiKind.UpToDate, TrayApp.InitialUpdateState(new Settings(CheckUpdates: true, LastUpdateCheck: agora.AddHours(-2)), agora, "0.2.0").Kind);
+        Assert.Equal(UpdateUiKind.Disabled, TrayApp.InitialUpdateState(new Settings(CheckUpdates: false, LastUpdateCheck: null), agora, "0.2.0").Kind);
     }
 
     [Fact]
