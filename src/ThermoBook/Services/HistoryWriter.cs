@@ -8,8 +8,8 @@ namespace ThermoBook.Services;
 internal readonly record struct HistorySample(double Temp, double Cpu, double Gpu, double GpuTemp, double Ram, string Mode)
 {
     public static HistorySample From(Snapshot s, string mode) => new(
-        s.Temps.Length > 0 ? s.TempMax : double.NaN, s.CpuUse, s.Gpu, s.GpuTemp ?? double.NaN,
-        s.RamTotal > 0 ? s.RamPercent : double.NaN, mode);
+        s.TempMax ?? double.NaN, s.CpuUse, s.Gpu, s.GpuTemp ?? double.NaN,
+        s.RamPercent ?? double.NaN, mode);
 }
 
 /// <summary>Uma linha do histórico lida do CSV. Célula vazia = NaN.</summary>
@@ -107,12 +107,18 @@ internal sealed class HistoryWriter(string dir)
             if (_minute is { } m && minute != m) { Close(); }
             _minute = minute;
             if (double.IsFinite(sample.Temp) && (double.IsNaN(_tempMax) || sample.Temp > _tempMax)) _tempMax = sample.Temp;
-            double[] v = [sample.Cpu, sample.Gpu, sample.GpuTemp, sample.Ram];
-            for (int i = 0; i < v.Length; i++)
-                if (double.IsFinite(v[i])) { _sum[i] += v[i]; _count[i]++; }
+            Accumulate(0, sample.Cpu);
+            Accumulate(1, sample.Gpu);
+            Accumulate(2, sample.GpuTemp);
+            Accumulate(3, sample.Ram);
             _mode = sample.Mode;
             WritePending();
         }
+    }
+
+    private void Accumulate(int index, double value)
+    {
+        if (double.IsFinite(value)) { _sum[index] += value; _count[index]++; }
     }
 
     /// <summary>Fecha o minuto em andamento (ao sair do app) e tenta gravar o que sobrou.</summary>

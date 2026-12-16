@@ -17,6 +17,7 @@ internal static partial class Theme
     internal const string DarkExplorerTheme = "DarkMode_Explorer";
 
     private static readonly DarkMenuRenderer MenuRenderer = new();
+    private static readonly Font HeaderFont = new("Segoe UI Semibold", 11f);
 
     /// <summary>Cor do anel de foco: <see cref="Accent"/> normalmente, ou <see cref="Fg"/> quando o botão já está destacado em <see cref="Accent"/>.</summary>
     internal static Color FocusBorderColor(Button b) => b.BackColor == Accent ? Fg : Accent;
@@ -44,10 +45,12 @@ internal static partial class Theme
         b.ForeColor = on ? Color.Black : Fg;
         b.FlatAppearance.MouseOverBackColor = on ? Accent : Border;
         if (b.Focused) b.FlatAppearance.BorderColor = FocusBorderColor(b);
+        string baseName = b.Text.Replace("\r\n", " ").Replace('\n', ' ').Trim();
+        if (baseName.Length > 0) b.AccessibleName = on ? $"{baseName}, selecionado" : baseName;
     }
 
     public static Label Header(string text) =>
-        new() { Text = text, AutoSize = true, Font = new Font("Segoe UI Semibold", 11f), ForeColor = Fg, Margin = new Padding(0, 10, 0, 4) };
+        new() { Text = text, AutoSize = true, Font = HeaderFont, ForeColor = Fg, Margin = new Padding(0, 10, 0, 4) };
 
     public static Label Note(string text) =>
         new() { Text = text, AutoSize = true, ForeColor = Muted, MaximumSize = new Size(640, 0), Margin = new Padding(3, 0, 3, 6) };
@@ -163,9 +166,11 @@ internal static partial class Theme
         {
             if (!e.Item.Selected || !e.Item.Enabled) return;
             var rect = new Rectangle(2, 0, Math.Max(0, e.Item.Width - 4), Math.Max(0, e.Item.Height - 1));
+            if (rect.Width <= 0 || rect.Height <= 0) return;
             using var fill = new SolidBrush(Raised);
-            using var border = new Pen(Border);
             e.Graphics.FillRectangle(fill, rect);
+            if (rect.Width < 2 || rect.Height < 2) return;
+            using var border = new Pen(Accent, 2f) { Alignment = PenAlignment.Inset };
             e.Graphics.DrawRectangle(border, rect);
         }
 

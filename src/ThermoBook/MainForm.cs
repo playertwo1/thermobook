@@ -35,6 +35,7 @@ internal sealed partial class MainForm : Form
     private DateTime _dayLoaded;
     private Snapshot? _latest;
     private DateTime _latestAt;
+    private string? _sensorError;
     private bool _dirty;
     private FormWindowState _lastWindowState = FormWindowState.Normal;
     private bool _wasMonitorVisible;
@@ -49,12 +50,19 @@ internal sealed partial class MainForm : Form
     internal int MinCardHistoryCount => Math.Min(Math.Min(_temp.HistoryCount, _cpu.HistoryCount),
         Math.Min(Math.Min(_gpu.HistoryCount, _ram.HistoryCount), Math.Min(_disk.HistoryCount, _bat.HistoryCount)));
     internal int DiskHistoryCount => _disk.HistoryCount;
+    internal int TempHistoryCount => _temp.HistoryCount;
+    internal int RamHistoryCount => _ram.HistoryCount;
     internal string TempValueText => _temp.ValueText;
+    internal string TempDetailText => _temp.DetailText;
     internal string CpuValueText => _cpu.ValueText;
+    internal string RamValueText => _ram.ValueText;
+    internal string RamDetailText => _ram.DetailText;
     internal string DiskValueText => _disk.ValueText;
     internal string DiskDetailText => _disk.DetailText;
     internal string GpuDetailText => _gpu.DetailText;
     internal string StatusText => _status.Text;
+    internal Color StatusColor => _status.ForeColor;
+    internal string? StatusToolTip => _tip.GetToolTip(_status);
     internal int TotalGraphInvalidations => _temp.GraphInvalidationCount + _cpu.GraphInvalidationCount +
         _gpu.GraphInvalidationCount + _ram.GraphInvalidationCount + _disk.GraphInvalidationCount + _bat.GraphInvalidationCount;
     internal int PowerStatusReadCount { get; private set; }
@@ -81,22 +89,36 @@ internal sealed partial class MainForm : Form
         else foreach (var c in new[] { _temp, _cpu, _gpu, _ram, _disk, _bat }) c.ShowDay(null, default);
     }
 
+    /// <summary>Última leitura assíncrona do histórico de 24 h (exposta para testes aguardarem o término).</summary>
+    internal Task LastDayLoadTask { get; private set; } = Task.CompletedTask;
+
     /// <summary>Lê os CSVs fora da thread da interface e entrega o resultado a <see cref="ApplyDay"/>.</summary>
     private void LoadDay()
     {
         var now = DateTime.Now;
         _dayLoaded = now;
-        Task.Run(() => _readHistory(now)).ContinueWith(t =>
+        LastDayLoadTask = Task.Run(() => _readHistory(now)).ContinueWith(t =>
         {
             if (t.IsFaulted || IsDisposed || !IsHandleCreated) return;
-            try { BeginInvoke(() => ApplyDay(t.Result, now)); } catch (InvalidOperationException) { } // fechou no meio
+            try
+            {
+                BeginInvoke(() =>
+                {
+                    if (IsDisposed) return;
+                    ApplyDay(t.Result, now);
+                });
+            }
+            catch (Exception ex) when (ex is ObjectDisposedException or InvalidOperationException)
+            {
+                // O painel já foi descartado ou perdeu o handle durante a leitura do histórico.
+            }
         });
     }
 
     /// <summary>Entrega a série de cada cartão que tem histórico (disco e bateria continuam ao vivo).</summary>
     internal void ApplyDay(IReadOnlyList<HistoryPoint> points, DateTime now)
     {
-        if (!DayMode) return; // o usuário voltou ao vivo antes de a leitura terminar
+        if (IsDisposed || !DayMode) return; // descartado ou o usuário voltou ao vivo antes de a leitura terminar
         List<(DateTime, double)> Of(Func<HistoryPoint, double> f) => [.. points.Select(p => (p.Time, f(p)))];
         _temp.ShowDay(Of(p => p.Temp), now);
         _cpu.ShowDay(Of(p => p.Cpu), now);
@@ -167,6 +189,7 @@ internal sealed partial class MainForm : Form
         {
             DropDownStyle = ComboBoxStyle.DropDownList, BackColor = CardBg, ForeColor = Fg,
             Width = 190, Margin = new Padding(4, 8, 14, 0),
+            AccessibleName = "Turbo Boost",
         };
         // Tema escuro nativo só nos controles que precisam: o modo escuro global do WinForms apaga as cores das bordas dos perfis.
         Theme.ApplyDarkComboBox(_turbo);
@@ -179,6 +202,7 @@ internal sealed partial class MainForm : Form
         {
             Minimum = 50, Maximum = 100, SmallChange = 5, LargeChange = 10, TickFrequency = 10,
             AutoSize = false, Width = 200, Height = 34, BackColor = Bg, Margin = new Padding(4, 6, 0, 0),
+            AccessibleName = "Limite da CPU em porcentagem",
         };
         var limitLabel = Lbl("100%", Fg);
         limitLabel.AutoSize = false;
@@ -387,10 +411,10 @@ internal sealed partial class MainForm : Form
         _latest = s;
         _latestAt = DateTime.Now;
 
-        _temp.Record(s.TempMax);
+        _temp.Record(s.TempMax ?? double.NaN);
         _cpu.Record(s.CpuUse);
         _gpu.Record(s.Gpu);
-        _ram.Record(s.RamPercent);
+        _ram.Record(s.RamPercent ?? double.NaN);
         _disk.Record(s.DiskActive);
 
         PowerStatusReadCount++;
@@ -416,14 +440,31 @@ internal sealed partial class MainForm : Form
         RenderSnapshot(s, SystemInformation.PowerStatus);
     }
 
+    /// <summary>Atualiza o aviso de erro dos sensores na barra de status do painel (null limpa o aviso).</summary>
+    public void SetSensorError(string? error)
+    {
+        string? normalized = string.IsNullOrWhiteSpace(error) ? null : error.Trim();
+        if (_sensorError == normalized) return;
+        _sensorError = normalized;
+        UpdateStatusBar();
+    }
+
     private void RenderSnapshot(Snapshot s, PowerStatus power)
     {
         _dirty = false;
-        double t = s.TempMax;
-        _temp.Render($"{t:0} °C", $"Sensores: {string.Join(" / ", s.Temps.Select(x => $"{x:0}°"))}  ({TempState(t)})", TrayIconRenderer.TempColor(t));
+        if (s.TempMax is { } t)
+            _temp.Render($"{t:0} °C", $"Sensores: {string.Join(" / ", s.Temps.Select(x => $"{x:0}°"))}  ({TempState(t)})", TrayIconRenderer.TempColor(t));
+        else
+            _temp.Render("--", "Sensor indisponível", Theme.Muted);
+
         _cpu.Render($"{s.CpuUse:0}%", $"{s.CpuGHz:0.00} GHz  ({s.CpuPerf:0}% da base{(s.InTurbo ? ", em turbo" : "")})");
         _gpu.Render($"{s.Gpu:0}%", $"3D {s.Gpu3D:0}%   Vídeo {s.GpuVideo:0}%   Mem {Bytes(s.GpuMem)}" + (s.GpuTemp is { } g ? $"   {g:0} °C" : ""));
-        _ram.Render($"{s.RamPercent:0}%", $"{Bytes(s.RamUsed)} de {Bytes(s.RamTotal)} em uso");
+
+        if (s.RamPercent is { } ramPct)
+            _ram.Render($"{ramPct:0}%", $"{Bytes(s.RamUsed)} de {Bytes(s.RamTotal)} em uso", Theme.Ram);
+        else
+            _ram.Render("--", "Leitura indisponível", Theme.Muted);
+
         _disk.Render(double.IsFinite(s.DiskActive) ? $"{s.DiskActive:0}%" : "--", $"Ler {Rate(s.DiskRead)}  Gravar {Rate(s.DiskWrite)}  C: {Bytes(s.CFree)} livre");
 
         if (power.BatteryChargeStatus.HasFlag(BatteryChargeStatus.NoSystemBattery))
@@ -436,7 +477,26 @@ internal sealed partial class MainForm : Form
         }
 
         if (DayMode && DateTime.Now - _dayLoaded > TimeSpan.FromMinutes(1)) LoadDay(); // uma linha nova por minuto
-        _status.Text = $"Atualizado {_latestAt:HH:mm:ss}   |   Ventoinha: controlada pelo firmware Samsung (sem leitura de RPM no Windows)";
+        UpdateStatusBar();
+    }
+
+    private void UpdateStatusBar()
+    {
+        if (_sensorError is { } err)
+        {
+            _status.ForeColor = Theme.TempWarm;
+            _status.Text = _latest is not null
+                ? $"Aviso: erro ao ler sensores (WMI)   |   Última leitura {_latestAt:HH:mm:ss}"
+                : "Aviso: erro ao ler sensores (WMI)";
+            _tip.SetToolTip(_status, err);
+            return;
+        }
+
+        _status.ForeColor = Dim;
+        _tip.SetToolTip(_status, null);
+        _status.Text = _latest is not null
+            ? $"Atualizado {_latestAt:HH:mm:ss}   |   Ventoinha: controlada pelo firmware Samsung (sem leitura de RPM no Windows)"
+            : "Coletando dados...";
     }
 
     /// <param name="syncControls">false durante a leitura periódica, para não desfazer o que o usuário está escolhendo.</param>
@@ -578,20 +638,34 @@ internal sealed partial class MainForm : Form
         {
             _value.Text = value;
             _detail.Text = detail;
-            if (color is { } c) _value.ForeColor = _color = c;
+            bool colorChanged = false;
+            if (color is { } c)
+            {
+                colorChanged = c != _color;
+                _value.ForeColor = _color = c;
+            }
             AccessibleName = $"{_title}: {value}";
             AccessibleDescription = detail;
-            UpdateGraphAccessible();
-            _graph.InvalidateGraph();
+            if (_dayPoints is null)
+            {
+                UpdateGraphAccessible();
+                _graph.InvalidateGraph();
+            }
+            else if (colorChanged)
+            {
+                _graph.InvalidateGraph();
+            }
         }
 
         private List<(DateTime Time, double Value)>? _dayPoints;
+        private List<List<(DateTime Time, double Value)>>? _daySegments;
         private DateTime _dayNow;
 
         /// <summary>Série das últimas 24 h até <paramref name="now"/>; null volta ao gráfico ao vivo.</summary>
         public void ShowDay(List<(DateTime, double)>? points, DateTime now)
         {
             _dayPoints = points;
+            _daySegments = points is { Count: > 0 } ? HistoryReader.Segments(points) : null;
             _dayNow = now;
             UpdateGraphAccessible();
             _graph.InvalidateGraph();
@@ -638,7 +712,7 @@ internal sealed partial class MainForm : Form
             float X(DateTime t) => (float)(Math.Clamp((t - from).TotalMinutes / (24 * 60.0), 0, 1) * w);
             float Y(double v) => (float)(h - 1 - Math.Clamp((v - _min) / (_max - _min), 0, 1) * (h - 3));
             var (pen, fill) = SeriesTools();
-            foreach (var seg in HistoryReader.Segments(_dayPoints))
+            foreach (var seg in _daySegments ?? [])
             {
                 var pts = seg.Select(p => new PointF(X(p.Time), Y(p.Value))).ToArray();
                 if (pts.Length == 1) { g.FillEllipse(fill, pts[0].X - 2, pts[0].Y - 2, 4, 4); continue; }

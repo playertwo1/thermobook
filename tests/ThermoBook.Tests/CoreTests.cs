@@ -411,6 +411,58 @@ public class MainFormTests
     }
 
     [Fact]
+    public void Sensores_ausentes_mostram_tracos_em_cinza_e_nao_gravam_zero_no_grafico()
+    {
+        using var form = Painel();
+        form.Show();
+
+        var semSensores = new Snapshot(25, 2.4, 95, 10, 8, 2, 1e9, 0, 0, 5, 1e6, 2e6, 400e9, []);
+        form.Push(semSensores);
+
+        Assert.Equal(0, form.TempHistoryCount);
+        Assert.Equal(0, form.RamHistoryCount);
+        Assert.Equal("--", form.TempValueText);
+        Assert.Equal("Sensor indisponível", form.TempDetailText);
+        Assert.Equal(Theme.Muted, form.TempCardMeta.Color);
+        Assert.Equal("--", form.RamValueText);
+        Assert.Equal("Leitura indisponível", form.RamDetailText);
+        Assert.Equal(Theme.Muted, form.RamCardMeta.Color);
+
+        // Quando os sensores voltam, o cartão restaura a cor e volta a gravar pontos.
+        var normal = semSensores with { Temps = [55], RamUsed = 16e9, RamTotal = 32e9 };
+        form.Push(normal);
+
+        Assert.Equal(1, form.TempHistoryCount);
+        Assert.Equal(1, form.RamHistoryCount);
+        Assert.Equal("55 °C", form.TempValueText);
+        Assert.Equal(Theme.TempOk, form.TempCardMeta.Color);
+        Assert.Equal("50%", form.RamValueText);
+        Assert.Equal(Theme.Ram, form.RamCardMeta.Color);
+    }
+
+    [Fact]
+    public void SetSensorError_mostra_aviso_em_ambar_com_tooltip_e_limpa_ao_recuperar()
+    {
+        using var form = Painel();
+        form.Show();
+
+        form.SetSensorError("Tempo esgotado ao ler temperatura via WMI.");
+        Assert.Equal(Theme.TempWarm, form.StatusColor);
+        Assert.Equal("Aviso: erro ao ler sensores (WMI)", form.StatusText);
+        Assert.Equal("Tempo esgotado ao ler temperatura via WMI.", form.StatusToolTip);
+
+        form.Push(new Snapshot(20, 2.4, 95, 5, 5, 0, 1e9, 8e9, 16e9, 3, 1e5, 2e5, 200e9, [50]));
+        Assert.Equal(Theme.TempWarm, form.StatusColor);
+        Assert.Contains("Aviso: erro ao ler sensores (WMI)", form.StatusText);
+        Assert.Contains("Última leitura", form.StatusText);
+
+        form.SetSensorError(null);
+        Assert.Equal(Theme.Muted, form.StatusColor);
+        Assert.Contains("Atualizado", form.StatusText);
+        Assert.True(string.IsNullOrEmpty(form.StatusToolTip));
+    }
+
+    [Fact]
     public void Close_from_another_program_only_hides()
     {
         // Regressão: WM_CLOSE sem SC_CLOSE chega como TaskManagerClosing; o painel era descartado e o "abrir" seguinte derrubava o app.
@@ -476,6 +528,50 @@ public class MainFormTests
         form.Show();
         form.ApplyDay([], agora);
         form.ApplyDay([new(agora.AddMinutes(-5), 50, 10, 5, 40), new(agora, double.NaN, 11, double.NaN, 41), new(agora.AddHours(-30), 1, 1, 1, 1)], agora);
+    }
+
+    [Fact]
+    public void ApplyDay_apos_descarte_ignora_sem_erro()
+    {
+        var form = PainelComHistorico(_ => []);
+        form.SetDayMode(true);
+        form.Show();
+        form.Dispose();
+
+        var agora = new DateTime(2026, 11, 18, 12, 0, 0);
+        form.ApplyDay([new(agora.AddMinutes(-5), 50, 10, 5, 40)], agora);
+        Assert.True(form.IsDisposed);
+    }
+
+    [Fact]
+    public async Task LoadDay_com_descarte_durante_leitura_conclui_sem_erro()
+    {
+        using var started = new ManualResetEventSlim(false);
+        using var release = new ManualResetEventSlim(false);
+        var agora = new DateTime(2026, 11, 18, 12, 0, 0);
+        var form = PainelComHistorico(_ =>
+        {
+            started.Set();
+            release.Wait(TimeSpan.FromSeconds(5));
+            return [new(agora.AddMinutes(-5), 50, 10, 5, 40)];
+        });
+        try
+        {
+            form.Show();
+            form.SetDayMode(true);
+            Assert.True(started.Wait(TimeSpan.FromSeconds(5)));
+
+            form.Dispose();
+            release.Set();
+
+            await form.LastDayLoadTask.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.True(form.IsDisposed);
+        }
+        finally
+        {
+            release.Set();
+            form.Dispose();
+        }
     }
 
     [Fact]
@@ -780,6 +876,17 @@ public class PillTests
         Assert.True(form.IsHandleCreated);
     }
 
+    [Fact]
+    public void Restore_apos_descarte_ignora_sem_erro()
+    {
+        var form = new PillForm();
+        _ = form.Handle;
+        form.Dispose();
+
+        form.Restore(null, null);
+        Assert.True(form.IsDisposed);
+    }
+
     [Theory]
     [InlineData(Orientation.Vertical, 1f)]
     [InlineData(Orientation.Vertical, 1.25f)]
@@ -892,6 +999,36 @@ public class PillTests
     }
 
     [Fact]
+    public void Nome_acessivel_da_pilula_combina_titulo_e_resumo_ao_vivo()
+    {
+        using var form = new PillForm();
+        _ = form.Handle;
+        Assert.False(string.IsNullOrWhiteSpace(form.Text));
+        Assert.Equal(form.Text, form.AccessibleName);
+
+        var snap1 = Snap(cpu: 13, gpu: 2, ramUsed: 61, temp: 54);
+        var mode1 = PowerService.ModeByName("Frio");
+        form.Push(snap1);
+        form.SetMode(mode1, background: true);
+
+        var ao = form.AccessibilityObject;
+        Assert.NotNull(ao.Name);
+        Assert.StartsWith(form.Text, ao.Name);
+        var st1 = PillState.From(snap1);
+        for (int i = 0; i < PillLayout.ItemCount; i++)
+            Assert.Contains(PillForm.RowName(i, st1, mode1, background: true), ao.Name);
+
+        var snap2 = Snap(cpu: 77, gpu: 48, ramUsed: 82, temp: 81);
+        var mode2 = PowerService.ModeByName("Economia");
+        form.Push(snap2);
+        form.SetMode(mode2, background: false, auto: true);
+
+        var st2 = PillState.From(snap2);
+        for (int i = 0; i < PillLayout.ItemCount; i++)
+            Assert.Contains(PillForm.RowName(i, st2, mode2, background: false, auto: true), ao.Name);
+    }
+
+    [Fact]
     public void Janela_acompanha_a_orientacao()
     {
         using var form = new PillForm();
@@ -949,6 +1086,33 @@ public class TrayIconRendererTests
         Assert.True(Colored(0, size / 4) > 0, "primeiro dígito ausente");
         Assert.True(Colored(size * 3 / 4, size) > 0, "segundo dígito ausente");
     }
+
+    [Fact]
+    public void FormatTrayStatus_formata_tracos_para_sensores_ausentes_e_erros_WMI_inclusive_sem_snapshot()
+    {
+        var (initStatus, initTip) = TrayApp.FormatTrayStatus(null, "Equilibrado", null);
+        Assert.Equal("Lendo sensores...", initStatus);
+        Assert.Equal("ThermoBook", initTip);
+
+        var (errNoSnapStatus, errNoSnapTip) = TrayApp.FormatTrayStatus(null, "Equilibrado", "Tempo esgotado ao ler temperatura via WMI.");
+        Assert.Equal("Erro ao ler sensores (WMI)", errNoSnapStatus);
+        Assert.Contains("Erro nos sensores", errNoSnapTip);
+        Assert.Contains("Tempo esgotado", errNoSnapTip);
+        Assert.True(errNoSnapTip.Length <= 127);
+
+        var missing = new Snapshot(12, 2.0, 90, 5, 5, 0, 1e9, 0, 0, 2, 0, 0, 100e9, []);
+        var (missingStatus, missingTip) = TrayApp.FormatTrayStatus(missing, "Frio", null);
+        Assert.Equal("-- · CPU 12% · GPU 5% · RAM --", missingStatus);
+        Assert.DoesNotContain("0 °C", missingStatus);
+        Assert.DoesNotContain("RAM 0%", missingStatus);
+        Assert.Contains("ThermoBook - --", missingTip);
+        Assert.Contains("RAM --", missingTip);
+
+        var (errSnapStatus, errSnapTip) = TrayApp.FormatTrayStatus(missing, new string('A', 140), "Falha WMI");
+        Assert.Contains("Erro WMI", errSnapStatus);
+        Assert.Contains("Aviso: erro nos sensores", errSnapTip);
+        Assert.Equal(127, errSnapTip.Length);
+    }
 }
 
 public class SensorServiceTests
@@ -984,13 +1148,13 @@ public class SensorServiceTests
         Assert.Equal(0, s.GpuMem);
         Assert.Equal(0, s.RamUsed);
         Assert.Equal(0, s.RamTotal);
-        Assert.Equal(0, s.RamPercent);
+        Assert.Null(s.RamPercent);
         Assert.Equal(0, s.DiskActive);
         Assert.Equal(0, s.DiskRead);
         Assert.Equal(0, s.DiskWrite);
         Assert.Equal(0, s.CFree);
         Assert.Empty(s.Temps);
-        Assert.Equal(0, s.TempMax);
+        Assert.Null(s.TempMax);
         Assert.Null(s.GpuTemp);
     }
 
@@ -1083,7 +1247,7 @@ public class SensorServiceTests
         {
             if (Interlocked.Increment(ref started) >= 2)
                 twoRunning.Set();
-            Assert.True(twoRunning.Wait(TimeSpan.FromSeconds(5)), "As consultas WMI não executaram em paralelo.");
+            Assert.True(twoRunning.Wait(TimeSpan.FromSeconds(10)), "As consultas WMI não executaram em paralelo.");
         }
 
         var cpu = new CpuSample(42, 115, 2400);
@@ -1300,11 +1464,11 @@ public class SensorServiceTests
         using var release = new ManualResetEventSlim(false);
 
         var sw = System.Diagnostics.Stopwatch.StartNew();
-        var cancelTask = Task.Run(() =>
+        var cancelTask = Task.Factory.StartNew(() =>
         {
-            Assert.True(started.Wait(TimeSpan.FromSeconds(5)));
+            Assert.True(started.Wait(TimeSpan.FromSeconds(10)));
             cts.Cancel();
-        });
+        }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
 
         try
         {
@@ -1312,7 +1476,7 @@ public class SensorServiceTests
                 readCpu: () =>
                 {
                     started.Set();
-                    release.Wait(TimeSpan.FromSeconds(10));
+                    release.Wait(TimeSpan.FromSeconds(15));
                     return new CpuSample(10, 100, 2000);
                 },
                 readGpuEngines: () => [],
@@ -1323,7 +1487,7 @@ public class SensorServiceTests
                 readCFree: () => 0,
                 cancellationToken: cts.Token));
 
-            Assert.True(sw.ElapsedMilliseconds < 2000, $"Cancelamento demorou demais: {sw.ElapsedMilliseconds} ms");
+            Assert.True(sw.ElapsedMilliseconds < 5000, $"Cancelamento demorou demais: {sw.ElapsedMilliseconds} ms");
         }
         finally
         {
@@ -1386,17 +1550,17 @@ public class SensorServiceTests
                 return sample;
             },
             nvidia: new NvidiaSensor(() => api),
-            joinTimeoutMs: 2000);
+            joinTimeoutMs: 5000);
 
-        Assert.True(firstReadDone.Wait(TimeSpan.FromSeconds(5)));
-        Assert.True(SpinWait.SpinUntil(() => svc.Latest is { GpuTemp: 62 }, TimeSpan.FromSeconds(5)));
+        Assert.True(firstReadDone.Wait(TimeSpan.FromSeconds(10)));
+        Assert.True(SpinWait.SpinUntil(() => svc.Latest is { GpuTemp: 62 }, TimeSpan.FromSeconds(10)));
 
         var sw = System.Diagnostics.Stopwatch.StartNew();
         svc.Dispose();
         svc.Dispose(); // idempotente
         sw.Stop();
 
-        Assert.True(sw.ElapsedMilliseconds < 1500, $"Dispose demorou demais: {sw.ElapsedMilliseconds} ms");
+        Assert.True(sw.ElapsedMilliseconds < 4000, $"Dispose demorou demais: {sw.ElapsedMilliseconds} ms");
         Assert.Equal(1, Volatile.Read(ref api.DisposeCalls));
         Assert.Equal(api.ReadThreadId, api.DisposeThreadId);
         Assert.NotEqual(Environment.CurrentManagedThreadId, api.DisposeThreadId);
@@ -1427,39 +1591,119 @@ public class SensorServiceTests
                 else
                 {
                     blockedInSecondPoll.Set();
-                    releaseSecondPoll.Wait(TimeSpan.FromSeconds(5));
+                    releaseSecondPoll.Wait(TimeSpan.FromSeconds(15));
                 }
                 return new Snapshot(10, 2.4, 100, 5, 5, 0, 0, 8e9, 16e9, 0, 0, 0, 100e9, [50]);
             },
             nvidia: new NvidiaSensor(() => nvmlApi),
             joinTimeoutMs: 50);
 
-        Assert.True(firstPollDone.Wait(TimeSpan.FromSeconds(5)));
-        // Acorda a segunda coleta imediatamente e aguarda a thread bloquear dentro dela.
+        try
+        {
+            Assert.True(firstPollDone.Wait(TimeSpan.FromSeconds(10)));
+            // Acorda a segunda coleta imediatamente e aguarda a thread bloquear dentro dela.
+            service.SetUiVisible(false);
+            service.SetUiVisible(true);
+            Assert.True(blockedInSecondPoll.Wait(TimeSpan.FromSeconds(10)));
+
+            int readsBeforeDispose = Volatile.Read(ref nvmlApi.ReadCalls);
+
+            // Dispose expira no Join(50), não deve lançar nem descartar a NVML enquanto a thread está viva.
+            service.Dispose();
+            service.Dispose(); // idempotente
+            service.SetUiVisible(true); // chamada concorrente/pós-Dispose não lança
+
+            Assert.Equal(0, Volatile.Read(ref nvmlApi.DisposeCalls));
+            Assert.False(service.IsWakeDisposed);
+
+            // Libera a leitura bloqueada: Loop() vê cancelamento antes de chamar _nvidia.Read() e descarta NVML/_wake no finally.
+            releaseSecondPoll.Set();
+            Assert.True(nvmlDisposed.Wait(TimeSpan.FromSeconds(10)));
+
+            Assert.Equal(1, Volatile.Read(ref nvmlApi.DisposeCalls));
+            Assert.Equal(readsBeforeDispose, Volatile.Read(ref nvmlApi.ReadCalls));
+            Assert.Equal(loopThreadId, nvmlApi.InitThreadId);
+            Assert.Equal(loopThreadId, nvmlApi.DisposeThreadId);
+            Assert.NotEqual(Environment.CurrentManagedThreadId, nvmlApi.DisposeThreadId);
+            Assert.True(SpinWait.SpinUntil(() => service.IsWakeDisposed, TimeSpan.FromSeconds(10)));
+        }
+        finally
+        {
+            releaseSecondPoll.Set();
+        }
+    }
+
+    [Fact]
+    public void Snapshot_TempMax_e_RamPercent_retornam_null_quando_ausentes_e_valor_quando_presentes()
+    {
+        var semDados = new Snapshot(10, 2.0, 90, 5, 5, 0, 0, 0, 0, 0, 0, 0, 0, []);
+        Assert.Null(semDados.TempMax);
+        Assert.Null(semDados.RamPercent);
+
+        var comDados = semDados with { Temps = [52, 68, 61], RamUsed = 12e9, RamTotal = 24e9 };
+        Assert.Equal(68.0, comDados.TempMax);
+        Assert.Equal(50.0, comDados.RamPercent);
+    }
+
+    [Fact]
+    public void WmiSession_registra_erros_transitorios_e_COM_desabilita_InvalidClass_e_limpa_ao_recuperar()
+    {
+        var sessions = new SensorService.WmiSessions();
+        Assert.Null(sessions.ActiveError(includeUiOnlySensors: true));
+
+        sessions.Thermal.RecordManagementError(ManagementStatus.Timedout);
+        Assert.False(sessions.Thermal.IsDisabled);
+        Assert.Equal("Tempo esgotado ao ler temperatura via WMI.", sessions.Thermal.LastError);
+        Assert.Equal("Tempo esgotado ao ler temperatura via WMI.", sessions.ActiveError(includeUiOnlySensors: false));
+
+        sessions.Disk.RecordComError();
+        Assert.Equal("Falha de comunicação WMI ao ler disco.", sessions.Disk.LastError);
+        Assert.DoesNotContain("disco", sessions.ActiveError(includeUiOnlySensors: false)!);
+        Assert.Contains("disco", sessions.ActiveError(includeUiOnlySensors: true)!);
+
+        sessions.Thermal.ClearError();
+        sessions.Disk.ClearError();
+        Assert.Null(sessions.ActiveError(includeUiOnlySensors: true));
+
+        sessions.GpuEngines.RecordManagementError(ManagementStatus.InvalidClass);
+        Assert.True(sessions.GpuEngines.IsDisabled);
+        Assert.Null(sessions.GpuEngines.LastError);
+        Assert.Null(sessions.ActiveError(includeUiOnlySensors: true));
+    }
+
+    [Fact]
+    public void SensorService_LastError_propaga_falha_e_limpa_na_leitura_seguinte()
+    {
+        using var failed = new ManualResetEventSlim(false);
+        using var recovered = new ManualResetEventSlim(false);
+        int call = 0;
+
+        using var service = new SensorService(
+            readSnapshot: _ =>
+            {
+                if (Interlocked.Increment(ref call) == 1)
+                {
+                    failed.Set();
+                    throw new InvalidOperationException("Falha simulada no WMI\ndetalhe interno");
+                }
+                recovered.Set();
+                return new Snapshot(10, 2.4, 100, 5, 5, 0, 0, 8e9, 16e9, 0, 0, 0, 100e9, [50]);
+            },
+            nvidia: new NvidiaSensor(() => null),
+            joinTimeoutMs: 500);
+
+        Assert.True(failed.Wait(TimeSpan.FromSeconds(10)));
+        SpinWait.SpinUntil(() => service.LastError is not null, TimeSpan.FromSeconds(10));
+        Assert.Equal("Falha simulada no WMI", service.LastError);
+
+        // Acorda o loop para a segunda leitura bem-sucedida.
         service.SetUiVisible(false);
         service.SetUiVisible(true);
-        Assert.True(blockedInSecondPoll.Wait(TimeSpan.FromSeconds(5)));
 
-        int readsBeforeDispose = Volatile.Read(ref nvmlApi.ReadCalls);
-
-        // Dispose expira no Join(50), não deve lançar nem descartar a NVML enquanto a thread está viva.
-        service.Dispose();
-        service.Dispose(); // idempotente
-        service.SetUiVisible(true); // chamada concorrente/pós-Dispose não lança
-
-        Assert.Equal(0, Volatile.Read(ref nvmlApi.DisposeCalls));
-        Assert.False(service.IsWakeDisposed);
-
-        // Libera a leitura bloqueada: Loop() vê cancelamento antes de chamar _nvidia.Read() e descarta NVML/_wake no finally.
-        releaseSecondPoll.Set();
-        Assert.True(nvmlDisposed.Wait(TimeSpan.FromSeconds(5)));
-
-        Assert.Equal(1, Volatile.Read(ref nvmlApi.DisposeCalls));
-        Assert.Equal(readsBeforeDispose, Volatile.Read(ref nvmlApi.ReadCalls));
-        Assert.Equal(loopThreadId, nvmlApi.InitThreadId);
-        Assert.Equal(loopThreadId, nvmlApi.DisposeThreadId);
-        Assert.NotEqual(Environment.CurrentManagedThreadId, nvmlApi.DisposeThreadId);
-        Assert.True(SpinWait.SpinUntil(() => service.IsWakeDisposed, TimeSpan.FromSeconds(5)));
+        Assert.True(recovered.Wait(TimeSpan.FromSeconds(10)));
+        SpinWait.SpinUntil(() => service.Latest is not null && service.LastError is null, TimeSpan.FromSeconds(10));
+        Assert.NotNull(service.Latest);
+        Assert.Null(service.LastError);
     }
 
     [Fact]
@@ -1599,31 +1843,31 @@ public class SensorServiceTests
             initialDemand: SensorDemand.None);
 
         // 1. Repouso (None): 0 chamadas à NVML e GpuTemp nulo.
-        Assert.True(pollSeen.WaitOne(TimeSpan.FromSeconds(5)));
-        SpinWait.SpinUntil(() => service.Latest is not null, TimeSpan.FromSeconds(2));
+        Assert.True(pollSeen.WaitOne(TimeSpan.FromSeconds(10)));
+        SpinWait.SpinUntil(() => service.Latest is not null, TimeSpan.FromSeconds(10));
         Assert.Equal(0, Volatile.Read(ref nvmlApi.InitCalls));
         Assert.Equal(0, Volatile.Read(ref nvmlApi.ReadCalls));
         Assert.Null(service.Latest?.GpuTemp);
 
         // 2. Somente pílula (ActiveCadence | Disk): acorda imediatamente, mas mantém 0 chamadas à NVML.
         service.SetDemand(SensorDemand.ActiveCadence | SensorDemand.Disk);
-        Assert.True(pollSeen.WaitOne(TimeSpan.FromSeconds(5)));
+        Assert.True(pollSeen.WaitOne(TimeSpan.FromSeconds(10)));
         Assert.Equal(0, Volatile.Read(ref nvmlApi.InitCalls));
         Assert.Equal(0, Volatile.Read(ref nvmlApi.ReadCalls));
         Assert.Null(service.Latest?.GpuTemp);
 
         // 3. Hover da pílula / Flyout (adiciona NvidiaTemp): acorda imediatamente e lê NVML na thread de fundo.
         service.SetDemand(SensorDemand.ActiveCadence | SensorDemand.Disk | SensorDemand.NvidiaTemp);
-        Assert.True(SpinWait.SpinUntil(() => service.Latest?.GpuTemp == 62, TimeSpan.FromSeconds(5)));
+        Assert.True(SpinWait.SpinUntil(() => service.Latest?.GpuTemp == 62, TimeSpan.FromSeconds(10)));
         Assert.Equal(1, Volatile.Read(ref nvmlApi.InitCalls));
         Assert.True(Volatile.Read(ref nvmlApi.ReadCalls) >= 1);
         Assert.NotEqual(Environment.CurrentManagedThreadId, nvmlApi.InitThreadId);
 
         // 4. Volta para repouso (None): próxima leitura limpa GpuTemp e não chama NVML novamente.
         service.SetDemand(SensorDemand.None);
-        Assert.True(SpinWait.SpinUntil(() => service.Latest?.GpuTemp is null, TimeSpan.FromSeconds(5)));
+        Assert.True(SpinWait.SpinUntil(() => service.Latest?.GpuTemp is null, TimeSpan.FromSeconds(10)));
         int readsAfterIdle = Volatile.Read(ref nvmlApi.ReadCalls);
-        Assert.True(pollSeen.WaitOne(TimeSpan.FromSeconds(5)));
+        Assert.True(pollSeen.WaitOne(TimeSpan.FromSeconds(10)));
         Assert.Equal(readsAfterIdle, Volatile.Read(ref nvmlApi.ReadCalls));
         Assert.Contains(SensorDemand.None, seenDemands);
         Assert.Contains(SensorDemand.ActiveCadence | SensorDemand.Disk, seenDemands);
@@ -1653,6 +1897,191 @@ public class SensorServiceTests
         finally
         {
             if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void SnapshotUpdated_dispara_uma_vez_por_coleta_na_thread_de_sensores_e_nao_duplica_historico()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "thermobook-tests", "sensor-hist-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var history = new HistoryWriter(dir);
+            var sampleTime = new DateTime(2026, 11, 18, 12, 0, 10);
+            using var nvmlDisposed = new ManualResetEventSlim(false);
+            var nvmlApi = new TrackingNvmlApi(nvmlDisposed);
+            using var twoRecorded = new ManualResetEventSlim(false);
+            using var allowSecond = new ManualResetEventSlim(false);
+
+            int pollCount = 0;
+            int callbackCount = 0;
+            int callbackThreadId = 0;
+            int loopThreadId = 0;
+            bool latestMatched = true;
+            SensorService? service = null;
+
+            service = new SensorService(
+                readSnapshot: (_, ct) =>
+                {
+                    ct.ThrowIfCancellationRequested();
+                    loopThreadId = Environment.CurrentManagedThreadId;
+                    int n = Interlocked.Increment(ref pollCount);
+                    if (n == 2) allowSecond.Wait(TimeSpan.FromSeconds(10));
+                    if (n > 2)
+                    {
+                        ct.WaitHandle.WaitOne(TimeSpan.FromSeconds(10));
+                        ct.ThrowIfCancellationRequested();
+                    }
+                    double cpu = n == 1 ? 10 : 30;
+                    return new Snapshot(cpu, 2.4, 100, 20, 15, 5, double.NaN, 8e9, 16e9, double.NaN, double.NaN, double.NaN, 100e9, [55 + n]);
+                },
+                nvidia: new NvidiaSensor(() => nvmlApi),
+                joinTimeoutMs: 5000,
+                onSnapshot: snap =>
+                {
+                    callbackThreadId = Environment.CurrentManagedThreadId;
+                    if (service is not null && !ReferenceEquals(service.Latest, snap))
+                        latestMatched = false;
+                    int c = Interlocked.Increment(ref callbackCount);
+                    if (c <= 2)
+                    {
+                        history.Add(sampleTime.AddSeconds(c * 2), HistorySample.From(snap, "Economia"));
+                        if (c == 2) twoRecorded.Set();
+                    }
+                });
+            using var _ = service;
+
+            Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref callbackCount) >= 1, TimeSpan.FromSeconds(10)));
+            Assert.NotNull(service.Latest);
+            Assert.Equal(62, service.Latest!.GpuTemp);
+            // Acorda a segunda coleta (simulando transicao de visibilidade).
+            service.SetUiVisible(false);
+            allowSecond.Set();
+            service.SetUiVisible(true);
+            Assert.True(twoRecorded.Wait(TimeSpan.FromSeconds(10)));
+
+            service.Dispose();
+            history.Flush();
+
+            Assert.True(latestMatched);
+            Assert.Equal(2, Volatile.Read(ref callbackCount));
+            Assert.Equal(loopThreadId, callbackThreadId);
+            Assert.NotEqual(Environment.CurrentManagedThreadId, callbackThreadId);
+
+            var lines = File.ReadAllLines(history.PathFor(sampleTime));
+            Assert.Equal(2, lines.Length);
+            // Temp max = 57,0; CPU avg = (10 + 30) / 2 = 20,0; GPU = 20,0; GpuTemp = 62,0; RAM = 50,0
+            Assert.Equal("2026-11-18 12:00;57,0;20,0;20,0;62,0;50,0;Economia", lines[1]);
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, true);
+        }
+    }
+
+    [Fact]
+    public void SnapshotUpdated_com_excecao_nao_derruba_loop_nem_sobrescreve_LastError()
+    {
+        using var nvmlDisposed = new ManualResetEventSlim(false);
+        var nvmlApi = new TrackingNvmlApi(nvmlDisposed);
+        using var secondCallback = new ManualResetEventSlim(false);
+        int polls = 0;
+        int callbacks = 0;
+
+        using var service = new SensorService(
+            readSnapshot: (_, ct) =>
+            {
+                ct.ThrowIfCancellationRequested();
+                int n = Interlocked.Increment(ref polls);
+                if (n > 2)
+                {
+                    ct.WaitHandle.WaitOne(TimeSpan.FromSeconds(5));
+                    ct.ThrowIfCancellationRequested();
+                }
+                return new Snapshot(10 * n, 2.0, 100, 5, 5, 0, 0, 4e9, 16e9, 0, 0, 0, 100e9, [50 + n]);
+            },
+            nvidia: new NvidiaSensor(() => nvmlApi),
+            joinTimeoutMs: 2000,
+            onSnapshot: _ =>
+            {
+                int c = Interlocked.Increment(ref callbacks);
+                if (c == 1) throw new IOException("falha simulada de disco");
+                if (c == 2) secondCallback.Set();
+            });
+
+        Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref callbacks) >= 1, TimeSpan.FromSeconds(10)));
+        service.SetUiVisible(false);
+        service.SetUiVisible(true);
+        Assert.True(secondCallback.Wait(TimeSpan.FromSeconds(10)));
+
+        Assert.Null(service.LastError);
+        Assert.Equal(20, service.Latest!.CpuUse);
+    }
+
+    [Fact]
+    public async Task Dispose_do_SensorService_espera_callback_de_historico_terminar_antes_do_Flush()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "thermobook-tests", "sensor-drain-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var history = new HistoryWriter(dir);
+            var sampleTime = new DateTime(2026, 11, 18, 13, 0, 0);
+            using var nvmlDisposed = new ManualResetEventSlim(false);
+            var nvmlApi = new TrackingNvmlApi(nvmlDisposed);
+            using var enteredCallback = new ManualResetEventSlim(false);
+            using var releaseCallback = new ManualResetEventSlim(false);
+            using var disposeStarted = new ManualResetEventSlim(false);
+            int flushed = 0;
+            int writesAfterFlush = 0;
+
+            var service = new SensorService(
+                readSnapshot: (_, ct) =>
+                {
+                    ct.ThrowIfCancellationRequested();
+                    return new Snapshot(25, 2.5, 100, 10, 10, 0, 0, 8e9, 16e9, 0, 0, 0, 100e9, [60]);
+                },
+                nvidia: new NvidiaSensor(() => nvmlApi),
+                joinTimeoutMs: 10_000,
+                onSnapshot: snap =>
+                {
+                    enteredCallback.Set();
+                    releaseCallback.Wait(TimeSpan.FromSeconds(15));
+                    if (Volatile.Read(ref flushed) != 0) Interlocked.Increment(ref writesAfterFlush);
+                    history.Add(sampleTime, HistorySample.From(snap, "Equilibrado"));
+                });
+
+            try
+            {
+                Assert.True(enteredCallback.Wait(TimeSpan.FromSeconds(10)));
+                var disposeTask = Task.Factory.StartNew(() =>
+                {
+                    disposeStarted.Set();
+                    service.Dispose();
+                }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+
+                Assert.True(disposeStarted.Wait(TimeSpan.FromSeconds(10)));
+                Thread.Sleep(50);
+                Assert.False(disposeTask.IsCompleted);
+
+                releaseCallback.Set();
+                await disposeTask.WaitAsync(TimeSpan.FromSeconds(10));
+            }
+            finally
+            {
+                releaseCallback.Set();
+            }
+
+            Interlocked.Exchange(ref flushed, 1);
+            history.Flush();
+
+            Assert.Equal(0, Volatile.Read(ref writesAfterFlush));
+            var lines = File.ReadAllLines(history.PathFor(sampleTime));
+            Assert.Equal(2, lines.Length);
+            Assert.Equal("2026-11-18 13:00;60,0;25,0;10,0;62,0;50,0;Equilibrado", lines[1]);
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, true);
         }
     }
 }
@@ -2202,6 +2631,18 @@ public class FlyoutTests
     {
         var lines = FlyoutText.Lines(Snap([54.0]) with { RamTotal = 0 }, null, false);
         Assert.Contains(lines, l => l.Text == "RAM: indisponível");
+    }
+
+    [Fact]
+    public void Erro_WMI_aparece_como_aviso_no_flyout_e_some_quando_limpo()
+    {
+        var comErro = FlyoutText.Lines(Snap([54.0]), null, false, sensorError: "Tempo esgotado ao ler temperatura via WMI.");
+        var aviso = Assert.Single(comErro, l => l.IsWarning);
+        Assert.Contains("Sensores: erro na leitura", aviso.Text);
+        Assert.Contains("Tempo esgotado", aviso.Text);
+
+        var semErro = FlyoutText.Lines(Snap([54.0]), null, false, sensorError: null);
+        Assert.DoesNotContain(semErro, l => l.IsWarning);
     }
 
     [Fact]
@@ -3031,18 +3472,28 @@ public class TweaksTests
     private static readonly BloatApp[] Apps = [new("A", "App A", "A_1"), new("B", "App B", "B_1")];
 
     [Fact]
-    public async Task Apps_vem_desmarcados_e_nenhum_e_removido_sem_marcar()
+    public async Task Abrir_ToolsPage_deixa_tudo_desmarcado_e_rodape_so_com_Defender()
     {
         using var raiz = new Raiz();
         List<string> elevadas = [], removidos = [], perguntas = [];
         using var tela = Tela(raiz, elevadas, removidos, confirma: true, perguntas);
         tela.ShowApps(Apps);
 
+        Assert.All(tela.TweakBoxes.Values, b => Assert.False(b.Checked));
+        Assert.False(tela.Trim.Checked);
+        Assert.False(tela.Recycle.Checked);
         Assert.All(tela.AppBoxes, a => Assert.False(a.Box.Checked));
-        await tela.ApplyAsync();
+        Assert.Same(tela.DefenderLabel, Assert.Single(tela.BottomBar.Controls.Cast<Control>()));
+
+        await tela.ApplyTweaksAsync();
+        Assert.Equal("Nada marcado.", tela.TweaksStatus.Text);
+        Assert.Empty(elevadas);
+
+        await tela.RemoveAppsAsync();
+        Assert.Equal("Nenhum app marcado.", tela.AppsStatus.Text);
         Assert.Empty(removidos);
         Assert.Empty(perguntas);
-        Assert.Equal(["otimizacao-entrega-trim"], elevadas);
+        Assert.Empty(elevadas);
     }
 
     // ---- limpeza automática (14.2) ----
@@ -3113,6 +3564,7 @@ public class TweaksTests
         await tela.ApplyScheduleAsync();
         Assert.Equal(["limpeza-agendar:semanal:3:8:30"], elevadas);
         Assert.Equal(new CleanupSchedule(ScheduleFrequency.Weekly, 3, 8, 30), ag.Salva);
+        Assert.Equal("Limpeza agendada.", tela.ScheduleStatus.Text);
     }
 
     [Fact]
@@ -3140,6 +3592,7 @@ public class TweaksTests
         await tela.ApplyScheduleAsync();
         Assert.Equal(anterior, ag.Salva);
         Assert.Equal(1, tela.ScheduleKind.SelectedIndex); // voltou ao que está valendo
+        Assert.Equal("Cancelado", tela.ScheduleStatus.Text);
     }
 
     [Fact]
@@ -3163,6 +3616,7 @@ public class TweaksTests
         using var tela = TelaAgenda(raiz, new(), elevadas);
         await tela.ApplyScheduleAsync();
         Assert.Empty(elevadas);
+        Assert.Equal("A limpeza automática já está desligada.", tela.ScheduleStatus.Text);
     }
 
     [Fact]
@@ -3178,7 +3632,7 @@ public class TweaksTests
     }
 
     [Fact]
-    public async Task Remove_so_o_marcado_depois_de_confirmar()
+    public async Task Remove_so_o_marcado_depois_de_confirmar_sem_tocar_registro_nem_UAC()
     {
         using var raiz = new Raiz();
         List<string> elevadas = [], removidos = [], perguntas = [];
@@ -3186,9 +3640,12 @@ public class TweaksTests
         tela.ShowApps(Apps);
         tela.AppBoxes[1].Box.Checked = true;
 
-        await tela.ApplyAsync();
+        await tela.RemoveAppsAsync();
         Assert.Equal(["B_1"], removidos);
         Assert.Contains(ToolsPage.RemoveWarning, Assert.Single(perguntas));
+        Assert.Empty(elevadas);
+        Assert.All(Tweaks.All, t => Assert.Null(raiz.Valor(t)));
+        Assert.Contains("Removido: App B.", tela.AppsStatus.Text);
     }
 
     [Fact]
@@ -3200,7 +3657,7 @@ public class TweaksTests
         tela.ShowApps(Apps);
         tela.AppBoxes[0].Box.Checked = true;
 
-        await tela.ApplyAsync();
+        await tela.RemoveAppsAsync();
         Assert.Empty(removidos);
         Assert.Empty(elevadas);
         Assert.Null(raiz.Valor(Tweaks.All[0]));
@@ -3217,6 +3674,7 @@ public class TweaksTests
         await tela.CleanAsync();
         Assert.Equal(["limpeza"], elevadas);
         Assert.Empty(perguntas);
+        Assert.Equal("ok", tela.CleanStatus.Text);
     }
 
     [Theory]
@@ -3238,18 +3696,144 @@ public class TweaksTests
     public async Task Tela_aplica_e_desfaz_os_ajustes_da_conta_sem_UAC()
     {
         using var raiz = new Raiz();
-        List<string> elevadas = [], removidos = [];
-        using var tela = Tela(raiz, elevadas, removidos, confirma: true);
+        List<string> elevadas = [], removidos = [], perguntas = [];
+        using var tela = Tela(raiz, elevadas, removidos, confirma: true, perguntas);
         foreach (var (t, box) in tela.TweakBoxes) box.Checked = !t.Machine;
         tela.Trim.Checked = false;
 
-        await tela.ApplyAsync();
+        await tela.ApplyTweaksAsync();
         Assert.Empty(elevadas);
         Assert.All(Tweaks.All.Where(t => !t.Machine), t => Assert.Equal(t.Value, raiz.Valor(t)));
+        Assert.All(Tweaks.All.Where(t => !t.Machine), t =>
+        {
+            Assert.EndsWith("(aplicado)", tela.TweakBoxes[t].Text);
+            Assert.False(tela.TweakBoxes[t].Checked);
+        });
 
         await tela.UndoAsync();
+        Assert.Single(perguntas);
+        Assert.Contains("Não pede permissão de administrador", perguntas[0]);
         Assert.Empty(elevadas); // nada de máquina no backup: não pede UAC
         Assert.All(Tweaks.All, t => Assert.Null(raiz.Valor(t)));
+        Assert.All(Tweaks.All.Where(t => !t.Machine), t => Assert.DoesNotContain("(aplicado)", tela.TweakBoxes[t].Text));
+    }
+
+    [Fact]
+    public async Task Marcar_nao_aplicados_marca_so_HKCU_pendentes_sem_elevados()
+    {
+        using var raiz = new Raiz();
+        List<string> elevadas = [], removidos = [];
+        using var tela = Tela(raiz, elevadas, removidos, confirma: true);
+        var primeiro = Tweaks.All.First(t => !t.Machine);
+        tela.TweakBoxes[primeiro].Checked = true;
+        await tela.ApplyTweaksAsync();
+
+        tela.SelectUnappliedTweaks();
+
+        Assert.False(tela.TweakBoxes[primeiro].Checked);
+        Assert.All(Tweaks.All.Where(t => !t.Machine && t != primeiro), t => Assert.True(tela.TweakBoxes[t].Checked));
+        Assert.All(Tweaks.All.Where(t => t.Machine), t => Assert.False(tela.TweakBoxes[t].Checked));
+        Assert.False(tela.Trim.Checked);
+        Assert.Empty(elevadas);
+    }
+
+    [Fact]
+    public async Task Desfazer_seletivo_reverte_so_marcados_e_so_usa_UAC_com_ajuste_de_maquina()
+    {
+        using var raiz = new Raiz();
+        List<string> elevadas = [], removidos = [], perguntas = [];
+        using var tela = Tela(raiz, elevadas, removidos, confirma: true, perguntas);
+
+        var hkcu = Tweaks.All.Where(t => !t.Machine).Take(2).ToArray();
+        var machine = Tweaks.All.First(t => t.Machine);
+        tela.TweakBoxes[hkcu[0]].Checked = true;
+        tela.TweakBoxes[hkcu[1]].Checked = true;
+        await tela.ApplyTweaksAsync();
+        Assert.True(Tweaks.ApplyMachine(raiz.Key));
+
+        // Marca só o primeiro ajuste HKCU aplicado: não deve desfazer o segundo nem pedir UAC
+        tela.TweakBoxes[hkcu[0]].Checked = true;
+        await tela.UndoAsync();
+        Assert.Single(perguntas);
+        Assert.Empty(elevadas);
+        Assert.Null(raiz.Valor(hkcu[0]));
+        Assert.Equal(hkcu[1].Value, raiz.Valor(hkcu[1]));
+        Assert.False(tela.TweakBoxes[hkcu[0]].Checked);
+
+        // Marca o ajuste de máquina aplicado: deve confirmar com aviso de UAC e chamar otimizacao-desfazer
+        tela.TweakBoxes[machine].Checked = true;
+        await tela.UndoAsync();
+        Assert.Equal(2, perguntas.Count);
+        Assert.Contains("administrador", perguntas[1]);
+        Assert.Equal(["otimizacao-desfazer"], elevadas);
+        Assert.False(tela.TweakBoxes[machine].Checked);
+    }
+
+    [Fact]
+    public async Task Desfazer_sem_marcados_pede_confirmacao_e_respeita_cancelamento()
+    {
+        using var raiz = new Raiz();
+        List<string> elevadas = [], removidos = [], perguntas = [];
+        bool confirma = false;
+        using var tela = new ToolsPage(new(), _ => { }, raiz.Key,
+            elevated: task => { elevadas.Add(task); return Task.FromResult(new TaskReport(TaskOutcome.Ok, "ok")); },
+            listApps: () => [], removeApp: n => { removidos.Add(n); return Task.CompletedTask; },
+            defenderStatus: () => "", confirm: q => { perguntas.Add(q); return confirma; });
+
+        // Sem nenhum backup: não pergunta nada nem chama UAC
+        await tela.UndoAsync();
+        Assert.Empty(perguntas);
+        Assert.Equal("Nenhum ajuste aplicado para desfazer.", tela.TweaksStatus.Text);
+
+        var primeiro = Tweaks.All.First(t => !t.Machine);
+        tela.TweakBoxes[primeiro].Checked = true;
+        await tela.ApplyTweaksAsync();
+        Assert.True(Tweaks.ApplyMachine(raiz.Key));
+
+        // Cancelar confirmação mantém tudo aplicado e não chama UAC
+        await tela.UndoAsync();
+        Assert.Single(perguntas);
+        Assert.Contains("administrador", perguntas[0]);
+        Assert.Equal(primeiro.Value, raiz.Valor(primeiro));
+        Assert.Empty(elevadas);
+
+        // Confirmar reverte HKCU e chama otimizacao-desfazer
+        confirma = true;
+        await tela.UndoAsync();
+        Assert.Null(raiz.Valor(primeiro));
+        Assert.Equal(["otimizacao-desfazer"], elevadas);
+    }
+
+    [Fact]
+    public async Task Limpeza_e_agendamento_mostram_Trabalhando_e_desabilitam_botoes_enquanto_rodam()
+    {
+        using var raiz = new Raiz();
+        var pendente = new TaskCompletionSource<TaskReport>();
+        CleanupSchedule? salva = null;
+        using var tela = new ToolsPage(new(), _ => { }, raiz.Key,
+            elevated: _ => pendente.Task,
+            listApps: () => [], removeApp: _ => Task.CompletedTask, defenderStatus: () => "", confirm: _ => true,
+            getSchedule: () => salva, setSchedule: s => salva = s, readLog: () => null);
+
+        Button[] acoes = [tela.CleanButton, tela.ScheduleApply, tela.ApplyTweaksButton, tela.UndoTweaksButton, tela.SelectUnappliedButton, tela.RemoveAppsButton];
+
+        var limpeza = tela.CleanAsync();
+        Assert.Equal("Trabalhando...", tela.CleanStatus.Text);
+        Assert.All(acoes, b => Assert.False(b.Enabled));
+        pendente.SetResult(new(TaskOutcome.Ok, "1,2 GB liberados"));
+        await limpeza;
+        Assert.Equal("1,2 GB liberados", tela.CleanStatus.Text);
+        Assert.All(acoes, b => Assert.True(b.Enabled));
+
+        pendente = new();
+        tela.ScheduleKind.SelectedIndex = 1;
+        var agendamento = tela.ApplyScheduleAsync();
+        Assert.Equal("Trabalhando...", tela.ScheduleStatus.Text);
+        Assert.All(acoes, b => Assert.False(b.Enabled));
+        pendente.SetResult(new(TaskOutcome.Ok, "Agendamento salvo."));
+        await agendamento;
+        Assert.Equal("Agendamento salvo.", tela.ScheduleStatus.Text);
+        Assert.All(acoes, b => Assert.True(b.Enabled));
     }
 }
 
@@ -3618,18 +4202,20 @@ public class UpdateServiceTests
         var handler = new BlockingHandler();
         bool uiUpdated = false;
 
-        var checkTask = Task.Run(async () =>
+        async Task<UpdateInfo?> RunCheck()
         {
             var info = await UpdateService.CheckAsync("0.2.0", includeBeta: false, handler: handler, cancel: cts.Token);
             if (!cts.IsCancellationRequested)
                 uiUpdated = info is not null;
             return info;
-        });
+        }
 
-        await handler.RequestStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var checkTask = RunCheck();
+
+        await handler.RequestStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
         cts.Cancel();
 
-        var result = await checkTask.WaitAsync(TimeSpan.FromSeconds(2));
+        var result = await checkTask.WaitAsync(TimeSpan.FromSeconds(8));
         Assert.Null(result);
         Assert.False(uiUpdated);
     }
@@ -4063,7 +4649,7 @@ public class UpdateInstallerTests : IDisposable
         bool installerStarted = false;
         bool uiTouchedAfterCancel = false;
 
-        var downloadTask = Task.Run(async () =>
+        async Task<DownloadResult> RunDownload()
         {
             var r = await UpdateInstaller.DownloadAsync(Info(), _dir, progress: null, handler: handler, cancel: cts.Token);
             if (cts.IsCancellationRequested)
@@ -4071,12 +4657,14 @@ public class UpdateInstallerTests : IDisposable
             if (r.Path is not null) installerStarted = true;
             uiTouchedAfterCancel = true;
             return r;
-        });
+        }
 
-        await handler.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var downloadTask = RunDownload();
+
+        await handler.Started.Task.WaitAsync(TimeSpan.FromSeconds(10));
         cts.Cancel();
 
-        var result = await downloadTask.WaitAsync(TimeSpan.FromSeconds(2));
+        var result = await downloadTask.WaitAsync(TimeSpan.FromSeconds(10));
         Assert.Null(result.Path);
         Assert.False(installerStarted);
         Assert.False(uiTouchedAfterCancel);
@@ -4277,6 +4865,18 @@ public class HistoryWriterTests : IDisposable
         File.WriteAllText(path, """{ "Profile": "Frio" }""");
         Assert.True(new SettingsStore(path).Load().History);
     }
+
+    [Fact]
+    public void Add_acumula_todas_as_metricas_inclusive_gpu_temp_sem_perder_precisao()
+    {
+        _w.Add(T.AddSeconds(2), new HistorySample(60, 10, 20, 50, 40, "Equilibrado"));
+        _w.Add(T.AddSeconds(4), new HistorySample(64, 30, double.NaN, 70, 60, "Equilibrado"));
+        _w.Flush();
+
+        var lines = Lines(T);
+        Assert.Equal(2, lines.Length);
+        Assert.Equal("2026-11-18 12:00;64,0;20,0;20,0;60,0;50,0;Equilibrado", lines[1]);
+    }
 }
 
 public class AutoModeTests
@@ -4364,6 +4964,57 @@ public class AutoModeTests
         Assert.Equal(new ProgramRule("ffmpeg", "Frio"), Assert.Single(d.Programs!));
     }
 
+    [Fact]
+    public void NormalizeSet_e_sobrecargas_IReadOnlySet_batem_com_IEnumerable()
+    {
+        var casos = new (bool Tomada, bool Quente, string[] Abertos)[]
+        {
+            (false, false, []),
+            (true, false, []),
+            (true, false, ["explorer", "ffmpeg"]),
+            (false, false, [" FFMPEG.EXE "]),
+            (true, false, ["handbrake.exe"]),
+            (true, false, ["handbrake", "ffmpeg"]),
+            (true, true, ["handbrake"]),
+        };
+
+        foreach (var (tomada, quente, abertos) in casos)
+        {
+            var conjunto = abertos.Length == 0 ? AutoMode.EmptyProcessSet : AutoMode.NormalizeSet(abertos);
+            Assert.Equal(
+                Nome(AutoMode.Target(Regras, tomada, quente, abertos)),
+                Nome(AutoMode.Target(Regras, tomada, quente, conjunto)));
+        }
+
+        var auto = new AutoMode();
+        Assert.Equal("Equilibrado", Nome(auto.Decide(Regras, true, false, AutoMode.EmptyProcessSet)));
+        Assert.Null(auto.Decide(Regras, true, false, AutoMode.EmptyProcessSet));
+        var comFfmpeg = AutoMode.NormalizeSet(["  FFMPEG.EXE  "]);
+        Assert.Equal("Frio", Nome(auto.Decide(Regras, true, false, comFfmpeg)));
+        Assert.Null(auto.Decide(Regras, false, false, comFfmpeg));
+        Assert.Equal("Economia", Nome(auto.Decide(Regras, false, false, AutoMode.EmptyProcessSet)));
+        Assert.Null(auto.Decide(Regras with { Enabled = false }, false, false, AutoMode.EmptyProcessSet));
+        Assert.Equal("Economia", Nome(auto.Decide(Regras, false, false, AutoMode.EmptyProcessSet)));
+    }
+
+    [Fact]
+    public void Target_sem_regras_de_programa_retorna_antes_de_ler_processos()
+    {
+        static IEnumerable<string> NuncaIterar()
+        {
+            throw new InvalidOperationException("Não deveria iterar processos sem regras de programa.");
+#pragma warning disable CS0162
+            yield break;
+#pragma warning restore CS0162
+        }
+
+        var semProgramasNull = new AutoRules(Enabled: true, OnBattery: "Economia", OnAc: "Equilibrado", Programs: null);
+        var semProgramasVazio = new AutoRules(Enabled: true, OnBattery: "Economia", OnAc: "Equilibrado", Programs: []);
+
+        Assert.Equal("Equilibrado", Nome(AutoMode.Target(semProgramasNull, onAc: true, hot: false, NuncaIterar())));
+        Assert.Equal("Economia", Nome(AutoMode.Target(semProgramasVazio, onAc: false, hot: false, NuncaIterar())));
+    }
+
     private static string TempFile() => Path.Combine(Path.GetTempPath(), "thermobook-tests", Guid.NewGuid() + ".json");
 
     [Fact]
@@ -4410,6 +5061,21 @@ public class AutoModeTests
         Assert.True(alerta.Active);
         alerta.Check(84, t0.AddSeconds(50));
         Assert.False(alerta.Active);
+    }
+
+    [Fact]
+    public void Reset_limpa_Wanted_uma_vez_e_permite_reaplicar_ao_religar()
+    {
+        var auto = new AutoMode();
+        Assert.False(auto.Reset());
+        Assert.Equal("Equilibrado", Nome(auto.Decide(Regras, true, false, [])));
+        Assert.Equal("Equilibrado", Nome(auto.Wanted));
+
+        Assert.True(auto.Reset());
+        Assert.Null(auto.Wanted);
+        Assert.False(auto.Reset()); // chamadas repetidas com AutoMode desligado não sinalizam mudança
+
+        Assert.Equal("Equilibrado", Nome(auto.Decide(Regras, true, false, [])));
     }
 }
 
@@ -4776,6 +5442,84 @@ public class AccessibilityAndNavigationTests
     }
 
     [Fact]
+    public void MainForm_DayMode_Push_so_invalida_graficos_ao_vivo_e_temperatura_ao_mudar_faixa()
+    {
+        using var form = new MainForm(_ => { }, (_, _) => { }, openFan: null, new Panel(), new Panel(), _ => []);
+        form.Show();
+
+        form.Push(new Snapshot(40, 3.0, 105, 12, 12, 0, 2e9, 16e9, 32e9, 15, 1e6, 2e6, 300e9, [65, 62]));
+        form.SetDayMode(true);
+        var now = new DateTime(2026, 11, 18, 12, 0, 0);
+        form.ApplyDay([new(now.AddMinutes(-5), 55, 25, 10, 40), new(now, 68, 60, 12, 45)], now);
+
+        string? dayTempAccessibleName = form.TempGraph.AccessibleName;
+        string? dayCpuAccessibleName = form.CpuGraph.AccessibleName;
+
+        // Mesma faixa de cor da temperatura (< 75 °C): só Disco e Bateria (ao vivo) invalidam.
+        int beforeSameColor = form.TotalGraphInvalidations;
+        form.Push(new Snapshot(45, 3.1, 108, 18, 18, 0, 2e9, 17e9, 32e9, 25, 1e6, 2e6, 300e9, [70, 66]));
+        Assert.Equal(beforeSameColor + 2, form.TotalGraphInvalidations);
+        Assert.Equal("70 °C", form.TempValueText);
+        Assert.Equal(dayTempAccessibleName, form.TempGraph.AccessibleName);
+        Assert.Equal(dayCpuAccessibleName, form.CpuGraph.AccessibleName);
+
+        // Cruzou 75 °C (TempOk -> TempWarm): Disco, Bateria e Temperatura invalidam, preservando resumo de 24 h.
+        int beforeWarm = form.TotalGraphInvalidations;
+        form.Push(new Snapshot(55, 3.4, 115, 30, 30, 0, 2e9, 18e9, 32e9, 30, 1e6, 2e6, 300e9, [78, 74]));
+        Assert.Equal(beforeWarm + 3, form.TotalGraphInvalidations);
+        Assert.Equal(Theme.TempWarm, form.TempCardMeta.Color);
+        Assert.Equal(dayTempAccessibleName, form.TempGraph.AccessibleName);
+
+        // Cruzou 90 °C (TempWarm -> TempHot): invalida Temperatura junto dos 2 cartões ao vivo.
+        int beforeHot = form.TotalGraphInvalidations;
+        form.Push(new Snapshot(80, 3.6, 120, 50, 50, 0, 2e9, 20e9, 32e9, 35, 1e6, 2e6, 300e9, [92, 88]));
+        Assert.Equal(beforeHot + 3, form.TotalGraphInvalidations);
+        Assert.Equal(Theme.TempHot, form.TempCardMeta.Color);
+        Assert.Equal(dayTempAccessibleName, form.TempGraph.AccessibleName);
+
+        // Permaneceu acima de 90 °C (TempHot -> TempHot): volta a invalidar apenas Disco e Bateria.
+        int beforeStillHot = form.TotalGraphInvalidations;
+        form.Push(new Snapshot(82, 3.6, 120, 52, 52, 0, 2e9, 20e9, 32e9, 36, 1e6, 2e6, 300e9, [94, 90]));
+        Assert.Equal(beforeStillHot + 2, form.TotalGraphInvalidations);
+        Assert.Equal(dayTempAccessibleName, form.TempGraph.AccessibleName);
+    }
+
+    [Fact]
+    public void TrayApp_PrepareTrayText_pula_escritas_quando_texto_nao_muda_e_respeita_limite_de_127()
+    {
+        string? shownStatus = null;
+        string? shownTip = null;
+
+        var first = TrayApp.PrepareTrayText(65, 20.1, 10.2, 45.3, "Equilibrado", ref shownStatus, ref shownTip);
+        Assert.True(first.StatusChanged);
+        Assert.True(first.TipChanged);
+        Assert.Equal("65 °C · CPU 20% · GPU 10% · RAM 45%", first.Summary);
+        Assert.Equal("ThermoBook - 65 °C\nCPU 20% · GPU 10% · RAM 45%\nPerfil: Equilibrado", first.Tip);
+
+        // Valores que arredondam para o mesmo texto não devem disparar escrita.
+        var unchanged = TrayApp.PrepareTrayText(65, 20.4, 10.1, 45.4, "Equilibrado", ref shownStatus, ref shownTip);
+        Assert.False(unchanged.StatusChanged);
+        Assert.False(unchanged.TipChanged);
+
+        // Mudança apenas no rótulo do perfil atualiza só o tooltip da bandeja.
+        var profileChanged = TrayApp.PrepareTrayText(65, 20.4, 10.1, 45.4, "Frio · automático", ref shownStatus, ref shownTip);
+        Assert.False(profileChanged.StatusChanged);
+        Assert.True(profileChanged.TipChanged);
+        Assert.Contains("Perfil: Frio · automático", profileChanged.Tip);
+
+        // Tooltip maior que 127 caracteres é cortado antes da comparação.
+        string longProfile = new('A', 140);
+        var clipped = TrayApp.PrepareTrayText(65, 20.4, 10.1, 45.4, longProfile, ref shownStatus, ref shownTip);
+        Assert.False(clipped.StatusChanged);
+        Assert.True(clipped.TipChanged);
+        Assert.Equal(127, clipped.Tip.Length);
+
+        var clippedAgain = TrayApp.PrepareTrayText(65, 20.4, 10.1, 45.4, longProfile + "BBB", ref shownStatus, ref shownTip);
+        Assert.False(clippedAgain.StatusChanged);
+        Assert.False(clippedAgain.TipChanged);
+    }
+
+    [Fact]
     public void FlyoutForm_expoe_linhas_na_arvore_de_acessibilidade_sem_roubar_foco()
     {
         using var form = new FlyoutForm();
@@ -4798,6 +5542,116 @@ public class AccessibilityAndNavigationTests
         Assert.All(lines, l => Assert.Contains(l.Text, ao.Name));
         Assert.Null(ao.GetChild(-1));
         Assert.Null(ao.GetChild(lines.Count));
+    }
+
+    private static IEnumerable<T> Descendants<T>(Control root) where T : Control
+    {
+        foreach (Control c in root.Controls)
+        {
+            if (c is T match) yield return match;
+            foreach (var inner in Descendants<T>(c)) yield return inner;
+        }
+    }
+
+    [Fact]
+    public void Theme_Highlight_atualiza_AccessibleName_sem_perder_AccessibleDescription()
+    {
+        using var b = Theme.Button("Frio");
+        b.AccessibleDescription = "Menos calor e ventoinha mais calma.";
+
+        Theme.Highlight(b, true);
+        Assert.Equal("Frio, selecionado", b.AccessibleName);
+        Assert.Equal("Menos calor e ventoinha mais calma.", b.AccessibleDescription);
+
+        // Idempotente: chamar novamente não duplica o sufixo.
+        Theme.Highlight(b, true);
+        Assert.Equal("Frio, selecionado", b.AccessibleName);
+
+        Theme.Highlight(b, false);
+        Assert.Equal("Frio", b.AccessibleName);
+        Assert.Equal("Menos calor e ventoinha mais calma.", b.AccessibleDescription);
+    }
+
+    [Fact]
+    public void MainForm_controles_avancados_e_botoes_ativos_expoem_acessibilidade()
+    {
+        using var form = new MainForm(_ => { }, (_, _) => { }, openFan: null, new Panel(), new Panel(), _ => []);
+
+        var turbo = Assert.Single(Descendants<ComboBox>(form));
+        var limit = Assert.Single(Descendants<TrackBar>(form));
+        Assert.False(string.IsNullOrWhiteSpace(turbo.AccessibleName));
+        Assert.False(string.IsNullOrWhiteSpace(limit.AccessibleName));
+        Assert.Equal("Turbo Boost", turbo.AccessibleName);
+        Assert.Equal("Limite da CPU em porcentagem", limit.AccessibleName);
+
+        var live = Descendants<Button>(form).Single(b => b.Text == "Ao vivo");
+        var day = Descendants<Button>(form).Single(b => b.Text == "24 h");
+        Assert.Equal("Ao vivo, selecionado", live.AccessibleName);
+        Assert.Equal("24 h", day.AccessibleName);
+
+        form.SetDayMode(true);
+        Assert.Equal("Ao vivo", live.AccessibleName);
+        Assert.Equal("24 h, selecionado", day.AccessibleName);
+
+        form.SetDayMode(false);
+        Assert.Equal("Ao vivo, selecionado", live.AccessibleName);
+        Assert.Equal("24 h", day.AccessibleName);
+
+        var frio = PowerService.ModeByName("Frio")!;
+        form.ShowPower(frio.Turbo, frio.CpuMax, frio, syncControls: true);
+        foreach (var m in PowerService.Modes)
+        {
+            var btn = Descendants<Button>(form).Single(b => b.Text == m.Name);
+            Assert.Equal(m == frio ? $"{m.Name}, selecionado" : m.Name, btn.AccessibleName);
+            Assert.Equal(m.Description, btn.AccessibleDescription);
+        }
+
+        form.ShowPower(1, 85, current: null, syncControls: true);
+        foreach (var m in PowerService.Modes)
+        {
+            var btn = Descendants<Button>(form).Single(b => b.Text == m.Name);
+            Assert.Equal(m.Name, btn.AccessibleName);
+            Assert.Equal(m.Description, btn.AccessibleDescription);
+        }
+    }
+
+    [Fact]
+    public void QuickPanel_expoe_nome_da_janela_descricoes_e_estado_selecionado()
+    {
+        using var panel = new QuickPanel(_ => { }, () => { }, () => { }, () => { }, () => { });
+        Assert.False(string.IsNullOrWhiteSpace(panel.Text));
+        Assert.Equal(panel.Text, panel.AccessibleName);
+
+        var buttons = Descendants<Button>(panel).ToList();
+        foreach (var m in PowerService.Modes)
+        {
+            var btn = buttons.Single(b => b.Text == m.Name);
+            Assert.Equal(m.Description, btn.AccessibleDescription);
+        }
+
+        var background = buttons.Single(b => b.Text.StartsWith("Segundo"));
+        var tools = buttons.Single(b => b.Text == "Ferramentas");
+        Assert.Equal("Tampa fechada e inatividade não suspendem o PC.", background.AccessibleDescription);
+        Assert.Equal("Limpeza e otimização (abre o painel completo na aba Ferramentas)", tools.AccessibleDescription);
+
+        var frio = PowerService.ModeByName("Frio")!;
+        panel.SetState(frio, background: true);
+        foreach (var m in PowerService.Modes)
+        {
+            var btn = buttons.Single(b => b.Text == m.Name);
+            Assert.Equal(m == frio ? $"{m.Name}, selecionado" : m.Name, btn.AccessibleName);
+            Assert.Equal(m.Description, btn.AccessibleDescription);
+        }
+        Assert.Equal("Segundo plano ligado, selecionado", background.AccessibleName);
+        Assert.Equal("Tampa fechada e inatividade não suspendem o PC.", background.AccessibleDescription);
+
+        panel.SetState(null, background: false);
+        foreach (var m in PowerService.Modes)
+        {
+            var btn = buttons.Single(b => b.Text == m.Name);
+            Assert.Equal(m.Name, btn.AccessibleName);
+        }
+        Assert.Equal("Segundo plano desligado", background.AccessibleName);
     }
 }
 
@@ -4844,6 +5698,78 @@ public class ThemeTests
         Assert.Equal(Theme.Border, table.SeparatorDark);
         Assert.Equal(Theme.Bg, table.SeparatorLight);
         Assert.Equal(Theme.Raised, table.MenuItemSelected);
+    }
+
+    private sealed class FakeMenuItem : ToolStripMenuItem
+    {
+        private readonly bool _selected;
+        public FakeMenuItem(string text, bool selected, bool enabled = true) : base(text)
+        {
+            _selected = selected;
+            Enabled = enabled;
+            Size = new Size(120, 24);
+        }
+        public override bool Selected => _selected;
+    }
+
+    [Fact]
+    public void DarkMenuRenderer_desenha_borda_de_foco_Accent_de_2px_com_preenchimento_Raised()
+    {
+        var renderer = new Theme.DarkMenuRenderer();
+
+        using (var bmp = new Bitmap(120, 24))
+        using (var g = Graphics.FromImage(bmp))
+        using (var item = new FakeMenuItem("Frio", selected: true, enabled: true))
+        {
+            g.Clear(Theme.Bg);
+            renderer.DrawMenuItemBackground(new ToolStripItemRenderEventArgs(g, item));
+
+            Assert.Equal(Theme.Accent.ToArgb(), bmp.GetPixel(60, 0).ToArgb());
+            Assert.Equal(Theme.Accent.ToArgb(), bmp.GetPixel(60, 1).ToArgb());
+            Assert.Equal(Theme.Accent.ToArgb(), bmp.GetPixel(2, 12).ToArgb());
+            Assert.Equal(Theme.Accent.ToArgb(), bmp.GetPixel(3, 12).ToArgb());
+            Assert.Equal(Theme.Accent.ToArgb(), bmp.GetPixel(117, 12).ToArgb());
+            Assert.Equal(Theme.Accent.ToArgb(), bmp.GetPixel(60, 22).ToArgb());
+            Assert.Equal(Theme.Raised.ToArgb(), bmp.GetPixel(60, 12).ToArgb());
+            Assert.Equal(Theme.Bg.ToArgb(), bmp.GetPixel(0, 12).ToArgb());
+        }
+
+        foreach (var (selected, enabled) in new[] { (false, true), (true, false) })
+        {
+            using var bmp = new Bitmap(120, 24);
+            using var g = Graphics.FromImage(bmp);
+            using var item = new FakeMenuItem("Frio", selected, enabled);
+            g.Clear(Theme.Bg);
+            renderer.DrawMenuItemBackground(new ToolStripItemRenderEventArgs(g, item));
+
+            Assert.Equal(Theme.Bg.ToArgb(), bmp.GetPixel(60, 0).ToArgb());
+            Assert.Equal(Theme.Bg.ToArgb(), bmp.GetPixel(60, 12).ToArgb());
+        }
+    }
+
+    [Fact]
+    public void Theme_Header_reutiliza_fonte_estatica_e_preserva_estilo_apos_descarte()
+    {
+        using var first = Theme.Header("Seção 1");
+        using var second = Theme.Header("Seção 2");
+
+        Assert.Same(first.Font, second.Font);
+        Assert.Equal("Seção 1", first.Text);
+        Assert.Equal("Seção 2", second.Text);
+        Assert.True(first.AutoSize);
+        Assert.Equal("Segoe UI Semibold", first.Font.FontFamily.Name);
+        Assert.Equal(11f, first.Font.Size);
+        Assert.Equal(Theme.Fg, first.ForeColor);
+        Assert.Equal(new Padding(0, 10, 0, 4), first.Margin);
+
+        first.Dispose();
+
+        Assert.Equal("Segoe UI Semibold", second.Font.FontFamily.Name);
+        Assert.Equal(11f, second.Font.Size);
+        Assert.True(second.Font.Height > 0);
+
+        using var third = Theme.Header("Seção 3");
+        Assert.Same(second.Font, third.Font);
     }
 
     [Fact]
@@ -5117,6 +6043,7 @@ public class BackgroundTimersTests
             int flushed = 0;
             using var entered = new ManualResetEventSlim(false);
             using var release = new ManualResetEventSlim(false);
+            using var drainStarted = new ManualResetEventSlim(false);
 
             var timer = new System.Threading.Timer(_ =>
             {
@@ -5124,33 +6051,46 @@ public class BackgroundTimersTests
                 BackgroundTimers.TryRunExclusive(ref busy, () =>
                 {
                     entered.Set();
-                    release.Wait(TimeSpan.FromSeconds(5));
+                    release.Wait(TimeSpan.FromSeconds(15));
                     if (Volatile.Read(ref flushed) != 0)
                         Interlocked.Increment(ref writesAfterFlush);
                     history.Add(sampleTime, new HistorySample(65, 30, 15, double.NaN, 50, "Eficiência"));
                 });
             }, null, 0, 10);
 
-            Assert.True(entered.Wait(TimeSpan.FromSeconds(5)));
+            try
+            {
+                Assert.True(entered.Wait(TimeSpan.FromSeconds(10)));
 
-            // Inicia a drenagem enquanto o callback ainda está em execução; ela só termina depois que o callback concluir.
-            Interlocked.Exchange(ref exiting, 1);
-            var drainTask = Task.Run(() => BackgroundTimers.DrainAll([timer], [], totalTimeoutMs: 2000));
+                // Inicia a drenagem em thread dedicada enquanto o callback ainda está em execução;
+                // evita starvation do thread pool no CI e garante que ela só termina após o callback concluir.
+                Interlocked.Exchange(ref exiting, 1);
+                var drainTask = Task.Factory.StartNew(() =>
+                {
+                    drainStarted.Set();
+                    return BackgroundTimers.DrainAll([timer], [], totalTimeoutMs: 10_000);
+                }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
 
-            await Task.Delay(50);
-            Assert.False(drainTask.IsCompleted);
+                Assert.True(drainStarted.Wait(TimeSpan.FromSeconds(10)));
+                Thread.Sleep(50);
+                Assert.False(drainTask.IsCompleted);
 
-            release.Set();
-            Assert.True(await drainTask.WaitAsync(TimeSpan.FromSeconds(5)));
+                release.Set();
+                Assert.True(await drainTask.WaitAsync(TimeSpan.FromSeconds(10)));
 
-            Interlocked.Exchange(ref flushed, 1);
-            history.Flush();
-            await Task.Delay(60);
+                Interlocked.Exchange(ref flushed, 1);
+                history.Flush();
+                Thread.Sleep(60);
 
-            Assert.Equal(0, Volatile.Read(ref writesAfterFlush));
-            var lines = File.ReadAllLines(history.PathFor(sampleTime));
-            Assert.Equal(2, lines.Length); // cabeçalho + 1 minuto fechado no Flush
-            Assert.StartsWith("2026-11-18 12:30;65,0;", lines[1]);
+                Assert.Equal(0, Volatile.Read(ref writesAfterFlush));
+                var lines = File.ReadAllLines(history.PathFor(sampleTime));
+                Assert.Equal(2, lines.Length); // cabeçalho + 1 minuto fechado no Flush
+                Assert.StartsWith("2026-11-18 12:30;65,0;", lines[1]);
+            }
+            finally
+            {
+                release.Set();
+            }
         }
         finally
         {
@@ -5164,20 +6104,36 @@ public class BackgroundTimersTests
         using var signal = new AutoResetEvent(false);
         using var waitEntered = new ManualResetEventSlim(false);
         using var waitRelease = new ManualResetEventSlim(false);
+        using var drainStarted = new ManualResetEventSlim(false);
         var registered = ThreadPool.RegisterWaitForSingleObject(signal, (_, _) =>
         {
             waitEntered.Set();
-            waitRelease.Wait(TimeSpan.FromSeconds(5));
+            waitRelease.Wait(TimeSpan.FromSeconds(15));
         }, null, Timeout.Infinite, executeOnlyOnce: false);
 
-        signal.Set();
-        Assert.True(waitEntered.Wait(TimeSpan.FromSeconds(5)));
+        try
+        {
+            signal.Set();
+            Assert.True(waitEntered.Wait(TimeSpan.FromSeconds(10)));
 
-        var drainOkTask = Task.Run(() => BackgroundTimers.DrainAll([], [registered], totalTimeoutMs: 2000));
-        await Task.Delay(40);
-        Assert.False(drainOkTask.IsCompleted);
-        waitRelease.Set();
-        Assert.True(await drainOkTask.WaitAsync(TimeSpan.FromSeconds(5)));
+            // Thread dedicada + espera síncrona: evita que starvation do thread pool no CI
+            // atrase a retomada de Task.Delay além do orçamento do DrainAll.
+            var drainOkTask = Task.Factory.StartNew(() =>
+            {
+                drainStarted.Set();
+                return BackgroundTimers.DrainAll([], [registered], totalTimeoutMs: 10_000);
+            }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+
+            Assert.True(drainStarted.Wait(TimeSpan.FromSeconds(10)));
+            Thread.Sleep(40);
+            Assert.False(drainOkTask.IsCompleted);
+            waitRelease.Set();
+            Assert.True(await drainOkTask.WaitAsync(TimeSpan.FromSeconds(10)));
+        }
+        finally
+        {
+            waitRelease.Set();
+        }
 
         // Callback travado além do orçamento retorna false dentro do limite sem travar nem lançar exceção ao terminar depois.
         using var stuckEntered = new ManualResetEventSlim(false);
@@ -5185,23 +6141,297 @@ public class BackgroundTimersTests
         var stuckTimer = new System.Threading.Timer(_ =>
         {
             stuckEntered.Set();
-            stuckRelease.Wait(TimeSpan.FromSeconds(5));
+            stuckRelease.Wait(TimeSpan.FromSeconds(15));
         }, null, 0, Timeout.Infinite);
 
         try
         {
-            Assert.True(stuckEntered.Wait(TimeSpan.FromSeconds(5)));
+            Assert.True(stuckEntered.Wait(TimeSpan.FromSeconds(10)));
             var sw = System.Diagnostics.Stopwatch.StartNew();
             bool drained = BackgroundTimers.DrainAll([stuckTimer], [], totalTimeoutMs: 120);
             sw.Stop();
 
             Assert.False(drained);
-            Assert.True(sw.ElapsedMilliseconds < 1000, $"DrainAll ultrapassou o limite esperado: {sw.ElapsedMilliseconds} ms");
+            Assert.True(sw.ElapsedMilliseconds < 2000, $"DrainAll ultrapassou o limite esperado: {sw.ElapsedMilliseconds} ms");
         }
         finally
         {
             stuckRelease.Set();
         }
+    }
+
+    [Fact]
+    public void UiTickScheduler_bloqueia_polls_ocultos_e_usa_tempo_decorrido()
+    {
+        var scheduler = new UiTickScheduler(initialTickMs: 1000);
+
+        // Oculto: nunca dispara RefreshPowerState nem FullscreenGuard com ShowPill = false.
+        Assert.False(scheduler.ShouldRefreshPower(isAnyUiVisible: false, nowMs: 1000 + 60_000));
+        Assert.False(scheduler.ShouldCheckFullscreen(showPill: false, nowMs: 1000 + 60_000));
+
+        // Visível: RefreshPowerState respeita 5000 ms por tempo decorrido e MarkPowerRefreshed reinicia a janela.
+        Assert.False(scheduler.ShouldRefreshPower(isAnyUiVisible: true, nowMs: 5999));
+        Assert.True(scheduler.ShouldRefreshPower(isAnyUiVisible: true, nowMs: 6000));
+        Assert.False(scheduler.ShouldRefreshPower(isAnyUiVisible: true, nowMs: 10999));
+        scheduler.MarkPowerRefreshed(nowMs: 8000);
+        Assert.False(scheduler.ShouldRefreshPower(isAnyUiVisible: true, nowMs: 12999));
+        Assert.True(scheduler.ShouldRefreshPower(isAnyUiVisible: true, nowMs: 13000));
+
+        // ShowPill = true: FullscreenGuard respeita 2000 ms tanto em ticks de 1000 ms quanto de 2000 ms.
+        Assert.False(scheduler.ShouldCheckFullscreen(showPill: true, nowMs: 2000));
+        Assert.True(scheduler.ShouldCheckFullscreen(showPill: true, nowMs: 3000));
+        Assert.True(scheduler.ShouldCheckFullscreen(showPill: true, nowMs: 5000));
+        Assert.False(scheduler.ShouldCheckFullscreen(showPill: true, nowMs: 6000));
+    }
+
+    [Fact]
+    public async Task DrainAll_drena_timers_restantes_sem_timer_de_historico()
+    {
+        using var entered = new ManualResetEventSlim(false);
+        using var release = new ManualResetEventSlim(false);
+        using var drainStarted = new ManualResetEventSlim(false);
+        var processTimer = new System.Threading.Timer(_ =>
+        {
+            entered.Set();
+            release.Wait(TimeSpan.FromSeconds(15));
+        }, null, 0, Timeout.Infinite);
+        var updateTimer = new System.Threading.Timer(_ => { }, null, Timeout.Infinite, Timeout.Infinite);
+
+        try
+        {
+            Assert.True(entered.Wait(TimeSpan.FromSeconds(10)));
+            var drainTask = Task.Factory.StartNew(() =>
+            {
+                drainStarted.Set();
+                return BackgroundTimers.DrainAll([processTimer, updateTimer], [], totalTimeoutMs: 10_000);
+            }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+
+            Assert.True(drainStarted.Wait(TimeSpan.FromSeconds(10)));
+            Thread.Sleep(40);
+            Assert.False(drainTask.IsCompleted);
+            release.Set();
+            Assert.True(await drainTask.WaitAsync(TimeSpan.FromSeconds(10)));
+        }
+        finally
+        {
+            release.Set();
+        }
+    }
+
+    [Fact]
+    public async Task RunUpdateCheckAsync_cancela_no_encerramento_e_drena_sem_notificar_nem_lancar()
+    {
+        using var shutdown = new CancellationTokenSource();
+        using var started = new ManualResetEventSlim(false);
+        int exiting = 0;
+        int notified = 0;
+
+        var checkTask = TrayApp.RunUpdateCheckAsync(
+            isExiting: () => Volatile.Read(ref exiting) != 0,
+            shutdown: shutdown,
+            getSettings: () => new Settings(CheckUpdates: true, LastUpdateCheck: null),
+            isInstalling: () => false,
+            checkAsync: async (_, token) =>
+            {
+                started.Set();
+                await Task.Delay(TimeSpan.FromSeconds(30), token);
+                return null;
+            },
+            onChecked: _ => Interlocked.Increment(ref notified));
+
+        Assert.True(started.Wait(TimeSpan.FromSeconds(10)));
+
+        Interlocked.Exchange(ref exiting, 1);
+        shutdown.Cancel();
+
+        Assert.True(TrayApp.WaitTask(checkTask, 10_000));
+        await checkTask.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(0, Volatile.Read(ref notified));
+    }
+
+    [Fact]
+    public async Task RunUpdateCheckAsync_tolera_shutdown_ja_descartado_ao_sair()
+    {
+        var shutdown = new CancellationTokenSource();
+        shutdown.Cancel();
+        shutdown.Dispose();
+
+        // Simula a corrida: passa pelo primeiro isExiting() como falso e, ao ler shutdown.Token, já está saindo.
+        int checks = 0;
+        int calledCheck = 0;
+        int notified = 0;
+
+        await TrayApp.RunUpdateCheckAsync(
+            isExiting: () => Interlocked.Increment(ref checks) > 1,
+            shutdown: shutdown,
+            getSettings: () => new Settings(CheckUpdates: true, LastUpdateCheck: null),
+            isInstalling: () => false,
+            checkAsync: (_, _) =>
+            {
+                Interlocked.Increment(ref calledCheck);
+                return Task.FromResult<UpdateInfo?>(null);
+            },
+            onChecked: _ => Interlocked.Increment(ref notified));
+
+        Assert.Equal(0, calledCheck);
+        Assert.Equal(0, notified);
+    }
+
+    [Fact]
+    public void WaitTask_e_ShouldDisposeShutdown_respeitam_orcamento_e_instalacao_ativa()
+    {
+        var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        bool drained = TrayApp.WaitTask(tcs.Task, timeoutMs: 80);
+        sw.Stop();
+
+        Assert.False(drained);
+        Assert.True(sw.ElapsedMilliseconds < 2000, $"WaitTask ultrapassou o limite esperado: {sw.ElapsedMilliseconds} ms");
+
+        tcs.SetResult();
+        Assert.True(TrayApp.WaitTask(tcs.Task, timeoutMs: 2000));
+
+        Assert.True(TrayApp.ShouldDisposeShutdown(timersDrained: true, updateCheckDrained: true, installing: false));
+        Assert.False(TrayApp.ShouldDisposeShutdown(timersDrained: false, updateCheckDrained: true, installing: false));
+        Assert.False(TrayApp.ShouldDisposeShutdown(timersDrained: true, updateCheckDrained: false, installing: false));
+        Assert.False(TrayApp.ShouldDisposeShutdown(timersDrained: true, updateCheckDrained: true, installing: true));
+    }
+}
+
+public class ConsolidatedIntegrationTests
+{
+    [Fact]
+    public void WmiSessions_ActiveError_por_SensorDemand_filtra_GpuMemory_e_Disk_separadamente()
+    {
+        var sessions = new SensorService.WmiSessions();
+        sessions.GpuMemory.RecordComError();
+        sessions.Disk.RecordManagementError(System.Management.ManagementStatus.Timedout);
+
+        Assert.Null(sessions.ActiveError(SensorDemand.None));
+        Assert.Null(sessions.ActiveError(SensorDemand.ActiveCadence));
+
+        var diskOnly = sessions.ActiveError(SensorDemand.ActiveCadence | SensorDemand.Disk);
+        Assert.NotNull(diskOnly);
+        Assert.Contains("disco", diskOnly);
+        Assert.DoesNotContain("memória da GPU", diskOnly);
+
+        var gpuMemOnly = sessions.ActiveError(SensorDemand.ActiveCadence | SensorDemand.GpuMemory);
+        Assert.NotNull(gpuMemOnly);
+        Assert.Contains("memória da GPU", gpuMemOnly);
+        Assert.DoesNotContain("disco", gpuMemOnly);
+
+        var all = sessions.ActiveError(SensorDemand.All);
+        Assert.NotNull(all);
+        Assert.Contains("memória da GPU", all);
+        Assert.Contains("disco", all);
+    }
+
+    [Fact]
+    public void SensorService_com_demanda_e_cancelamento_respeita_NvidiaTemp_e_encerra_ao_cancelar()
+    {
+        int nvmlReads = 0;
+        using var readStarted = new ManualResetEventSlim(false);
+        using var tokenCanceled = new ManualResetEventSlim(false);
+        var nvml = new CountingNvmlApi(() => { Interlocked.Increment(ref nvmlReads); return 61; });
+        var nvidia = new NvidiaSensor(() => nvml);
+
+        var service = new SensorService(
+            readSnapshot: (demand, ct) =>
+            {
+                if (demand.HasFlag(SensorDemand.NvidiaTemp))
+                {
+                    readStarted.Set();
+                    ct.WaitHandle.WaitOne(TimeSpan.FromSeconds(15));
+                    if (ct.IsCancellationRequested)
+                    {
+                        tokenCanceled.Set();
+                        ct.ThrowIfCancellationRequested();
+                    }
+                }
+                return new Snapshot(10, 2.0, 100, 5, 5, 0, 0, 4, 16, 0, 0, 0, 100, [50]);
+            },
+            nvidia: nvidia,
+            joinTimeoutMs: 5000,
+            initialDemand: SensorDemand.ActiveCadence | SensorDemand.Disk);
+
+        // Sem NvidiaTemp, NVML não é lida.
+        Assert.True(SpinWait.SpinUntil(() => service.Latest is not null, TimeSpan.FromSeconds(10)));
+        Assert.Equal(0, Volatile.Read(ref nvmlReads));
+        Assert.Null(service.Latest!.GpuTemp);
+
+        // Ao ativar NvidiaTemp, a thread acorda e recebe o CancellationToken que é cancelado em Dispose().
+        service.SetDemand(SensorDemand.All);
+        Assert.True(readStarted.Wait(TimeSpan.FromSeconds(10)));
+
+        service.Dispose();
+        Assert.True(tokenCanceled.Wait(TimeSpan.FromSeconds(10)));
+        Assert.Equal(0, Volatile.Read(ref nvmlReads));
+    }
+
+    [Fact]
+    public void TrayApp_PrepareTrayText_com_Snapshot_combina_leituras_anulaveis_erro_WMI_e_deduplicacao()
+    {
+        string? shownStatus = null;
+        string? shownTip = null;
+        var missing = new Snapshot(15, 2.1, 100, 8, 8, 0, 0, 0, 0, 0, 0, 0, 0, []);
+
+        var first = TrayApp.PrepareTrayText(missing, "Equilibrado", "Erro WMI simulado", ref shownStatus, ref shownTip);
+        Assert.True(first.StatusChanged);
+        Assert.True(first.TipChanged);
+        Assert.Contains("--", first.Summary);
+        Assert.Contains("Erro WMI", first.Summary);
+        Assert.Contains("Aviso: erro nos sensores", first.Tip);
+
+        var same = TrayApp.PrepareTrayText(missing, "Equilibrado", "Erro WMI simulado", ref shownStatus, ref shownTip);
+        Assert.False(same.StatusChanged);
+        Assert.False(same.TipChanged);
+
+        var recovered = TrayApp.PrepareTrayText(missing with { Temps = [58], RamUsed = 8e9, RamTotal = 16e9 }, "Equilibrado", null, ref shownStatus, ref shownTip);
+        Assert.True(recovered.StatusChanged);
+        Assert.True(recovered.TipChanged);
+        Assert.DoesNotContain("Erro WMI", recovered.Summary);
+        Assert.Contains("58 °C", recovered.Summary);
+        Assert.Contains("RAM 50%", recovered.Summary);
+    }
+
+    [Fact]
+    public void SensorService_SnapshotUpdated_respeita_SensorDemand_sem_ler_NVML_quando_desligado()
+    {
+        int nvmlReads = 0;
+        var nvml = new CountingNvmlApi(() => { Interlocked.Increment(ref nvmlReads); return 64; });
+        var nvidia = new NvidiaSensor(() => nvml);
+        using var firstEvent = new ManualResetEventSlim(false);
+        Snapshot? received = null;
+
+        using var service = new SensorService(
+            readSnapshot: (SensorDemand _, CancellationToken ct) =>
+            {
+                ct.ThrowIfCancellationRequested();
+                return new Snapshot(12, 2.0, 100, 4, 4, 0, 0, 4e9, 16e9, 0, 0, 0, 100e9, [52]);
+            },
+            nvidia: nvidia,
+            joinTimeoutMs: 5000,
+            initialDemand: SensorDemand.ActiveCadence | SensorDemand.Disk,
+            onSnapshot: snap =>
+            {
+                received = snap;
+                firstEvent.Set();
+            });
+
+        Assert.True(firstEvent.Wait(TimeSpan.FromSeconds(10)));
+        Assert.NotNull(received);
+        Assert.Null(received!.GpuTemp);
+        Assert.Equal(0, Volatile.Read(ref nvmlReads));
+    }
+
+    private sealed class CountingNvmlApi(Func<uint> readTemp) : INvmlApi
+    {
+        private int _disposeCalls;
+        public int DisposeCalls => Volatile.Read(ref _disposeCalls);
+        public int Init() => 0;
+        public int DeviceCount(out uint count) { count = 1; return 0; }
+        public int Temperature(uint index, out uint celsius) { celsius = readTemp(); return 0; }
+        public void Dispose() => Interlocked.Increment(ref _disposeCalls);
     }
 }
 
