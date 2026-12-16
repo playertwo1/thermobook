@@ -161,8 +161,10 @@ internal sealed class ToolsPage : UserControl
         ResumeLayout();
     }
 
+    private static readonly Font SubHeaderFont = new("Segoe UI Semibold", 9.5f);
+
     private static Label SubHeader(string text) =>
-        new() { Text = text, AutoSize = true, Font = new Font("Segoe UI Semibold", 9.5f), ForeColor = Theme.Fg, Margin = new Padding(8, 8, 0, 2) };
+        new() { Text = text, AutoSize = true, Font = SubHeaderFont, ForeColor = Theme.Fg, Margin = new Padding(8, 8, 0, 2) };
 
     private static Label InlineStatus() =>
         new() { AutoSize = true, MaximumSize = new Size(420, 0), ForeColor = Theme.Muted, Margin = new Padding(8, 9, 3, 3) };
@@ -249,9 +251,11 @@ internal sealed class ToolsPage : UserControl
         {
             var report = await _elevated(chosen is null ? "limpeza-desagendar" : ElevatedTask.SchedulePrefix + chosen.Format());
             if (report.Outcome == TaskOutcome.Ok) _setSchedule(chosen);
+            if (IsDisposed || Disposing) return;
             _scheduleStatus.Text = report.Message;
         }
         finally { SetBusy(false); }
+        if (IsDisposed || Disposing) return;
         ShowSchedule(); // volta ao que ficou valendo (se cancelou ou falhou, o anterior)
     }
 
@@ -259,14 +263,22 @@ internal sealed class ToolsPage : UserControl
     protected override async void OnLoad(EventArgs e)
     {
         base.OnLoad(e);
+        await LoadInitialDataAsync();
+    }
+
+    internal async Task LoadInitialDataAsync()
+    {
+        if (IsDisposed || Disposing) return;
         _defender.Text = "Defender: lendo...";
         var defender = Task.Run(_defenderStatus); // WMI e PackageManager nunca na thread da interface
         IReadOnlyList<BloatApp>? apps = null;
         string? error = null;
         try { apps = await Task.Run(_listApps); }
         catch (Exception ex) { error = ex.Message; }
-        string status = await defender;
-        if (IsDisposed) return; // fechou antes de terminar
+        string status;
+        try { status = await defender; }
+        catch (Exception ex) { status = $"Defender: não consegui ler o status ({ex.Message})."; }
+        if (IsDisposed || Disposing) return; // fechou antes de terminar
         if (apps is not null) ShowApps(apps);
         else _appsNote.Text = $"Não consegui listar os apps: {error}";
         _defender.Text = status;
@@ -321,7 +333,9 @@ internal sealed class ToolsPage : UserControl
         SetBusy(true, _cleanStatus);
         try
         {
-            _cleanStatus.Text = (await _elevated(recycle ? "limpeza-lixeira" : "limpeza")).Message;
+            var report = await _elevated(recycle ? "limpeza-lixeira" : "limpeza");
+            if (IsDisposed || Disposing) return;
+            _cleanStatus.Text = report.Message;
         }
         finally { SetBusy(false); }
     }
@@ -358,6 +372,7 @@ internal sealed class ToolsPage : UserControl
             if (delivery || trim)
             {
                 var report = await _elevated("otimizacao" + (delivery ? "-entrega" : "") + (trim ? "-trim" : ""));
+                if (IsDisposed || Disposing) return;
                 lines.Add(report.Message);
                 if (report.Outcome == TaskOutcome.Ok)
                 {
@@ -427,6 +442,7 @@ internal sealed class ToolsPage : UserControl
             if (undoMachine)
             {
                 var report = await _elevated("otimizacao-desfazer");
+                if (IsDisposed || Disposing) return;
                 lines.Add(report.Message);
                 if (report.Outcome == TaskOutcome.Ok)
                     foreach (var (t, box) in TweakBoxes)
@@ -457,18 +473,25 @@ internal sealed class ToolsPage : UserControl
             var lines = new List<string>();
             foreach (var app in apps)
             {
+                if (IsDisposed || Disposing) return;
                 try
                 {
                     await _removeApp(app.FullName);
+                    if (IsDisposed || Disposing) return;
                     lines.Add($"Removido: {app.DisplayName}.");
                     var entry = AppBoxes.First(a => a.App == app);
                     AppBoxes.Remove(entry);
                     _appsList.Controls.Remove(entry.Box);
                     entry.Box.Dispose();
                 }
-                catch (Exception ex) { lines.Add($"Não removido: {app.DisplayName} ({ex.Message})."); }
+                catch (Exception ex)
+                {
+                    if (IsDisposed || Disposing) return;
+                    lines.Add($"Não removido: {app.DisplayName} ({ex.Message}).");
+                }
             }
 
+            if (IsDisposed || Disposing) return;
             _appsStatus.Text = string.Join(Environment.NewLine, lines);
             if (AppBoxes.Count == 0) _appsNote.Text = "Nenhum dos apps da lista está instalado.";
         }
@@ -477,6 +500,7 @@ internal sealed class ToolsPage : UserControl
 
     private void SetBusy(bool busy, Label? activeStatus = null)
     {
+        if (IsDisposed || Disposing) return;
         _clean.Enabled = ScheduleApply.Enabled = _applyTweaks.Enabled = _undoTweaks.Enabled = _selectUnapplied.Enabled = _removeApps.Enabled = !busy; // um UAC por vez
         if (busy && activeStatus is not null) activeStatus.Text = "Trabalhando...";
     }
