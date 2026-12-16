@@ -14,7 +14,8 @@ internal sealed class SettingsPage : UserControl
 
     internal readonly CheckBox Pill, Startup, AutoCool, AutoOn, History, CheckUpdates, UpdateBeta;
     internal readonly Label UpdateStatus;
-    internal readonly Button UpdateNow;
+    internal readonly UpdateProgressBar UpdateProgress;
+    internal readonly Button CheckNow, UpdateNow;
     internal readonly ComboBox OnBattery, OnAc, ProgramName, ProgramMode;
     internal readonly ListBox Programs;
     internal readonly Button ProgramAdd, ProgramRemove;
@@ -25,7 +26,9 @@ internal sealed class SettingsPage : UserControl
 
     /// <param name="change">Aplica uma mudança nas configurações; devolve a mensagem de erro, ou null.</param>
     /// <param name="setStartup">Liga/desliga a Run key (não fica no settings.json).</param>
-    public SettingsPage(Func<Func<Settings, Settings>, string?> change, Action<bool> setStartup, Action? installUpdate = null)
+    /// <param name="installUpdate">Inicia o download e a instalação da atualização disponível.</param>
+    /// <param name="checkUpdate">Dispara uma verificação manual de atualização ignorando o intervalo diário.</param>
+    public SettingsPage(Func<Func<Settings, Settings>, string?> change, Action<bool> setStartup, Action? installUpdate = null, Action? checkUpdate = null)
     {
         _change = change;
         SuspendLayout();
@@ -104,12 +107,21 @@ internal sealed class SettingsPage : UserControl
         UpdateBeta.CheckedChanged += (_, _) => Change(s => s with { UpdateBeta = UpdateBeta.Checked });
         list.Controls.AddRange([CheckUpdates, UpdateBeta]);
         UpdateStatus = new Label { AutoSize = true, MaximumSize = new Size(640, 0), ForeColor = Theme.Muted, Margin = new Padding(12, 4, 3, 2) };
+        UpdateProgress = new UpdateProgressBar
+        {
+            Width = 420,
+            Height = 3,
+            Margin = new Padding(12, 2, 3, 4),
+            Visible = false,
+            AccessibleName = "Progresso do download da atualização",
+        };
+        CheckNow = Theme.Button("Verificar agora");
+        CheckNow.Click += (_, _) => checkUpdate?.Invoke();
         UpdateNow = Theme.Button("Atualizar agora");
-        UpdateNow.Margin = new Padding(12, 3, 3, 3);
         UpdateNow.Click += (_, _) => installUpdate?.Invoke();
-        list.Controls.AddRange([UpdateStatus, UpdateNow]);
+        list.Controls.AddRange([UpdateStatus, UpdateProgress, Theme.Row(CheckNow, UpdateNow)]);
         list.Controls.Add(Theme.Note("Só consulta a página de Releases do GitHub, sem enviar dado seu. Nada é baixado sem o seu clique; o instalador é conferido pelo SHA-256 da Release."));
-        ShowUpdate(null);
+        ShowUpdate(UpdateUiState.Idle());
 
         list.Controls.Add(Theme.Header("Inicialização"));
         Startup = Theme.Check("Iniciar com o Windows");
@@ -146,11 +158,168 @@ internal sealed class SettingsPage : UserControl
         finally { _syncing = false; }
     }
 
-    /// <summary>Mostra a versão disponível (e o botão) ou, sem ela, que está em dia.</summary>
-    public void ShowUpdate(UpdateInfo? info)
+    /// <summary>Mostra o estado atual da verificação/download de atualização e ajusta os botões inline.</summary>
+    public void ShowUpdate(UpdateUiState state)
     {
-        UpdateStatus.Text = info is null ? "Nenhuma versão nova encontrada." : $"Versão {info.Version} disponível.";
-        UpdateNow.Visible = info is not null;
+        switch (state.Kind)
+        {
+            case UpdateUiKind.Disabled:
+                UpdateStatus.Text = "Verificação automática desativada.";
+                UpdateStatus.ForeColor = Theme.Muted;
+                UpdateProgress.Visible = false;
+                UpdateProgress.Percent = 0;
+                CheckNow.Text = "Verificar agora";
+                CheckNow.Enabled = true;
+                UpdateNow.Text = "Atualizar agora";
+                UpdateNow.Visible = false;
+                UpdateNow.Enabled = false;
+                break;
+
+            case UpdateUiKind.Idle:
+                UpdateStatus.Text = "Ainda não verificado.";
+                UpdateStatus.ForeColor = Theme.Muted;
+                UpdateProgress.Visible = false;
+                UpdateProgress.Percent = 0;
+                CheckNow.Text = "Verificar agora";
+                CheckNow.Enabled = true;
+                UpdateNow.Text = "Atualizar agora";
+                UpdateNow.Visible = false;
+                UpdateNow.Enabled = false;
+                break;
+
+            case UpdateUiKind.Checking:
+                UpdateStatus.Text = "Verificando atualizações...";
+                UpdateStatus.ForeColor = Theme.Muted;
+                UpdateProgress.Visible = false;
+                UpdateProgress.Percent = 0;
+                CheckNow.Text = "Verificar agora";
+                CheckNow.Enabled = false;
+                UpdateNow.Text = "Atualizar agora";
+                UpdateNow.Visible = false;
+                UpdateNow.Enabled = false;
+                break;
+
+            case UpdateUiKind.UpToDate:
+                UpdateStatus.Text = FormatUpToDate(state.CurrentVersion, state.CheckedAt);
+                UpdateStatus.ForeColor = Theme.Muted;
+                UpdateProgress.Visible = false;
+                UpdateProgress.Percent = 0;
+                CheckNow.Text = "Verificar agora";
+                CheckNow.Enabled = true;
+                UpdateNow.Text = "Atualizar agora";
+                UpdateNow.Visible = false;
+                UpdateNow.Enabled = false;
+                break;
+
+            case UpdateUiKind.Available:
+                UpdateStatus.Text = state.Info is { } available
+                    ? $"Versão {available.Version} disponível."
+                    : "Nova versão disponível.";
+                UpdateStatus.ForeColor = Theme.Accent;
+                UpdateProgress.Visible = false;
+                UpdateProgress.Percent = 0;
+                CheckNow.Text = "Verificar agora";
+                CheckNow.Enabled = true;
+                UpdateNow.Text = "Atualizar agora";
+                UpdateNow.Visible = true;
+                UpdateNow.Enabled = true;
+                break;
+
+            case UpdateUiKind.CheckFailed:
+                UpdateStatus.Text = string.IsNullOrWhiteSpace(state.Error)
+                    ? "Não foi possível verificar atualizações."
+                    : state.Error;
+                UpdateStatus.ForeColor = Theme.TempHot;
+                UpdateProgress.Visible = false;
+                UpdateProgress.Percent = 0;
+                CheckNow.Text = "Tentar novamente";
+                CheckNow.Enabled = true;
+                UpdateNow.Text = "Atualizar agora";
+                UpdateNow.Visible = false;
+                UpdateNow.Enabled = false;
+                break;
+
+            case UpdateUiKind.Downloading:
+                int pct = Math.Clamp(state.ProgressPercent ?? 0, 0, 100);
+                UpdateStatus.Text = state.Info is { } downloading
+                    ? $"Versão {downloading.Version} disponível · Baixando atualização... {pct}%"
+                    : $"Baixando atualização... {pct}%";
+                UpdateStatus.ForeColor = Theme.Accent;
+                UpdateProgress.Percent = pct;
+                UpdateProgress.Visible = true;
+                CheckNow.Text = "Verificar agora";
+                CheckNow.Enabled = false;
+                UpdateNow.Text = $"Baixando {pct}%...";
+                UpdateNow.Visible = true;
+                UpdateNow.Enabled = false;
+                break;
+
+            case UpdateUiKind.InstallFailed:
+                UpdateStatus.Text = string.IsNullOrWhiteSpace(state.Error)
+                    ? "Não foi possível instalar a atualização."
+                    : state.Error;
+                UpdateStatus.ForeColor = Theme.TempHot;
+                UpdateProgress.Visible = false;
+                UpdateProgress.Percent = 0;
+                CheckNow.Text = "Verificar agora";
+                CheckNow.Enabled = true;
+                UpdateNow.Text = "Atualizar agora";
+                UpdateNow.Visible = state.Info is not null;
+                UpdateNow.Enabled = state.Info is not null;
+                break;
+        }
+    }
+
+    private static string FormatUpToDate(string? currentVersion, DateTime? checkedAt)
+    {
+        string? cleanVersion = string.IsNullOrWhiteSpace(currentVersion)
+            ? null
+            : AppVersion.Parse(currentVersion)?.ToString() ?? currentVersion.Trim();
+        string baseText = cleanVersion is not null
+            ? $"Versão {cleanVersion} está em dia"
+            : "Você está na versão mais recente";
+        if (checkedAt is not { } at) return baseText + ".";
+        string when = at.Date == DateTime.Today
+            ? $"verificado às {at:HH:mm}"
+            : $"verificado em {at:dd/MM} às {at:HH:mm}";
+        return $"{baseText} ({when}).";
+    }
+
+    /// <summary>Barra de progresso fina (3 px) em <see cref="Theme.Accent"/> sobre trilho escuro para o download inline.</summary>
+    internal sealed class UpdateProgressBar : Control
+    {
+        private int _percent;
+
+        public UpdateProgressBar()
+        {
+            SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
+            TabStop = false;
+            AccessibleRole = AccessibleRole.ProgressBar;
+        }
+
+        [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+        public int Percent
+        {
+            get => _percent;
+            set
+            {
+                int clamped = Math.Clamp(value, 0, 100);
+                if (_percent == clamped) return;
+                _percent = clamped;
+                Invalidate();
+            }
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            using var track = new SolidBrush(Theme.Border);
+            e.Graphics.FillRectangle(track, ClientRectangle);
+            if (_percent <= 0 || Width <= 0 || Height <= 0) return;
+            int fillWidth = (int)Math.Round(Width * (_percent / 100.0));
+            if (fillWidth <= 0) return;
+            using var fill = new SolidBrush(Theme.Accent);
+            e.Graphics.FillRectangle(fill, new Rectangle(0, 0, fillWidth, Height));
+        }
     }
 
     private void Change(Func<Settings, Settings> edit)

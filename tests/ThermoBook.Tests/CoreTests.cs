@@ -4362,35 +4362,61 @@ public class UpdateServiceTests
     public async Task Consulta_a_API_com_user_agent_generico_e_devolve_a_atualizacao()
     {
         var fake = new Fake(_ => new(System.Net.HttpStatusCode.OK) { Content = new StringContent(List(Rel("v0.3.0"))) });
-        var info = await UpdateService.CheckAsync("0.2.0+abc123", false, fake);
-        Assert.Equal("v0.3.0", info!.Tag);
+        var result = await UpdateService.CheckAsync("0.2.0+abc123", false, fake);
+        Assert.Equal(UpdateCheckStatus.Available, result.Status);
+        Assert.Equal("v0.3.0", result.Info!.Tag);
+        Assert.Null(result.Error);
         var req = Assert.Single(fake.Requests);
         Assert.Equal(UpdateService.ReleasesUrl, req.RequestUri!.ToString());
         Assert.Equal("ThermoBook/1", req.Headers.UserAgent.ToString()); // nada do usuário, da máquina ou da versão instalada
         Assert.Null(req.Headers.Authorization);
     }
 
-    [Theory]
-    [InlineData(System.Net.HttpStatusCode.Forbidden)]  // limite de consultas
-    [InlineData(System.Net.HttpStatusCode.NotFound)]
-    [InlineData(System.Net.HttpStatusCode.InternalServerError)]
-    public async Task Erro_da_API_e_silencio(System.Net.HttpStatusCode status)
+    [Fact]
+    public async Task Sem_versao_nova_na_API_devolve_UpToDate()
     {
-        Assert.Null(await UpdateService.CheckAsync("0.2.0", true, new Fake(_ => new(status))));
+        var fake = new Fake(_ => new(System.Net.HttpStatusCode.OK) { Content = new StringContent(List(Rel("v0.2.0"))) });
+        var result = await UpdateService.CheckAsync("0.2.0", false, fake);
+        Assert.Equal(UpdateCheckStatus.UpToDate, result.Status);
+        Assert.Null(result.Info);
+        Assert.Null(result.Error);
+    }
+
+    [Theory]
+    [InlineData(System.Net.HttpStatusCode.Forbidden, "Limite de consultas")]  // limite de consultas (403)
+    [InlineData(System.Net.HttpStatusCode.NotFound, "404")]
+    [InlineData(System.Net.HttpStatusCode.InternalServerError, "500")]
+    public async Task Erro_da_API_devolve_Failed_com_motivo_em_PT_BR(System.Net.HttpStatusCode status, string esperado)
+    {
+        var result = await UpdateService.CheckAsync("0.2.0", true, new Fake(_ => new(status)));
+        Assert.Equal(UpdateCheckStatus.Failed, result.Status);
+        Assert.Null(result.Info);
+        Assert.Contains(esperado, result.Error);
     }
 
     [Fact]
-    public async Task Sem_rede_ou_json_quebrado_e_silencio()
+    public async Task Sem_rede_timeout_ou_json_quebrado_devolvem_Failed_em_PT_BR()
     {
-        Assert.Null(await UpdateService.CheckAsync("0.2.0", true, new Fake(_ => throw new HttpRequestException("sem rede"))));
-        Assert.Null(await UpdateService.CheckAsync("0.2.0", true, new Fake(_ => new(System.Net.HttpStatusCode.OK) { Content = new StringContent("{ nao e json") })));
+        var semRede = await UpdateService.CheckAsync("0.2.0", true, new Fake(_ => throw new HttpRequestException("sem rede")));
+        Assert.Equal(UpdateCheckStatus.Failed, semRede.Status);
+        Assert.Contains("conexão", semRede.Error!, StringComparison.OrdinalIgnoreCase);
+
+        var timeout = await UpdateService.CheckAsync("0.2.0", true, new Fake(_ => throw new TaskCanceledException("timeout")));
+        Assert.Equal(UpdateCheckStatus.Failed, timeout.Status);
+        Assert.Contains("Tempo esgotado", timeout.Error!, StringComparison.OrdinalIgnoreCase);
+
+        var jsonRuim = await UpdateService.CheckAsync("0.2.0", true, new Fake(_ => new(System.Net.HttpStatusCode.OK) { Content = new StringContent("{ nao e json") }));
+        Assert.Equal(UpdateCheckStatus.Failed, jsonRuim.Status);
+        Assert.Contains("inválida", jsonRuim.Error!, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
     public async Task Versao_atual_ilegivel_nem_chama_a_rede()
     {
         var fake = new Fake(_ => new(System.Net.HttpStatusCode.OK));
-        Assert.Null(await UpdateService.CheckAsync("dev", true, fake));
+        var result = await UpdateService.CheckAsync("dev", true, fake);
+        Assert.Equal(UpdateCheckStatus.Failed, result.Status);
+        Assert.False(string.IsNullOrWhiteSpace(result.Error));
         Assert.Empty(fake.Requests);
     }
 
@@ -4423,12 +4449,11 @@ public class UpdateServiceTests
         var handler = new BlockingHandler();
         bool uiUpdated = false;
 
-        async Task<UpdateInfo?> RunCheck()
+        async Task RunCheck()
         {
-            var info = await UpdateService.CheckAsync("0.2.0", includeBeta: false, handler: handler, cancel: cts.Token);
+            var result = await UpdateService.CheckAsync("0.2.0", includeBeta: false, handler: handler, cancel: cts.Token);
             if (!cts.IsCancellationRequested)
-                uiUpdated = info is not null;
-            return info;
+                uiUpdated = result.Status == UpdateCheckStatus.Available;
         }
 
         var checkTask = RunCheck();
@@ -4436,8 +4461,7 @@ public class UpdateServiceTests
         await handler.RequestStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
         cts.Cancel();
 
-        var result = await checkTask.WaitAsync(TimeSpan.FromSeconds(8));
-        Assert.Null(result);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => checkTask.WaitAsync(TimeSpan.FromSeconds(8)));
         Assert.False(uiUpdated);
     }
 }
@@ -4836,18 +4860,99 @@ public class UpdateInstallerTests : IDisposable
         List<Settings> salvas = [];
         var atual = new Settings();
         SettingsPage? pagina = null;
-        int cliques = 0;
-        pagina = new SettingsPage(edit => { atual = edit(atual); salvas.Add(atual); pagina!.Show(atual, false); return null; }, _ => { }, () => cliques++);
-        pagina.Show(atual, false); // como o TrayApp: mostra o que está salvo antes de o usuário mexer
-        Assert.True(pagina.CheckUpdates.Checked);
+        int cliquesInstalar = 0, cliquesVerificar = 0;
+        pagina = new SettingsPage(
+            edit => { atual = edit(atual); salvas.Add(atual); pagina!.Show(atual, false); return null; },
+            _ => { },
+            installUpdate: () => cliquesInstalar++,
+            checkUpdate: () => cliquesVerificar++);
+        using (pagina)
+        {
+            pagina.Show(atual, false); // como o TrayApp: mostra o que está salvo antes de o usuário mexer
+            Assert.True(pagina.CheckUpdates.Checked);
+            Assert.Equal("Ainda não verificado.", pagina.UpdateStatus.Text);
+            Assert.True(pagina.CheckNow.Enabled);
+            Assert.False(pagina.UpdateNow.Visible);
+            Assert.False(pagina.UpdateProgress.Visible);
+
+            pagina.CheckNow.PerformClick();
+            Assert.Equal(1, cliquesVerificar);
+
+            var info = new UpdateInfo(AppVersion.Parse("0.3.0")!, "v0.3.0", Url, "ThermoBook-Setup-0.3.0.exe", 1, Sha, "x");
+            pagina.ShowUpdate(UpdateUiState.Available(info));
+            Assert.Equal("Versão 0.3.0 disponível.", pagina.UpdateStatus.Text);
+            Assert.Equal(Theme.Accent, pagina.UpdateStatus.ForeColor);
+            Assert.True(pagina.UpdateNow.Visible);
+            Assert.True(pagina.UpdateNow.Enabled);
+            pagina.UpdateNow.PerformClick();
+            Assert.Equal(1, cliquesInstalar);
+
+            pagina.CheckUpdates.Checked = false;
+            pagina.UpdateBeta.Checked = true;
+            Assert.Equal(new Settings(CheckUpdates: false, UpdateBeta: true), salvas[^1]);
+        }
+    }
+
+    [Fact]
+    public void SettingsPage_ShowUpdate_renderiza_todos_os_estados_inline()
+    {
+        using var pagina = new SettingsPage(_ => null, _ => { });
+        var info = new UpdateInfo(AppVersion.Parse("0.3.0")!, "v0.3.0", Url, "ThermoBook-Setup-0.3.0.exe", 1024, Sha, "x");
+
+        pagina.ShowUpdate(UpdateUiState.Disabled());
+        Assert.Equal("Verificação automática desativada.", pagina.UpdateStatus.Text);
+        Assert.Equal(Theme.Muted, pagina.UpdateStatus.ForeColor);
+        Assert.True(pagina.CheckNow.Enabled);
+        Assert.Equal("Verificar agora", pagina.CheckNow.Text);
         Assert.False(pagina.UpdateNow.Visible);
-        pagina.ShowUpdate(new(AppVersion.Parse("0.3.0")!, "v0.3.0", Url, "ThermoBook-Setup-0.3.0.exe", 1, Sha, "x"));
-        Assert.Equal("Versão 0.3.0 disponível.", pagina.UpdateStatus.Text);
+        Assert.False(pagina.UpdateProgress.Visible);
+
+        pagina.ShowUpdate(UpdateUiState.Idle());
+        Assert.Equal("Ainda não verificado.", pagina.UpdateStatus.Text);
+        Assert.Equal(Theme.Muted, pagina.UpdateStatus.ForeColor);
+        Assert.True(pagina.CheckNow.Enabled);
+        Assert.False(pagina.UpdateNow.Visible);
+
+        pagina.ShowUpdate(UpdateUiState.Checking());
+        Assert.Equal("Verificando atualizações...", pagina.UpdateStatus.Text);
+        Assert.False(pagina.CheckNow.Enabled);
+        Assert.False(pagina.UpdateNow.Visible);
+        Assert.False(pagina.UpdateProgress.Visible);
+
+        var quando = DateTime.Today.AddHours(14).AddMinutes(30);
+        pagina.ShowUpdate(UpdateUiState.UpToDate(quando, "0.2.0+abc123"));
+        Assert.Contains("0.2.0", pagina.UpdateStatus.Text);
+        Assert.Contains("14:30", pagina.UpdateStatus.Text);
+        Assert.Equal(Theme.Muted, pagina.UpdateStatus.ForeColor);
+        Assert.True(pagina.CheckNow.Enabled);
+        Assert.False(pagina.UpdateNow.Visible);
+
+        pagina.ShowUpdate(UpdateUiState.CheckFailed("Sem conexão com a internet."));
+        Assert.Equal("Sem conexão com a internet.", pagina.UpdateStatus.Text);
+        Assert.Equal(Theme.TempHot, pagina.UpdateStatus.ForeColor);
+        Assert.Equal("Tentar novamente", pagina.CheckNow.Text);
+        Assert.True(pagina.CheckNow.Enabled);
+        Assert.False(pagina.UpdateNow.Visible);
+
+        pagina.ShowUpdate(UpdateUiState.Downloading(info, 64));
+        Assert.Equal("Versão 0.3.0 disponível · Baixando atualização... 64%", pagina.UpdateStatus.Text);
+        Assert.Equal(Theme.Accent, pagina.UpdateStatus.ForeColor);
+        Assert.True(pagina.UpdateProgress.Visible);
+        Assert.Equal(64, pagina.UpdateProgress.Percent);
+        Assert.Equal(3, pagina.UpdateProgress.Height);
+        Assert.False(pagina.CheckNow.Enabled);
         Assert.True(pagina.UpdateNow.Visible);
-        pagina.UpdateNow.PerformClick();
-        pagina.CheckUpdates.Checked = false;
-        pagina.UpdateBeta.Checked = true;
-        Assert.Equal(new Settings(CheckUpdates: false, UpdateBeta: true), salvas[^1]);
+        Assert.False(pagina.UpdateNow.Enabled);
+        Assert.Equal("Baixando 64%...", pagina.UpdateNow.Text);
+
+        pagina.ShowUpdate(UpdateUiState.InstallFailed(info, "SHA-256 inválido."));
+        Assert.Equal("SHA-256 inválido.", pagina.UpdateStatus.Text);
+        Assert.Equal(Theme.TempHot, pagina.UpdateStatus.ForeColor);
+        Assert.False(pagina.UpdateProgress.Visible);
+        Assert.True(pagina.CheckNow.Enabled);
+        Assert.True(pagina.UpdateNow.Visible);
+        Assert.True(pagina.UpdateNow.Enabled);
+        Assert.Equal("Atualizar agora", pagina.UpdateNow.Text);
     }
 
     private sealed class CancellableDownloadHandler : HttpMessageHandler
@@ -6410,7 +6515,7 @@ public class BackgroundTimersTests
             {
                 started.Set();
                 await Task.Delay(TimeSpan.FromSeconds(30), token);
-                return null;
+                return UpdateCheckResult.UpToDate();
             },
             onChecked: _ => Interlocked.Increment(ref notified));
 
@@ -6444,12 +6549,126 @@ public class BackgroundTimersTests
             checkAsync: (_, _) =>
             {
                 Interlocked.Increment(ref calledCheck);
-                return Task.FromResult<UpdateInfo?>(null);
+                return Task.FromResult(UpdateCheckResult.UpToDate());
             },
             onChecked: _ => Interlocked.Increment(ref notified));
 
         Assert.Equal(0, calledCheck);
         Assert.Equal(0, notified);
+    }
+
+    [Fact]
+    public async Task RunUpdateCheckAsync_manual_ignora_cooldown_e_CheckUpdates_desligado_e_sinaliza_checking()
+    {
+        using var shutdown = new CancellationTokenSource();
+        var agora = new DateTime(2026, 11, 18, 12, 0, 0);
+        var recente = new Settings(CheckUpdates: false, LastUpdateCheck: agora.AddMinutes(-5));
+        int checking = 0, chamou = 0;
+        UpdateCheckResult? recebido = null;
+
+        // Automático com CheckUpdates = false não faz chamada de rede.
+        await TrayApp.RunUpdateCheckAsync(
+            isExiting: () => false,
+            shutdown: shutdown,
+            getSettings: () => recente,
+            isInstalling: () => false,
+            checkAsync: (_, _) => { chamou++; return Task.FromResult(UpdateCheckResult.UpToDate()); },
+            onChecked: r => recebido = r,
+            now: agora,
+            manual: false,
+            onChecking: () => checking++);
+        Assert.Equal(0, checking);
+        Assert.Equal(0, chamou);
+        Assert.Null(recebido);
+
+        // Manual ignora CheckUpdates = false e cooldown de 24 h.
+        await TrayApp.RunUpdateCheckAsync(
+            isExiting: () => false,
+            shutdown: shutdown,
+            getSettings: () => recente,
+            isInstalling: () => false,
+            checkAsync: (_, _) => { chamou++; return Task.FromResult(UpdateCheckResult.UpToDate()); },
+            onChecked: r => recebido = r,
+            now: agora,
+            manual: true,
+            onChecking: () => checking++);
+        Assert.Equal(1, checking);
+        Assert.Equal(1, chamou);
+        Assert.Equal(UpdateCheckStatus.UpToDate, recebido?.Status);
+    }
+
+    [Fact]
+    public void ApplyUpdateCheckResult_preserva_LastUpdateCheck_em_falha_e_atualiza_em_sucesso()
+    {
+        var anterior = new DateTime(2026, 11, 17, 10, 0, 0);
+        var agora = new DateTime(2026, 11, 18, 12, 0, 0);
+        var settings = new Settings(CheckUpdates: true, LastUpdateCheck: anterior);
+
+        var falha = TrayApp.ApplyUpdateCheckResult(settings, UpdateCheckResult.Failed("Sem conexão."), agora, "0.2.0", manual: false, currentUpdate: null);
+        Assert.False(falha.SettingsChanged);
+        Assert.Equal(anterior, falha.NextSettings.LastUpdateCheck);
+        Assert.Equal(UpdateUiKind.CheckFailed, falha.UiState.Kind);
+        Assert.Equal("Sem conexão.", falha.UiState.Error);
+        Assert.False(falha.NotifyBalloon);
+
+        var emDia = TrayApp.ApplyUpdateCheckResult(settings, UpdateCheckResult.UpToDate(), agora, "0.2.0", manual: false, currentUpdate: null);
+        Assert.True(emDia.SettingsChanged);
+        Assert.Equal(agora, emDia.NextSettings.LastUpdateCheck);
+        Assert.Equal(UpdateUiKind.UpToDate, emDia.UiState.Kind);
+        Assert.Equal(agora, emDia.UiState.CheckedAt);
+        Assert.Null(emDia.NextUpdate);
+
+        var info = new UpdateInfo(AppVersion.Parse("0.3.0")!, "v0.3.0", "https://github.com/playertwo1/thermobook/releases/download/v0.3.0/ThermoBook-Setup-0.3.0.exe", "ThermoBook-Setup-0.3.0.exe", 10, null, "https://github.com/playertwo1/thermobook/releases/tag/v0.3.0");
+        var disponivel = TrayApp.ApplyUpdateCheckResult(settings, UpdateCheckResult.Available(info), agora, "0.2.0", manual: false, currentUpdate: null);
+        Assert.True(disponivel.SettingsChanged);
+        Assert.Equal(agora, disponivel.NextSettings.LastUpdateCheck);
+        Assert.Equal("v0.3.0", disponivel.NextSettings.NotifiedVersion);
+        Assert.Equal(UpdateUiKind.Available, disponivel.UiState.Kind);
+        Assert.Equal(info, disponivel.NextUpdate);
+        Assert.True(disponivel.NotifyBalloon);
+    }
+
+    [Fact]
+    public void PrepareUpdateSettingsChange_limpa_LastUpdateCheck_e_cache_e_dispara_verificacao_ao_alternar()
+    {
+        var quando = new DateTime(2026, 11, 18, 10, 0, 0);
+        var info = new UpdateInfo(AppVersion.Parse("0.3.0")!, "v0.3.0", "https://github.com/playertwo1/thermobook/releases/download/v0.3.0/ThermoBook-Setup-0.3.0.exe", "ThermoBook-Setup-0.3.0.exe", 10, null, "x");
+        var ligado = new Settings(CheckUpdates: true, UpdateBeta: false, LastUpdateCheck: quando);
+
+        // Desligar CheckUpdates limpa LastUpdateCheck e cache, mostra Disabled e não chama rede.
+        var desligou = TrayApp.PrepareUpdateSettingsChange(ligado, ligado with { CheckUpdates = false }, installing: false, info, UpdateUiState.Available(info));
+        Assert.Null(desligou.AdjustedNext.LastUpdateCheck);
+        Assert.Null(desligou.NextUpdate);
+        Assert.Equal(UpdateUiKind.Disabled, desligou.NextUiState.Kind);
+        Assert.False(desligou.TriggerCheck);
+
+        // Ligar CheckUpdates limpa LastUpdateCheck e dispara nova verificação.
+        var desligado = new Settings(CheckUpdates: false, UpdateBeta: false, LastUpdateCheck: quando);
+        var religou = TrayApp.PrepareUpdateSettingsChange(desligado, desligado with { CheckUpdates = true }, installing: false, null, UpdateUiState.Disabled());
+        Assert.Null(religou.AdjustedNext.LastUpdateCheck);
+        Assert.True(religou.TriggerCheck);
+
+        // Alternar UpdateBeta com CheckUpdates ligado limpa cache e dispara verificação.
+        var trocouCanal = TrayApp.PrepareUpdateSettingsChange(ligado, ligado with { UpdateBeta = true }, installing: false, info, UpdateUiState.Available(info));
+        Assert.Null(trocouCanal.AdjustedNext.LastUpdateCheck);
+        Assert.Null(trocouCanal.NextUpdate);
+        Assert.True(trocouCanal.TriggerCheck);
+
+        // Alternar UpdateBeta com CheckUpdates desligado não dispara chamada de rede.
+        var betaDesligado = TrayApp.PrepareUpdateSettingsChange(desligado, desligado with { UpdateBeta = true }, installing: false, null, UpdateUiState.Disabled());
+        Assert.Null(betaDesligado.AdjustedNext.LastUpdateCheck);
+        Assert.Equal(UpdateUiKind.Disabled, betaDesligado.NextUiState.Kind);
+        Assert.False(betaDesligado.TriggerCheck);
+    }
+
+    [Fact]
+    public void InitialUpdateState_mostra_Idle_antes_da_primeira_verificacao_e_Disabled_quando_desligado()
+    {
+        var agora = new DateTime(2026, 11, 18, 12, 0, 0);
+        Assert.Equal(UpdateUiKind.Idle, TrayApp.InitialUpdateState(new Settings(CheckUpdates: true, LastUpdateCheck: null), agora, "0.2.0").Kind);
+        Assert.Equal(UpdateUiKind.Idle, TrayApp.InitialUpdateState(new Settings(CheckUpdates: true, LastUpdateCheck: agora.AddDays(-2)), agora, "0.2.0").Kind);
+        Assert.Equal(UpdateUiKind.UpToDate, TrayApp.InitialUpdateState(new Settings(CheckUpdates: true, LastUpdateCheck: agora.AddHours(-2)), agora, "0.2.0").Kind);
+        Assert.Equal(UpdateUiKind.Disabled, TrayApp.InitialUpdateState(new Settings(CheckUpdates: false, LastUpdateCheck: null), agora, "0.2.0").Kind);
     }
 
     [Fact]

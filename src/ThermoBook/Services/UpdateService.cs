@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Net;
 using System.Net.Http.Headers;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -50,9 +51,20 @@ internal sealed record AppVersion(int Major, int Minor, int Patch, string[] Pre)
 /// <summary>Release mais nova com instalador. <paramref name="Sha256"/> (hex minúsculo) vem do <c>digest</c> da API; null = a API não deu.</summary>
 internal sealed record UpdateInfo(AppVersion Version, string Tag, string DownloadUrl, string FileName, long Size, string? Sha256, string PageUrl);
 
+/// <summary>Resultado tipado da consulta de atualizações no GitHub.</summary>
+internal enum UpdateCheckStatus { UpToDate, Available, Failed }
+
+/// <summary>Retorno de <see cref="UpdateService.CheckAsync"/>, distinguindo em dia, nova versão disponível e falha legível em PT-BR.</summary>
+internal sealed record UpdateCheckResult(UpdateCheckStatus Status, UpdateInfo? Info = null, string? Error = null)
+{
+    public static UpdateCheckResult UpToDate() => new(UpdateCheckStatus.UpToDate);
+    public static UpdateCheckResult Available(UpdateInfo info) => new(UpdateCheckStatus.Available, Info: info);
+    public static UpdateCheckResult Failed(string error) => new(UpdateCheckStatus.Failed, Error: error);
+}
+
 /// <summary>
 /// Atualização automática, parte 1 (fase 17): pergunta à API de Releases do GitHub se há versão mais nova. Não baixa nem instala nada.
-/// Nenhum dado do usuário vai junto (User-Agent genérico). Sem rede ou resposta estranha: devolve null, em silêncio.
+/// Nenhum dado do usuário vai junto (User-Agent genérico). Erros voltam como <see cref="UpdateCheckStatus.Failed"/> com motivo claro em PT-BR.
 /// </summary>
 internal static class UpdateService
 {
@@ -69,9 +81,10 @@ internal static class UpdateService
     /// <param name="current">Versão em uso (ex.: <c>Application.ProductVersion</c>).</param>
     /// <param name="includeBeta">Considera também os pré-lançamentos.</param>
     /// <param name="handler">Só nos testes: troca a rede.</param>
-    internal static async Task<UpdateInfo?> CheckAsync(string current, bool includeBeta, HttpMessageHandler? handler = null, CancellationToken cancel = default)
+    internal static async Task<UpdateCheckResult> CheckAsync(string current, bool includeBeta, HttpMessageHandler? handler = null, CancellationToken cancel = default)
     {
-        if (AppVersion.Parse(current) is not { } mine) return null;
+        if (AppVersion.Parse(current) is not { } mine)
+            return UpdateCheckResult.Failed("Não foi possível identificar a versão atual do aplicativo.");
         try
         {
             using var http = handler is null ? new HttpClient() : new HttpClient(handler, disposeHandler: false);
@@ -79,14 +92,38 @@ internal static class UpdateService
             http.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("ThermoBook", "1"));
             http.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/vnd.github+json"));
             using var response = await http.GetAsync(ReleasesUrl, cancel);
-            if (!response.IsSuccessStatusCode) return null; // inclui limite de consultas (403) e 404
-            return Pick(await response.Content.ReadAsStringAsync(cancel), mine, includeBeta);
+            if (!response.IsSuccessStatusCode)
+                return UpdateCheckResult.Failed(FormatHttpError(response.StatusCode));
+            var info = Pick(await response.Content.ReadAsStringAsync(cancel), mine, includeBeta);
+            return info is not null ? UpdateCheckResult.Available(info) : UpdateCheckResult.UpToDate();
         }
-        catch (Exception e) when (e is HttpRequestException or TaskCanceledException or OperationCanceledException or JsonException or InvalidOperationException)
+        catch (TaskCanceledException) when (!cancel.IsCancellationRequested)
         {
-            return null;
+            return UpdateCheckResult.Failed("Tempo esgotado ao consultar o GitHub. Tente novamente.");
+        }
+        catch (HttpRequestException)
+        {
+            return UpdateCheckResult.Failed("Sem conexão com a internet ou falha ao acessar o GitHub.");
+        }
+        catch (JsonException)
+        {
+            return UpdateCheckResult.Failed("Resposta inválida da API de Releases do GitHub.");
+        }
+        catch (InvalidOperationException)
+        {
+            return UpdateCheckResult.Failed("Não foi possível consultar as atualizações agora.");
         }
     }
+
+    private static string FormatHttpError(HttpStatusCode status) => status switch
+    {
+        HttpStatusCode.Forbidden or HttpStatusCode.TooManyRequests =>
+            $"Limite de consultas do GitHub atingido (HTTP {(int)status}). Tente novamente mais tarde.",
+        HttpStatusCode.NotFound =>
+            "Página de Releases não encontrada no GitHub (HTTP 404).",
+        _ =>
+            $"Erro ao consultar o GitHub (HTTP {(int)status}). Tente novamente mais tarde.",
+    };
 
     /// <summary>Da lista de releases da API, a mais nova que <paramref name="mine"/> e que tenha instalador; null se nenhuma.</summary>
     internal static UpdateInfo? Pick(string json, AppVersion mine, bool includeBeta)
