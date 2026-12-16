@@ -1319,9 +1319,10 @@ public class SensorServiceTests
     [InlineData(false, 400, 1600)]
     [InlineData(false, 3000, 100)]
     [InlineData(true, -50, 1000)]
-    public void RemainingWaitMs_compensa_duracao_da_leitura_com_piso_de_100ms(bool uiVisible, long elapsedMs, int expectedWaitMs)
+    public void RemainingWaitMs_compensa_duracao_da_leitura_com_piso_de_100ms(bool activeCadence, long elapsedMs, int expectedWaitMs)
     {
-        Assert.Equal(expectedWaitMs, SensorService.RemainingWaitMs(uiVisible, elapsedMs));
+        var demand = activeCadence ? SensorDemand.ActiveCadence : SensorDemand.None;
+        Assert.Equal(expectedWaitMs, SensorService.RemainingWaitMs(demand, elapsedMs));
     }
 
     [Fact]
@@ -1339,7 +1340,7 @@ public class SensorServiceTests
         int cpuCalls = 0, gpuEngineCalls = 0, gpuMemCalls = 0, diskCalls = 0, thermalCalls = 0;
 
         var hidden = SensorService.ReadCore(
-            uiVisible: false,
+            demand: SensorDemand.None,
             readCpu: () => { cpuCalls++; return new CpuSample(30, 100, 2400); },
             readGpuEngines: () => { gpuEngineCalls++; return [("pid_1_luid_0x0_eng_0_engtype_3D", 12)]; },
             readGpuMemory: () => { gpuMemCalls++; return [2e9]; },
@@ -1369,7 +1370,7 @@ public class SensorServiceTests
         Assert.DoesNotContain("NaN", string.Join("\n", flyoutLines.Select(l => l.Text)));
 
         var visible = SensorService.ReadCore(
-            uiVisible: true,
+            demand: SensorDemand.All,
             readCpu: () => { cpuCalls++; return new CpuSample(30, 100, 2400); },
             readGpuEngines: () => { gpuEngineCalls++; return [("pid_1_luid_0x0_eng_0_engtype_3D", 12)]; },
             readGpuMemory: () => { gpuMemCalls++; return [2e9]; },
@@ -1410,7 +1411,7 @@ public class SensorServiceTests
     {
         int hiddenScheduled = 0;
         var hidden = SensorService.ReadCore(
-            uiVisible: false,
+            demand: SensorDemand.None,
             readCpu: () => new CpuSample(25, 100, 2400),
             readGpuEngines: () => [("pid_1_luid_0x0_eng_0_engtype_3D", 10)],
             readGpuMemory: () => [2e9],
@@ -1426,7 +1427,7 @@ public class SensorServiceTests
 
         int visibleScheduled = 0;
         var visible = SensorService.ReadCore(
-            uiVisible: true,
+            demand: SensorDemand.All,
             readCpu: () => new CpuSample(25, 100, 2400),
             readGpuEngines: () => [("pid_1_luid_0x0_eng_0_engtype_3D", 10)],
             readGpuMemory: () => [2e9],
@@ -1550,7 +1551,8 @@ public class SensorServiceTests
                 return sample;
             },
             nvidia: new NvidiaSensor(() => api),
-            joinTimeoutMs: 5000);
+            joinTimeoutMs: 5000,
+            initialDemand: SensorDemand.All);
 
         Assert.True(firstReadDone.Wait(TimeSpan.FromSeconds(10)));
         Assert.True(SpinWait.SpinUntil(() => svc.Latest is { GpuTemp: 62 }, TimeSpan.FromSeconds(10)));
@@ -1580,7 +1582,7 @@ public class SensorServiceTests
         int loopThreadId = 0;
 
         var service = new SensorService(
-            readSnapshot: _ =>
+            readSnapshot: (_, _) =>
             {
                 loopThreadId = Environment.CurrentManagedThreadId;
                 int n = Interlocked.Increment(ref pollCount);
@@ -1596,14 +1598,15 @@ public class SensorServiceTests
                 return new Snapshot(10, 2.4, 100, 5, 5, 0, 0, 8e9, 16e9, 0, 0, 0, 100e9, [50]);
             },
             nvidia: new NvidiaSensor(() => nvmlApi),
-            joinTimeoutMs: 50);
+            joinTimeoutMs: 50,
+            initialDemand: SensorDemand.All);
 
         try
         {
             Assert.True(firstPollDone.Wait(TimeSpan.FromSeconds(10)));
             // Acorda a segunda coleta imediatamente e aguarda a thread bloquear dentro dela.
-            service.SetUiVisible(false);
-            service.SetUiVisible(true);
+            service.SetDemand(SensorDemand.None);
+            service.SetDemand(SensorDemand.All);
             Assert.True(blockedInSecondPoll.Wait(TimeSpan.FromSeconds(10)));
 
             int readsBeforeDispose = Volatile.Read(ref nvmlApi.ReadCalls);
@@ -1611,7 +1614,7 @@ public class SensorServiceTests
             // Dispose expira no Join(50), não deve lançar nem descartar a NVML enquanto a thread está viva.
             service.Dispose();
             service.Dispose(); // idempotente
-            service.SetUiVisible(true); // chamada concorrente/pós-Dispose não lança
+            service.SetDemand(SensorDemand.All); // chamada concorrente/pós-Dispose não lança
 
             Assert.Equal(0, Volatile.Read(ref nvmlApi.DisposeCalls));
             Assert.False(service.IsWakeDisposed);
@@ -1649,26 +1652,26 @@ public class SensorServiceTests
     public void WmiSession_registra_erros_transitorios_e_COM_desabilita_InvalidClass_e_limpa_ao_recuperar()
     {
         var sessions = new SensorService.WmiSessions();
-        Assert.Null(sessions.ActiveError(includeUiOnlySensors: true));
+        Assert.Null(sessions.ActiveError(SensorDemand.All));
 
         sessions.Thermal.RecordManagementError(ManagementStatus.Timedout);
         Assert.False(sessions.Thermal.IsDisabled);
         Assert.Equal("Tempo esgotado ao ler temperatura via WMI.", sessions.Thermal.LastError);
-        Assert.Equal("Tempo esgotado ao ler temperatura via WMI.", sessions.ActiveError(includeUiOnlySensors: false));
+        Assert.Equal("Tempo esgotado ao ler temperatura via WMI.", sessions.ActiveError(SensorDemand.None));
 
         sessions.Disk.RecordComError();
         Assert.Equal("Falha de comunicação WMI ao ler disco.", sessions.Disk.LastError);
-        Assert.DoesNotContain("disco", sessions.ActiveError(includeUiOnlySensors: false)!);
-        Assert.Contains("disco", sessions.ActiveError(includeUiOnlySensors: true)!);
+        Assert.DoesNotContain("disco", sessions.ActiveError(SensorDemand.None)!);
+        Assert.Contains("disco", sessions.ActiveError(SensorDemand.All)!);
 
         sessions.Thermal.ClearError();
         sessions.Disk.ClearError();
-        Assert.Null(sessions.ActiveError(includeUiOnlySensors: true));
+        Assert.Null(sessions.ActiveError(SensorDemand.All));
 
         sessions.GpuEngines.RecordManagementError(ManagementStatus.InvalidClass);
         Assert.True(sessions.GpuEngines.IsDisabled);
         Assert.Null(sessions.GpuEngines.LastError);
-        Assert.Null(sessions.ActiveError(includeUiOnlySensors: true));
+        Assert.Null(sessions.ActiveError(SensorDemand.All));
     }
 
     [Fact]
@@ -1679,7 +1682,7 @@ public class SensorServiceTests
         int call = 0;
 
         using var service = new SensorService(
-            readSnapshot: _ =>
+            readSnapshot: (_, _) =>
             {
                 if (Interlocked.Increment(ref call) == 1)
                 {
@@ -1690,15 +1693,16 @@ public class SensorServiceTests
                 return new Snapshot(10, 2.4, 100, 5, 5, 0, 0, 8e9, 16e9, 0, 0, 0, 100e9, [50]);
             },
             nvidia: new NvidiaSensor(() => null),
-            joinTimeoutMs: 500);
+            joinTimeoutMs: 500,
+            initialDemand: SensorDemand.All);
 
         Assert.True(failed.Wait(TimeSpan.FromSeconds(10)));
         SpinWait.SpinUntil(() => service.LastError is not null, TimeSpan.FromSeconds(10));
         Assert.Equal("Falha simulada no WMI", service.LastError);
 
         // Acorda o loop para a segunda leitura bem-sucedida.
-        service.SetUiVisible(false);
-        service.SetUiVisible(true);
+        service.SetDemand(SensorDemand.None);
+        service.SetDemand(SensorDemand.All);
 
         Assert.True(recovered.Wait(TimeSpan.FromSeconds(10)));
         SpinWait.SpinUntil(() => service.Latest is not null && service.LastError is null, TimeSpan.FromSeconds(10));
@@ -1833,7 +1837,7 @@ public class SensorServiceTests
         var seenDemands = new System.Collections.Concurrent.ConcurrentQueue<SensorDemand>();
 
         using var service = new SensorService(
-            readSnapshot: demand =>
+            readSnapshot: (demand, _) =>
             {
                 seenDemands.Enqueue(demand);
                 pollSeen.Set();
@@ -1937,6 +1941,7 @@ public class SensorServiceTests
                 },
                 nvidia: new NvidiaSensor(() => nvmlApi),
                 joinTimeoutMs: 5000,
+                initialDemand: SensorDemand.All,
                 onSnapshot: snap =>
                 {
                     callbackThreadId = Environment.CurrentManagedThreadId;
@@ -1955,9 +1960,9 @@ public class SensorServiceTests
             Assert.NotNull(service.Latest);
             Assert.Equal(62, service.Latest!.GpuTemp);
             // Acorda a segunda coleta (simulando transicao de visibilidade).
-            service.SetUiVisible(false);
+            service.SetDemand(SensorDemand.None);
             allowSecond.Set();
-            service.SetUiVisible(true);
+            service.SetDemand(SensorDemand.All);
             Assert.True(twoRecorded.Wait(TimeSpan.FromSeconds(10)));
 
             service.Dispose();
@@ -2002,6 +2007,7 @@ public class SensorServiceTests
             },
             nvidia: new NvidiaSensor(() => nvmlApi),
             joinTimeoutMs: 2000,
+            initialDemand: SensorDemand.All,
             onSnapshot: _ =>
             {
                 int c = Interlocked.Increment(ref callbacks);
@@ -2010,8 +2016,8 @@ public class SensorServiceTests
             });
 
         Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref callbacks) >= 1, TimeSpan.FromSeconds(10)));
-        service.SetUiVisible(false);
-        service.SetUiVisible(true);
+        service.SetDemand(SensorDemand.None);
+        service.SetDemand(SensorDemand.All);
         Assert.True(secondCallback.Wait(TimeSpan.FromSeconds(10)));
 
         Assert.Null(service.LastError);
@@ -2042,6 +2048,7 @@ public class SensorServiceTests
                 },
                 nvidia: new NvidiaSensor(() => nvmlApi),
                 joinTimeoutMs: 10_000,
+                initialDemand: SensorDemand.All,
                 onSnapshot: snap =>
                 {
                     enteredCallback.Set();
@@ -4896,62 +4903,64 @@ public class AutoModeTests
     [InlineData(true, true, new[] { "handbrake" }, "Frio")] // temperatura alta vence o programa
     public void Target_segue_a_prioridade(bool tomada, bool quente, string[] abertos, string esperado)
     {
-        Assert.Equal(esperado, Nome(AutoMode.Target(Regras, tomada, quente, abertos)));
+        Assert.Equal(esperado, Nome(AutoMode.Target(Regras, tomada, quente, AutoMode.NormalizeSet(abertos))));
     }
 
     [Fact]
     public void Regra_sem_modo_ou_com_modo_desconhecido_nao_vale()
     {
         var regras = Regras with { OnBattery = null, Programs = [new("ffmpeg", "Turbo"), new("x", "Alto")] };
-        Assert.Null(AutoMode.Target(regras, onAc: false, hot: false, ["ffmpeg"]));
-        Assert.Equal("Alto", Nome(AutoMode.Target(regras, false, false, ["ffmpeg", "x.exe"])));
+        Assert.Null(AutoMode.Target(regras, onAc: false, hot: false, AutoMode.NormalizeSet(["ffmpeg"])));
+        Assert.Equal("Alto", Nome(AutoMode.Target(regras, false, false, AutoMode.NormalizeSet(["ffmpeg", "x.exe"]))));
     }
 
     [Fact]
     public void Regras_vazias_nao_pedem_nada()
     {
         var vazias = new AutoRules(Enabled: true, OnBattery: null, OnAc: null);
-        Assert.Null(AutoMode.Target(vazias, true, false, ["ffmpeg"]));
-        Assert.Null(new AutoMode().Decide(vazias, true, false, ["ffmpeg"]));
+        var comFfmpeg = AutoMode.NormalizeSet(["ffmpeg"]);
+        Assert.Null(AutoMode.Target(vazias, true, false, comFfmpeg));
+        Assert.Null(new AutoMode().Decide(vazias, true, false, comFfmpeg));
     }
 
     [Fact]
     public void So_pede_troca_quando_o_modo_desejado_muda()
     {
         var auto = new AutoMode();
-        Assert.Equal("Equilibrado", Nome(auto.Decide(Regras, true, false, [])));
-        Assert.Null(auto.Decide(Regras, true, false, [])); // nada mudou: não reaplica (troca manual continua valendo)
-        Assert.Equal("Frio", Nome(auto.Decide(Regras, true, false, ["ffmpeg"])));
-        Assert.Null(auto.Decide(Regras, false, false, ["ffmpeg"])); // tirou da tomada, mas o programa ainda manda: Frio de novo não
-        Assert.Equal("Economia", Nome(auto.Decide(Regras, false, false, [])));
+        var comFfmpeg = AutoMode.NormalizeSet(["ffmpeg"]);
+        Assert.Equal("Equilibrado", Nome(auto.Decide(Regras, true, false, AutoMode.EmptyProcessSet)));
+        Assert.Null(auto.Decide(Regras, true, false, AutoMode.EmptyProcessSet)); // nada mudou: não reaplica (troca manual continua valendo)
+        Assert.Equal("Frio", Nome(auto.Decide(Regras, true, false, comFfmpeg)));
+        Assert.Null(auto.Decide(Regras, false, false, comFfmpeg)); // tirou da tomada, mas o programa ainda manda: Frio de novo não
+        Assert.Equal("Economia", Nome(auto.Decide(Regras, false, false, AutoMode.EmptyProcessSet)));
     }
 
     [Fact]
     public void Temperatura_alta_segura_o_frio_e_depois_volta()
     {
         var auto = new AutoMode();
-        auto.Decide(Regras, true, false, []);
-        Assert.Equal("Frio", Nome(auto.Decide(Regras, true, true, [])));
-        Assert.Equal("Equilibrado", Nome(auto.Decide(Regras, true, false, [])));
+        auto.Decide(Regras, true, false, AutoMode.EmptyProcessSet);
+        Assert.Equal("Frio", Nome(auto.Decide(Regras, true, true, AutoMode.EmptyProcessSet)));
+        Assert.Equal("Equilibrado", Nome(auto.Decide(Regras, true, false, AutoMode.EmptyProcessSet)));
     }
 
     [Fact]
     public void Desligado_nao_pede_nada_e_ao_religar_aplica_de_novo()
     {
         var auto = new AutoMode();
-        Assert.Null(auto.Decide(null, true, false, []));
-        Assert.Null(auto.Decide(Regras with { Enabled = false }, true, false, []));
-        Assert.Equal("Equilibrado", Nome(auto.Decide(Regras, true, false, [])));
-        auto.Decide(Regras with { Enabled = false }, true, false, []);
-        Assert.Equal("Equilibrado", Nome(auto.Decide(Regras, true, false, []))); // mesmo modo de antes, mas religou
+        Assert.Null(auto.Decide(null, true, false, AutoMode.EmptyProcessSet));
+        Assert.Null(auto.Decide(Regras with { Enabled = false }, true, false, AutoMode.EmptyProcessSet));
+        Assert.Equal("Equilibrado", Nome(auto.Decide(Regras, true, false, AutoMode.EmptyProcessSet)));
+        auto.Decide(Regras with { Enabled = false }, true, false, AutoMode.EmptyProcessSet);
+        Assert.Equal("Equilibrado", Nome(auto.Decide(Regras, true, false, AutoMode.EmptyProcessSet))); // mesmo modo de antes, mas religou
     }
 
     [Fact]
     public void Editar_as_regras_aplica_se_o_modo_desejado_mudar()
     {
         var auto = new AutoMode();
-        auto.Decide(Regras, true, false, []);
-        Assert.Equal("Alto", Nome(auto.Decide(Regras with { OnAc = "Alto" }, true, false, [])));
+        auto.Decide(Regras, true, false, AutoMode.EmptyProcessSet);
+        Assert.Equal("Alto", Nome(auto.Decide(Regras with { OnAc = "Alto" }, true, false, AutoMode.EmptyProcessSet)));
     }
 
     [Fact]
@@ -4965,25 +4974,23 @@ public class AutoModeTests
     }
 
     [Fact]
-    public void NormalizeSet_e_sobrecargas_IReadOnlySet_batem_com_IEnumerable()
+    public void NormalizeSet_normaliza_nomes_e_funciona_com_Target_e_Decide()
     {
-        var casos = new (bool Tomada, bool Quente, string[] Abertos)[]
+        var casos = new (bool Tomada, bool Quente, string[] Abertos, string Esperado)[]
         {
-            (false, false, []),
-            (true, false, []),
-            (true, false, ["explorer", "ffmpeg"]),
-            (false, false, [" FFMPEG.EXE "]),
-            (true, false, ["handbrake.exe"]),
-            (true, false, ["handbrake", "ffmpeg"]),
-            (true, true, ["handbrake"]),
+            (false, false, [], "Economia"),
+            (true, false, [], "Equilibrado"),
+            (true, false, ["explorer", "ffmpeg"], "Frio"),
+            (false, false, [" FFMPEG.EXE "], "Frio"),
+            (true, false, ["handbrake.exe"], "Máximo"),
+            (true, false, ["handbrake", "ffmpeg"], "Frio"),
+            (true, true, ["handbrake"], "Frio"),
         };
 
-        foreach (var (tomada, quente, abertos) in casos)
+        foreach (var (tomada, quente, abertos, esperado) in casos)
         {
             var conjunto = abertos.Length == 0 ? AutoMode.EmptyProcessSet : AutoMode.NormalizeSet(abertos);
-            Assert.Equal(
-                Nome(AutoMode.Target(Regras, tomada, quente, abertos)),
-                Nome(AutoMode.Target(Regras, tomada, quente, conjunto)));
+            Assert.Equal(esperado, Nome(AutoMode.Target(Regras, tomada, quente, conjunto)));
         }
 
         var auto = new AutoMode();
@@ -4995,24 +5002,6 @@ public class AutoModeTests
         Assert.Equal("Economia", Nome(auto.Decide(Regras, false, false, AutoMode.EmptyProcessSet)));
         Assert.Null(auto.Decide(Regras with { Enabled = false }, false, false, AutoMode.EmptyProcessSet));
         Assert.Equal("Economia", Nome(auto.Decide(Regras, false, false, AutoMode.EmptyProcessSet)));
-    }
-
-    [Fact]
-    public void Target_sem_regras_de_programa_retorna_antes_de_ler_processos()
-    {
-        static IEnumerable<string> NuncaIterar()
-        {
-            throw new InvalidOperationException("Não deveria iterar processos sem regras de programa.");
-#pragma warning disable CS0162
-            yield break;
-#pragma warning restore CS0162
-        }
-
-        var semProgramasNull = new AutoRules(Enabled: true, OnBattery: "Economia", OnAc: "Equilibrado", Programs: null);
-        var semProgramasVazio = new AutoRules(Enabled: true, OnBattery: "Economia", OnAc: "Equilibrado", Programs: []);
-
-        Assert.Equal("Equilibrado", Nome(AutoMode.Target(semProgramasNull, onAc: true, hot: false, NuncaIterar())));
-        Assert.Equal("Economia", Nome(AutoMode.Target(semProgramasVazio, onAc: false, hot: false, NuncaIterar())));
     }
 
     private static string TempFile() => Path.Combine(Path.GetTempPath(), "thermobook-tests", Guid.NewGuid() + ".json");
@@ -5068,14 +5057,14 @@ public class AutoModeTests
     {
         var auto = new AutoMode();
         Assert.False(auto.Reset());
-        Assert.Equal("Equilibrado", Nome(auto.Decide(Regras, true, false, [])));
+        Assert.Equal("Equilibrado", Nome(auto.Decide(Regras, true, false, AutoMode.EmptyProcessSet)));
         Assert.Equal("Equilibrado", Nome(auto.Wanted));
 
         Assert.True(auto.Reset());
         Assert.Null(auto.Wanted);
         Assert.False(auto.Reset()); // chamadas repetidas com AutoMode desligado não sinalizam mudança
 
-        Assert.Equal("Equilibrado", Nome(auto.Decide(Regras, true, false, [])));
+        Assert.Equal("Equilibrado", Nome(auto.Decide(Regras, true, false, AutoMode.EmptyProcessSet)));
     }
 }
 
@@ -5487,34 +5476,37 @@ public class AccessibilityAndNavigationTests
     [Fact]
     public void TrayApp_PrepareTrayText_pula_escritas_quando_texto_nao_muda_e_respeita_limite_de_127()
     {
+        static Snapshot Snap(double temp, double cpu, double gpu, double ramPercent) =>
+            new(cpu, 2.4, 100, gpu, gpu, 0, 0, ramPercent, 100, 0, 0, 0, 100e9, [temp]);
+
         string? shownStatus = null;
         string? shownTip = null;
 
-        var first = TrayApp.PrepareTrayText(65, 20.1, 10.2, 45.3, "Equilibrado", ref shownStatus, ref shownTip);
+        var first = TrayApp.PrepareTrayText(Snap(65, 20.1, 10.2, 45.3), "Equilibrado", sensorError: null, ref shownStatus, ref shownTip);
         Assert.True(first.StatusChanged);
         Assert.True(first.TipChanged);
         Assert.Equal("65 °C · CPU 20% · GPU 10% · RAM 45%", first.Summary);
         Assert.Equal("ThermoBook - 65 °C\nCPU 20% · GPU 10% · RAM 45%\nPerfil: Equilibrado", first.Tip);
 
         // Valores que arredondam para o mesmo texto não devem disparar escrita.
-        var unchanged = TrayApp.PrepareTrayText(65, 20.4, 10.1, 45.4, "Equilibrado", ref shownStatus, ref shownTip);
+        var unchanged = TrayApp.PrepareTrayText(Snap(65, 20.4, 10.1, 45.4), "Equilibrado", sensorError: null, ref shownStatus, ref shownTip);
         Assert.False(unchanged.StatusChanged);
         Assert.False(unchanged.TipChanged);
 
         // Mudança apenas no rótulo do perfil atualiza só o tooltip da bandeja.
-        var profileChanged = TrayApp.PrepareTrayText(65, 20.4, 10.1, 45.4, "Frio · automático", ref shownStatus, ref shownTip);
+        var profileChanged = TrayApp.PrepareTrayText(Snap(65, 20.4, 10.1, 45.4), "Frio · automático", sensorError: null, ref shownStatus, ref shownTip);
         Assert.False(profileChanged.StatusChanged);
         Assert.True(profileChanged.TipChanged);
         Assert.Contains("Perfil: Frio · automático", profileChanged.Tip);
 
         // Tooltip maior que 127 caracteres é cortado antes da comparação.
         string longProfile = new('A', 140);
-        var clipped = TrayApp.PrepareTrayText(65, 20.4, 10.1, 45.4, longProfile, ref shownStatus, ref shownTip);
+        var clipped = TrayApp.PrepareTrayText(Snap(65, 20.4, 10.1, 45.4), longProfile, sensorError: null, ref shownStatus, ref shownTip);
         Assert.False(clipped.StatusChanged);
         Assert.True(clipped.TipChanged);
         Assert.Equal(127, clipped.Tip.Length);
 
-        var clippedAgain = TrayApp.PrepareTrayText(65, 20.4, 10.1, 45.4, longProfile + "BBB", ref shownStatus, ref shownTip);
+        var clippedAgain = TrayApp.PrepareTrayText(Snap(65, 20.4, 10.1, 45.4), longProfile + "BBB", sensorError: null, ref shownStatus, ref shownTip);
         Assert.False(clippedAgain.StatusChanged);
         Assert.False(clippedAgain.TipChanged);
     }
@@ -5959,9 +5951,6 @@ public class BackgroundTimersTests
         Assert.False(BackgroundTimers.ShouldPollProcesses(new Settings(Auto: new AutoRules(Enabled: true, Programs: []))));
         Assert.True(BackgroundTimers.ShouldPollProcesses(new Settings(Auto: new AutoRules(Enabled: true, Programs: [new("ffmpeg", "Frio")]))));
 
-        Assert.False(BackgroundTimers.ShouldRecordHistory(new Settings(History: false)));
-        Assert.True(BackgroundTimers.ShouldRecordHistory(new Settings(History: true)));
-
         Assert.Equal((Timeout.Infinite, Timeout.Infinite), BackgroundTimers.Schedule(false, 0, 5000));
         Assert.Equal((0, 5000), BackgroundTimers.Schedule(true, 0, 5000));
         Assert.Equal((Timeout.Infinite, Timeout.Infinite), BackgroundTimers.Schedule(false, 1000, 1000));
@@ -5997,39 +5986,6 @@ public class BackgroundTimersTests
     }
 
     [Fact]
-    public async Task TryRunExclusive_descarta_chamadas_sobrepostas_e_libera_apos_termino_ou_erro()
-    {
-        int busy = 0;
-        int runs = 0;
-        using var entered = new ManualResetEventSlim(false);
-        using var release = new ManualResetEventSlim(false);
-
-        // Thread dedicada: não depende do thread pool, que pode estar ocupado por outros testes em paralelo.
-        var first = Task.Factory.StartNew(() => BackgroundTimers.TryRunExclusive(ref busy, () =>
-        {
-            Interlocked.Increment(ref runs);
-            entered.Set();
-            release.Wait(15_000);
-        }), CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
-
-        Assert.True(entered.Wait(10_000));
-        bool overlapped = BackgroundTimers.TryRunExclusive(ref busy, () => Interlocked.Increment(ref runs));
-        Assert.False(overlapped);
-        Assert.Equal(1, Volatile.Read(ref runs));
-
-        release.Set();
-        Assert.True(await first);
-
-        // Após terminar (mesmo com exceção), a próxima execução volta a ser aceita.
-        Assert.Throws<InvalidOperationException>(() =>
-            BackgroundTimers.TryRunExclusive(ref busy, () => throw new InvalidOperationException("falha simulada")));
-
-        bool afterError = BackgroundTimers.TryRunExclusive(ref busy, () => Interlocked.Increment(ref runs));
-        Assert.True(afterError);
-        Assert.Equal(2, Volatile.Read(ref runs));
-    }
-
-    [Fact]
     public async Task DrainAll_drena_timer_de_historico_antes_do_Flush_sem_gravacoes_tardias()
     {
         string dir = Path.Combine(Path.GetTempPath(), "thermobook-tests", "drain-hist-" + Guid.NewGuid().ToString("N"));
@@ -6048,14 +6004,19 @@ public class BackgroundTimersTests
             var timer = new System.Threading.Timer(_ =>
             {
                 if (Volatile.Read(ref exiting) != 0) return;
-                BackgroundTimers.TryRunExclusive(ref busy, () =>
+                if (Interlocked.CompareExchange(ref busy, 1, 0) != 0) return;
+                try
                 {
                     entered.Set();
                     release.Wait(TimeSpan.FromSeconds(15));
                     if (Volatile.Read(ref flushed) != 0)
                         Interlocked.Increment(ref writesAfterFlush);
                     history.Add(sampleTime, new HistorySample(65, 30, 15, double.NaN, 50, "Eficiência"));
-                });
+                }
+                finally
+                {
+                    Interlocked.Exchange(ref busy, 0);
+                }
             }, null, 0, 10);
 
             try
