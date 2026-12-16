@@ -38,10 +38,14 @@ internal sealed partial class MainForm : Form
     private string? _sensorError;
     private bool _dirty;
     private FormWindowState _lastWindowState = FormWindowState.Normal;
+    private bool _wasMonitorVisible;
 
     public PanelTab Tab { get; private set; }
 
-    private bool IsMonitorVisible => Visible && WindowState != FormWindowState.Minimized && Tab == PanelTab.Monitor;
+    internal bool IsMonitorVisible => Visible && WindowState != FormWindowState.Minimized && Tab == PanelTab.Monitor;
+
+    /// <summary>Disparado quando <see cref="IsMonitorVisible"/> muda (troca de aba, exibir/ocultar ou minimizar/restaurar).</summary>
+    internal event Action? MonitorVisibilityChanged;
 
     internal int MinCardHistoryCount => Math.Min(Math.Min(_temp.HistoryCount, _cpu.HistoryCount),
         Math.Min(Math.Min(_gpu.HistoryCount, _ram.HistoryCount), Math.Min(_disk.HistoryCount, _bat.HistoryCount)));
@@ -85,22 +89,36 @@ internal sealed partial class MainForm : Form
         else foreach (var c in new[] { _temp, _cpu, _gpu, _ram, _disk, _bat }) c.ShowDay(null, default);
     }
 
+    /// <summary>Última leitura assíncrona do histórico de 24 h (exposta para testes aguardarem o término).</summary>
+    internal Task LastDayLoadTask { get; private set; } = Task.CompletedTask;
+
     /// <summary>Lê os CSVs fora da thread da interface e entrega o resultado a <see cref="ApplyDay"/>.</summary>
     private void LoadDay()
     {
         var now = DateTime.Now;
         _dayLoaded = now;
-        Task.Run(() => _readHistory(now)).ContinueWith(t =>
+        LastDayLoadTask = Task.Run(() => _readHistory(now)).ContinueWith(t =>
         {
             if (t.IsFaulted || IsDisposed || !IsHandleCreated) return;
-            try { BeginInvoke(() => ApplyDay(t.Result, now)); } catch (InvalidOperationException) { } // fechou no meio
+            try
+            {
+                BeginInvoke(() =>
+                {
+                    if (IsDisposed) return;
+                    ApplyDay(t.Result, now);
+                });
+            }
+            catch (Exception ex) when (ex is ObjectDisposedException or InvalidOperationException)
+            {
+                // O painel já foi descartado ou perdeu o handle durante a leitura do histórico.
+            }
         });
     }
 
     /// <summary>Entrega a série de cada cartão que tem histórico (disco e bateria continuam ao vivo).</summary>
     internal void ApplyDay(IReadOnlyList<HistoryPoint> points, DateTime now)
     {
-        if (!DayMode) return; // o usuário voltou ao vivo antes de a leitura terminar
+        if (IsDisposed || !DayMode) return; // descartado ou o usuário voltou ao vivo antes de a leitura terminar
         List<(DateTime, double)> Of(Func<HistoryPoint, double> f) => [.. points.Select(p => (p.Time, f(p)))];
         _temp.ShowDay(Of(p => p.Temp), now);
         _cpu.ShowDay(Of(p => p.Cpu), now);
@@ -171,6 +189,7 @@ internal sealed partial class MainForm : Form
         {
             DropDownStyle = ComboBoxStyle.DropDownList, BackColor = CardBg, ForeColor = Fg,
             Width = 190, Margin = new Padding(4, 8, 14, 0),
+            AccessibleName = "Turbo Boost",
         };
         // Tema escuro nativo só nos controles que precisam: o modo escuro global do WinForms apaga as cores das bordas dos perfis.
         Theme.ApplyDarkComboBox(_turbo);
@@ -183,6 +202,7 @@ internal sealed partial class MainForm : Form
         {
             Minimum = 50, Maximum = 100, SmallChange = 5, LargeChange = 10, TickFrequency = 10,
             AutoSize = false, Width = 200, Height = 34, BackColor = Bg, Margin = new Padding(4, 6, 0, 0),
+            AccessibleName = "Limite da CPU em porcentagem",
         };
         var limitLabel = Lbl("100%", Fg);
         limitLabel.AutoSize = false;
@@ -299,6 +319,15 @@ internal sealed partial class MainForm : Form
         }
         ActiveControl = _tabButtons[(int)tab]; // o anel de foco acompanha a aba, mesmo quando ela é aberta pelo painel rápido
         if (tab == PanelTab.Monitor) RefreshMonitor();
+        NotifyMonitorVisibilityChanged();
+    }
+
+    private void NotifyMonitorVisibilityChanged()
+    {
+        bool now = IsMonitorVisible;
+        if (now == _wasMonitorVisible) return;
+        _wasMonitorVisible = now;
+        MonitorVisibilityChanged?.Invoke();
     }
 
     /// <summary>Calcula o índice da aba seguinte para as setas, Home e End na faixa de abas.</summary>
@@ -362,6 +391,7 @@ internal sealed partial class MainForm : Form
     {
         base.OnVisibleChanged(e);
         if (Visible) RefreshMonitor();
+        NotifyMonitorVisibilityChanged();
     }
 
     protected override void OnResize(EventArgs e)
@@ -371,6 +401,7 @@ internal sealed partial class MainForm : Form
         if (_lastWindowState == FormWindowState.Minimized && state != FormWindowState.Minimized)
             RefreshMonitor();
         _lastWindowState = state;
+        NotifyMonitorVisibilityChanged();
     }
 
     /// <summary>Acrescenta uma leitura aos cartões. Com o painel escondido, minimizado ou fora da aba Monitor, guarda só o histórico numérico.</summary>
@@ -607,20 +638,34 @@ internal sealed partial class MainForm : Form
         {
             _value.Text = value;
             _detail.Text = detail;
-            if (color is { } c) _value.ForeColor = _color = c;
+            bool colorChanged = false;
+            if (color is { } c)
+            {
+                colorChanged = c != _color;
+                _value.ForeColor = _color = c;
+            }
             AccessibleName = $"{_title}: {value}";
             AccessibleDescription = detail;
-            UpdateGraphAccessible();
-            _graph.InvalidateGraph();
+            if (_dayPoints is null)
+            {
+                UpdateGraphAccessible();
+                _graph.InvalidateGraph();
+            }
+            else if (colorChanged)
+            {
+                _graph.InvalidateGraph();
+            }
         }
 
         private List<(DateTime Time, double Value)>? _dayPoints;
+        private List<List<(DateTime Time, double Value)>>? _daySegments;
         private DateTime _dayNow;
 
         /// <summary>Série das últimas 24 h até <paramref name="now"/>; null volta ao gráfico ao vivo.</summary>
         public void ShowDay(List<(DateTime, double)>? points, DateTime now)
         {
             _dayPoints = points;
+            _daySegments = points is { Count: > 0 } ? HistoryReader.Segments(points) : null;
             _dayNow = now;
             UpdateGraphAccessible();
             _graph.InvalidateGraph();
@@ -667,7 +712,7 @@ internal sealed partial class MainForm : Form
             float X(DateTime t) => (float)(Math.Clamp((t - from).TotalMinutes / (24 * 60.0), 0, 1) * w);
             float Y(double v) => (float)(h - 1 - Math.Clamp((v - _min) / (_max - _min), 0, 1) * (h - 3));
             var (pen, fill) = SeriesTools();
-            foreach (var seg in HistoryReader.Segments(_dayPoints))
+            foreach (var seg in _daySegments ?? [])
             {
                 var pts = seg.Select(p => new PointF(X(p.Time), Y(p.Value))).ToArray();
                 if (pts.Length == 1) { g.FillEllipse(fill, pts[0].X - 2, pts[0].Y - 2, 4, 4); continue; }
