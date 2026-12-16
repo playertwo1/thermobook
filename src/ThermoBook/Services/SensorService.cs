@@ -118,50 +118,6 @@ internal sealed partial class SensorService : IDisposable
         _thread.Start();
     }
 
-    /// <summary>Só nos testes: injeta leitor por demanda (sem token), sensor NVIDIA e tempo limite de espera no encerramento.</summary>
-    internal SensorService(
-        Func<SensorDemand, Snapshot> readSnapshot,
-        NvidiaSensor nvidia,
-        int joinTimeoutMs = DefaultJoinTimeoutMs,
-        SensorDemand initialDemand = SensorDemand.None,
-        Action<Snapshot>? onSnapshot = null)
-        : this((demand, _) => readSnapshot(demand), nvidia, joinTimeoutMs, initialDemand, onSnapshot)
-    { }
-
-    /// <summary>Só nos testes: injeta leitor cancelável legado (booleano), sensor NVIDIA e tempo limite de espera no encerramento.</summary>
-    internal SensorService(
-        Func<bool, CancellationToken, Snapshot> readSnapshot,
-        NvidiaSensor? nvidia = null,
-        int joinTimeoutMs = DefaultJoinTimeoutMs)
-        : this((demand, ct) => readSnapshot(demand != SensorDemand.None, ct), nvidia, joinTimeoutMs, initialDemand: SensorDemand.All, onSnapshot: null)
-    { }
-
-    /// <summary>Só nos testes: injeta leitor cancelável legado (booleano) com callback de publicação.</summary>
-    internal SensorService(
-        Func<bool, CancellationToken, Snapshot> readSnapshot,
-        NvidiaSensor? nvidia,
-        int joinTimeoutMs,
-        Action<Snapshot>? onSnapshot)
-        : this((demand, ct) => readSnapshot(demand != SensorDemand.None, ct), nvidia, joinTimeoutMs, initialDemand: SensorDemand.All, onSnapshot: onSnapshot)
-    { }
-
-    /// <summary>Só nos testes: injeta leitor simples legado (booleano), sensor NVIDIA e tempo limite de espera no encerramento.</summary>
-    internal SensorService(
-        Func<bool, Snapshot> readSnapshot,
-        NvidiaSensor nvidia,
-        int joinTimeoutMs = DefaultJoinTimeoutMs)
-        : this((demand, _) => readSnapshot(demand != SensorDemand.None), nvidia, joinTimeoutMs, initialDemand: SensorDemand.All, onSnapshot: null)
-    { }
-
-    /// <summary>Só nos testes: injeta leitor simples legado (booleano) com callback de publicação.</summary>
-    internal SensorService(
-        Func<bool, Snapshot> readSnapshot,
-        NvidiaSensor nvidia,
-        int joinTimeoutMs,
-        Action<Snapshot>? onSnapshot)
-        : this((demand, _) => readSnapshot(demand != SensorDemand.None), nvidia, joinTimeoutMs, initialDemand: SensorDemand.All, onSnapshot: onSnapshot)
-    { }
-
     /// <summary>Calcula o perfil de coleta a partir dos consumidores de telemetria atualmente ativos.</summary>
     internal static SensorDemand ComputeDemand(bool monitorVisible, bool pillVisible, bool flyoutActive)
     {
@@ -191,9 +147,6 @@ internal sealed partial class SensorService : IDisposable
         return (int)Math.Max(MinPollWaitMs, remaining);
     }
 
-    internal static int RemainingWaitMs(bool uiVisible, long elapsedMs) =>
-        RemainingWaitMs(uiVisible ? SensorDemand.ActiveCadence : SensorDemand.None, elapsedMs);
-
     /// <summary>Atualiza os sensores e a cadência exigidos pelos consumidores visíveis, acordando a coleta quando há nova demanda.</summary>
     public void SetDemand(SensorDemand demand)
     {
@@ -203,9 +156,6 @@ internal sealed partial class SensorService : IDisposable
             try { _wake.Set(); } catch (ObjectDisposedException) { }
         }
     }
-
-    /// <summary>Atalho de compatibilidade: alterna entre todos os sensores ativos e modo em repouso.</summary>
-    internal void SetUiVisible(bool visible) => SetDemand(visible ? SensorDemand.All : SensorDemand.None);
 
     private void Loop()
     {
@@ -340,29 +290,6 @@ internal sealed partial class SensorService : IDisposable
             DiskWrite = needDisk ? snapshot.DiskWrite : double.NaN,
         };
     }
-
-    internal static Snapshot ReadCore(
-        bool uiVisible,
-        Func<CpuSample?> readCpu,
-        Func<IEnumerable<(string Name, double Util)>> readGpuEngines,
-        Func<IEnumerable<double>> readGpuMemory,
-        Func<MemorySample?> readMemory,
-        Func<DiskSample?> readDisk,
-        Func<double> readCFree,
-        Func<IEnumerable<double>> readThermal,
-        Action? onTaskScheduled = null,
-        CancellationToken cancellationToken = default) =>
-        ReadCore(
-            uiVisible ? SensorDemand.All : SensorDemand.None,
-            readCpu,
-            readGpuEngines,
-            readGpuMemory,
-            readMemory,
-            readDisk,
-            readCFree,
-            readThermal,
-            onTaskScheduled,
-            cancellationToken);
 
     internal static Snapshot ReadParallel(
         Func<CpuSample?> readCpu,
@@ -504,9 +431,6 @@ internal sealed partial class SensorService : IDisposable
         public WmiSession GpuMemory { get; } = new("memória da GPU");
         public WmiSession Disk { get; } = new("disco");
         public WmiSession Thermal { get; } = new("temperatura");
-
-        public string? ActiveError(bool includeUiOnlySensors) =>
-            ActiveError(includeUiOnlySensors ? SensorDemand.All : SensorDemand.None);
 
         public string? ActiveError(SensorDemand demand)
         {

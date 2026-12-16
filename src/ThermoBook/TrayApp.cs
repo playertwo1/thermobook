@@ -681,24 +681,6 @@ internal sealed class TrayApp : ApplicationContext
         return (statusChanged, summary, tipChanged, tip);
     }
 
-    /// <summary>Formata o status e o tooltip da bandeja (limitado a 127 caracteres) e indica o que mudou em relação ao que já está exibido.</summary>
-    internal static (bool StatusChanged, string Summary, bool TipChanged, string Tip) PrepareTrayText(
-        double temp, double cpuUse, double gpuUse, double ramPercent, string profileLabel,
-        ref string? shownStatus, ref string? shownTip)
-    {
-        string summary = $"{temp:0} °C · CPU {cpuUse:0}% · GPU {gpuUse:0}% · RAM {ramPercent:0}%";
-        string tip = $"ThermoBook - {temp:0} °C\nCPU {cpuUse:0}% · GPU {gpuUse:0}% · RAM {ramPercent:0}%\nPerfil: {profileLabel}";
-        if (tip.Length > 127) tip = tip[..127]; // limite do Windows para o tooltip
-
-        bool statusChanged = !string.Equals(shownStatus, summary, StringComparison.Ordinal);
-        if (statusChanged) shownStatus = summary;
-
-        bool tipChanged = !string.Equals(shownTip, tip, StringComparison.Ordinal);
-        if (tipChanged) shownTip = tip;
-
-        return (statusChanged, summary, tipChanged, tip);
-    }
-
     /// <summary>Monta o resumo do menu e o tooltip da bandeja (máx. 127 caracteres), cobrindo sensores ausentes e erros WMI.</summary>
     internal static (string StatusText, string TooltipText) FormatTrayStatus(Snapshot? s, string profileLabel, string? sensorError)
     {
