@@ -3835,6 +3835,220 @@ public class TweaksTests
         Assert.Equal("Agendamento salvo.", tela.ScheduleStatus.Text);
         Assert.All(acoes, b => Assert.True(b.Enabled));
     }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("   ")]
+    [InlineData("nao-e-data")]
+    [InlineData("00000000000000.000000+000")]
+    [InlineData("20261399000000.000000+000")]
+    public void ParseDmtfDate_devolve_nulo_para_data_vazia_ou_invalida(string? dmtf) =>
+        Assert.Null(Tweaks.ParseDmtfDate(dmtf));
+
+    [Fact]
+    public void ParseDmtfDate_interpreta_data_DMTF_valida()
+    {
+        var parsed = Tweaks.ParseDmtfDate("20261115070530.000000+000");
+        Assert.NotNull(parsed);
+        Assert.Contains("Assinaturas de ", Tweaks.DescribeDefender(true, true, parsed));
+    }
+
+    [Fact]
+    public async Task LoadInitialData_com_erro_no_Defender_mostra_fallback_sem_quebrar()
+    {
+        using var raiz = new Raiz();
+        using var tela = new ToolsPage(new(), _ => { }, raiz.Key,
+            elevated: _ => Task.FromResult(new TaskReport(TaskOutcome.Ok, "ok")),
+            listApps: () => Apps,
+            removeApp: _ => Task.CompletedTask,
+            defenderStatus: () => throw new InvalidOperationException("WMI indisponível"),
+            confirm: _ => true);
+
+        await tela.LoadInitialDataAsync();
+
+        Assert.Contains("Defender", tela.DefenderLabel.Text);
+        Assert.Contains("WMI indisponível", tela.DefenderLabel.Text);
+        Assert.Equal(Apps.Length, tela.AppBoxes.Count);
+    }
+
+    [Fact]
+    public async Task LoadInitialData_apos_descarte_termina_sem_lancar()
+    {
+        using var raiz = new Raiz();
+        var iniciar = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var liberar = new ManualResetEventSlim();
+        var tela = new ToolsPage(new(), _ => { }, raiz.Key,
+            elevated: _ => Task.FromResult(new TaskReport(TaskOutcome.Ok, "ok")),
+            listApps: () => { iniciar.TrySetResult(); liberar.Wait(); return Apps; },
+            removeApp: _ => Task.CompletedTask,
+            defenderStatus: () => { liberar.Wait(); return "Defender ativo."; },
+            confirm: _ => true);
+
+        var carga = tela.LoadInitialDataAsync();
+        await iniciar.Task;
+        tela.Dispose();
+        liberar.Set();
+        await carga;
+    }
+
+    [Fact]
+    public void RunMachine_propaga_falha_de_ApplyMachine_ou_Trim()
+    {
+        bool trimChamado = false;
+        var falhaEntrega = Tweaks.RunMachine(delivery: true, trim: false,
+            applyMachine: () => false,
+            runTrim: () => { trimChamado = true; return (true, "TRIM: C: ok."); });
+        Assert.Equal(TaskOutcome.Failed, falhaEntrega.Outcome);
+        Assert.Equal("Não consegui desligar o Delivery Optimization.", falhaEntrega.Message);
+        Assert.False(trimChamado);
+
+        bool entregaChamada = false;
+        var falhaTrim = Tweaks.RunMachine(delivery: false, trim: true,
+            applyMachine: () => { entregaChamada = true; return true; },
+            runTrim: () => (false, "TRIM falhou: acesso negado"));
+        Assert.Equal(TaskOutcome.Failed, falhaTrim.Outcome);
+        Assert.Equal("TRIM falhou: acesso negado", falhaTrim.Message);
+        Assert.False(entregaChamada);
+
+        var entregaOkTrimFalhou = Tweaks.RunMachine(delivery: true, trim: true,
+            applyMachine: () => true,
+            runTrim: () => (false, "TRIM falhou: erro WMI"));
+        Assert.Equal(TaskOutcome.Failed, entregaOkTrimFalhou.Outcome);
+        Assert.Equal("Delivery Optimization desligado. TRIM falhou: erro WMI", entregaOkTrimFalhou.Message);
+
+        var entregaFalhouTrimOk = Tweaks.RunMachine(delivery: true, trim: true,
+            applyMachine: () => false,
+            runTrim: () => (true, "TRIM: C: ok."));
+        Assert.Equal(TaskOutcome.Failed, entregaFalhouTrimOk.Outcome);
+        Assert.Equal("Não consegui desligar o Delivery Optimization. TRIM: C: ok.", entregaFalhouTrimOk.Message);
+
+        var ambosOk = Tweaks.RunMachine(delivery: true, trim: true,
+            applyMachine: () => true,
+            runTrim: () => (true, "TRIM: C: ok."));
+        Assert.Equal(TaskOutcome.Ok, ambosOk.Outcome);
+        Assert.Equal("Delivery Optimization desligado. TRIM: C: ok.", ambosOk.Message);
+    }
+
+    [Fact]
+    public async Task ApplyTweaks_mantem_caixas_de_maquina_marcadas_quando_tarefa_elevada_falha()
+    {
+        using var raiz = new Raiz();
+        using var tela = new ToolsPage(new(), _ => { }, raiz.Key,
+            elevated: _ => Task.FromResult(new TaskReport(TaskOutcome.Failed, "Delivery Optimization desligado. TRIM falhou: erro WMI")),
+            listApps: () => [], removeApp: _ => Task.CompletedTask, defenderStatus: () => "", confirm: _ => true);
+
+        var machine = Tweaks.All.First(t => t.Machine);
+        tela.TweakBoxes[machine].Checked = true;
+        tela.Trim.Checked = true;
+
+        await tela.ApplyTweaksAsync();
+
+        Assert.True(tela.TweakBoxes[machine].Checked);
+        Assert.True(tela.Trim.Checked);
+        Assert.Contains("TRIM falhou", tela.TweaksStatus.Text);
+    }
+
+    [Fact]
+    public async Task Handlers_assincronos_nao_quebram_apos_Dispose_e_agendamento_persiste_em_Ok()
+    {
+        using var raiz = new Raiz();
+
+        // CleanAsync após Dispose
+        {
+            var tcs = new TaskCompletionSource<TaskReport>();
+            var tela = new ToolsPage(new(), _ => { }, raiz.Key, elevated: _ => tcs.Task,
+                listApps: () => [], removeApp: _ => Task.CompletedTask, defenderStatus: () => "", confirm: _ => true);
+            var task = tela.CleanAsync();
+            tela.Dispose();
+            tcs.SetResult(new(TaskOutcome.Ok, "ok"));
+            await task;
+        }
+
+        // ApplyScheduleAsync após Dispose: ainda chama _setSchedule(chosen) em Ok
+        {
+            var tcs = new TaskCompletionSource<TaskReport>();
+            CleanupSchedule? salva = null;
+            var tela = new ToolsPage(new(), _ => { }, raiz.Key, elevated: _ => tcs.Task,
+                listApps: () => [], removeApp: _ => Task.CompletedTask, defenderStatus: () => "", confirm: _ => true,
+                getSchedule: () => salva, setSchedule: s => salva = s, readLog: () => null);
+            tela.ScheduleKind.SelectedIndex = 1;
+            tela.ScheduleDay.SelectedIndex = 2;
+            tela.ScheduleHour.Value = 10;
+            tela.ScheduleMinute.Value = 15;
+            var task = tela.ApplyScheduleAsync();
+            tela.Dispose();
+            tcs.SetResult(new(TaskOutcome.Ok, "Agendado"));
+            await task;
+            Assert.Equal(new CleanupSchedule(ScheduleFrequency.Weekly, 2, 10, 15), salva);
+        }
+
+        // ApplyTweaksAsync após Dispose
+        {
+            var tcs = new TaskCompletionSource<TaskReport>();
+            var tela = new ToolsPage(new(), _ => { }, raiz.Key, elevated: _ => tcs.Task,
+                listApps: () => [], removeApp: _ => Task.CompletedTask, defenderStatus: () => "", confirm: _ => true);
+            tela.Trim.Checked = true;
+            var task = tela.ApplyTweaksAsync();
+            tela.Dispose();
+            tcs.SetResult(new(TaskOutcome.Ok, "ok"));
+            await task;
+        }
+
+        // UndoAsync após Dispose
+        {
+            Assert.True(Tweaks.ApplyMachine(raiz.Key));
+            var tcs = new TaskCompletionSource<TaskReport>();
+            var tela = new ToolsPage(new(), _ => { }, raiz.Key, elevated: _ => tcs.Task,
+                listApps: () => [], removeApp: _ => Task.CompletedTask, defenderStatus: () => "", confirm: _ => true);
+            var machine = Tweaks.All.First(t => t.Machine);
+            tela.TweakBoxes[machine].Checked = true;
+            var task = tela.UndoAsync();
+            tela.Dispose();
+            tcs.SetResult(new(TaskOutcome.Ok, "ok"));
+            await task;
+        }
+
+        // RemoveAppsAsync após Dispose (sucesso e erro)
+        foreach (bool falhar in new[] { false, true })
+        {
+            var tcs = new TaskCompletionSource();
+            var tela = new ToolsPage(new(), _ => { }, raiz.Key,
+                elevated: _ => Task.FromResult(new TaskReport(TaskOutcome.Ok, "ok")),
+                listApps: () => [], removeApp: _ => tcs.Task, defenderStatus: () => "", confirm: _ => true);
+            tela.ShowApps(Apps);
+            tela.AppBoxes[0].Box.Checked = true;
+            tela.AppBoxes[1].Box.Checked = true;
+            var task = tela.RemoveAppsAsync();
+            tela.Dispose();
+            if (falhar) tcs.SetException(new InvalidOperationException("em uso"));
+            else tcs.SetResult();
+            await task;
+        }
+    }
+
+    [Fact]
+    public void SubHeaders_reutilizam_a_mesma_instancia_de_Font()
+    {
+        using var raiz = new Raiz();
+        using var tela1 = Tela(raiz, [], [], confirma: true);
+        using var tela2 = Tela(raiz, [], [], confirma: true);
+
+        static Label[] SubHeaders(ToolsPage p)
+        {
+            string[] titles = [Tweaks.Privacy, Tweaks.Performance, "Disco"];
+            var list = p.Controls.OfType<FlowLayoutPanel>().First(c => c != p.BottomBar);
+            return list.Controls.OfType<Label>().Where(l => titles.Contains(l.Text)).ToArray();
+        }
+
+        var subs1 = SubHeaders(tela1);
+        var subs2 = SubHeaders(tela2);
+        Assert.Equal(3, subs1.Length);
+        Assert.Equal(3, subs2.Length);
+        var shared = subs1[0].Font;
+        Assert.All(subs1, l => Assert.Same(shared, l.Font));
+        Assert.All(subs2, l => Assert.Same(shared, l.Font));
+    }
 }
 
 public class ScheduledCleanupTests

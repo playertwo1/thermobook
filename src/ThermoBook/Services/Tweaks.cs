@@ -131,13 +131,26 @@ internal static class Tweaks
     }
 
     /// <summary>Tarefa elevada: ajustes de máquina e/ou TRIM.</summary>
-    internal static TaskReport RunMachine(bool delivery, bool trim)
+    internal static TaskReport RunMachine(bool delivery, bool trim) =>
+        RunMachine(delivery, trim, () => ApplyMachine(Registry.LocalMachine), Trim);
+
+    internal static TaskReport RunMachine(bool delivery, bool trim, Func<bool> applyMachine, Func<(bool Ok, string Message)> runTrim)
     {
         var parts = new List<string>();
+        bool ok = true;
         if (delivery)
-            parts.Add(ApplyMachine(Registry.LocalMachine) ? "Delivery Optimization desligado." : "Não consegui desligar o Delivery Optimization.");
-        if (trim) parts.Add(Trim());
-        return new(TaskOutcome.Ok, string.Join(" ", parts));
+        {
+            bool applied = applyMachine();
+            ok &= applied;
+            parts.Add(applied ? "Delivery Optimization desligado." : "Não consegui desligar o Delivery Optimization.");
+        }
+        if (trim)
+        {
+            var (trimOk, message) = runTrim();
+            ok &= trimOk;
+            parts.Add(message);
+        }
+        return new(ok ? TaskOutcome.Ok : TaskOutcome.Failed, string.Join(" ", parts));
     }
 
     /// <summary>Tarefa elevada: desfaz os ajustes de máquina.</summary>
@@ -145,7 +158,7 @@ internal static class Tweaks
         new(TaskOutcome.Ok, UndoMachine(Registry.LocalMachine) > 0 ? "Ajustes de máquina desfeitos." : "Nada de máquina para desfazer.");
 
     /// <summary>Re-TRIM em cada volume fixo com letra (o Optimize-Volume -ReTrim do .ps1, via WMI). Só no processo elevado.</summary>
-    internal static string Trim()
+    internal static (bool Ok, string Message) Trim()
     {
         var results = new List<string>();
         try
@@ -164,9 +177,16 @@ internal static class Tweaks
         }
         catch (Exception e) when (e is ManagementException or COMException or UnauthorizedAccessException)
         {
-            return $"TRIM falhou: {e.Message}";
+            return (false, $"TRIM falhou: {e.Message}");
         }
-        return results.Count == 0 ? "TRIM: nenhuma unidade." : $"TRIM: {string.Join(", ", results)}.";
+        return (true, results.Count == 0 ? "TRIM: nenhuma unidade." : $"TRIM: {string.Join(", ", results)}.");
+    }
+
+    internal static DateTime? ParseDmtfDate(string? dmtf)
+    {
+        if (string.IsNullOrWhiteSpace(dmtf)) return null;
+        try { return ManagementDateTimeConverter.ToDateTime(dmtf); }
+        catch (Exception e) when (e is ArgumentOutOfRangeException or FormatException) { return null; }
     }
 
     /// <summary>Status do Defender, só leitura (fora da thread da interface: é WMI).</summary>
@@ -180,7 +200,7 @@ internal static class Tweaks
             foreach (ManagementObject s in statuses)
                 using (s)
                 {
-                    DateTime? updated = s["AntivirusSignatureLastUpdated"] is string dmtf ? ManagementDateTimeConverter.ToDateTime(dmtf) : null;
+                    DateTime? updated = ParseDmtfDate(s["AntivirusSignatureLastUpdated"] as string);
                     return DescribeDefender(s["AntivirusEnabled"] is true, s["RealTimeProtectionEnabled"] is true, updated);
                 }
         }
