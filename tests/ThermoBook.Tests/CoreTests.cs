@@ -5580,6 +5580,145 @@ public class HistoryWriterTests : IDisposable
         }
     }
 
+    [Fact]
+    public void Flush_conclui_em_thread_dedicada_mesmo_com_ThreadPool_saturado()
+    {
+        ThreadPool.GetMinThreads(out int minWorker, out _);
+        int activeWorkers = Math.Clamp(minWorker, 2, 32);
+        int queuedFlood = activeWorkers * 4;
+        using var poolStarted = new CountdownEvent(activeWorkers);
+        using var poolExited = new CountdownEvent(activeWorkers + queuedFlood);
+        using var releasePool = new ManualResetEventSlim(false);
+
+        for (int i = 0; i < activeWorkers; i++)
+        {
+            ThreadPool.UnsafeQueueUserWorkItem(_ =>
+            {
+                try
+                {
+                    poolStarted.Signal();
+                    releasePool.Wait(TimeSpan.FromSeconds(10));
+                }
+                finally
+                {
+                    poolExited.Signal();
+                }
+            }, null);
+        }
+
+        Assert.True(poolStarted.Wait(TimeSpan.FromSeconds(5)));
+
+        for (int i = 0; i < queuedFlood; i++)
+        {
+            ThreadPool.UnsafeQueueUserWorkItem(_ =>
+            {
+                try
+                {
+                    releasePool.Wait(TimeSpan.FromSeconds(10));
+                }
+                finally
+                {
+                    poolExited.Signal();
+                }
+            }, null);
+        }
+
+        try
+        {
+            using var writer = new HistoryWriter(_dir);
+            writer.Add(T, S(63.5, 42, 15, 55, "Desempenho"));
+
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            bool flushed = writer.Flush();
+            sw.Stop();
+
+            Assert.True(flushed);
+            Assert.True(
+                sw.Elapsed < TimeSpan.FromMilliseconds(BackgroundTimers.ShutdownDrainTimeoutMs),
+                $"Flush levou {sw.ElapsedMilliseconds} ms com ThreadPool saturado");
+
+            string path = writer.PathFor(T);
+            Assert.True(File.Exists(path));
+            var lines = File.ReadAllLines(path);
+            Assert.Equal(2, lines.Length);
+            Assert.Equal(HistoryWriter.Header, lines[0]);
+            Assert.Equal("2026-11-18 12:00;63,5;42,0;15,0;;55,0;Desempenho", lines[1]);
+        }
+        finally
+        {
+            releasePool.Set();
+            poolExited.Wait(TimeSpan.FromSeconds(10));
+        }
+    }
+
+    [Fact]
+    public void Dispose_transfere_limpeza_para_thread_dedicada_quando_gravacao_ultrapassa_timeout()
+    {
+        using var writeStarted = new ManualResetEventSlim(false);
+        using var releaseWrite = new ManualResetEventSlim(false);
+        bool isThreadPool = true;
+        bool isBackground = false;
+        Exception? workerException = null;
+
+        var writer = new HistoryWriter(
+            _dir,
+            writeDay: (_, _) =>
+            {
+                try
+                {
+                    isThreadPool = Thread.CurrentThread.IsThreadPoolThread;
+                    isBackground = Thread.CurrentThread.IsBackground;
+                    writeStarted.Set();
+                    releaseWrite.Wait(TimeSpan.FromSeconds(10));
+                }
+                catch (Exception ex)
+                {
+                    workerException = ex;
+                    throw;
+                }
+            },
+            disposeTimeoutMs: 80);
+
+        try
+        {
+            writer.Add(T, S(50, 10));
+            bool flushed = writer.Flush(timeoutMs: 80);
+
+            Assert.False(flushed);
+            Assert.True(writeStarted.Wait(TimeSpan.FromSeconds(5)));
+            Assert.False(isThreadPool);
+            Assert.True(isBackground);
+
+            writer.Dispose();
+            writer.Dispose(); // idempotente
+            Assert.False(writer.Flush(timeoutMs: 50));
+            Assert.False(writer.IsSignalDisposed);
+
+            releaseWrite.Set();
+
+            Assert.True(SpinWait.SpinUntil(() => writer.IsSignalDisposed, TimeSpan.FromSeconds(5)));
+            Assert.Null(workerException);
+        }
+        finally
+        {
+            releaseWrite.Set();
+            writer.Dispose();
+        }
+    }
+
+    [Fact]
+    public void Writer_nao_utilizado_nao_cria_thread_e_descarta_wait_handle()
+    {
+        var writer = new HistoryWriter(_dir);
+        Assert.False(writer.HasWorkerThread);
+        Assert.True(writer.Flush());
+        Assert.False(writer.HasWorkerThread);
+
+        writer.Dispose();
+        Assert.False(writer.HasWorkerThread);
+        Assert.True(writer.IsSignalDisposed);
+    }
+
     private sealed class FakeTimeProvider(DateTimeOffset start) : TimeProvider
     {
         private readonly object _lock = new();
