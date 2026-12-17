@@ -4547,6 +4547,57 @@ public class UpdateServiceTests
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => checkTask.WaitAsync(TimeSpan.FromSeconds(8)));
         Assert.False(uiUpdated);
     }
+
+    [Theory]
+    [InlineData("https://github.com/playertwo1/thermobook/releases/download/v0.3.0/ThermoBook-Setup-0.3.0.exe", true)]
+    [InlineData("http://github.com/playertwo1/thermobook/releases/download/v0.3.0/ThermoBook-Setup-0.3.0.exe", false)]
+    [InlineData("HTTPS://github.com/playertwo1/thermobook/releases/download/v0.3.0/ThermoBook-Setup-0.3.0.exe", false)]
+    [InlineData("https://github.com/playertwo1/thermobook-evil/releases/download/v0.3.0/ThermoBook-Setup-0.3.0.exe", false)]
+    [InlineData("https://evil.example/ThermoBook-Setup-0.3.0.exe", false)]
+    [InlineData("", false)]
+    public void IsTrustedDownloadUrl_valida_prefixo_ordinal_do_repositorio(string url, bool esperado)
+    {
+        Assert.Equal(esperado, UpdateService.IsTrustedDownloadUrl(url));
+    }
+
+    private sealed class TrackedHandler : HttpMessageHandler
+    {
+        public bool Disposed { get; private set; }
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+            Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK));
+        protected override void Dispose(bool disposing)
+        {
+            Disposed = true;
+            base.Dispose(disposing);
+        }
+    }
+
+    [Fact]
+    public void ResolveHttpClient_reaproveita_compartilhado_ou_cria_cliente_proprio_sem_descartar_handler()
+    {
+        var (sharedClient, sharedOwned) = UpdateService.ResolveHttpClient(UpdateService.SharedHttp, handler: null);
+        Assert.Same(UpdateService.SharedHttp, sharedClient);
+        Assert.Null(sharedOwned);
+
+        using var handler = new TrackedHandler();
+        var (clientWithAccept, ownedWithAccept) = UpdateService.ResolveHttpClient(UpdateService.SharedHttp, handler);
+        Assert.Same(clientWithAccept, ownedWithAccept);
+        Assert.NotSame(UpdateService.SharedHttp, clientWithAccept);
+        Assert.Equal(TimeSpan.FromSeconds(10), clientWithAccept.Timeout);
+        Assert.Contains(clientWithAccept.DefaultRequestHeaders.UserAgent, ua => ua.Product is { Name: "ThermoBook", Version: "1" });
+        Assert.Contains(clientWithAccept.DefaultRequestHeaders.Accept, a => a.MediaType == "application/vnd.github+json");
+        ownedWithAccept!.Dispose();
+        Assert.False(handler.Disposed);
+
+        var (clientNoAccept, ownedNoAccept) = UpdateService.ResolveHttpClient(UpdateInstaller.SharedHttp, handler);
+        Assert.Same(clientNoAccept, ownedNoAccept);
+        Assert.NotSame(UpdateInstaller.SharedHttp, clientNoAccept);
+        Assert.Equal(TimeSpan.FromMinutes(10), clientNoAccept.Timeout);
+        Assert.Contains(clientNoAccept.DefaultRequestHeaders.UserAgent, ua => ua.Product is { Name: "ThermoBook", Version: "1" });
+        Assert.Empty(clientNoAccept.DefaultRequestHeaders.Accept);
+        ownedNoAccept!.Dispose();
+        Assert.False(handler.Disposed);
+    }
 }
 
 public class NvidiaSensorTests
