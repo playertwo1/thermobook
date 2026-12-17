@@ -25,7 +25,7 @@ internal static partial class Theme
     /// <summary>Botão chapado em <see cref="Raised"/>, com anel de foco do teclado (mesmo estilo do painel rápido).</summary>
     public static Button Button(string text, int width = 0)
     {
-        var b = new Button
+        var b = new DarkButton
         {
             Text = text, FlatStyle = FlatStyle.Flat, BackColor = Raised, ForeColor = Fg, UseVisualStyleBackColor = false,
             Height = 32, Margin = new Padding(4, 3, 4, 3),
@@ -36,6 +36,50 @@ internal static partial class Theme
         b.GotFocus += (_, _) => { b.FlatAppearance.BorderSize = 2; b.FlatAppearance.BorderColor = FocusBorderColor(b); };
         b.LostFocus += (_, _) => b.FlatAppearance.BorderSize = 0;
         return b;
+    }
+
+    /// <summary>Botão chapado escuro que pinta o rótulo desabilitado em <see cref="Muted"/> sobre <see cref="Raised"/> para manter contraste &gt; 7:1.</summary>
+    internal sealed class DarkButton : Button
+    {
+        internal static readonly Color DisabledForeColor = Muted;
+        internal static readonly Color DisabledBackColor = Raised;
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            if (Enabled)
+            {
+                base.OnPaint(e);
+                return;
+            }
+
+            using (var bg = new SolidBrush(DisabledBackColor))
+                e.Graphics.FillRectangle(bg, ClientRectangle);
+
+            var bounds = new Rectangle(
+                Padding.Left,
+                Padding.Top,
+                Math.Max(0, Width - Padding.Horizontal),
+                Math.Max(0, Height - Padding.Vertical));
+            if (bounds.Width <= 0 || bounds.Height <= 0 || string.IsNullOrEmpty(Text)) return;
+
+            var flags = TextFormatFlags.HorizontalCenter | TextFormatFlags.EndEllipsis;
+            if (!UseMnemonic) flags |= TextFormatFlags.NoPrefix;
+            else if (!ShowKeyboardCues) flags |= TextFormatFlags.HidePrefix;
+
+            if (Text.Contains('\n'))
+            {
+                flags |= TextFormatFlags.WordBreak;
+                var measured = TextRenderer.MeasureText(e.Graphics, Text, Font, bounds.Size, flags);
+                int y = bounds.Top + Math.Max(0, (bounds.Height - measured.Height) / 2);
+                bounds = new Rectangle(bounds.Left, y, bounds.Width, Math.Min(bounds.Height, measured.Height));
+            }
+            else
+            {
+                flags |= TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter;
+            }
+
+            TextRenderer.DrawText(e.Graphics, Text, Font, bounds, DisabledForeColor, DisabledBackColor, flags);
+        }
     }
 
     /// <summary>Selecionado em <see cref="Accent"/> com texto preto (contraste melhor que branco sobre o azul).</summary>
