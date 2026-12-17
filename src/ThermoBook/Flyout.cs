@@ -199,7 +199,7 @@ internal sealed class PillFlyout : IDisposable
     private readonly PillForm _pill;
     private readonly FlyoutForm _form = new();
     private readonly System.Windows.Forms.Timer _show = new() { Interval = 300 }, _hide = new() { Interval = 150 };
-    private readonly ProcessSampler _sampler = new();
+    private readonly ProcessSampler _sampler;
     private Snapshot? _latest;
     private string? _sensorError;
     private Snapshot? _renderedSnapshot;
@@ -210,30 +210,82 @@ internal sealed class PillFlyout : IDisposable
     private bool _renderedAuto;
     private bool _hasRendered;
     private bool _wasActive;
+    private bool _disposed;
 
     internal int RefreshCount { get; private set; }
 
     /// <summary>Disparado quando o flyout entra/sai de aquecimento por hover ou abre/fecha.</summary>
     internal event Action? ActivityChanged;
 
-    public PillFlyout(PillForm pill)
+    public PillFlyout(PillForm pill) : this(pill, new ProcessSampler()) { }
+
+    internal PillFlyout(PillForm pill, ProcessSampler sampler)
     {
         _pill = pill;
-        pill.MouseEnter += (_, _) => { _hide.Stop(); if (!_form.Visible) _show.Start(); _sampler.Start(); NotifyActivityChanged(); };
-        pill.MouseLeave += (_, _) => { _show.Stop(); if (_form.Visible) _hide.Start(); else _sampler.Stop(); NotifyActivityChanged(); };
-        pill.MouseDown += (_, _) => Hide(); // arrastar ou clicar fecha o flyout
-        pill.VisibleChanged += (_, _) => { if (!pill.Visible) Hide(); };
-        _show.Tick += (_, _) => { _show.Stop(); if (pill.Visible && (_latest is not null || !string.IsNullOrWhiteSpace(_sensorError))) ShowNow(); NotifyActivityChanged(); };
-        _hide.Tick += (_, _) => { _hide.Stop(); _form.Hide(); _hasRendered = false; _sampler.Stop(); NotifyActivityChanged(); };
+        _sampler = sampler;
+        _pill.MouseEnter += OnPillMouseEnter;
+        _pill.MouseLeave += OnPillMouseLeave;
+        _pill.MouseDown += OnPillMouseDown;
+        _pill.VisibleChanged += OnPillVisibleChanged;
+        _show.Tick += OnShowTick;
+        _hide.Tick += OnHideTick;
     }
 
-    public bool IsVisible => _form.Visible;
+    public bool IsVisible => !_disposed && _form.Visible;
 
     /// <summary>Indica se o flyout está visível ou em aquecimento de hover na pílula (pede leitura de NVML).</summary>
-    public bool IsActive => _form.Visible || _show.Enabled;
+    public bool IsActive => !_disposed && (_form.Visible || _show.Enabled);
+
+    private void OnPillMouseEnter(object? sender, EventArgs e)
+    {
+        if (_disposed) return;
+        _hide.Stop();
+        if (!_form.Visible) _show.Start();
+        NotifyActivityChanged();
+    }
+
+    private void OnPillMouseLeave(object? sender, EventArgs e)
+    {
+        if (_disposed) return;
+        _show.Stop();
+        if (_form.Visible) _hide.Start();
+        else _sampler.Stop();
+        NotifyActivityChanged();
+    }
+
+    private void OnPillMouseDown(object? sender, MouseEventArgs e)
+    {
+        if (_disposed) return;
+        Hide(); // arrastar ou clicar fecha o flyout
+    }
+
+    private void OnPillVisibleChanged(object? sender, EventArgs e)
+    {
+        if (_disposed) return;
+        if (!_pill.Visible) Hide();
+    }
+
+    private void OnShowTick(object? sender, EventArgs e)
+    {
+        if (_disposed) return;
+        _show.Stop();
+        if (_pill.Visible && (_latest is not null || !string.IsNullOrWhiteSpace(_sensorError))) ShowNow();
+        NotifyActivityChanged();
+    }
+
+    private void OnHideTick(object? sender, EventArgs e)
+    {
+        if (_disposed) return;
+        _hide.Stop();
+        _form.Hide();
+        _hasRendered = false;
+        _sampler.Stop();
+        NotifyActivityChanged();
+    }
 
     private void NotifyActivityChanged()
     {
+        if (_disposed) return;
         bool active = IsActive;
         if (active == _wasActive) return;
         _wasActive = active;
@@ -242,6 +294,7 @@ internal sealed class PillFlyout : IDisposable
 
     public void Update(Snapshot s, string? sensorError = null)
     {
+        if (_disposed) return;
         _latest = s;
         _sensorError = sensorError;
         if (_form.Visible) Refresh();
@@ -249,6 +302,7 @@ internal sealed class PillFlyout : IDisposable
 
     public void UpdateError(string? sensorError)
     {
+        if (_disposed) return;
         _sensorError = sensorError;
         if (_form.Visible) Refresh();
     }
@@ -271,7 +325,7 @@ internal sealed class PillFlyout : IDisposable
 
     private void Refresh(bool force = false)
     {
-        if (_latest is null && string.IsNullOrWhiteSpace(_sensorError)) return;
+        if (_disposed || (_latest is null && string.IsNullOrWhiteSpace(_sensorError))) return;
         var topApps = _sampler.Latest;
         var mode = _pill.Mode;
         bool background = _pill.Background;
@@ -301,12 +355,15 @@ internal sealed class PillFlyout : IDisposable
 
     private void ShowNow()
     {
+        if (_disposed) return;
+        _sampler.Start();
         Refresh(force: true);
         _form.Show();
     }
 
     private void Hide()
     {
+        if (_disposed) return;
         _show.Stop();
         _hide.Stop();
         _form.Hide();
@@ -317,6 +374,14 @@ internal sealed class PillFlyout : IDisposable
 
     public void Dispose()
     {
+        if (_disposed) return;
+        _disposed = true;
+        _pill.MouseEnter -= OnPillMouseEnter;
+        _pill.MouseLeave -= OnPillMouseLeave;
+        _pill.MouseDown -= OnPillMouseDown;
+        _pill.VisibleChanged -= OnPillVisibleChanged;
+        _show.Tick -= OnShowTick;
+        _hide.Tick -= OnHideTick;
         _show.Dispose();
         _hide.Dispose();
         _sampler.Dispose();

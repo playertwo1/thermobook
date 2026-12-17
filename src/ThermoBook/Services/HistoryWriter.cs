@@ -78,13 +78,15 @@ internal static class HistoryReader
 /// Formato para o Excel em português: <c>;</c> entre colunas e vírgula decimal. Temperatura = máxima do minuto; o resto, a média.
 /// Não consulta sensor: só recebe leituras. Quem chama decide a thread (a gravação em disco acontece em <see cref="Add"/> e <see cref="Flush"/>).
 /// </summary>
-internal sealed class HistoryWriter(string dir)
+internal sealed partial class HistoryWriter(string dir)
 {
     internal const string Header = "hora;temperatura_c;cpu_pct;gpu_pct;gpu_temperatura_c;ram_pct;modo";
     internal const int KeepDays = 30;
 
     private static readonly CultureInfo Pt = CultureInfo.GetCultureInfo("pt-BR");
-    private static readonly Regex FileName = new(@"^(\d{4}-\d{2}-\d{2})\.csv$", RegexOptions.CultureInvariant);
+
+    [GeneratedRegex(@"^(\d{4}-\d{2}-\d{2})\.csv$", RegexOptions.CultureInvariant)]
+    private static partial Regex FileName();
 
     private readonly object _gate = new();
     private readonly List<(DateTime Minute, string Line)> _pending = []; // linhas que não foram para o disco (ex.: arquivo aberto no Excel)
@@ -177,7 +179,7 @@ internal sealed class HistoryWriter(string dir)
             if (!Directory.Exists(dir)) return;
             foreach (var path in Directory.EnumerateFiles(dir))
             {
-                var m = FileName.Match(Path.GetFileName(path));
+                var m = FileName().Match(Path.GetFileName(path));
                 if (!m.Success || !DateTime.TryParseExact(m.Groups[1].Value, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var day)) continue;
                 if (today.Date - day > TimeSpan.FromDays(KeepDays))
                     try { File.Delete(path); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }

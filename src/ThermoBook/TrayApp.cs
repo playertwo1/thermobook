@@ -240,22 +240,7 @@ internal sealed class TrayApp : ApplicationContext
 
     private static PowerMode Cold => PowerService.ModeByName("Frio")!;
 
-    private void PostToUi(Action action)
-    {
-        if (IsExiting || _panel.IsDisposed || !_panel.IsHandleCreated) return;
-        try
-        {
-            _panel.BeginInvoke(() =>
-            {
-                if (IsExiting || _panel.IsDisposed) return;
-                action();
-            });
-        }
-        catch (Exception ex) when (ex is ObjectDisposedException or InvalidOperationException)
-        {
-            // O app já está encerrando ou o painel foi descartado.
-        }
-    }
+    private void PostToUi(Action action) => _panel.Post(action, () => IsExiting);
 
     /// <param name="tab">null mantém a aba em que o painel estava.</param>
     private void ShowPanel(PanelTab? tab = null)
@@ -922,6 +907,7 @@ internal sealed class TrayApp : ApplicationContext
         _tray.Dispose();
         _panel.Dispose();
         _quick.Dispose();
+        _flyout.ActivityChanged -= SyncSensorPolling;
         _flyout.Dispose();
         _pill.Dispose();
         _menu.Dispose();
