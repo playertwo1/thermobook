@@ -90,22 +90,8 @@ internal sealed class PillForm : FloatingForm
     }
 
     /// <summary>Cabo desligado ou resolução trocada: a posição antiga pode estar fora de qualquer tela.</summary>
-    private void OnDisplaySettingsChanged(object? sender, EventArgs e)
-    {
-        if (IsDisposed || !IsHandleCreated) return;
-        try
-        {
-            BeginInvoke(() =>
-            {
-                if (IsDisposed) return;
-                Restore(_monitor, _positions);
-            }); // o evento vem de outra thread
-        }
-        catch (Exception ex) when (ex is ObjectDisposedException or InvalidOperationException)
-        {
-            // A pílula já foi descartada ou perdeu o handle durante a troca de tela.
-        }
-    }
+    private void OnDisplaySettingsChanged(object? sender, EventArgs e) =>
+        this.Post(() => Restore(_monitor, _positions)); // o evento vem de outra thread
 
     protected override void OnDpiChanged(DpiChangedEventArgs e)
     {
