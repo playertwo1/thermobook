@@ -99,19 +99,8 @@ internal sealed partial class MainForm : Form
         _dayLoaded = now;
         LastDayLoadTask = Task.Run(() => _readHistory(now)).ContinueWith(t =>
         {
-            if (t.IsFaulted || IsDisposed || !IsHandleCreated) return;
-            try
-            {
-                BeginInvoke(() =>
-                {
-                    if (IsDisposed) return;
-                    ApplyDay(t.Result, now);
-                });
-            }
-            catch (Exception ex) when (ex is ObjectDisposedException or InvalidOperationException)
-            {
-                // O painel já foi descartado ou perdeu o handle durante a leitura do histórico.
-            }
+            if (t.IsFaulted) return;
+            this.Post(() => ApplyDay(t.Result, now));
         });
     }
 
