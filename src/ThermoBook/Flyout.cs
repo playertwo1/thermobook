@@ -202,7 +202,16 @@ internal sealed class PillFlyout : IDisposable
     private readonly ProcessSampler _sampler = new();
     private Snapshot? _latest;
     private string? _sensorError;
+    private Snapshot? _renderedSnapshot;
+    private string? _renderedError;
+    private TopApps? _renderedTopApps;
+    private PowerMode? _renderedMode;
+    private bool _renderedBackground;
+    private bool _renderedAuto;
+    private bool _hasRendered;
     private bool _wasActive;
+
+    internal int RefreshCount { get; private set; }
 
     /// <summary>Disparado quando o flyout entra/sai de aquecimento por hover ou abre/fecha.</summary>
     internal event Action? ActivityChanged;
@@ -215,7 +224,7 @@ internal sealed class PillFlyout : IDisposable
         pill.MouseDown += (_, _) => Hide(); // arrastar ou clicar fecha o flyout
         pill.VisibleChanged += (_, _) => { if (!pill.Visible) Hide(); };
         _show.Tick += (_, _) => { _show.Stop(); if (pill.Visible && (_latest is not null || !string.IsNullOrWhiteSpace(_sensorError))) ShowNow(); NotifyActivityChanged(); };
-        _hide.Tick += (_, _) => { _hide.Stop(); _form.Hide(); _sampler.Stop(); NotifyActivityChanged(); };
+        _hide.Tick += (_, _) => { _hide.Stop(); _form.Hide(); _hasRendered = false; _sampler.Stop(); NotifyActivityChanged(); };
     }
 
     public bool IsVisible => _form.Visible;
@@ -244,14 +253,47 @@ internal sealed class PillFlyout : IDisposable
         if (_form.Visible) Refresh();
     }
 
-    private void Refresh()
+    internal static bool NeedsRefresh(
+        bool hasRendered,
+        Snapshot? latest, Snapshot? renderedSnapshot,
+        string? sensorError, string? renderedError,
+        TopApps topApps, TopApps? renderedTopApps,
+        PowerMode? mode, PowerMode? renderedMode,
+        bool background, bool renderedBackground,
+        bool auto, bool renderedAuto) =>
+        !hasRendered
+        || !ReferenceEquals(latest, renderedSnapshot)
+        || !string.Equals(sensorError, renderedError, StringComparison.Ordinal)
+        || !ReferenceEquals(topApps, renderedTopApps)
+        || mode != renderedMode
+        || background != renderedBackground
+        || auto != renderedAuto;
+
+    private void Refresh(bool force = false)
     {
         if (_latest is null && string.IsNullOrWhiteSpace(_sensorError)) return;
+        var topApps = _sampler.Latest;
+        var mode = _pill.Mode;
+        bool background = _pill.Background;
+        bool auto = _pill.Auto;
+        if (!force && !NeedsRefresh(_hasRendered, _latest, _renderedSnapshot, _sensorError, _renderedError,
+                topApps, _renderedTopApps, mode, _renderedMode, background, _renderedBackground, auto, _renderedAuto))
+            return;
+
+        _hasRendered = true;
+        _renderedSnapshot = _latest;
+        _renderedError = _sensorError;
+        _renderedTopApps = topApps;
+        _renderedMode = mode;
+        _renderedBackground = background;
+        _renderedAuto = auto;
+        RefreshCount++;
+
         float scale = _pill.DeviceDpi / 96f;
         var area = Screen.FromControl(_pill).WorkingArea;
         int maxWidth = FlyoutForm.ComputeMaxWidth(scale, area.Width);
         List<FlyoutLine> lines = _latest is not null
-            ? FlyoutText.Lines(_latest, _pill.Mode, _pill.Background, _pill.Auto, _sampler.Latest, _sensorError)
+            ? FlyoutText.Lines(_latest, mode, background, auto, topApps, _sensorError)
             : [new($"Sensores: erro na leitura ({_sensorError!.Trim()})", IsWarning: true)];
         _form.SetLines(lines, scale, maxWidth);
         _form.Location = FlyoutPlacement.Place(_pill.Bounds, _pill.PillOrientation, _form.Size, area, (int)Math.Round(GapLogical * scale));
@@ -259,7 +301,7 @@ internal sealed class PillFlyout : IDisposable
 
     private void ShowNow()
     {
-        Refresh();
+        Refresh(force: true);
         _form.Show();
     }
 
@@ -268,6 +310,7 @@ internal sealed class PillFlyout : IDisposable
         _show.Stop();
         _hide.Stop();
         _form.Hide();
+        _hasRendered = false;
         _sampler.Stop();
         NotifyActivityChanged();
     }

@@ -91,6 +91,7 @@ internal sealed class TrayApp : ApplicationContext
     private readonly CancellationTokenSource _shutdown = new();
     private int _exiting;
     private Snapshot? _lastPushedSnapshot;
+    private Snapshot? _lastPillSnapshot;
     private string? _lastSensorError;
     private volatile string _modeName = "";
     private DateTime _pruned;
@@ -701,7 +702,11 @@ internal sealed class TrayApp : ApplicationContext
             if (!IsAnyUiVisible) RefreshPowerState();
             _sensors.SetDemand(SensorService.ComputeDemand(_panel.IsMonitorVisible, pillVisible: true, _flyout.IsActive)
                 | (_menuOpen ? SensorDemand.ActiveCadence : SensorDemand.None));
-            if (_sensors.Latest is { } s) _pill.Push(s);
+            if (_sensors.Latest is { } s && !ReferenceEquals(s, _lastPillSnapshot))
+            {
+                _lastPillSnapshot = s;
+                _pill.Push(s);
+            }
             _pill.Show();
         }
         else _pill.Hide();
@@ -742,28 +747,59 @@ internal sealed class TrayApp : ApplicationContext
         _panel.SetSensorError(error);
 
         var s = _sensors.Latest;
-        bool errorChanged = !string.Equals(error, _lastSensorError, StringComparison.Ordinal);
+        var dispatch = PlanTickDispatch(s, error, _pill.Visible, ref _lastPushedSnapshot, ref _lastPillSnapshot, ref _lastSensorError);
         if (s is null)
         {
-            if (errorChanged)
-            {
-                _lastSensorError = error;
-                UpdateIcon(force: false, snapshot: null);
-            }
-            _flyout.UpdateError(error);
+            if (dispatch.UpdateIcon) UpdateIcon(force: false, snapshot: null);
+            if (dispatch.UpdateFlyoutError) _flyout.UpdateError(error);
             return;
         }
-        if (!ReferenceEquals(s, _lastPushedSnapshot) || errorChanged)
-        {
-            bool snapshotChanged = !ReferenceEquals(s, _lastPushedSnapshot);
-            _lastPushedSnapshot = s;
-            _lastSensorError = error;
-            UpdateIcon(force: false, s);
-            if (snapshotChanged) _panel.Push(s);
-        }
-        if (_pill.Visible) _pill.Push(s);
-        _flyout.Update(s, error);
+        if (dispatch.UpdateIcon) UpdateIcon(force: false, s);
+        if (dispatch.PushPanel) _panel.Push(s);
+        if (dispatch.PushPill) _pill.Push(s);
+        if (dispatch.UpdateFlyout) _flyout.Update(s, error);
         if (s.TempMax is { } temp && _alert.Check(temp, DateTime.Now)) OnOverheat(temp);
+    }
+
+    internal readonly record struct TickDispatch(
+        bool UpdateIcon,
+        bool PushPanel,
+        bool PushPill,
+        bool UpdateFlyout,
+        bool UpdateFlyoutError);
+
+    /// <summary>Decide quais superfícies precisam atualizar neste tick de 1 Hz sem empurrar snapshots nem erros repetidos.</summary>
+    internal static TickDispatch PlanTickDispatch(
+        Snapshot? snapshot,
+        string? error,
+        bool pillVisible,
+        ref Snapshot? lastPushedSnapshot,
+        ref Snapshot? lastPillSnapshot,
+        ref string? lastSensorError)
+    {
+        bool errorChanged = !string.Equals(error, lastSensorError, StringComparison.Ordinal);
+        if (snapshot is null)
+        {
+            if (!errorChanged) return default;
+            lastSensorError = error;
+            return new TickDispatch(UpdateIcon: true, PushPanel: false, PushPill: false, UpdateFlyout: false, UpdateFlyoutError: true);
+        }
+
+        bool snapshotChanged = !ReferenceEquals(snapshot, lastPushedSnapshot);
+        bool updateIcon = snapshotChanged || errorChanged;
+        bool pushPanel = snapshotChanged;
+        bool updateFlyout = snapshotChanged || errorChanged;
+        if (updateIcon)
+        {
+            lastPushedSnapshot = snapshot;
+            lastSensorError = error;
+        }
+
+        bool pushPill = pillVisible && !ReferenceEquals(snapshot, lastPillSnapshot);
+        if (pushPill)
+            lastPillSnapshot = snapshot;
+
+        return new TickDispatch(updateIcon, pushPanel, pushPill, updateFlyout, UpdateFlyoutError: false);
     }
 
     private void OnOverheat(double celsius)

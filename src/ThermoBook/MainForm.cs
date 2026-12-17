@@ -36,6 +36,7 @@ internal sealed partial class MainForm : Form
     private Snapshot? _latest;
     private DateTime _latestAt;
     private string? _sensorError;
+    private string? _lastStatusToolTip;
     private bool _dirty;
     private FormWindowState _lastWindowState = FormWindowState.Normal;
     private bool _wasMonitorVisible;
@@ -63,6 +64,9 @@ internal sealed partial class MainForm : Form
     internal string StatusText => _status.Text;
     internal Color StatusColor => _status.ForeColor;
     internal string? StatusToolTip => _tip.GetToolTip(_status);
+    internal int StatusToolTipUpdateCount { get; private set; }
+    internal int TotalGraphSummaryFormats => _temp.SummaryFormatCount + _cpu.SummaryFormatCount +
+        _gpu.SummaryFormatCount + _ram.SummaryFormatCount + _disk.SummaryFormatCount + _bat.SummaryFormatCount;
     internal int TotalGraphInvalidations => _temp.GraphInvalidationCount + _cpu.GraphInvalidationCount +
         _gpu.GraphInvalidationCount + _ram.GraphInvalidationCount + _disk.GraphInvalidationCount + _bat.GraphInvalidationCount;
     internal int PowerStatusReadCount { get; private set; }
@@ -488,15 +492,30 @@ internal sealed partial class MainForm : Form
             _status.Text = _latest is not null
                 ? $"Aviso: erro ao ler sensores (WMI)   |   Última leitura {_latestAt:HH:mm:ss}"
                 : "Aviso: erro ao ler sensores (WMI)";
-            _tip.SetToolTip(_status, err);
+            ApplyStatusToolTip(err);
             return;
         }
 
         _status.ForeColor = Dim;
-        _tip.SetToolTip(_status, null);
+        ApplyStatusToolTip(null);
         _status.Text = _latest is not null
             ? $"Atualizado {_latestAt:HH:mm:ss}   |   Ventoinha: controlada pelo firmware Samsung (sem leitura de RPM no Windows)"
             : "Coletando dados...";
+    }
+
+    private void ApplyStatusToolTip(string? tip)
+    {
+        if (!ShouldUpdateToolTip(ref _lastStatusToolTip, tip)) return;
+        _tip.SetToolTip(_status, tip);
+        StatusToolTipUpdateCount++;
+    }
+
+    /// <summary>Indica se o tooltip da barra de status mudou em relação ao último texto aplicado.</summary>
+    internal static bool ShouldUpdateToolTip(ref string? appliedTip, string? nextTip)
+    {
+        if (string.Equals(appliedTip, nextTip, StringComparison.Ordinal)) return false;
+        appliedTip = nextTip;
+        return true;
     }
 
     /// <param name="syncControls">false durante a leitura periódica, para não desfazer o que o usuário está escolhendo.</param>
@@ -580,12 +599,133 @@ internal sealed partial class MainForm : Form
             : $"{title}, último minuto: atual {last:0}{unit}, mínimo {liveMin:0}{unit}, máximo {liveMax:0}{unit} ({liveCount} leituras)";
     }
 
+    /// <summary>Balde por coluna de pixel usado na decimação min/máx de 24 h.</summary>
+    internal struct DayBucket
+    {
+        public bool HasValue;
+        public double MinValue;
+        public double MaxValue;
+        public float MinX;
+        public float MinY;
+        public float MaxX;
+        public float MaxY;
+        public int MinIndex;
+        public int MaxIndex;
+    }
+
+    /// <summary>Preenche os buffers reutilizáveis de linha e polígono para o gráfico ao vivo (1 min).</summary>
+    internal static void FillLiveBuffers(
+        IReadOnlyList<double> history, float width, float height, double min, double max,
+        PointF[] lineBuf, PointF[] polyBuf)
+    {
+        int n = history.Count;
+        float step = width / (HistoryLength - 1);
+        for (int i = 0; i < n; i++)
+        {
+            double v = Math.Clamp((history[i] - min) / (max - min), 0, 1);
+            var pt = new PointF(width - (n - 1 - i) * step, (float)(height - 1 - v * (height - 3)));
+            lineBuf[i] = pt;
+            polyBuf[i] = pt;
+        }
+        polyBuf[n] = new PointF(lineBuf[n - 1].X, height);
+        polyBuf[n + 1] = new PointF(lineBuf[0].X, height);
+    }
+
+    /// <summary>
+    /// Decima um segmento de 24 h em baldes por coluna de pixel preservando mínimo e máximo de cada coluna
+    /// em ordem cronológica, limitando os vértices de saída a no máximo 2 * largura.
+    /// </summary>
+    internal static int DecimateDaySegment(
+        IReadOnlyList<(DateTime Time, double Value)> segment,
+        DateTime from,
+        float width,
+        float height,
+        double min,
+        double max,
+        ref DayBucket[] buckets,
+        ref PointF[] output)
+    {
+        if (segment.Count == 0) return 0;
+        int pixelWidth = Math.Max(1, (int)width);
+        if (buckets.Length < pixelWidth) buckets = new DayBucket[pixelWidth];
+        Array.Clear(buckets, 0, pixelWidth);
+
+        double range = max - min;
+        for (int i = 0; i < segment.Count; i++)
+        {
+            var p = segment[i];
+            if (!double.IsFinite(p.Value)) continue;
+            float x = (float)(Math.Clamp((p.Time - from).TotalMinutes / (24 * 60.0), 0, 1) * width);
+            float y = (float)(height - 1 - Math.Clamp((p.Value - min) / range, 0, 1) * (height - 3));
+            int col = Math.Clamp((int)x, 0, pixelWidth - 1);
+            ref var b = ref buckets[col];
+            if (!b.HasValue)
+            {
+                b.HasValue = true;
+                b.MinValue = b.MaxValue = p.Value;
+                b.MinX = b.MaxX = x;
+                b.MinY = b.MaxY = y;
+                b.MinIndex = b.MaxIndex = i;
+            }
+            else
+            {
+                if (p.Value < b.MinValue)
+                {
+                    b.MinValue = p.Value;
+                    b.MinX = x;
+                    b.MinY = y;
+                    b.MinIndex = i;
+                }
+                if (p.Value > b.MaxValue)
+                {
+                    b.MaxValue = p.Value;
+                    b.MaxX = x;
+                    b.MaxY = y;
+                    b.MaxIndex = i;
+                }
+            }
+        }
+
+        int count = 0;
+        for (int col = 0; col < pixelWidth; col++)
+        {
+            if (!buckets[col].HasValue) continue;
+            count += buckets[col].MinIndex == buckets[col].MaxIndex ? 1 : 2;
+        }
+        if (count == 0) return 0;
+
+        if (output.Length != count) output = new PointF[count];
+        int dst = 0;
+        for (int col = 0; col < pixelWidth; col++)
+        {
+            ref var b = ref buckets[col];
+            if (!b.HasValue) continue;
+            if (b.MinIndex == b.MaxIndex)
+            {
+                output[dst++] = new PointF(b.MinX, b.MinY);
+            }
+            else if (b.MinIndex < b.MaxIndex)
+            {
+                output[dst++] = new PointF(b.MinX, b.MinY);
+                output[dst++] = new PointF(b.MaxX, b.MaxY);
+            }
+            else
+            {
+                output[dst++] = new PointF(b.MaxX, b.MaxY);
+                output[dst++] = new PointF(b.MinX, b.MinY);
+            }
+        }
+        return count;
+    }
+
     /// <summary>Cartão com título, valor grande, linha de detalhe e gráfico do último minuto.</summary>
     private sealed class Card : Panel
     {
+        private static readonly float[] GridRatios = [0.25f, 0.5f, 0.75f];
+
         private readonly string _title, _unit;
         private readonly Label _value, _detail;
-        private readonly Graph _graph = new() { Dock = DockStyle.Fill };
+        private readonly Graph _graph;
         private readonly List<double> _history = [];
         private readonly double _min, _max;
         private readonly Font _valueFont, _titleFont, _dayFont;
@@ -596,11 +736,16 @@ internal sealed partial class MainForm : Form
         private Color _seriesColor;
         private int _seriesPenWidth;
         private Color _color;
+        private PointF[] _liveLineBuf = [];
+        private PointF[] _livePolyBuf = [];
+        private DayBucket[] _dayBuckets = [];
+        private readonly List<(PointF[] Line, PointF[] Poly)> _dayBufs = [];
 
         public Card(string title, Color color, double min = 0, double max = 100)
         {
             (_title, _color, _min, _max) = (title, color, min, max);
             _unit = title == "Temperatura" ? " °C" : "%";
+            _graph = new Graph(FormatCurrentGraphSummary) { Dock = DockStyle.Fill };
             Dock = DockStyle.Fill;
             BackColor = CardBg;
             Margin = new Padding(6);
@@ -615,7 +760,6 @@ internal sealed partial class MainForm : Form
             _value = new Label { Dock = DockStyle.Top, AutoSize = true, Padding = new Padding(0, 2, 0, 2), Font = _valueFont, ForeColor = color, Text = "--" };
             var t = new Label { Dock = DockStyle.Top, AutoSize = true, Padding = new Padding(0, 0, 0, 2), Font = _titleFont, ForeColor = Dim, Text = title.ToUpper() };
             _graph.Paint += DrawGraph;
-            UpdateGraphAccessible();
             Controls.AddRange([_graph, _detail, _value, t]);
         }
 
@@ -625,7 +769,14 @@ internal sealed partial class MainForm : Form
         public string ValueText => _value.Text;
         public string DetailText => _detail.Text;
         public int GraphInvalidationCount => _graph.InvalidationCount;
+        public int SummaryFormatCount { get; private set; }
         public Control GraphControl => _graph;
+
+        private string FormatCurrentGraphSummary()
+        {
+            SummaryFormatCount++;
+            return FormatGraphSummary(_title, _unit, _history, _dayPoints);
+        }
 
         public void Record(double v)
         {
@@ -646,15 +797,8 @@ internal sealed partial class MainForm : Form
             }
             AccessibleName = $"{_title}: {value}";
             AccessibleDescription = detail;
-            if (_dayPoints is null)
-            {
-                UpdateGraphAccessible();
+            if (_dayPoints is null || colorChanged)
                 _graph.InvalidateGraph();
-            }
-            else if (colorChanged)
-            {
-                _graph.InvalidateGraph();
-            }
         }
 
         private List<(DateTime Time, double Value)>? _dayPoints;
@@ -667,17 +811,10 @@ internal sealed partial class MainForm : Form
             _dayPoints = points;
             _daySegments = points is { Count: > 0 } ? HistoryReader.Segments(points) : null;
             _dayNow = now;
-            UpdateGraphAccessible();
+            int segCount = _daySegments?.Count ?? 0;
+            if (_dayBufs.Count > segCount)
+                _dayBufs.RemoveRange(segCount, _dayBufs.Count - segCount);
             _graph.InvalidateGraph();
-        }
-
-        private void UpdateGraphAccessible()
-        {
-            string summary = FormatGraphSummary(_title, _unit, _history, _dayPoints);
-            // O resumo vai no nome: o UI Automation não recebe Description/Value de um Panel.
-            _graph.AccessibleName = $"Gráfico de {summary}";
-            _graph.AccessibleDescription = summary;
-            _graph.Summary = summary;
         }
 
         private (Pen Pen, SolidBrush Fill) SeriesTools()
@@ -701,7 +838,7 @@ internal sealed partial class MainForm : Form
         {
             var from = _dayNow.AddHours(-24);
             g.DrawString("24 h atrás", _dayFont, _dimBrush, 2, h - _dayFont.Height - 1);
-            var now = "agora";
+            const string now = "agora";
             g.DrawString(now, _dayFont, _dimBrush, w - g.MeasureString(now, _dayFont).Width - 2, h - _dayFont.Height - 1);
             if (_dayPoints!.Count == 0)
             {
@@ -709,15 +846,30 @@ internal sealed partial class MainForm : Form
                 g.DrawString(none, _dayFont, _dimBrush, (w - g.MeasureString(none, _dayFont).Width) / 2, h / 2 - _dayFont.Height / 2);
                 return;
             }
-            float X(DateTime t) => (float)(Math.Clamp((t - from).TotalMinutes / (24 * 60.0), 0, 1) * w);
-            float Y(double v) => (float)(h - 1 - Math.Clamp((v - _min) / (_max - _min), 0, 1) * (h - 3));
+            var segments = _daySegments;
+            if (segments is null) return;
             var (pen, fill) = SeriesTools();
-            foreach (var seg in _daySegments ?? [])
+            for (int segIdx = 0; segIdx < segments.Count; segIdx++)
             {
-                var pts = seg.Select(p => new PointF(X(p.Time), Y(p.Value))).ToArray();
-                if (pts.Length == 1) { g.FillEllipse(fill, pts[0].X - 2, pts[0].Y - 2, 4, 4); continue; }
-                g.FillPolygon(fill, [.. pts, new PointF(pts[^1].X, h), new PointF(pts[0].X, h)]);
-                g.DrawLines(pen, pts);
+                var seg = segments[segIdx];
+                if (seg.Count == 0) continue;
+                while (_dayBufs.Count <= segIdx) _dayBufs.Add(([], []));
+                var (lineBuf, polyBuf) = _dayBufs[segIdx];
+                int count = DecimateDaySegment(seg, from, w, h, _min, _max, ref _dayBuckets, ref lineBuf);
+                if (count == 0) continue;
+                if (count == 1)
+                {
+                    _dayBufs[segIdx] = (lineBuf, polyBuf);
+                    g.FillEllipse(fill, lineBuf[0].X - 2, lineBuf[0].Y - 2, 4, 4);
+                    continue;
+                }
+                if (polyBuf.Length != count + 2) polyBuf = new PointF[count + 2];
+                Array.Copy(lineBuf, polyBuf, count);
+                polyBuf[count] = new PointF(lineBuf[count - 1].X, h);
+                polyBuf[count + 1] = new PointF(lineBuf[0].X, h);
+                _dayBufs[segIdx] = (lineBuf, polyBuf);
+                g.FillPolygon(fill, polyBuf);
+                g.DrawLines(pen, lineBuf);
             }
         }
 
@@ -727,21 +879,17 @@ internal sealed partial class MainForm : Form
             float w = _graph.ClientSize.Width, h = _graph.ClientSize.Height;
             if (w < 10 || h < 10) return;
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            foreach (float f in new[] { 0.25f, 0.5f, 0.75f }) g.DrawLine(_gridPen, 0, h * f, w, h * f);
+            for (int i = 0; i < GridRatios.Length; i++) g.DrawLine(_gridPen, 0, h * GridRatios[i], w, h * GridRatios[i]);
             if (_dayPoints is not null) { DrawDay(g, w, h); return; }
 
             int n = _history.Count;
             if (n < 2) return;
-            float step = w / (HistoryLength - 1);
-            var pts = new PointF[n];
-            for (int i = 0; i < n; i++)
-            {
-                double v = Math.Clamp((_history[i] - _min) / (_max - _min), 0, 1);
-                pts[i] = new PointF(w - (n - 1 - i) * step, (float)(h - 1 - v * (h - 3)));
-            }
+            if (_liveLineBuf.Length != n) _liveLineBuf = new PointF[n];
+            if (_livePolyBuf.Length != n + 2) _livePolyBuf = new PointF[n + 2];
+            FillLiveBuffers(_history, w, h, _min, _max, _liveLineBuf, _livePolyBuf);
             var (pen, fill) = SeriesTools();
-            g.FillPolygon(fill, [.. pts, new PointF(pts[^1].X, h), new PointF(pts[0].X, h)]);
-            g.DrawLines(pen, pts);
+            g.FillPolygon(fill, _livePolyBuf);
+            g.DrawLines(pen, _liveLineBuf);
         }
 
         protected override void Dispose(bool disposing)
@@ -762,12 +910,13 @@ internal sealed partial class MainForm : Form
 
     private sealed class Graph : Panel
     {
-        public int InvalidationCount { get; private set; }
-        [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
-        public string Summary { get; set; } = "";
+        private readonly Func<string> _getSummary;
 
-        public Graph()
+        public int InvalidationCount { get; private set; }
+
+        public Graph(Func<string> getSummary)
         {
+            _getSummary = getSummary;
             DoubleBuffered = true;
             ResizeRedraw = true;
         }
@@ -778,14 +927,17 @@ internal sealed partial class MainForm : Form
             Invalidate();
         }
 
+        private string GetSummary() => _getSummary();
+
         protected override AccessibleObject CreateAccessibilityInstance() => new GraphAccessible(this);
 
         private sealed class GraphAccessible(Graph graph) : ControlAccessibleObject(graph)
         {
+            // O resumo vai no nome: o UI Automation não recebe Description/Value de um Panel.
             public override AccessibleRole Role => AccessibleRole.Graphic;
-            public override string? Name { get => graph.AccessibleName; set { } }
-            public override string? Description => graph.Summary;
-            public override string? Value => graph.Summary;
+            public override string? Name { get => $"Gráfico de {graph.GetSummary()}"; set { } }
+            public override string? Description => graph.GetSummary();
+            public override string? Value => graph.GetSummary();
         }
     }
 

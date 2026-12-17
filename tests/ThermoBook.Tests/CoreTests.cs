@@ -5744,7 +5744,7 @@ public class AccessibilityAndNavigationTests
         var now = new DateTime(2026, 11, 18, 12, 0, 0);
         form.ApplyDay([new(now.AddMinutes(-5), 55, 25, 10, 40), new(now, 68, 60, 12, 45)], now);
         Assert.Equal(beforeDay + 6, form.TotalGraphInvalidations);
-        Assert.Contains("últimas 24 horas", form.TempGraph.AccessibleName);
+        Assert.Contains("últimas 24 horas", form.TempGraph.AccessibilityObject.Name);
         Assert.Contains("mínimo 55 °C", form.TempGraph.AccessibilityObject.Description);
         Assert.Contains("máximo 68 °C", form.TempGraph.AccessibilityObject.Description);
     }
@@ -5760,36 +5760,36 @@ public class AccessibilityAndNavigationTests
         var now = new DateTime(2026, 11, 18, 12, 0, 0);
         form.ApplyDay([new(now.AddMinutes(-5), 55, 25, 10, 40), new(now, 68, 60, 12, 45)], now);
 
-        string? dayTempAccessibleName = form.TempGraph.AccessibleName;
-        string? dayCpuAccessibleName = form.CpuGraph.AccessibleName;
+        string? dayTempAccessibleName = form.TempGraph.AccessibilityObject.Name;
+        string? dayCpuAccessibleName = form.CpuGraph.AccessibilityObject.Name;
 
         // Mesma faixa de cor da temperatura (< 75 °C): só Disco e Bateria (ao vivo) invalidam.
         int beforeSameColor = form.TotalGraphInvalidations;
         form.Push(new Snapshot(45, 3.1, 108, 18, 18, 0, 2e9, 17e9, 32e9, 25, 1e6, 2e6, 300e9, [70, 66]));
         Assert.Equal(beforeSameColor + 2, form.TotalGraphInvalidations);
         Assert.Equal("70 °C", form.TempValueText);
-        Assert.Equal(dayTempAccessibleName, form.TempGraph.AccessibleName);
-        Assert.Equal(dayCpuAccessibleName, form.CpuGraph.AccessibleName);
+        Assert.Equal(dayTempAccessibleName, form.TempGraph.AccessibilityObject.Name);
+        Assert.Equal(dayCpuAccessibleName, form.CpuGraph.AccessibilityObject.Name);
 
         // Cruzou 75 °C (TempOk -> TempWarm): Disco, Bateria e Temperatura invalidam, preservando resumo de 24 h.
         int beforeWarm = form.TotalGraphInvalidations;
         form.Push(new Snapshot(55, 3.4, 115, 30, 30, 0, 2e9, 18e9, 32e9, 30, 1e6, 2e6, 300e9, [78, 74]));
         Assert.Equal(beforeWarm + 3, form.TotalGraphInvalidations);
         Assert.Equal(Theme.TempWarm, form.TempCardMeta.Color);
-        Assert.Equal(dayTempAccessibleName, form.TempGraph.AccessibleName);
+        Assert.Equal(dayTempAccessibleName, form.TempGraph.AccessibilityObject.Name);
 
         // Cruzou 90 °C (TempWarm -> TempHot): invalida Temperatura junto dos 2 cartões ao vivo.
         int beforeHot = form.TotalGraphInvalidations;
         form.Push(new Snapshot(80, 3.6, 120, 50, 50, 0, 2e9, 20e9, 32e9, 35, 1e6, 2e6, 300e9, [92, 88]));
         Assert.Equal(beforeHot + 3, form.TotalGraphInvalidations);
         Assert.Equal(Theme.TempHot, form.TempCardMeta.Color);
-        Assert.Equal(dayTempAccessibleName, form.TempGraph.AccessibleName);
+        Assert.Equal(dayTempAccessibleName, form.TempGraph.AccessibilityObject.Name);
 
         // Permaneceu acima de 90 °C (TempHot -> TempHot): volta a invalidar apenas Disco e Bateria.
         int beforeStillHot = form.TotalGraphInvalidations;
         form.Push(new Snapshot(82, 3.6, 120, 52, 52, 0, 2e9, 20e9, 32e9, 36, 1e6, 2e6, 300e9, [94, 90]));
         Assert.Equal(beforeStillHot + 2, form.TotalGraphInvalidations);
-        Assert.Equal(dayTempAccessibleName, form.TempGraph.AccessibleName);
+        Assert.Equal(dayTempAccessibleName, form.TempGraph.AccessibilityObject.Name);
     }
 
     [Fact]
@@ -6816,6 +6816,242 @@ public class ConsolidatedIntegrationTests
         Assert.NotNull(received);
         Assert.Null(received!.GpuTemp);
         Assert.Equal(0, Volatile.Read(ref nvmlReads));
+    }
+
+    [Fact]
+    public void MainForm_GraphAccessible_calcula_resumo_sob_demanda_sem_formatar_no_Render()
+    {
+        using var form = new MainForm(_ => { }, (_, _) => { }, openFan: null, new Panel(), new Panel(), _ => []);
+        form.Show();
+
+        Assert.Equal(0, form.TotalGraphSummaryFormats);
+
+        form.Push(new Snapshot(35, 2.8, 100, 10, 10, 0, 1e9, 12e9, 32e9, 15, 1e6, 2e6, 300e9, [61, 59]));
+        form.Push(new Snapshot(48, 3.1, 105, 18, 18, 0, 2e9, 14e9, 32e9, 22, 1e6, 2e6, 300e9, [67, 64]));
+        Assert.Equal(0, form.TotalGraphSummaryFormats);
+
+        string? name = form.TempGraph.AccessibilityObject.Name;
+        Assert.Equal(1, form.TotalGraphSummaryFormats);
+        Assert.Contains("Gráfico de Temperatura", name);
+        Assert.Contains("atual 67 °C", name);
+
+        string? desc = form.TempGraph.AccessibilityObject.Description;
+        Assert.Equal(2, form.TotalGraphSummaryFormats);
+        Assert.Contains("mínimo 61 °C", desc);
+        Assert.Contains("máximo 67 °C", desc);
+
+        var now = new DateTime(2026, 11, 18, 12, 0, 0);
+        form.SetDayMode(true);
+        form.ApplyDay([new(now.AddMinutes(-5), 52, 20, 10, 40), new(now, 71, 55, 12, 45)], now);
+        Assert.Equal(2, form.TotalGraphSummaryFormats);
+
+        string? dayVal = form.TempGraph.AccessibilityObject.Value;
+        Assert.Equal(3, form.TotalGraphSummaryFormats);
+        Assert.Contains("últimas 24 horas", dayVal);
+        Assert.Contains("mínimo 52 °C", dayVal);
+        Assert.Contains("máximo 71 °C", dayVal);
+    }
+
+    [Fact]
+    public void MainForm_UpdateStatusBar_so_atualiza_tooltip_quando_mensagem_de_erro_muda()
+    {
+        string? applied = null;
+        Assert.False(MainForm.ShouldUpdateToolTip(ref applied, null));
+        Assert.True(MainForm.ShouldUpdateToolTip(ref applied, "Falha WMI"));
+        Assert.False(MainForm.ShouldUpdateToolTip(ref applied, "Falha WMI"));
+        Assert.True(MainForm.ShouldUpdateToolTip(ref applied, "Timeout WMI"));
+        Assert.True(MainForm.ShouldUpdateToolTip(ref applied, null));
+        Assert.False(MainForm.ShouldUpdateToolTip(ref applied, null));
+
+        using var form = new MainForm(_ => { }, (_, _) => { }, openFan: null, new Panel(), new Panel(), _ => []);
+        form.Show();
+
+        form.Push(new Snapshot(30, 2.5, 100, 10, 10, 0, 1e9, 10e9, 32e9, 5, 0, 0, 300e9, [55]));
+        form.Push(new Snapshot(32, 2.6, 100, 12, 12, 0, 1e9, 10e9, 32e9, 6, 0, 0, 300e9, [56]));
+        Assert.Equal(0, form.StatusToolTipUpdateCount);
+
+        form.SetSensorError("Falha WMI");
+        Assert.Equal(1, form.StatusToolTipUpdateCount);
+        Assert.Equal("Falha WMI", form.StatusToolTip);
+
+        form.Push(new Snapshot(34, 2.7, 100, 14, 14, 0, 1e9, 10e9, 32e9, 7, 0, 0, 300e9, [57]));
+        form.SetSensorError("Falha WMI");
+        Assert.Equal(1, form.StatusToolTipUpdateCount);
+
+        form.SetSensorError("Outro erro WMI");
+        Assert.Equal(2, form.StatusToolTipUpdateCount);
+        Assert.Equal("Outro erro WMI", form.StatusToolTip);
+
+        form.SetSensorError(null);
+        Assert.Equal(3, form.StatusToolTipUpdateCount);
+        Assert.True(string.IsNullOrEmpty(form.StatusToolTip));
+
+        form.Push(new Snapshot(36, 2.8, 100, 15, 15, 0, 1e9, 10e9, 32e9, 8, 0, 0, 300e9, [58]));
+        Assert.Equal(3, form.StatusToolTipUpdateCount);
+    }
+
+    [Fact]
+    public void MainForm_DecimateDaySegment_preserva_picos_min_max_e_limita_vertices_a_duas_vezes_a_largura()
+    {
+        var now = new DateTime(2026, 11, 18, 12, 0, 0);
+        var from = now.AddHours(-24);
+        const float width = 300f;
+        const float height = 100f;
+        const double min = 30, max = 100;
+
+        static float ExpectedY(double v) => (float)(height - 1 - Math.Clamp((v - min) / (max - min), 0, 1) * (height - 3));
+
+        // 1.440 pontos (1 por minuto) com picos globais e picos locais na mesma coluna de pixel.
+        var segment = new List<(DateTime Time, double Value)>(1440);
+        for (int m = 0; m < 1440; m++)
+        {
+            double v = 55 + 10 * Math.Sin(m / 30.0);
+            if (m == 200) v = 31; // mínimo global
+            if (m == 201) v = 99; // máximo global na mesma coluna de pixel (~col 41)
+            if (m == 720) v = 95; // pico local antes do vale
+            if (m == 722) v = 35; // vale local depois do pico na mesma coluna (~col 150)
+            segment.Add((from.AddMinutes(m), v));
+        }
+
+        var buckets = Array.Empty<MainForm.DayBucket>();
+        var output = Array.Empty<PointF>();
+        int count = MainForm.DecimateDaySegment(segment, from, width, height, min, max, ref buckets, ref output);
+
+        Assert.InRange(count, 2, (int)(2 * width));
+        Assert.Equal(count, output.Length);
+
+        float globalMaxY = ExpectedY(99);
+        float globalMinY = ExpectedY(31);
+        Assert.Contains(output, p => Math.Abs(p.Y - globalMaxY) < 0.01f);
+        Assert.Contains(output, p => Math.Abs(p.Y - globalMinY) < 0.01f);
+
+        // Verifica preservação do pico/vale por coluna e ordem cronológica (min antes de max em col 41; max antes de min em col 150).
+        int idxGlobalMin = Array.FindIndex(output, p => Math.Abs(p.Y - globalMinY) < 0.01f);
+        int idxGlobalMax = Array.FindIndex(output, p => Math.Abs(p.Y - globalMaxY) < 0.01f);
+        Assert.True(idxGlobalMin < idxGlobalMax);
+
+        float localPeakY = ExpectedY(95);
+        float localTroughY = ExpectedY(35);
+        int idxLocalPeak = Array.FindIndex(output, p => Math.Abs(p.Y - localPeakY) < 0.01f);
+        int idxLocalTrough = Array.FindIndex(output, p => Math.Abs(p.Y - localTroughY) < 0.01f);
+        Assert.True(idxLocalPeak >= 0 && idxLocalTrough >= 0 && idxLocalPeak < idxLocalTrough);
+
+        // Segmento de 1 ponto permanece com 1 ponto.
+        int singleCount = MainForm.DecimateDaySegment([(now, 60)], from, width, height, min, max, ref buckets, ref output);
+        Assert.Equal(1, singleCount);
+        Assert.Single(output);
+    }
+
+    [Fact]
+    public void MainForm_buffers_do_grafico_ao_vivo_e_24h_reutilizam_arrays_sem_alocar_em_regime_estavel()
+    {
+        var history = Enumerable.Range(0, 60).Select(i => 40.0 + i * 0.5).ToList();
+        var liveLine = new PointF[history.Count];
+        var livePoly = new PointF[history.Count + 2];
+
+        // Aquecimento
+        MainForm.FillLiveBuffers(history, 300f, 100f, 30, 100, liveLine, livePoly);
+
+        long liveBefore = GC.GetAllocatedBytesForCurrentThread();
+        for (int i = 0; i < 60; i++)
+            MainForm.FillLiveBuffers(history, 300f, 100f, 30, 100, liveLine, livePoly);
+        long liveAllocated = GC.GetAllocatedBytesForCurrentThread() - liveBefore;
+        Assert.Equal(0, liveAllocated);
+
+        var now = new DateTime(2026, 11, 18, 12, 0, 0);
+        var from = now.AddHours(-24);
+        var daySeg = Enumerable.Range(0, 1440).Select(m => (from.AddMinutes(m), 50.0 + (m % 20))).ToList();
+        var buckets = Array.Empty<MainForm.DayBucket>();
+        var dayOut = Array.Empty<PointF>();
+
+        // Aquecimento
+        int count = MainForm.DecimateDaySegment(daySeg, from, 300f, 100f, 30, 100, ref buckets, ref dayOut);
+        Assert.True(count > 0 && count <= 600);
+
+        long dayBefore = GC.GetAllocatedBytesForCurrentThread();
+        for (int i = 0; i < 20; i++)
+            MainForm.DecimateDaySegment(daySeg, from, 300f, 100f, 30, 100, ref buckets, ref dayOut);
+        long dayAllocated = GC.GetAllocatedBytesForCurrentThread() - dayBefore;
+        Assert.Equal(0, dayAllocated);
+    }
+
+    [Fact]
+    public void TrayApp_PlanTickDispatch_pula_pill_e_flyout_sem_mudanca_e_sincroniza_pill_ao_ficar_visivel()
+    {
+        static Snapshot Snap(double temp) =>
+            new(25, 2.5, 100, 10, 10, 0, 0, 8e9, 32e9, 5, 0, 0, 200e9, [temp]);
+
+        Snapshot? lastPushed = null;
+        Snapshot? lastPill = null;
+        string? lastError = null;
+
+        // Sem snapshot e sem erro: nada dispara.
+        var empty = TrayApp.PlanTickDispatch(null, null, pillVisible: true, ref lastPushed, ref lastPill, ref lastError);
+        Assert.Equal(default, empty);
+
+        // Sem snapshot, erro novo: atualiza ícone e erro do flyout uma única vez.
+        var firstErr = TrayApp.PlanTickDispatch(null, "WMI falhou", pillVisible: true, ref lastPushed, ref lastPill, ref lastError);
+        Assert.True(firstErr.UpdateIcon);
+        Assert.True(firstErr.UpdateFlyoutError);
+        var sameErr = TrayApp.PlanTickDispatch(null, "WMI falhou", pillVisible: true, ref lastPushed, ref lastPill, ref lastError);
+        Assert.Equal(default, sameErr);
+
+        // Snapshot novo com pílula visível: atualiza painel, pílula e flyout.
+        var s1 = Snap(60);
+        var d1 = TrayApp.PlanTickDispatch(s1, null, pillVisible: true, ref lastPushed, ref lastPill, ref lastError);
+        Assert.True(d1.UpdateIcon);
+        Assert.True(d1.PushPanel);
+        Assert.True(d1.PushPill);
+        Assert.True(d1.UpdateFlyout);
+
+        // Mesmo snapshot e mesmo erro: pula painel, pílula e flyout.
+        var dSame = TrayApp.PlanTickDispatch(s1, null, pillVisible: true, ref lastPushed, ref lastPill, ref lastError);
+        Assert.Equal(default, dSame);
+
+        // Mesmo snapshot mas erro mudou: atualiza ícone e flyout, mantendo painel e pílula parados.
+        var dErrChange = TrayApp.PlanTickDispatch(s1, "Erro novo", pillVisible: true, ref lastPushed, ref lastPill, ref lastError);
+        Assert.True(dErrChange.UpdateIcon);
+        Assert.False(dErrChange.PushPanel);
+        Assert.False(dErrChange.PushPill);
+        Assert.True(dErrChange.UpdateFlyout);
+
+        // Snapshot novo com pílula oculta: pula a pílula.
+        var s2 = Snap(68);
+        var dHidden = TrayApp.PlanTickDispatch(s2, null, pillVisible: false, ref lastPushed, ref lastPill, ref lastError);
+        Assert.True(dHidden.PushPanel);
+        Assert.False(dHidden.PushPill);
+        Assert.True(dHidden.UpdateFlyout);
+
+        // Pílula volta a ficar visível com o mesmo snapshot s2: sincroniza a pílula imediatamente sem repetir painel nem flyout.
+        var dShown = TrayApp.PlanTickDispatch(s2, null, pillVisible: true, ref lastPushed, ref lastPill, ref lastError);
+        Assert.False(dShown.UpdateIcon);
+        Assert.False(dShown.PushPanel);
+        Assert.True(dShown.PushPill);
+        Assert.False(dShown.UpdateFlyout);
+
+        // Tick seguinte com s2 ainda igual e pílula já sincronizada: nada dispara.
+        var dAfterShown = TrayApp.PlanTickDispatch(s2, null, pillVisible: true, ref lastPushed, ref lastPill, ref lastError);
+        Assert.Equal(default, dAfterShown);
+    }
+
+    [Fact]
+    public void PillFlyout_NeedsRefresh_so_dispara_quando_dados_ou_estado_mudam()
+    {
+        var s1 = new Snapshot(20, 2.4, 100, 10, 10, 0, 0, 8e9, 32e9, 5, 0, 0, 200e9, [58]);
+        var s2 = new Snapshot(22, 2.4, 100, 10, 10, 0, 0, 8e9, 32e9, 5, 0, 0, 200e9, [59]);
+        var top1 = TopApps.Empty;
+        var top2 = new TopApps([new("chrome", 12, 500_000_000, 0)], [], []);
+        var frio = PowerService.ModeByName("Frio");
+        var alto = PowerService.ModeByName("Alto");
+
+        Assert.True(PillFlyout.NeedsRefresh(false, s1, s1, null, null, top1, top1, frio, frio, false, false, false, false));
+        Assert.False(PillFlyout.NeedsRefresh(true, s1, s1, null, null, top1, top1, frio, frio, false, false, false, false));
+        Assert.True(PillFlyout.NeedsRefresh(true, s2, s1, null, null, top1, top1, frio, frio, false, false, false, false));
+        Assert.True(PillFlyout.NeedsRefresh(true, s1, s1, "WMI", null, top1, top1, frio, frio, false, false, false, false));
+        Assert.True(PillFlyout.NeedsRefresh(true, s1, s1, null, null, top2, top1, frio, frio, false, false, false, false));
+        Assert.True(PillFlyout.NeedsRefresh(true, s1, s1, null, null, top1, top1, alto, frio, false, false, false, false));
+        Assert.True(PillFlyout.NeedsRefresh(true, s1, s1, null, null, top1, top1, frio, frio, true, false, false, false));
+        Assert.True(PillFlyout.NeedsRefresh(true, s1, s1, null, null, top1, top1, frio, frio, false, false, true, false));
     }
 
     private sealed class CountingNvmlApi(Func<uint> readTemp) : INvmlApi
