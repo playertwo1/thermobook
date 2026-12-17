@@ -6829,6 +6829,91 @@ public class ConsolidatedIntegrationTests
     }
 }
 
+public class UiDispatchTests
+{
+    [Fact]
+    public void Post_ignora_quando_shouldSkip_retorna_true_antes_do_despacho()
+    {
+        using var control = new Control();
+        _ = control.Handle;
+        int checks = 0;
+        bool ran = false;
+
+        control.Post(() => ran = true, () => { checks++; return true; });
+        Application.DoEvents();
+
+        Assert.False(ran);
+        Assert.Equal(1, checks);
+    }
+
+    [Fact]
+    public void Post_ignora_quando_controle_nao_tem_handle_criado()
+    {
+        using var control = new Control();
+        bool ran = false;
+
+        Assert.False(control.IsHandleCreated);
+        control.Post(() => ran = true);
+        Application.DoEvents();
+
+        Assert.False(ran);
+        Assert.False(control.IsHandleCreated);
+    }
+
+    [Fact]
+    public void Post_ignora_quando_controle_foi_descartado()
+    {
+        var control = new Control();
+        _ = control.Handle;
+        control.Dispose();
+        bool ran = false;
+
+        Assert.True(control.IsDisposed);
+        control.Post(() => ran = true);
+        Application.DoEvents();
+
+        Assert.False(ran);
+    }
+
+    [Fact]
+    public void Post_ignora_no_callback_quando_shouldSkip_muda_para_true_apos_enfileirar()
+    {
+        using var control = new Control();
+        _ = control.Handle;
+        bool skip = false;
+        int checks = 0;
+        bool ran = false;
+
+        control.Post(() => ran = true, () => { checks++; return skip; });
+        Assert.Equal(1, checks);
+        Assert.False(ran);
+
+        skip = true;
+        Application.DoEvents();
+
+        Assert.Equal(2, checks);
+        Assert.False(ran);
+    }
+
+    [Fact]
+    public void Post_executa_acao_em_fluxo_normal()
+    {
+        using var control = new Control();
+        _ = control.Handle;
+        bool ran = false;
+        int checks = 0;
+        bool ranWithPredicate = false;
+
+        control.Post(() => ran = true);
+        control.Post(() => ranWithPredicate = true, () => { checks++; return false; });
+        Application.DoEvents();
+
+        Assert.True(ran);
+        Assert.True(ranWithPredicate);
+        Assert.Equal(2, checks);
+    }
+}
+
 public class PillFlyoutAndProcessSamplerTests
 {
     private static void InvokeControlMethod(Control control, string methodName, params object[] args) =>
@@ -7021,5 +7106,4 @@ public class PillFlyoutAndProcessSamplerTests
         Thread.Sleep(50);
     }
 }
-
 
