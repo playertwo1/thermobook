@@ -8376,3 +8376,286 @@ public class PillFlyoutAndProcessSamplerTests
     }
 }
 
+public class SystemActivityMonitorTests
+{
+    private sealed class CountingNvmlApi : INvmlApi
+    {
+        public int TemperatureCalls;
+
+        public int Init() => 0;
+
+        public int DeviceCount(out uint count)
+        {
+            count = 1;
+            return 0;
+        }
+
+        public int Temperature(uint index, out uint celsius)
+        {
+            Interlocked.Increment(ref TemperatureCalls);
+            celsius = 62;
+            return 0;
+        }
+
+        public void Dispose() { }
+    }
+
+    [Fact]
+    public void SystemActivityPolicy_transicoes_de_tela_bloqueio_e_suspensao_sobrepostas()
+    {
+        var policy = new SystemActivityPolicy();
+        Assert.Equal(SystemActivityMode.Active, policy.Mode);
+        Assert.False(policy.DisplayOff);
+        Assert.False(policy.SessionLocked);
+        Assert.False(policy.Suspended);
+
+        // Tela desligada -> Idle; tela religada -> Active.
+        Assert.True(policy.SetDisplayOff(true, out var prev, out var curr));
+        Assert.Equal(SystemActivityMode.Active, prev);
+        Assert.Equal(SystemActivityMode.Idle, curr);
+        Assert.True(policy.DisplayOff);
+
+        Assert.True(policy.SetDisplayOff(false, out prev, out curr));
+        Assert.Equal(SystemActivityMode.Idle, prev);
+        Assert.Equal(SystemActivityMode.Active, curr);
+
+        // Sessão bloqueada -> Idle; monitor desligar e religar na tela de bloqueio mantém Idle até desbloquear.
+        Assert.True(policy.SetSessionLocked(true, out prev, out curr));
+        Assert.Equal(SystemActivityMode.Active, prev);
+        Assert.Equal(SystemActivityMode.Idle, curr);
+
+        Assert.False(policy.SetDisplayOff(true, out prev, out curr));
+        Assert.Equal(SystemActivityMode.Idle, curr);
+
+        Assert.False(policy.SetDisplayOff(false, out prev, out curr));
+        Assert.Equal(SystemActivityMode.Idle, curr);
+        Assert.True(policy.SessionLocked);
+
+        Assert.True(policy.SetSessionLocked(false, out prev, out curr));
+        Assert.Equal(SystemActivityMode.Idle, prev);
+        Assert.Equal(SystemActivityMode.Active, curr);
+
+        // Suspensão sobrepõe tela desligada e bloqueio; ao acordar ainda bloqueado volta para Idle, não Active.
+        Assert.True(policy.SetSessionLocked(true, out _, out _));
+        Assert.True(policy.SetSuspended(true, out prev, out curr));
+        Assert.Equal(SystemActivityMode.Idle, prev);
+        Assert.Equal(SystemActivityMode.Suspended, curr);
+
+        // Mudanças de tela enquanto suspenso não tiram de Suspended.
+        Assert.False(policy.SetDisplayOff(true, out _, out curr));
+        Assert.Equal(SystemActivityMode.Suspended, curr);
+        Assert.False(policy.SetDisplayOff(false, out _, out curr));
+        Assert.Equal(SystemActivityMode.Suspended, curr);
+
+        // Acorda da suspensão mas sessão segue bloqueada -> Idle.
+        Assert.True(policy.SetSuspended(false, out prev, out curr));
+        Assert.Equal(SystemActivityMode.Suspended, prev);
+        Assert.Equal(SystemActivityMode.Idle, curr);
+
+        // Desbloqueio final -> Active.
+        Assert.True(policy.SetSessionLocked(false, out prev, out curr));
+        Assert.Equal(SystemActivityMode.Idle, prev);
+        Assert.Equal(SystemActivityMode.Active, curr);
+
+        // Mapeamentos auxiliares de tela e troca de sessão.
+        Assert.True(SystemActivityPolicy.IsDisplayOffState(0));
+        Assert.False(SystemActivityPolicy.IsDisplayOffState(1));
+        Assert.False(SystemActivityPolicy.IsDisplayOffState(2));
+
+        Assert.Equal(true, SystemActivityPolicy.SessionSwitchToLocked(Microsoft.Win32.SessionSwitchReason.SessionLock));
+        Assert.Equal(true, SystemActivityPolicy.SessionSwitchToLocked(Microsoft.Win32.SessionSwitchReason.ConsoleDisconnect));
+        Assert.Equal(true, SystemActivityPolicy.SessionSwitchToLocked(Microsoft.Win32.SessionSwitchReason.RemoteDisconnect));
+        Assert.Equal(false, SystemActivityPolicy.SessionSwitchToLocked(Microsoft.Win32.SessionSwitchReason.SessionUnlock));
+        Assert.Equal(false, SystemActivityPolicy.SessionSwitchToLocked(Microsoft.Win32.SessionSwitchReason.ConsoleConnect));
+        Assert.Equal(false, SystemActivityPolicy.SessionSwitchToLocked(Microsoft.Win32.SessionSwitchReason.RemoteConnect));
+        Assert.Null(SystemActivityPolicy.SessionSwitchToLocked(Microsoft.Win32.SessionSwitchReason.SessionLogon));
+        Assert.Null(SystemActivityPolicy.SessionSwitchToLocked(Microsoft.Win32.SessionSwitchReason.SessionRemoteControl));
+    }
+
+    [Fact]
+    public void SystemActivityPolicy_ShouldPauseSensors_respeita_recursos_de_segundo_plano()
+    {
+        var allOff = new Settings(History: false, AutoCool: false, Auto: null);
+        var autoDisabled = new Settings(History: false, AutoCool: false, Auto: new AutoRules(Enabled: false));
+        var onlyHistory = new Settings(History: true, AutoCool: false, Auto: null);
+        var onlyAutoCool = new Settings(History: false, AutoCool: true, Auto: null);
+        var onlyAutoMode = new Settings(History: false, AutoCool: false, Auto: new AutoRules(Enabled: true));
+        var allOn = new Settings(History: true, AutoCool: true, Auto: new AutoRules(Enabled: true));
+
+        // Em Active nunca pausa.
+        Assert.False(SystemActivityPolicy.ShouldPauseSensors(allOff, SystemActivityMode.Active));
+        Assert.False(SystemActivityPolicy.ShouldPauseSensors(allOn, SystemActivityMode.Active));
+
+        // Em Suspended sempre pausa.
+        Assert.True(SystemActivityPolicy.ShouldPauseSensors(allOff, SystemActivityMode.Suspended));
+        Assert.True(SystemActivityPolicy.ShouldPauseSensors(allOn, SystemActivityMode.Suspended));
+
+        // Em Idle pausa apenas quando histórico, AutoCool e Auto estão desligados.
+        Assert.True(SystemActivityPolicy.ShouldPauseSensors(allOff, SystemActivityMode.Idle));
+        Assert.True(SystemActivityPolicy.ShouldPauseSensors(autoDisabled, SystemActivityMode.Idle));
+        Assert.False(SystemActivityPolicy.ShouldPauseSensors(onlyHistory, SystemActivityMode.Idle));
+        Assert.False(SystemActivityPolicy.ShouldPauseSensors(onlyAutoCool, SystemActivityMode.Idle));
+        Assert.False(SystemActivityPolicy.ShouldPauseSensors(onlyAutoMode, SystemActivityMode.Idle));
+        Assert.False(SystemActivityPolicy.ShouldPauseSensors(allOn, SystemActivityMode.Idle));
+    }
+
+    [Fact]
+    public void SystemActivityMonitor_trata_powerbroadcast_session_switch_e_guarda_de_laco()
+    {
+        var initialPlan = Guid.NewGuid();
+        var nextPlan = Guid.NewGuid();
+        var currentPlan = initialPlan;
+        int planChanges = 0;
+        var transitions = new List<(SystemActivityMode Prev, SystemActivityMode Curr)>();
+
+        using var monitor = new SystemActivityMonitor(
+            onPlanChanged: () => planChanges++,
+            onModeChanged: (prev, curr) => transitions.Add((prev, curr)),
+            getActivePlan: () => currentPlan,
+            createWindow: false);
+
+        // Notificação inicial de registro com o mesmo plano deve ser ignorada (guarda de laço).
+        monitor.HandlePowerBroadcastEvent(SystemActivityMonitor.PBT_POWERSETTINGCHANGE, PowerService.ActivePowerScheme);
+        Assert.Equal(0, planChanges);
+
+        // Troca real de plano dispara uma vez; repetição do mesmo plano é ignorada.
+        currentPlan = nextPlan;
+        monitor.HandlePowerBroadcastEvent(SystemActivityMonitor.PBT_POWERSETTINGCHANGE, PowerService.ActivePowerScheme);
+        monitor.HandlePowerBroadcastEvent(SystemActivityMonitor.PBT_POWERSETTINGCHANGE, PowerService.ActivePowerScheme);
+        Assert.Equal(1, planChanges);
+
+        // GUID_CONSOLE_DISPLAY_STATE: 0 -> Idle, 1 -> Active, 2 (dimmed) -> mantém Active.
+        monitor.HandlePowerBroadcastEvent(SystemActivityMonitor.PBT_POWERSETTINGCHANGE, PowerService.ConsoleDisplayState, 0);
+        Assert.Equal(SystemActivityMode.Idle, monitor.Mode);
+        monitor.HandlePowerBroadcastEvent(SystemActivityMonitor.PBT_POWERSETTINGCHANGE, PowerService.ConsoleDisplayState, 1);
+        Assert.Equal(SystemActivityMode.Active, monitor.Mode);
+        monitor.HandlePowerBroadcastEvent(SystemActivityMonitor.PBT_POWERSETTINGCHANGE, PowerService.ConsoleDisplayState, 2);
+        Assert.Equal(SystemActivityMode.Active, monitor.Mode);
+
+        // Suspensão e retomada automática / por usuário.
+        monitor.HandlePowerBroadcastEvent(SystemActivityMonitor.PBT_APMSUSPEND);
+        Assert.Equal(SystemActivityMode.Suspended, monitor.Mode);
+        monitor.HandlePowerBroadcastEvent(SystemActivityMonitor.PBT_APMRESUMEAUTOMATIC);
+        Assert.Equal(SystemActivityMode.Active, monitor.Mode);
+
+        monitor.HandlePowerBroadcastEvent(SystemActivityMonitor.PBT_APMSUSPEND);
+        monitor.HandlePowerBroadcastEvent(SystemActivityMonitor.PBT_APMRESUMESUSPEND);
+        Assert.Equal(SystemActivityMode.Active, monitor.Mode);
+
+        // Bloqueio + tela acorda na tela de bloqueio -> permanece Idle até SessionUnlock.
+        monitor.HandleSessionSwitch(Microsoft.Win32.SessionSwitchReason.SessionLock);
+        Assert.Equal(SystemActivityMode.Idle, monitor.Mode);
+        monitor.HandlePowerBroadcastEvent(SystemActivityMonitor.PBT_POWERSETTINGCHANGE, PowerService.ConsoleDisplayState, 0);
+        monitor.HandlePowerBroadcastEvent(SystemActivityMonitor.PBT_POWERSETTINGCHANGE, PowerService.ConsoleDisplayState, 1);
+        Assert.Equal(SystemActivityMode.Idle, monitor.Mode);
+        monitor.HandleSessionSwitch(Microsoft.Win32.SessionSwitchReason.SessionUnlock);
+        Assert.Equal(SystemActivityMode.Active, monitor.Mode);
+
+        // ConsoleDisconnect / ConsoleConnect e RemoteDisconnect / RemoteConnect.
+        monitor.HandleSessionSwitch(Microsoft.Win32.SessionSwitchReason.ConsoleDisconnect);
+        Assert.Equal(SystemActivityMode.Idle, monitor.Mode);
+        monitor.HandleSessionSwitch(Microsoft.Win32.SessionSwitchReason.ConsoleConnect);
+        Assert.Equal(SystemActivityMode.Active, monitor.Mode);
+        monitor.HandleSessionSwitch(Microsoft.Win32.SessionSwitchReason.RemoteDisconnect);
+        Assert.Equal(SystemActivityMode.Idle, monitor.Mode);
+        monitor.HandleSessionSwitch(Microsoft.Win32.SessionSwitchReason.RemoteConnect);
+        Assert.Equal(SystemActivityMode.Active, monitor.Mode);
+
+        Assert.Equal(
+        [
+            (SystemActivityMode.Active, SystemActivityMode.Idle),
+            (SystemActivityMode.Idle, SystemActivityMode.Active),
+            (SystemActivityMode.Active, SystemActivityMode.Suspended),
+            (SystemActivityMode.Suspended, SystemActivityMode.Active),
+            (SystemActivityMode.Active, SystemActivityMode.Suspended),
+            (SystemActivityMode.Suspended, SystemActivityMode.Active),
+            (SystemActivityMode.Active, SystemActivityMode.Idle),
+            (SystemActivityMode.Idle, SystemActivityMode.Active),
+            (SystemActivityMode.Active, SystemActivityMode.Idle),
+            (SystemActivityMode.Idle, SystemActivityMode.Active),
+            (SystemActivityMode.Active, SystemActivityMode.Idle),
+            (SystemActivityMode.Idle, SystemActivityMode.Active),
+        ], transitions);
+
+        // Após Dispose(), novos eventos são ignorados.
+        monitor.Dispose();
+        int beforeDisposeCount = transitions.Count;
+        monitor.HandlePowerBroadcastEvent(SystemActivityMonitor.PBT_APMSUSPEND);
+        monitor.HandleSessionSwitch(Microsoft.Win32.SessionSwitchReason.SessionLock);
+        Assert.Equal(beforeDisposeCount, transitions.Count);
+    }
+
+    [Fact]
+    public void SensorService_SetPaused_bloqueia_coleta_e_NVML_e_retoma_imediatamente()
+    {
+        int readCalls = 0;
+        using var firstSnapshot = new ManualResetEventSlim(false);
+        using var resumedSnapshot = new ManualResetEventSlim(false);
+        var nvml = new CountingNvmlApi();
+        var nvidia = new NvidiaSensor(() => nvml);
+
+        using var service = new SensorService(
+            readSnapshot: (_, _) =>
+            {
+                int count = Interlocked.Increment(ref readCalls);
+                if (count == 1) firstSnapshot.Set();
+                return new Snapshot(20, 2.5, 100, 10, 8, 2, 1e9, 8e9, 16e9, 5, 0, 0, 100e9, [50]);
+            },
+            nvidia: nvidia,
+            initialDemand: SensorDemand.All,
+            onSnapshot: _ =>
+            {
+                if (Volatile.Read(ref readCalls) >= 1) resumedSnapshot.Set();
+            },
+            initialPaused: true);
+
+        Assert.True(service.IsPaused);
+
+        // Enquanto pausado, nem o loop inicial nem SetDemand disparam leitura WMI ou NVML.
+        service.SetDemand(SensorDemand.None);
+        service.SetDemand(SensorDemand.All);
+        Thread.Sleep(120);
+        Assert.Equal(0, Volatile.Read(ref readCalls));
+        Assert.Equal(0, Volatile.Read(ref nvml.TemperatureCalls));
+
+        // Ao retomar, acorda imediatamente e executa leitura + NVML.
+        service.SetPaused(false);
+        Assert.False(service.IsPaused);
+        Assert.True(firstSnapshot.Wait(TimeSpan.FromSeconds(10)));
+        Assert.True(resumedSnapshot.Wait(TimeSpan.FromSeconds(10)));
+        Assert.True(Volatile.Read(ref readCalls) >= 1);
+        Assert.True(Volatile.Read(ref nvml.TemperatureCalls) >= 1);
+
+        // Pausar novamente trava novas leituras e Dispose() encerra sem travar.
+        service.SetPaused(true);
+        Assert.True(service.IsPaused);
+        Thread.Sleep(60);
+        int pausedReads = Volatile.Read(ref readCalls);
+        int pausedNvml = Volatile.Read(ref nvml.TemperatureCalls);
+        Thread.Sleep(150);
+        Assert.Equal(pausedReads, Volatile.Read(ref readCalls));
+        Assert.Equal(pausedNvml, Volatile.Read(ref nvml.TemperatureCalls));
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        service.Dispose();
+        sw.Stop();
+        Assert.True(sw.ElapsedMilliseconds < 2000, $"Dispose em pausa demorou demais: {sw.ElapsedMilliseconds} ms");
+    }
+
+    [Fact]
+    public void BackgroundTimers_ShouldPollProcesses_respeita_suspensao()
+    {
+        var enabledAuto = new Settings(Auto: new AutoRules(Enabled: true, Programs: [new("ffmpeg", "Frio")]));
+        var disabledAuto = new Settings(Auto: new AutoRules(Enabled: false, Programs: [new("ffmpeg", "Frio")]));
+
+        Assert.True(BackgroundTimers.ShouldPollProcesses(enabledAuto, SystemActivityMode.Active));
+        Assert.True(BackgroundTimers.ShouldPollProcesses(enabledAuto, SystemActivityMode.Idle));
+        Assert.False(BackgroundTimers.ShouldPollProcesses(enabledAuto, SystemActivityMode.Suspended));
+
+        Assert.False(BackgroundTimers.ShouldPollProcesses(disabledAuto, SystemActivityMode.Active));
+        Assert.False(BackgroundTimers.ShouldPollProcesses(disabledAuto, SystemActivityMode.Idle));
+        Assert.False(BackgroundTimers.ShouldPollProcesses(disabledAuto, SystemActivityMode.Suspended));
+    }
+}
+
+

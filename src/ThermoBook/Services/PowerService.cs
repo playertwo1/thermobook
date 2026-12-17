@@ -56,6 +56,8 @@ internal static partial class PowerService
     public static readonly Guid DiskIdle = new("6738e2c4-e8a5-4a42-b16a-e040e769756e");
     // GUID_ACTIVE_POWERSCHEME: avisa a cada troca de plano
     public static readonly Guid ActivePowerScheme = new("31f9f286-5084-42fe-b720-2b0264993763");
+    // GUID_CONSOLE_DISPLAY_STATE: avisa quando o monitor desliga (0), liga (1) ou esmaece (2)
+    public static readonly Guid ConsoleDisplayState = new("6fe69556-704a-47a0-8f24-c28d936fda47");
     // Overlays do modo de energia do Windows
     public static readonly Guid OverlayBestEfficiency = new("961cc777-2547-4f9d-8174-7d86181b8a7a");
     public static readonly Guid OverlayBalanced = Guid.Empty;
@@ -202,16 +204,25 @@ internal static partial class PowerService
     [LibraryImport("powrprof.dll")]
     private static partial uint PowerWriteDCValueIndex(IntPtr rootPowerKey, ref Guid scheme, ref Guid subGroup, ref Guid setting, uint value);
 
-    /// <summary>Pede WM_POWERBROADCAST/PBT_POWERSETTINGCHANGE na janela quando o plano ativo mudar.</summary>
-    public static IntPtr RegisterPlanChange(IntPtr hwnd)
+    /// <summary>Pede WM_POWERBROADCAST/PBT_POWERSETTINGCHANGE na janela para a configuração de energia informada.</summary>
+    public static IntPtr RegisterPowerSetting(IntPtr hwnd, Guid setting) =>
+        RegisterPowerSettingNotification(hwnd, ref setting, 0 /* DEVICE_NOTIFY_WINDOW_HANDLE */);
+
+    /// <summary>Cancela uma notificação aberta com <see cref="RegisterPowerSetting"/>.</summary>
+    public static void UnregisterPowerSetting(IntPtr handle)
     {
-        var g = ActivePowerScheme;
-        return RegisterPowerSettingNotification(hwnd, ref g, 0 /* DEVICE_NOTIFY_WINDOW_HANDLE */);
+        if (handle != IntPtr.Zero) UnregisterPowerSettingNotification(handle);
     }
+
+    /// <summary>Pede WM_POWERBROADCAST/PBT_POWERSETTINGCHANGE na janela quando o plano ativo mudar.</summary>
+    public static IntPtr RegisterPlanChange(IntPtr hwnd) => RegisterPowerSetting(hwnd, ActivePowerScheme);
+
+    /// <summary>Pede WM_POWERBROADCAST/PBT_POWERSETTINGCHANGE na janela quando o estado do monitor mudar.</summary>
+    public static IntPtr RegisterConsoleDisplayState(IntPtr hwnd) => RegisterPowerSetting(hwnd, ConsoleDisplayState);
 
     public static Guid ActivePlan() => ActiveScheme();
 
-    public static void UnregisterPlanChange(IntPtr handle) => UnregisterPowerSettingNotification(handle);
+    public static void UnregisterPlanChange(IntPtr handle) => UnregisterPowerSetting(handle);
 
     [LibraryImport("user32.dll")]
     private static partial IntPtr RegisterPowerSettingNotification(IntPtr recipient, ref Guid setting, int flags);

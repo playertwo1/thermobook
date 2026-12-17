@@ -8,8 +8,9 @@ internal static class BackgroundTimers
     public const int ProcessPollPeriodMs = 5000;
     public const int ShutdownDrainTimeoutMs = 1000;
 
-    public static bool ShouldPollProcesses(Settings settings) =>
-        settings.Auto is { Enabled: true, Programs.Count: > 0 };
+    public static bool ShouldPollProcesses(Settings settings, SystemActivityMode activityMode = SystemActivityMode.Active) =>
+        activityMode != SystemActivityMode.Suspended
+        && settings.Auto is { Enabled: true, Programs.Count: > 0 };
 
     /// <summary>Calcula (dueTime, period) para um <see cref="System.Threading.Timer"/>; pausado usa <see cref="Timeout.Infinite"/>.</summary>
     public static (int DueTime, int Period) Schedule(bool enabled, int dueTimeWhenEnabled, int periodWhenEnabled) =>
