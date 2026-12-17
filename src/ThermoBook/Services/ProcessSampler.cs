@@ -55,17 +55,42 @@ internal static class TopAppsCalc
 internal sealed partial class ProcessSampler : IDisposable
 {
     private readonly object _gate = new();
+    private readonly Func<List<ProcRaw>> _readProcesses;
+    private readonly int _disposeDrainTimeoutMs;
+    private readonly int _periodMs;
     private System.Threading.Timer? _timer;
     private List<ProcRaw>? _prev;
     private long _prevAt;
     private volatile TopApps _latest = TopApps.Empty;
     private int _busy;
+    private bool _disposed;
+
+    public ProcessSampler() : this(Read, BackgroundTimers.ShutdownDrainTimeoutMs, 2000) { }
+
+    internal ProcessSampler(
+        Func<List<ProcRaw>> readProcesses,
+        int disposeDrainTimeoutMs = BackgroundTimers.ShutdownDrainTimeoutMs,
+        int periodMs = 2000)
+    {
+        _readProcesses = readProcesses;
+        _disposeDrainTimeoutMs = disposeDrainTimeoutMs;
+        _periodMs = periodMs;
+    }
 
     public TopApps Latest => _latest;
 
+    internal bool IsRunning
+    {
+        get { lock (_gate) return _timer is not null; }
+    }
+
     public void Start()
     {
-        lock (_gate) _timer ??= new System.Threading.Timer(_ => Tick(), null, 0, 2000);
+        lock (_gate)
+        {
+            if (_disposed) return;
+            _timer ??= new System.Threading.Timer(_ => Tick(), null, 0, _periodMs);
+        }
     }
 
     public void Stop()
@@ -84,11 +109,11 @@ internal sealed partial class ProcessSampler : IDisposable
         if (Interlocked.Exchange(ref _busy, 1) == 1) return; // amostra anterior ainda rodando
         try
         {
-            var cur = Read();
+            var cur = _readProcesses();
             long now = Stopwatch.GetTimestamp();
             lock (_gate)
             {
-                if (_timer is null) return; // parou durante a leitura
+                if (_timer is null || _disposed) return; // parou ou descartou durante a leitura
                 if (_prev is not null)
                     _latest = TopAppsCalc.Compute(_prev, cur, Stopwatch.GetElapsedTime(_prevAt, now).TotalSeconds, Environment.ProcessorCount);
                 _prev = cur;
@@ -128,7 +153,39 @@ internal sealed partial class ProcessSampler : IDisposable
         return list;
     }
 
-    public void Dispose() => Stop();
+    public void Dispose() => Dispose(_disposeDrainTimeoutMs);
+
+    internal bool Dispose(int drainTimeoutMs)
+    {
+        System.Threading.Timer? timer;
+        lock (_gate)
+        {
+            if (_disposed) return true;
+            _disposed = true;
+            timer = _timer;
+            _timer = null;
+            _prev = null;
+            _latest = TopApps.Empty;
+        }
+
+        if (timer is null) return true;
+
+        var done = new ManualResetEvent(false);
+        if (!timer.Dispose(done))
+        {
+            done.Dispose();
+            return true;
+        }
+
+        if (done.WaitOne(drainTimeoutMs))
+        {
+            done.Dispose();
+            return true;
+        }
+
+        // Se o callback ainda roda após o limite, não descartamos o evento para evitar ObjectDisposedException na thread pool.
+        return false;
+    }
 
     private const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
 

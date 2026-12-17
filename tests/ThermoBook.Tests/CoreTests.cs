@@ -6914,5 +6914,196 @@ public class UiDispatchTests
     }
 }
 
+public class PillFlyoutAndProcessSamplerTests
+{
+    private static void InvokeControlMethod(Control control, string methodName, params object[] args) =>
+        typeof(Control).GetMethod(methodName, System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
+            .Invoke(control, args);
 
+    private static void InvokeFlyoutTimerTick(PillFlyout flyout, string fieldName)
+    {
+        var timer = (System.Windows.Forms.Timer)typeof(PillFlyout)
+            .GetField(fieldName, System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
+            .GetValue(flyout)!;
+        typeof(System.Windows.Forms.Timer)
+            .GetMethod("OnTick", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
+            .Invoke(timer, [EventArgs.Empty]);
+    }
+
+    [Fact]
+    public void PillFlyout_descartado_antes_da_PillForm_nao_chama_Hide_nem_lanca_excecao()
+    {
+        int reads = 0;
+        using var pill = new PillForm();
+        pill.Show();
+        var sampler = new ProcessSampler(() => { Interlocked.Increment(ref reads); return []; });
+        var flyout = new PillFlyout(pill, sampler);
+
+        int activityEvents = 0;
+        flyout.ActivityChanged += () => activityEvents++;
+
+        InvokeControlMethod(pill, "OnMouseEnter", EventArgs.Empty);
+        Assert.True(flyout.IsActive);
+        Assert.Equal(1, activityEvents);
+
+        // Descarta o flyout antes da pílula, reproduzindo a ordem de TrayApp.ExitThreadCore().
+        flyout.Dispose();
+        activityEvents = 0;
+
+        pill.Hide();
+        InvokeControlMethod(pill, "OnMouseEnter", EventArgs.Empty);
+        InvokeControlMethod(pill, "OnMouseLeave", EventArgs.Empty);
+        InvokeControlMethod(pill, "OnMouseDown", new MouseEventArgs(MouseButtons.Left, 1, 0, 0, 0));
+        pill.Dispose();
+
+        var snap = new Snapshot(15, 2.2, 100, 10, 8, 2, 1e9, 8e9, 16e9, 5, 1e5, 1e5, 100e9, [55]);
+        flyout.Update(snap);
+        flyout.UpdateError("erro");
+        flyout.Dispose();
+
+        Assert.Equal(0, activityEvents);
+        Assert.False(flyout.IsActive);
+        Assert.False(flyout.IsVisible);
+        Assert.False(sampler.IsRunning);
+        Assert.Equal(0, Volatile.Read(ref reads));
+    }
+
+    [Fact]
+    public void PillFlyout_hover_curto_nao_inicia_ProcessSampler_mas_mantem_IsActive_no_aquecimento()
+    {
+        int reads = 0;
+        using var pill = new PillForm();
+        pill.Show();
+        using var sampler = new ProcessSampler(() => { Interlocked.Increment(ref reads); return []; });
+        using var flyout = new PillFlyout(pill, sampler);
+        flyout.Update(new Snapshot(15, 2.2, 100, 10, 8, 2, 1e9, 8e9, 16e9, 5, 1e5, 1e5, 100e9, [55]));
+
+        InvokeControlMethod(pill, "OnMouseEnter", EventArgs.Empty);
+        Assert.True(flyout.IsActive);
+        Assert.False(flyout.IsVisible);
+        Assert.False(sampler.IsRunning);
+        Assert.Equal(0, Volatile.Read(ref reads));
+
+        InvokeControlMethod(pill, "OnMouseLeave", EventArgs.Empty);
+        Assert.False(flyout.IsActive);
+        Assert.False(flyout.IsVisible);
+        Assert.False(sampler.IsRunning);
+        Assert.Equal(0, Volatile.Read(ref reads));
+    }
+
+    [Fact]
+    public void PillFlyout_abrir_apos_timer_de_hover_inicia_ProcessSampler()
+    {
+        int reads = 0;
+        using var sampled = new ManualResetEventSlim(false);
+        using var pill = new PillForm();
+        pill.Show();
+        using var sampler = new ProcessSampler(() =>
+        {
+            Interlocked.Increment(ref reads);
+            sampled.Set();
+            return [];
+        });
+        using var flyout = new PillFlyout(pill, sampler);
+        flyout.Update(new Snapshot(15, 2.2, 100, 10, 8, 2, 1e9, 8e9, 16e9, 5, 1e5, 1e5, 100e9, [55]));
+
+        InvokeControlMethod(pill, "OnMouseEnter", EventArgs.Empty);
+        Assert.False(sampler.IsRunning);
+        Assert.Equal(0, Volatile.Read(ref reads));
+
+        InvokeFlyoutTimerTick(flyout, "_show");
+        Assert.True(flyout.IsVisible);
+        Assert.True(sampler.IsRunning);
+        Assert.True(sampled.Wait(TimeSpan.FromSeconds(10)));
+        Assert.True(Volatile.Read(ref reads) >= 1);
+    }
+
+    [Fact]
+    public void ProcessSampler_Start_apos_Dispose_nao_cria_nem_agenda_timer()
+    {
+        int reads = 0;
+        var sampler = new ProcessSampler(() => { Interlocked.Increment(ref reads); return []; }, periodMs: 20);
+        sampler.Dispose();
+
+        sampler.Start();
+        Assert.False(sampler.IsRunning);
+        Thread.Sleep(60);
+        Assert.Equal(0, Volatile.Read(ref reads));
+    }
+
+    [Fact]
+    public async Task ProcessSampler_Dispose_aguarda_callback_ativo_dentro_do_prazo()
+    {
+        using var entered = new ManualResetEventSlim(false);
+        using var release = new ManualResetEventSlim(false);
+        using var disposeStarted = new ManualResetEventSlim(false);
+
+        var sampler = new ProcessSampler(() =>
+        {
+            entered.Set();
+            release.Wait(TimeSpan.FromSeconds(15));
+            return [];
+        }, disposeDrainTimeoutMs: 10_000, periodMs: 50);
+
+        try
+        {
+            sampler.Start();
+            Assert.True(entered.Wait(TimeSpan.FromSeconds(10)));
+
+            var disposeTask = Task.Factory.StartNew(() =>
+            {
+                disposeStarted.Set();
+                return sampler.Dispose(10_000);
+            }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+
+            Assert.True(disposeStarted.Wait(TimeSpan.FromSeconds(10)));
+            Thread.Sleep(50);
+            Assert.False(disposeTask.IsCompleted);
+
+            release.Set();
+            Assert.True(await disposeTask.WaitAsync(TimeSpan.FromSeconds(10)));
+            Assert.False(sampler.IsRunning);
+        }
+        finally
+        {
+            release.Set();
+            sampler.Dispose();
+        }
+    }
+
+    [Fact]
+    public void ProcessSampler_Dispose_retorna_falso_sem_travar_quando_callback_excede_limite()
+    {
+        using var entered = new ManualResetEventSlim(false);
+        using var release = new ManualResetEventSlim(false);
+
+        var sampler = new ProcessSampler(() =>
+        {
+            entered.Set();
+            release.Wait(TimeSpan.FromSeconds(15));
+            return [];
+        }, disposeDrainTimeoutMs: 120, periodMs: 50);
+
+        try
+        {
+            sampler.Start();
+            Assert.True(entered.Wait(TimeSpan.FromSeconds(10)));
+
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            bool drained = sampler.Dispose(120);
+            sw.Stop();
+
+            Assert.False(drained);
+            Assert.False(sampler.IsRunning);
+            Assert.True(sw.ElapsedMilliseconds < 2000, $"Dispose ultrapassou o limite esperado: {sw.ElapsedMilliseconds} ms");
+        }
+        finally
+        {
+            release.Set();
+        }
+
+        // Dá tempo para o callback tardio concluir e sinalizar o evento sem lançar ObjectDisposedException.
+        Thread.Sleep(50);
+    }
+}
 

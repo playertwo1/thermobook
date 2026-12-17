@@ -871,6 +871,7 @@ internal sealed class TrayApp : ApplicationContext
         _tray.Dispose();
         _panel.Dispose();
         _quick.Dispose();
+        _flyout.ActivityChanged -= SyncSensorPolling;
         _flyout.Dispose();
         _pill.Dispose();
         _menu.Dispose();
