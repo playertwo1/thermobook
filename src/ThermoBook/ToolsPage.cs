@@ -8,7 +8,7 @@ namespace ThermoBook;
 /// cada seção com seus próprios botões e status inline, tudo desmarcado por padrão, e o status do Defender no rodapé.
 /// Ajustes de HKCU e remoção de apps rodam aqui, sem administrador; limpeza, agendamento, Delivery Optimization e TRIM vão para o processo elevado (11.1).
 /// </summary>
-internal sealed class ToolsPage : UserControl
+internal sealed class ToolsPage : UserControl, IDpiScalable
 {
     internal const string RemoveWarning = "Isso não pode ser desfeito pelo ThermoBook; reinstale pela Microsoft Store.";
     internal const string RecycleWarning = "Isto também esvazia a Lixeira de todas as unidades. Não tem volta. Continuar?";
@@ -37,6 +37,7 @@ internal sealed class ToolsPage : UserControl
     internal readonly CheckBox Trim;
     internal readonly List<(BloatApp App, CheckBox Box)> AppBoxes = [];
     private readonly FlowLayoutPanel _list, _appsList, _bottom;
+    private readonly Theme.DpiFontSet _fonts = new();
     private readonly Label _scheduleAt, _scheduleColon, _appsNote, _defender;
     private readonly Label _cleanStatus, _scheduleStatus, _tweaksStatus, _appsStatus;
     private readonly Button _clean, _applyTweaks, _undoTweaks, _selectUnapplied, _removeApps, _retryApps, _retryDefender;
@@ -57,6 +58,8 @@ internal sealed class ToolsPage : UserControl
     internal Button RetryDefenderButton => _retryDefender;
     internal Task AppsLoadTask => _appsLoadTask;
     internal Task DefenderLoadTask => _defenderLoadTask;
+    internal Font HeaderFont => _fonts.Get(Theme.FontRole.Header);
+    internal Font SubHeaderFont => _fonts.Get(Theme.FontRole.SubHeader);
 
     /// <param name="root">Só nos testes: chave falsa usada no lugar de HKCU e de HKLM.</param>
     public ToolsPage(Dictionary<string, int?> backup, Action<Dictionary<string, int?>> persist, RegistryKey? root = null,
@@ -86,7 +89,7 @@ internal sealed class ToolsPage : UserControl
         Theme.ApplyDarkExplorer(_list);
 
         // Seção 1: Limpeza
-        _list.Controls.Add(Theme.Header("Limpeza"));
+        _list.Controls.Add(Theme.Header("Limpeza", _fonts));
         _list.Controls.Add(Theme.Note("Temporários, relatórios de erro, cache do Windows Update e cache DNS. Itens em uso são pulados. Pede permissão de administrador."));
         Recycle = Theme.Check("Também esvaziar a Lixeira (não tem volta)", @checked: false);
         _list.Controls.Add(Recycle);
@@ -97,7 +100,7 @@ internal sealed class ToolsPage : UserControl
         _list.Controls.Add(Separator());
 
         // Seção 2: Limpeza automática
-        _list.Controls.Add(Theme.Header("Limpeza automática"));
+        _list.Controls.Add(Theme.Header("Limpeza automática", _fonts));
         _list.Controls.Add(Theme.Note("Roda sozinha pelo Agendador de Tarefas, só na tomada, sem esvaziar a Lixeira. Ligar e desligar pedem administrador (uma vez). Guarda uma cópia do app em Arquivos de Programas."));
         ScheduleKind = Theme.Combo(130, "Desligada", "Toda semana", "Todo mês");
         ScheduleKind.AccessibleName = "Frequência da limpeza automática";
@@ -121,7 +124,7 @@ internal sealed class ToolsPage : UserControl
         _list.Controls.Add(Separator());
 
         // Seção 3: Otimização do Windows
-        _list.Controls.Add(Theme.Header("Otimização do Windows"));
+        _list.Controls.Add(Theme.Header("Otimização do Windows", _fonts));
         foreach (var group in Tweaks.All.GroupBy(t => t.Group))
         {
             _list.Controls.Add(SubHeader(group.Key));
@@ -146,7 +149,7 @@ internal sealed class ToolsPage : UserControl
         _list.Controls.Add(Separator());
 
         // Seção 4: Apps pré-instalados
-        _list.Controls.Add(Theme.Header("Apps pré-instalados"));
+        _list.Controls.Add(Theme.Header("Apps pré-instalados", _fonts));
         _appsNote = Theme.Note("Procurando apps...");
         _retryApps = Theme.Button("Tentar novamente");
         _retryApps.Visible = false;
@@ -179,11 +182,15 @@ internal sealed class ToolsPage : UserControl
         ResumeLayout();
     }
 
+    public void RescaleDpi(int oldDpi, int newDpi) => _fonts.Rescale(oldDpi, newDpi);
+
     protected override void Dispose(bool disposing)
     {
         if (disposing && _retryDefender.Parent is null && !_retryDefender.IsDisposed)
             _retryDefender.Dispose();
         base.Dispose(disposing);
+        if (!disposing) return;
+        _fonts.Dispose();
     }
 
     private enum StatusTone { Neutral, Active, Ok, Warm, Error }
@@ -208,10 +215,8 @@ internal sealed class ToolsPage : UserControl
         _ => StatusTone.Error,
     };
 
-    private static readonly Font SubHeaderFont = new("Segoe UI Semibold", 9.5f);
-
-    private static Label SubHeader(string text) =>
-        new() { Text = text, AutoSize = true, Font = SubHeaderFont, ForeColor = Theme.Fg, Margin = new Padding(8, 8, 0, 2) };
+    private Label SubHeader(string text) =>
+        _fonts.Bind(new Label { Text = text, AutoSize = true, ForeColor = Theme.Fg, Margin = new Padding(8, 8, 0, 2) }, Theme.FontRole.SubHeader);
 
     private static Label InlineStatus() =>
         new() { AutoSize = true, MaximumSize = new Size(420, 0), ForeColor = Theme.Muted, Margin = new Padding(8, 9, 3, 3) };

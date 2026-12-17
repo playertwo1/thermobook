@@ -100,8 +100,9 @@ internal sealed partial class HistoryWriter : IDisposable
     private readonly List<(DateTime Minute, string Line)> _pending = []; // linhas que ainda não foram para o disco (ex.: arquivo aberto no Excel)
     private readonly List<TaskCompletionSource<bool>> _flushWaiters = [];
     private readonly List<TaskCompletionSource<bool>> _idleWaiters = [];
-    private readonly SemaphoreSlim _signal = new(0, 1);
+    private readonly AutoResetEvent _signal = new(false);
     private readonly CancellationTokenSource _cts = new();
+    private readonly int _disposeTimeoutMs;
 
     private DateTime? _minute;
     private double _tempMax = double.NaN;
@@ -116,7 +117,11 @@ internal sealed partial class HistoryWriter : IDisposable
     private bool _writing;
     private bool _isIdle = true;
     private bool _disposed;
-    private Task? _workerTask;
+    private Thread? _workerThread;
+    private int _cleanupState; // 0 = ativo, 1 = posse transferida para WorkerLoop(), 2 = WorkerLoop() já encerrou
+
+    internal bool IsSignalDisposed => _signal.SafeWaitHandle.IsClosed;
+    internal bool HasWorkerThread => Volatile.Read(ref _workerThread) is not null;
 
     public HistoryWriter(string dir)
         : this(dir, TimeProvider.System, writeDay: null, pruneDay: null)
@@ -127,12 +132,14 @@ internal sealed partial class HistoryWriter : IDisposable
         string dir,
         TimeProvider? timeProvider = null,
         Action<DateTime, IReadOnlyList<string>>? writeDay = null,
-        Action<DateTime>? pruneDay = null)
+        Action<DateTime>? pruneDay = null,
+        int disposeTimeoutMs = BackgroundTimers.ShutdownDrainTimeoutMs)
     {
         _dir = dir;
         _timeProvider = timeProvider ?? TimeProvider.System;
         _writeDay = writeDay ?? WriteDayToDisk;
         _pruneDay = pruneDay ?? ExecutePrune;
+        _disposeTimeoutMs = Math.Max(0, disposeTimeoutMs);
     }
 
     public static string DefaultDir => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "ThermoBook", "historico");
@@ -190,16 +197,16 @@ internal sealed partial class HistoryWriter : IDisposable
     }
 
     /// <summary>Fecha o minuto em andamento (ao sair do app), fura qualquer backoff ativo e aguarda a tentativa de gravação até o limite informado.</summary>
-    public void Flush(int timeoutMs = BackgroundTimers.ShutdownDrainTimeoutMs)
+    public bool Flush(int timeoutMs = BackgroundTimers.ShutdownDrainTimeoutMs)
     {
         TaskCompletionSource<bool>? waiter = null;
         lock (_gate)
         {
-            if (_disposed) return;
+            if (_disposed) return false;
             if (_minute is not null) CloseLocked();
-            if (_pending.Count == 0 && !_writing) return;
+            if (_pending.Count == 0 && !_writing) return true;
 
-            waiter = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            waiter = new TaskCompletionSource<bool>();
             _flushWaiters.Add(waiter);
             _flushRequested = true;
             _isIdle = false;
@@ -207,7 +214,7 @@ internal sealed partial class HistoryWriter : IDisposable
         }
 
         SignalWorker();
-        waiter.Task.Wait(Math.Max(0, timeoutMs));
+        return waiter.Task.Wait(Math.Max(0, timeoutMs)) && waiter.Task.Result;
     }
 
     /// <summary>Aguarda o worker em segundo plano concluir qualquer gravação/poda imediata sem fechar o minuto em andamento.</summary>
@@ -248,18 +255,22 @@ internal sealed partial class HistoryWriter : IDisposable
 
     private void EnsureWorkerStartedLocked()
     {
-        if (_workerTask is null && !_disposed)
-            _workerTask = Task.Run(WorkerLoopAsync);
+        if (_workerThread is null && !_disposed)
+        {
+            var thread = new Thread(WorkerLoop)
+            {
+                IsBackground = true,
+                Name = "ThermoBook histórico",
+            };
+            Volatile.Write(ref _workerThread, thread);
+            thread.Start();
+        }
     }
 
     private void SignalWorker()
     {
-        if (_signal.CurrentCount == 0)
-        {
-            try { _signal.Release(); }
-            catch (SemaphoreFullException) { }
-            catch (ObjectDisposedException) { }
-        }
+        try { _signal.Set(); }
+        catch (ObjectDisposedException) { }
     }
 
     private bool IsIdleLocked(DateTimeOffset now) =>
@@ -268,9 +279,10 @@ internal sealed partial class HistoryWriter : IDisposable
         && !_flushRequested
         && (_pending.Count == 0 || (_nextRetryAt is { } retryAt && now < retryAt));
 
-    private async Task WorkerLoopAsync()
+    private void WorkerLoop()
     {
         var ct = _cts.Token;
+        var waitHandles = new WaitHandle[] { ct.WaitHandle, _signal };
         try
         {
             while (!ct.IsCancellationRequested)
@@ -356,22 +368,25 @@ internal sealed partial class HistoryWriter : IDisposable
                         }
                     }
 
-                    CompleteAll(activeFlushWaiters);
-                    CompleteAll(extraFlushWaiters);
+                    CompleteAll(activeFlushWaiters, result: true);
+                    CompleteAll(extraFlushWaiters, result: true);
                     continue;
                 }
 
-                CompleteAll(activeFlushWaiters);
+                CompleteAll(activeFlushWaiters, result: true);
 
-                await WaitForSignalOrDelayAsync(waitDelay, ct).ConfigureAwait(false);
+                WaitForSignalOrDelay(waitDelay, waitHandles, ct);
             }
-        }
-        catch (OperationCanceledException)
-        {
         }
         finally
         {
             CompleteAllPendingWaiters();
+            // Se Dispose() expirou no Join e transferiu a posse (1), descartamos _signal e _cts aqui.
+            if (Interlocked.CompareExchange(ref _cleanupState, 2, 0) == 1)
+            {
+                _signal.Dispose();
+                _cts.Dispose();
+            }
         }
     }
 
@@ -390,31 +405,31 @@ internal sealed partial class HistoryWriter : IDisposable
                 }
             }
         }
-        CompleteAll(doneIdle);
+        CompleteAll(doneIdle, result: true);
     }
 
-    private async Task WaitForSignalOrDelayAsync(TimeSpan? delay, CancellationToken ct)
+    private void WaitForSignalOrDelay(TimeSpan? delay, WaitHandle[] waitHandles, CancellationToken ct)
     {
-        if (delay is null)
+        if (delay is not null && delay.Value <= TimeSpan.Zero) return;
+
+        using var retryTimer = delay is { } d
+            ? _timeProvider.CreateTimer(static state => ((HistoryWriter)state!).SignalWorker(), this, d, Timeout.InfiniteTimeSpan)
+            : null;
+
+        PublishIdleIfReady();
+        if (ct.IsCancellationRequested) return;
+
+        try
         {
-            var waitTask = _signal.WaitAsync(ct);
-            PublishIdleIfReady();
-            await waitTask.ConfigureAwait(false);
-            lock (_gate) _isIdle = false;
+            if (WaitHandle.WaitAny(waitHandles) == 0)
+                return;
+        }
+        catch (ObjectDisposedException)
+        {
             return;
         }
 
-        if (delay.Value <= TimeSpan.Zero) return;
-
-        using var delayCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        var signalTask = _signal.WaitAsync(delayCts.Token);
-        var delayTask = Task.Delay(delay.Value, _timeProvider, delayCts.Token);
-        PublishIdleIfReady();
-        await Task.WhenAny(signalTask, delayTask).ConfigureAwait(false);
         lock (_gate) _isIdle = false;
-        delayCts.Cancel();
-        try { await signalTask.ConfigureAwait(false); } catch (OperationCanceledException) { }
-        try { await delayTask.ConfigureAwait(false); } catch (OperationCanceledException) { }
     }
 
     private List<(DateTime Minute, string Line)> WriteBatch(List<(DateTime Minute, string Line)> batch)
@@ -482,36 +497,44 @@ internal sealed partial class HistoryWriter : IDisposable
             _flushRequested = false;
             _writing = false;
         }
-        CompleteAll(flushWaiters);
-        CompleteAll(idleWaiters);
+        CompleteAll(flushWaiters, result: false);
+        CompleteAll(idleWaiters, result: true);
     }
 
-    private static void CompleteAll(List<TaskCompletionSource<bool>>? waiters)
+    private static void CompleteAll(List<TaskCompletionSource<bool>>? waiters, bool result)
     {
         if (waiters is null) return;
-        foreach (var waiter in waiters) waiter.TrySetResult(true);
+        foreach (var waiter in waiters) waiter.TrySetResult(result);
     }
 
     public void Dispose()
     {
-        Task? worker;
+        Thread? worker;
         lock (_gate)
         {
             if (_disposed) return;
             _disposed = true;
-            worker = _workerTask;
+            worker = _workerThread;
         }
 
         _cts.Cancel();
         SignalWorker();
 
-        bool workerExited = worker is null || worker.Wait(BackgroundTimers.ShutdownDrainTimeoutMs);
+        if (worker is null)
+        {
+            CompleteAllPendingWaiters();
+            _signal.Dispose();
+            _cts.Dispose();
+            return;
+        }
+
+        bool workerExited = worker.Join(_disposeTimeoutMs);
         CompleteAllPendingWaiters();
 
-        if (workerExited)
+        if (workerExited || Interlocked.CompareExchange(ref _cleanupState, 1, 0) == 2)
         {
-            _cts.Dispose();
             _signal.Dispose();
+            _cts.Dispose();
         }
     }
 }
