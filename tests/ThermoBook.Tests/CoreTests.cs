@@ -765,7 +765,89 @@ public class SettingsPageTests
         pagina.Hotkey.Text = "Ctrl+Alt+K";
         pagina.ApplyHotkey();
         Assert.Equal("em uso", pagina.HotkeyStatus.Text);
+        Assert.Equal(Theme.TempHot, pagina.HotkeyStatus.ForeColor);
         Assert.Equal(HotkeyService.Default, pagina.Hotkey.Text);
+    }
+
+    [Fact]
+    public void Atalho_invalido_e_conflito_usam_TempHot_e_sucesso_usa_Muted()
+    {
+        List<Settings> salvas = [];
+        using var pagina = Pagina(salvas, next => next.Hotkey == "Ctrl+Alt+J" ? "em uso" : null);
+
+        pagina.Hotkey.Text = "K";
+        pagina.ApplyHotkey();
+        Assert.Equal("Atalho inválido.", pagina.HotkeyStatus.Text);
+        Assert.Equal(Theme.TempHot, pagina.HotkeyStatus.ForeColor);
+        Assert.True(pagina.HotkeyStatus.Visible);
+
+        pagina.Hotkey.Text = "Ctrl+Alt+J";
+        pagina.ApplyHotkey();
+        Assert.Equal("em uso", pagina.HotkeyStatus.Text);
+        Assert.Equal(Theme.TempHot, pagina.HotkeyStatus.ForeColor);
+        Assert.True(pagina.HotkeyStatus.Visible);
+
+        pagina.Hotkey.Text = "Ctrl+Alt+K";
+        pagina.ApplyHotkey();
+        Assert.Equal("Atalho registrado.", pagina.HotkeyStatus.Text);
+        Assert.Equal(Theme.Muted, pagina.HotkeyStatus.ForeColor);
+        Assert.True(pagina.HotkeyStatus.Visible);
+
+        pagina.Hotkey.Text = "";
+        pagina.ApplyHotkey();
+        Assert.Equal("Atalho desligado.", pagina.HotkeyStatus.Text);
+        Assert.Equal(Theme.Muted, pagina.HotkeyStatus.ForeColor);
+        Assert.True(pagina.HotkeyStatus.Visible);
+    }
+
+    [Fact]
+    public void Mostrar_com_atalho_sem_foco_restaura_texto_e_limpa_erro_invalido()
+    {
+        List<Settings> salvas = [];
+        using var pagina = Pagina(salvas);
+        pagina.Hotkey.Text = "K";
+        pagina.ApplyHotkey();
+        Assert.Equal("Atalho inválido.", pagina.HotkeyStatus.Text);
+        Assert.Equal(Theme.TempHot, pagina.HotkeyStatus.ForeColor);
+
+        pagina.Show(new Settings(Hotkey: "Ctrl+Alt+Shift+D"), startup: false);
+
+        Assert.Equal("Ctrl+Alt+Shift+D", pagina.Hotkey.Text);
+        Assert.Equal("", pagina.HotkeyStatus.Text);
+        Assert.Equal(Theme.Muted, pagina.HotkeyStatus.ForeColor);
+        Assert.False(pagina.HotkeyStatus.Visible);
+    }
+
+    [Fact]
+    public void ComputeWrapWidth_calcula_largura_responsiva_e_respeita_minimo()
+    {
+        Assert.Equal(761, SettingsPage.ComputeWrapWidth(viewportWidth: 800, paddingHorizontal: 24, labelMarginHorizontal: 15));
+        Assert.Equal(120, SettingsPage.ComputeWrapWidth(viewportWidth: 100, paddingHorizontal: 24, labelMarginHorizontal: 15));
+    }
+
+    [Fact]
+    public void Conflito_longo_de_atalho_em_820x600_quebra_sem_rolagem_horizontal()
+    {
+        const string conflito = "Não consegui registrar Ctrl+Alt+Shift+F12 (já em uso por outro programa). Ficou o atalho anterior.";
+        List<Settings> salvas = [];
+        using var pagina = Pagina(salvas, _ => conflito);
+        using var form = new MainForm(_ => { }, (_, _) => { }, openFan: null, new Panel(), pagina);
+        form.Size = new Size(820, 600);
+        form.Show();
+        form.ShowTab(PanelTab.Settings);
+
+        pagina.Hotkey.Text = "Ctrl+Alt+Shift+F12";
+        pagina.ApplyHotkey();
+        pagina.PerformLayout();
+        pagina.ListPanel.PerformLayout();
+
+        Assert.Same(pagina.ListPanel, pagina.HotkeyStatus.Parent);
+        Assert.True(pagina.HotkeyStatus.Visible);
+        Assert.Equal(conflito, pagina.HotkeyStatus.Text);
+        Assert.Equal(Theme.TempHot, pagina.HotkeyStatus.ForeColor);
+        Assert.True(pagina.HotkeyStatus.MaximumSize.Width > 0);
+        Assert.True(pagina.HotkeyStatus.MaximumSize.Width <= pagina.ListPanel.ClientSize.Width);
+        Assert.False(pagina.ListPanel.HorizontalScroll.Visible);
     }
 
     [Fact]
@@ -4054,7 +4136,8 @@ public class TweaksTests
         Assert.Equal(3, subs2.Length);
         var shared = subs1[0].Font;
         Assert.All(subs1, l => Assert.Same(shared, l.Font));
-        Assert.All(subs2, l => Assert.Same(shared, l.Font));
+        var shared2 = subs2[0].Font;
+        Assert.All(subs2, l => Assert.Same(shared2, l.Font));
     }
 }
 
@@ -4995,12 +5078,28 @@ public class UpdateInstallerTests : IDisposable
         Assert.Equal("Tentar novamente", pagina.CheckNow.Text);
         Assert.True(pagina.CheckNow.Enabled);
         Assert.False(pagina.UpdateNow.Visible);
+        Assert.False(pagina.UpdateNow.Enabled);
+
+        pagina.ShowUpdate(UpdateUiState.CheckFailed("Sem conexão com a internet.", info));
+        Assert.Equal("Sem conexão com a internet.", pagina.UpdateStatus.Text);
+        Assert.Equal(Theme.TempHot, pagina.UpdateStatus.ForeColor);
+        Assert.Equal("Tentar novamente", pagina.CheckNow.Text);
+        Assert.True(pagina.CheckNow.Enabled);
+        Assert.Equal("Atualizar agora", pagina.UpdateNow.Text);
+        Assert.True(pagina.UpdateNow.Visible);
+        Assert.True(pagina.UpdateNow.Enabled);
+
+        pagina.ShowUpdate(UpdateUiState.CheckFailed("Sem conexão com a internet.", info), installing: true);
+        Assert.True(pagina.UpdateNow.Visible);
+        Assert.False(pagina.UpdateNow.Enabled);
+        Assert.False(pagina.CheckNow.Enabled);
 
         pagina.ShowUpdate(UpdateUiState.Downloading(info, 64));
         Assert.Equal("Versão 0.3.0 disponível · Baixando atualização... 64%", pagina.UpdateStatus.Text);
         Assert.Equal(Theme.Accent, pagina.UpdateStatus.ForeColor);
         Assert.True(pagina.UpdateProgress.Visible);
         Assert.Equal(64, pagina.UpdateProgress.Percent);
+        Assert.Equal("64%", pagina.UpdateProgress.AccessibilityObject.Value);
         Assert.Equal(3, pagina.UpdateProgress.Height);
         Assert.False(pagina.CheckNow.Enabled);
         Assert.True(pagina.UpdateNow.Visible);
@@ -5015,6 +5114,34 @@ public class UpdateInstallerTests : IDisposable
         Assert.True(pagina.UpdateNow.Visible);
         Assert.True(pagina.UpdateNow.Enabled);
         Assert.Equal("Atualizar agora", pagina.UpdateNow.Text);
+    }
+
+    [Fact]
+    public void UpdateProgressBar_expoe_porcentagem_e_notifica_acessibilidade()
+    {
+        using var bar = new SettingsPage.UpdateProgressBar
+        {
+            Width = 420,
+            Height = 3,
+            AccessibleName = "Progresso do download da atualização",
+        };
+        _ = bar.Handle;
+
+        Assert.Equal(AccessibleRole.ProgressBar, bar.AccessibilityObject.Role);
+        Assert.Equal("Progresso do download da atualização", bar.AccessibilityObject.Name);
+        Assert.Equal("0%", bar.AccessibilityObject.Value);
+
+        bar.Percent = 42;
+        Assert.Equal(42, bar.Percent);
+        Assert.Equal("42%", bar.AccessibilityObject.Value);
+
+        bar.Percent = 150;
+        Assert.Equal(100, bar.Percent);
+        Assert.Equal("100%", bar.AccessibilityObject.Value);
+
+        bar.Percent = -10;
+        Assert.Equal(0, bar.Percent);
+        Assert.Equal("0%", bar.AccessibilityObject.Value);
     }
 
     private sealed class CancellableDownloadHandler : HttpMessageHandler
@@ -5208,6 +5335,7 @@ public class HistoryWriterTests : IDisposable
     [Fact]
     public void Leitura_funciona_com_o_arquivo_aberto_por_outro_programa()
     {
+        Directory.CreateDirectory(_dir);
         _w.Add(T.AddMinutes(-5), S(50, 1));
         _w.Flush();
         using var aberto = new FileStream(_w.PathFor(T), FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite);
@@ -5534,6 +5662,145 @@ public class HistoryWriterTests : IDisposable
             Assert.StartsWith(start.AddMinutes(11).ToString("yyyy-MM-dd HH:mm", System.Globalization.CultureInfo.InvariantCulture) + ";", written[0]);
             Assert.StartsWith(start.AddMinutes(1450).ToString("yyyy-MM-dd HH:mm", System.Globalization.CultureInfo.InvariantCulture) + ";", written[^1]);
         }
+    }
+
+    [Fact]
+    public void Flush_conclui_em_thread_dedicada_mesmo_com_ThreadPool_saturado()
+    {
+        ThreadPool.GetMinThreads(out int minWorker, out _);
+        int activeWorkers = Math.Clamp(minWorker, 2, 32);
+        int queuedFlood = activeWorkers * 4;
+        using var poolStarted = new CountdownEvent(activeWorkers);
+        using var poolExited = new CountdownEvent(activeWorkers + queuedFlood);
+        using var releasePool = new ManualResetEventSlim(false);
+
+        for (int i = 0; i < activeWorkers; i++)
+        {
+            ThreadPool.UnsafeQueueUserWorkItem(_ =>
+            {
+                try
+                {
+                    poolStarted.Signal();
+                    releasePool.Wait(TimeSpan.FromSeconds(10));
+                }
+                finally
+                {
+                    poolExited.Signal();
+                }
+            }, null);
+        }
+
+        poolStarted.Wait(TimeSpan.FromSeconds(15));
+
+        for (int i = 0; i < queuedFlood; i++)
+        {
+            ThreadPool.UnsafeQueueUserWorkItem(_ =>
+            {
+                try
+                {
+                    releasePool.Wait(TimeSpan.FromSeconds(10));
+                }
+                finally
+                {
+                    poolExited.Signal();
+                }
+            }, null);
+        }
+
+        try
+        {
+            using var writer = new HistoryWriter(_dir);
+            writer.Add(T, S(63.5, 42, 15, 55, "Desempenho"));
+
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            bool flushed = writer.Flush();
+            sw.Stop();
+
+            Assert.True(flushed);
+            Assert.True(
+                sw.Elapsed < TimeSpan.FromMilliseconds(BackgroundTimers.ShutdownDrainTimeoutMs),
+                $"Flush levou {sw.ElapsedMilliseconds} ms com ThreadPool saturado");
+
+            string path = writer.PathFor(T);
+            Assert.True(File.Exists(path));
+            var lines = File.ReadAllLines(path);
+            Assert.Equal(2, lines.Length);
+            Assert.Equal(HistoryWriter.Header, lines[0]);
+            Assert.Equal("2026-11-18 12:00;63,5;42,0;15,0;;55,0;Desempenho", lines[1]);
+        }
+        finally
+        {
+            releasePool.Set();
+            poolExited.Wait(TimeSpan.FromSeconds(10));
+        }
+    }
+
+    [Fact]
+    public void Dispose_transfere_limpeza_para_thread_dedicada_quando_gravacao_ultrapassa_timeout()
+    {
+        using var writeStarted = new ManualResetEventSlim(false);
+        using var releaseWrite = new ManualResetEventSlim(false);
+        bool isThreadPool = true;
+        bool isBackground = false;
+        Exception? workerException = null;
+
+        var writer = new HistoryWriter(
+            _dir,
+            writeDay: (_, _) =>
+            {
+                try
+                {
+                    isThreadPool = Thread.CurrentThread.IsThreadPoolThread;
+                    isBackground = Thread.CurrentThread.IsBackground;
+                    writeStarted.Set();
+                    releaseWrite.Wait(TimeSpan.FromSeconds(10));
+                }
+                catch (Exception ex)
+                {
+                    workerException = ex;
+                    throw;
+                }
+            },
+            disposeTimeoutMs: 80);
+
+        try
+        {
+            writer.Add(T, S(50, 10));
+            bool flushed = writer.Flush(timeoutMs: 80);
+
+            Assert.False(flushed);
+            Assert.True(writeStarted.Wait(TimeSpan.FromSeconds(5)));
+            Assert.False(isThreadPool);
+            Assert.True(isBackground);
+
+            writer.Dispose();
+            writer.Dispose(); // idempotente
+            Assert.False(writer.Flush(timeoutMs: 50));
+            Assert.False(writer.IsSignalDisposed);
+
+            releaseWrite.Set();
+
+            Assert.True(SpinWait.SpinUntil(() => writer.IsSignalDisposed, TimeSpan.FromSeconds(5)));
+            Assert.Null(workerException);
+        }
+        finally
+        {
+            releaseWrite.Set();
+            writer.Dispose();
+        }
+    }
+
+    [Fact]
+    public void Writer_nao_utilizado_nao_cria_thread_e_descarta_wait_handle()
+    {
+        var writer = new HistoryWriter(_dir);
+        Assert.False(writer.HasWorkerThread);
+        Assert.True(writer.Flush());
+        Assert.False(writer.HasWorkerThread);
+
+        writer.Dispose();
+        Assert.False(writer.HasWorkerThread);
+        Assert.True(writer.IsSignalDisposed);
     }
 
     private sealed class FakeTimeProvider(DateTimeOffset start) : TimeProvider
@@ -6511,12 +6778,59 @@ public class ThemeTests
     }
 
     [Fact]
-    public void Theme_Header_reutiliza_fonte_estatica_e_preserva_estilo_apos_descarte()
+    public void Theme_Button_retorna_DarkButton_e_pinta_desabilitado_em_Muted_sobre_Raised()
     {
-        using var first = Theme.Header("Seção 1");
-        using var second = Theme.Header("Seção 2");
+        using var b = Theme.Button("Baixando 64%...", 160);
+        Assert.IsType<Theme.DarkButton>(b);
+        Assert.Equal(Theme.Muted, Theme.DarkButton.DisabledForeColor);
+        Assert.Equal(Theme.Raised, Theme.DarkButton.DisabledBackColor);
+        Assert.Equal(Theme.Raised, b.BackColor);
+        Assert.Equal(Theme.Fg, b.ForeColor);
+        Assert.Equal(Theme.Border, b.FlatAppearance.MouseOverBackColor);
+
+        b.Enabled = false;
+        using var bmp = new Bitmap(b.Width, b.Height);
+        b.DrawToBitmap(bmp, new Rectangle(0, 0, b.Width, b.Height));
+
+        Assert.Equal(Theme.Raised.ToArgb(), bmp.GetPixel(0, 0).ToArgb());
+        Assert.Equal(Theme.Raised.ToArgb(), bmp.GetPixel(b.Width - 1, b.Height - 1).ToArgb());
+
+        bool encontrouTextoMuted = false;
+        for (int y = 0; y < bmp.Height; y++)
+        {
+            for (int x = 0; x < bmp.Width; x++)
+            {
+                var px = bmp.GetPixel(x, y);
+                // Garante que não há sombra gravada (#0D0D0D) do WinForms abaixo de Theme.Raised (#141414).
+                Assert.True(px.R >= Theme.Raised.R && px.G >= Theme.Raised.G && px.B >= Theme.Raised.B,
+                    $"Pixel ({x},{y}) mais escuro que Theme.Raised: {px}");
+                // Texto em Theme.Muted (#A9ABB5) produz pixels bem acima do realce gravado (#282828).
+                if (px.R >= 120 && px.G >= 120 && px.B >= 120)
+                    encontrouTextoMuted = true;
+            }
+        }
+
+        Assert.True(encontrouTextoMuted);
+
+        // Ao reabilitar, preserva destaque e cor da borda de foco.
+        b.Enabled = true;
+        Theme.Highlight(b, true);
+        Assert.Equal(Theme.Accent, b.BackColor);
+        Assert.Equal(Color.Black, b.ForeColor);
+        Assert.Equal(Theme.Fg, Theme.FocusBorderColor(b));
+    }
+
+    [Fact]
+    public void Theme_Header_com_DpiFontSet_reutiliza_fonte_por_formulario_e_preserva_estilo_apos_descarte()
+    {
+        using var fontsA = new Theme.DpiFontSet();
+        using var fontsB = new Theme.DpiFontSet();
+        using var first = Theme.Header("Seção 1", fontsA);
+        using var second = Theme.Header("Seção 2", fontsA);
+        using var other = Theme.Header("Outra", fontsB);
 
         Assert.Same(first.Font, second.Font);
+        Assert.NotSame(first.Font, other.Font);
         Assert.Equal("Seção 1", first.Text);
         Assert.Equal("Seção 2", second.Text);
         Assert.True(first.AutoSize);
@@ -6531,8 +6845,93 @@ public class ThemeTests
         Assert.Equal(11f, second.Font.Size);
         Assert.True(second.Font.Height > 0);
 
-        using var third = Theme.Header("Seção 3");
+        using var third = Theme.Header("Seção 3", fontsA);
         Assert.Same(second.Font, third.Font);
+    }
+
+    [Fact]
+    public void DpiFontSet_ScaleFactor_retorna_fator_valido_e_ignora_dpi_igual()
+    {
+        Assert.Equal(1f, Theme.DpiFontSet.ScaleFactor(96, 96));
+        Assert.Equal(1f, Theme.DpiFontSet.ScaleFactor(0, 144));
+        Assert.Equal(1f, Theme.DpiFontSet.ScaleFactor(96, 0));
+        Assert.Equal(1.5f, Theme.DpiFontSet.ScaleFactor(96, 144), precision: 4);
+        Assert.Equal(2f / 3f, Theme.DpiFontSet.ScaleFactor(144, 96), precision: 4);
+    }
+
+    [Fact]
+    public void DpiFontSet_Rescale_atualiza_controles_antes_de_descartar_fonte_anterior()
+    {
+        using var fonts = new Theme.DpiFontSet();
+        using var header = Theme.Header("Seção", fonts);
+        var initialFont = header.Font;
+
+        Assert.False(fonts.Rescale(96, 96));
+        Assert.Same(initialFont, header.Font);
+
+        Assert.True(fonts.Rescale(96, 144));
+        Assert.NotSame(initialFont, header.Font);
+        Assert.Equal(16.5f, header.Font.Size, precision: 2);
+        Assert.True(header.Font.Height > 0);
+        Assert.Throws<ArgumentException>(() => initialFont.Height);
+    }
+
+    [Fact]
+    public void MainForm_RescaleDpi_reescala_aba_ativa_cartoes_graficos_e_cabecalhos_das_paginas()
+    {
+        using var tools = new ToolsPage([], _ => { }, elevated: _ => Task.FromResult(new TaskReport(TaskOutcome.Ok, "")),
+            listApps: () => [], removeApp: _ => Task.CompletedTask, defenderStatus: () => "ok", confirm: _ => true,
+            getSchedule: () => null, setSchedule: _ => { }, readLog: () => null);
+        using var settings = new SettingsPage(_ => null, _ => { });
+        using var form = new MainForm(_ => { }, (_, _) => { }, openFan: null, tools, settings, _ => []);
+
+        var initialTabFont = form.ActiveTabFont;
+        var initialModesHeader = form.ModesHeaderFont;
+        var initialToolsHeader = tools.HeaderFont;
+        var initialToolsSubHeader = tools.SubHeaderFont;
+        var initialSettingsHeader = settings.HeaderFont;
+        float initialTabSize = initialTabFont.Size;
+        float initialModesHeaderSize = initialModesHeader.Size;
+        float initialToolsHeaderSize = initialToolsHeader.Size;
+        float initialToolsSubHeaderSize = initialToolsSubHeader.Size;
+        float initialSettingsHeaderSize = initialSettingsHeader.Size;
+        var initialCardSizes = form.AllCardFonts.Select(c => (c.Value.Size, c.Title.Size, c.Day.Size)).ToArray();
+        int invalidationsBefore = form.TotalGraphInvalidations;
+
+        Assert.NotSame(initialModesHeader, initialToolsHeader);
+        Assert.NotSame(initialModesHeader, initialSettingsHeader);
+        Assert.NotSame(initialToolsHeader, initialSettingsHeader);
+
+        // Mesmo DPI não troca nem descarta fontes em uso.
+        form.RescaleDpi(96, 96);
+        Assert.Same(initialTabFont, form.ActiveTabFont);
+        Assert.Same(initialModesHeader, form.ModesHeaderFont);
+        Assert.Equal(invalidationsBefore, form.TotalGraphInvalidations);
+
+        // Transição 96 -> 144 DPI (1.5x)
+        form.RescaleDpi(96, 144);
+
+        Assert.NotSame(initialTabFont, form.ActiveTabFont);
+        Assert.Equal(initialTabSize * 1.5f, form.ActiveTabFont.Size, precision: 2);
+
+        form.ShowTab(PanelTab.Modes);
+        Assert.Equal(initialTabSize * 1.5f, form.ActiveTabFont.Size, precision: 2);
+
+        Assert.Equal(initialModesHeaderSize * 1.5f, form.ModesHeaderFont.Size, precision: 2);
+        Assert.Equal(initialToolsHeaderSize * 1.5f, tools.HeaderFont.Size, precision: 2);
+        Assert.Equal(initialToolsSubHeaderSize * 1.5f, tools.SubHeaderFont.Size, precision: 2);
+        Assert.Equal(initialSettingsHeaderSize * 1.5f, settings.HeaderFont.Size, precision: 2);
+
+        var scaledCards = form.AllCardFonts;
+        Assert.Equal(6, scaledCards.Length);
+        for (int i = 0; i < scaledCards.Length; i++)
+        {
+            Assert.Equal(initialCardSizes[i].Item1 * 1.5f, scaledCards[i].Value.Size, precision: 2);
+            Assert.Equal(initialCardSizes[i].Item2 * 1.5f, scaledCards[i].Title.Size, precision: 2);
+            Assert.Equal(initialCardSizes[i].Item3 * 1.5f, scaledCards[i].Day.Size, precision: 2);
+        }
+
+        Assert.Equal(invalidationsBefore + 6, form.TotalGraphInvalidations);
     }
 
     [Fact]
@@ -7078,6 +7477,15 @@ public class BackgroundTimersTests
         Assert.Equal(UpdateUiKind.Available, disponivel.UiState.Kind);
         Assert.Equal(info, disponivel.NextUpdate);
         Assert.True(disponivel.NotifyBalloon);
+
+        var falhaComUpdateConhecido = TrayApp.ApplyUpdateCheckResult(settings, UpdateCheckResult.Failed("Sem conexão."), agora, "0.2.0", manual: true, currentUpdate: info);
+        Assert.False(falhaComUpdateConhecido.SettingsChanged);
+        Assert.Equal(anterior, falhaComUpdateConhecido.NextSettings.LastUpdateCheck);
+        Assert.Equal(info, falhaComUpdateConhecido.NextUpdate);
+        Assert.Equal(UpdateUiKind.CheckFailed, falhaComUpdateConhecido.UiState.Kind);
+        Assert.Equal("Sem conexão.", falhaComUpdateConhecido.UiState.Error);
+        Assert.Equal(info, falhaComUpdateConhecido.UiState.Info);
+        Assert.False(falhaComUpdateConhecido.NotifyBalloon);
     }
 
     [Fact]
