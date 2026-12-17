@@ -4995,12 +4995,28 @@ public class UpdateInstallerTests : IDisposable
         Assert.Equal("Tentar novamente", pagina.CheckNow.Text);
         Assert.True(pagina.CheckNow.Enabled);
         Assert.False(pagina.UpdateNow.Visible);
+        Assert.False(pagina.UpdateNow.Enabled);
+
+        pagina.ShowUpdate(UpdateUiState.CheckFailed("Sem conexão com a internet.", info));
+        Assert.Equal("Sem conexão com a internet.", pagina.UpdateStatus.Text);
+        Assert.Equal(Theme.TempHot, pagina.UpdateStatus.ForeColor);
+        Assert.Equal("Tentar novamente", pagina.CheckNow.Text);
+        Assert.True(pagina.CheckNow.Enabled);
+        Assert.Equal("Atualizar agora", pagina.UpdateNow.Text);
+        Assert.True(pagina.UpdateNow.Visible);
+        Assert.True(pagina.UpdateNow.Enabled);
+
+        pagina.ShowUpdate(UpdateUiState.CheckFailed("Sem conexão com a internet.", info), installing: true);
+        Assert.True(pagina.UpdateNow.Visible);
+        Assert.False(pagina.UpdateNow.Enabled);
+        Assert.False(pagina.CheckNow.Enabled);
 
         pagina.ShowUpdate(UpdateUiState.Downloading(info, 64));
         Assert.Equal("Versão 0.3.0 disponível · Baixando atualização... 64%", pagina.UpdateStatus.Text);
         Assert.Equal(Theme.Accent, pagina.UpdateStatus.ForeColor);
         Assert.True(pagina.UpdateProgress.Visible);
         Assert.Equal(64, pagina.UpdateProgress.Percent);
+        Assert.Equal("64%", pagina.UpdateProgress.AccessibilityObject.Value);
         Assert.Equal(3, pagina.UpdateProgress.Height);
         Assert.False(pagina.CheckNow.Enabled);
         Assert.True(pagina.UpdateNow.Visible);
@@ -5015,6 +5031,34 @@ public class UpdateInstallerTests : IDisposable
         Assert.True(pagina.UpdateNow.Visible);
         Assert.True(pagina.UpdateNow.Enabled);
         Assert.Equal("Atualizar agora", pagina.UpdateNow.Text);
+    }
+
+    [Fact]
+    public void UpdateProgressBar_expoe_porcentagem_e_notifica_acessibilidade()
+    {
+        using var bar = new SettingsPage.UpdateProgressBar
+        {
+            Width = 420,
+            Height = 3,
+            AccessibleName = "Progresso do download da atualização",
+        };
+        _ = bar.Handle;
+
+        Assert.Equal(AccessibleRole.ProgressBar, bar.AccessibilityObject.Role);
+        Assert.Equal("Progresso do download da atualização", bar.AccessibilityObject.Name);
+        Assert.Equal("0%", bar.AccessibilityObject.Value);
+
+        bar.Percent = 42;
+        Assert.Equal(42, bar.Percent);
+        Assert.Equal("42%", bar.AccessibilityObject.Value);
+
+        bar.Percent = 150;
+        Assert.Equal(100, bar.Percent);
+        Assert.Equal("100%", bar.AccessibilityObject.Value);
+
+        bar.Percent = -10;
+        Assert.Equal(0, bar.Percent);
+        Assert.Equal("0%", bar.AccessibilityObject.Value);
     }
 
     private sealed class CancellableDownloadHandler : HttpMessageHandler
@@ -6511,6 +6555,49 @@ public class ThemeTests
     }
 
     [Fact]
+    public void Theme_Button_retorna_DarkButton_e_pinta_desabilitado_em_Muted_sobre_Raised()
+    {
+        using var b = Theme.Button("Baixando 64%...", 160);
+        Assert.IsType<Theme.DarkButton>(b);
+        Assert.Equal(Theme.Muted, Theme.DarkButton.DisabledForeColor);
+        Assert.Equal(Theme.Raised, Theme.DarkButton.DisabledBackColor);
+        Assert.Equal(Theme.Raised, b.BackColor);
+        Assert.Equal(Theme.Fg, b.ForeColor);
+        Assert.Equal(Theme.Border, b.FlatAppearance.MouseOverBackColor);
+
+        b.Enabled = false;
+        using var bmp = new Bitmap(b.Width, b.Height);
+        b.DrawToBitmap(bmp, new Rectangle(0, 0, b.Width, b.Height));
+
+        Assert.Equal(Theme.Raised.ToArgb(), bmp.GetPixel(0, 0).ToArgb());
+        Assert.Equal(Theme.Raised.ToArgb(), bmp.GetPixel(b.Width - 1, b.Height - 1).ToArgb());
+
+        bool encontrouTextoMuted = false;
+        for (int y = 0; y < bmp.Height; y++)
+        {
+            for (int x = 0; x < bmp.Width; x++)
+            {
+                var px = bmp.GetPixel(x, y);
+                // Garante que não há sombra gravada (#0D0D0D) do WinForms abaixo de Theme.Raised (#141414).
+                Assert.True(px.R >= Theme.Raised.R && px.G >= Theme.Raised.G && px.B >= Theme.Raised.B,
+                    $"Pixel ({x},{y}) mais escuro que Theme.Raised: {px}");
+                // Texto em Theme.Muted (#A9ABB5) produz pixels bem acima do realce gravado (#282828).
+                if (px.R >= 120 && px.G >= 120 && px.B >= 120)
+                    encontrouTextoMuted = true;
+            }
+        }
+
+        Assert.True(encontrouTextoMuted);
+
+        // Ao reabilitar, preserva destaque e cor da borda de foco.
+        b.Enabled = true;
+        Theme.Highlight(b, true);
+        Assert.Equal(Theme.Accent, b.BackColor);
+        Assert.Equal(Color.Black, b.ForeColor);
+        Assert.Equal(Theme.Fg, Theme.FocusBorderColor(b));
+    }
+
+    [Fact]
     public void Theme_Header_reutiliza_fonte_estatica_e_preserva_estilo_apos_descarte()
     {
         using var first = Theme.Header("Seção 1");
@@ -7078,6 +7165,15 @@ public class BackgroundTimersTests
         Assert.Equal(UpdateUiKind.Available, disponivel.UiState.Kind);
         Assert.Equal(info, disponivel.NextUpdate);
         Assert.True(disponivel.NotifyBalloon);
+
+        var falhaComUpdateConhecido = TrayApp.ApplyUpdateCheckResult(settings, UpdateCheckResult.Failed("Sem conexão."), agora, "0.2.0", manual: true, currentUpdate: info);
+        Assert.False(falhaComUpdateConhecido.SettingsChanged);
+        Assert.Equal(anterior, falhaComUpdateConhecido.NextSettings.LastUpdateCheck);
+        Assert.Equal(info, falhaComUpdateConhecido.NextUpdate);
+        Assert.Equal(UpdateUiKind.CheckFailed, falhaComUpdateConhecido.UiState.Kind);
+        Assert.Equal("Sem conexão.", falhaComUpdateConhecido.UiState.Error);
+        Assert.Equal(info, falhaComUpdateConhecido.UiState.Info);
+        Assert.False(falhaComUpdateConhecido.NotifyBalloon);
     }
 
     [Fact]
