@@ -634,7 +634,7 @@ internal sealed class TrayApp : ApplicationContext
         ShowError(error);
     }
 
-    /// <summary>Thread de sensores (nunca a da interface): soma cada leitura nova ao minuto e grava quando ele fecha.</summary>
+    /// <summary>Thread de sensores (nunca a da interface): soma cada leitura nova ao minuto e enfileira gravação/poda em segundo plano.</summary>
     private void RecordHistory(Snapshot s)
     {
         if (IsExiting) return;
@@ -642,7 +642,7 @@ internal sealed class TrayApp : ApplicationContext
         {
             if (!_settings.History) return;
             var now = DateTime.Now;
-            if (_pruned != now.Date) { _pruned = now.Date; _history.Prune(now); }
+            if (_pruned != now.Date) { _pruned = now.Date; _history.SchedulePrune(now); }
             _history.Add(now, HistorySample.From(s, _modeName));
         }
         catch (Exception ex) { Debug.WriteLine(ex); } // exceção na gravação não derruba o loop de sensores
@@ -880,6 +880,7 @@ internal sealed class TrayApp : ApplicationContext
         int remainingMs = (int)Math.Max(0, BackgroundTimers.ShutdownDrainTimeoutMs - drainSw.ElapsedMilliseconds);
         bool updateCheckDrained = WaitTask(Volatile.Read(ref _updateCheckTask), remainingMs);
         _history.Flush(); // o minuto em andamento não se perde ao sair
+        _history.Dispose();
         _planWatcher.Dispose();
         _hotkeyWindow.Dispose();
         _tray.Visible = false;

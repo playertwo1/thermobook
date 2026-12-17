@@ -1884,7 +1884,7 @@ public class SensorServiceTests
         string dir = Path.Combine(Path.GetTempPath(), "thermobook-tests", Guid.NewGuid().ToString("N"));
         try
         {
-            var writer = new HistoryWriter(dir);
+            using var writer = new HistoryWriter(dir);
             var snap = new Snapshot(25, 2.4, 100, 12, 12, 0, double.NaN, 8e9, 16e9, double.NaN, double.NaN, double.NaN, 100e9, [58], GpuTemp: null);
             var t = new DateTime(2026, 12, 14, 15, 30, 0);
             writer.Add(t, HistorySample.From(snap, "Equilibrado"));
@@ -1910,7 +1910,7 @@ public class SensorServiceTests
         string dir = Path.Combine(Path.GetTempPath(), "thermobook-tests", "sensor-hist-" + Guid.NewGuid().ToString("N"));
         try
         {
-            var history = new HistoryWriter(dir);
+            using var history = new HistoryWriter(dir);
             var sampleTime = new DateTime(2026, 11, 18, 12, 0, 10);
             using var nvmlDisposed = new ManualResetEventSlim(false);
             var nvmlApi = new TrackingNvmlApi(nvmlDisposed);
@@ -2030,7 +2030,7 @@ public class SensorServiceTests
         string dir = Path.Combine(Path.GetTempPath(), "thermobook-tests", "sensor-drain-" + Guid.NewGuid().ToString("N"));
         try
         {
-            var history = new HistoryWriter(dir);
+            using var history = new HistoryWriter(dir);
             var sampleTime = new DateTime(2026, 11, 18, 13, 0, 0);
             using var nvmlDisposed = new ManualResetEventSlim(false);
             var nvmlApi = new TrackingNvmlApi(nvmlDisposed);
@@ -4589,7 +4589,7 @@ public class NvidiaSensorTests
         var dir = Path.Combine(Path.GetTempPath(), "thermobook-tests", "nv-" + Guid.NewGuid().ToString("N"));
         try
         {
-            var w = new HistoryWriter(dir);
+            using var w = new HistoryWriter(dir);
             var t = new DateTime(2026, 11, 18, 12, 0, 0);
             w.Add(t, HistorySample.From(Snap(64), "Frio"));
             w.Add(t.AddSeconds(1), HistorySample.From(Snap(66), "Frio"));
@@ -5003,7 +5003,7 @@ public class HistoryWriterTests : IDisposable
     private readonly string _dir = Path.Combine(Path.GetTempPath(), "thermobook-tests", "hist-" + Guid.NewGuid().ToString("N"));
     private readonly HistoryWriter _w;
     public HistoryWriterTests() => _w = new HistoryWriter(_dir);
-    public void Dispose() { if (Directory.Exists(_dir)) Directory.Delete(_dir, true); }
+    public void Dispose() { _w.Dispose(); if (Directory.Exists(_dir)) Directory.Delete(_dir, true); }
 
     private static readonly DateTime T = new(2026, 11, 18, 12, 0, 0);
     private static HistorySample S(double temp, double cpu, double gpu = 0, double ram = 50, string modo = "Equilibrado") =>
@@ -5012,12 +5012,13 @@ public class HistoryWriterTests : IDisposable
     private string[] Lines(DateTime day) => File.ReadAllLines(_w.PathFor(day));
 
     [Fact]
-    public void Grava_uma_linha_por_minuto_com_temperatura_maxima_e_media_do_resto()
+    public async Task Grava_uma_linha_por_minuto_com_temperatura_maxima_e_media_do_resto()
     {
         _w.Add(T.AddSeconds(1), S(50, 10, 0, 40));
         _w.Add(T.AddSeconds(2), S(58.5, 30, 10, 60));
         Assert.False(File.Exists(_w.PathFor(T))); // minuto ainda aberto
         _w.Add(T.AddMinutes(1), S(40, 0));         // minuto novo fecha o anterior
+        await _w.WaitForIdleAsync().WaitAsync(TimeSpan.FromSeconds(5));
 
         var l = Lines(T);
         Assert.Equal(HistoryWriter.Header, l[0]);
@@ -5066,7 +5067,7 @@ public class HistoryWriterTests : IDisposable
     {
         _w.Add(T, S(50, 1));
         _w.Flush();
-        var outra = new HistoryWriter(_dir);
+        using var outra = new HistoryWriter(_dir);
         outra.Add(T.AddMinutes(5), S(52, 2));
         outra.Flush();
         var l = Lines(T);
@@ -5202,6 +5203,395 @@ public class HistoryWriterTests : IDisposable
         var lines = Lines(T);
         Assert.Equal(2, lines.Length);
         Assert.Equal("2026-11-18 12:00;64,0;20,0;20,0;60,0;50,0;Equilibrado", lines[1]);
+    }
+
+    [Fact]
+    public async Task Add_nao_executa_IO_na_thread_chamadora_e_retorna_imediatamente_com_disco_bloqueado()
+    {
+        int callerThreadId = Environment.CurrentManagedThreadId;
+        int writeThreadId = -1;
+        var writtenLines = new List<string>();
+        using var writeStarted = new ManualResetEventSlim(false);
+        using var allowWrite = new ManualResetEventSlim(false);
+
+        using var writer = new HistoryWriter(
+            _dir,
+            writeDay: (_, lines) =>
+            {
+                Volatile.Write(ref writeThreadId, Environment.CurrentManagedThreadId);
+                writeStarted.Set();
+                allowWrite.Wait(TimeSpan.FromSeconds(5));
+                lock (writtenLines) writtenLines.AddRange(lines);
+            });
+
+        try
+        {
+            writer.Add(T, S(50, 10));
+            writer.Add(T.AddMinutes(1), S(52, 20)); // fecha 12:00 e acorda o worker em segundo plano
+
+            Assert.True(writeStarted.Wait(TimeSpan.FromSeconds(5)));
+
+            // Enquanto a gravação em disco está travada no worker, novas chamadas a Add não bloqueiam.
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            writer.Add(T.AddMinutes(2), S(54, 30)); // fecha 12:01
+            for (int sec = 1; sec <= 5; sec++)
+                writer.Add(T.AddMinutes(2).AddSeconds(sec), S(55, 35));
+            sw.Stop();
+
+            Assert.True(sw.Elapsed < TimeSpan.FromMilliseconds(500), $"Add bloqueou por {sw.ElapsedMilliseconds} ms");
+            Assert.NotEqual(callerThreadId, Volatile.Read(ref writeThreadId));
+        }
+        finally
+        {
+            allowWrite.Set();
+        }
+
+        await writer.WaitForIdleAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        lock (writtenLines)
+        {
+            Assert.Equal(2, writtenLines.Count);
+            Assert.StartsWith("2026-11-18 12:00;50,0;", writtenLines[0]);
+            Assert.StartsWith("2026-11-18 12:01;52,0;", writtenLines[1]);
+        }
+    }
+
+    [Fact]
+    public async Task Arquivo_bloqueado_aplica_backoff_exponencial_e_persiste_tudo_ao_liberar()
+    {
+        var fakeTime = new FakeTimeProvider(new DateTimeOffset(2026, 11, 18, 12, 1, 0, TimeSpan.Zero));
+        int openAttempts = 0;
+        var attemptSeconds = new List<double>();
+        var t0 = fakeTime.GetUtcNow();
+
+        using var writer = new HistoryWriter(
+            _dir,
+            timeProvider: fakeTime,
+            writeDay: (day, lines) =>
+            {
+                Interlocked.Increment(ref openAttempts);
+                lock (attemptSeconds) attemptSeconds.Add((fakeTime.GetUtcNow() - t0).TotalSeconds);
+
+                Directory.CreateDirectory(_dir);
+                string path = Path.Combine(_dir, day.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture) + ".csv");
+                bool isNew = !File.Exists(path) || new FileInfo(path).Length == 0;
+                using var file = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.Read);
+                using var sw = new StreamWriter(file, new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
+                if (isNew) sw.WriteLine(HistoryWriter.Header);
+                foreach (var line in lines) sw.WriteLine(line);
+            });
+
+        // Cria o arquivo inicial para simular Excel segurando o CSV do dia aberto.
+        writer.Add(T, S(50, 10));
+        writer.Flush();
+        Interlocked.Exchange(ref openAttempts, 0);
+        lock (attemptSeconds) attemptSeconds.Clear();
+
+        string csvPath = writer.PathFor(T);
+        using (new FileStream(csvPath, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            // Fecha o minuto 12:01 em t=0s e continua alimentando 1 Hz por 60 segundos.
+            writer.Add(T.AddMinutes(1), S(55, 20));
+            writer.Add(T.AddMinutes(2), S(56, 25)); // fecha 12:01 -> tentativa #1 em t=0s (backoff 5s)
+            await writer.WaitForIdleAsync().WaitAsync(TimeSpan.FromSeconds(5));
+
+            for (int sec = 1; sec <= 60; sec++)
+            {
+                fakeTime.Advance(TimeSpan.FromSeconds(1));
+                writer.Add(T.AddMinutes(2).AddSeconds(sec), S(56 + (sec % 3), 25));
+                await writer.WaitForIdleAsync().WaitAsync(TimeSpan.FromSeconds(5));
+            }
+
+            // Em 60 s sob lock: tentativas em 0 s, 5 s, 15 s e 35 s (4 <= 5, contra 60 antes).
+            Assert.Equal(4, Volatile.Read(ref openAttempts));
+            lock (attemptSeconds) Assert.Equal([0, 5, 15, 35], attemptSeconds);
+
+            // Próximo retry ocorre aos 75 s (+40 s) e depois estabiliza no teto de 60 s (135 s).
+            fakeTime.Advance(TimeSpan.FromSeconds(14)); // t = 74 s
+            await writer.WaitForIdleAsync().WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(4, Volatile.Read(ref openAttempts));
+
+            fakeTime.Advance(TimeSpan.FromSeconds(1));  // t = 75 s -> tentativa #5 (backoff passa ao teto de 60 s)
+            await writer.WaitForIdleAsync().WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(5, Volatile.Read(ref openAttempts));
+
+            fakeTime.Advance(TimeSpan.FromSeconds(59)); // t = 134 s
+            await writer.WaitForIdleAsync().WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(5, Volatile.Read(ref openAttempts));
+
+            fakeTime.Advance(TimeSpan.FromSeconds(1));  // t = 135 s -> tentativa #6 (1 por minuto no teto)
+            await writer.WaitForIdleAsync().WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(6, Volatile.Read(ref openAttempts));
+        }
+
+        // Lock liberado: ao expirar o backoff de 60 s, todas as linhas pendentes são gravadas e o backoff zera.
+        fakeTime.Advance(TimeSpan.FromSeconds(60)); // t = 195 s
+        await writer.WaitForIdleAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(7, Volatile.Read(ref openAttempts));
+
+        // Sucesso zerou o backoff: próximo minuto fechado grava imediatamente sem precisar avançar o relógio.
+        writer.Add(T.AddMinutes(4), S(60, 30)); // fecha 12:03
+        await writer.WaitForIdleAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(8, Volatile.Read(ref openAttempts));
+
+        var lines = File.ReadAllLines(csvPath);
+        Assert.Contains(lines, x => x.StartsWith("2026-11-18 12:01;55,0;"));
+        Assert.Contains(lines, x => x.StartsWith("2026-11-18 12:02;58,0;"));
+        Assert.Contains(lines, x => x.StartsWith("2026-11-18 12:03;"));
+    }
+
+    [Fact]
+    public async Task SchedulePrune_executa_limpeza_em_segundo_plano_sem_bloquear_chamador()
+    {
+        Directory.CreateDirectory(_dir);
+        string velho = Path.Combine(_dir, "2026-10-18.csv");
+        string novo = Path.Combine(_dir, "2026-11-18.csv");
+        File.WriteAllText(velho, "x");
+        File.WriteAllText(novo, "x");
+
+        int callerThreadId = Environment.CurrentManagedThreadId;
+        int pruneThreadId = -1;
+        using var pruneStarted = new ManualResetEventSlim(false);
+        using var allowPrune = new ManualResetEventSlim(false);
+
+        using var writer = new HistoryWriter(
+            _dir,
+            pruneDay: today =>
+            {
+                Volatile.Write(ref pruneThreadId, Environment.CurrentManagedThreadId);
+                pruneStarted.Set();
+                allowPrune.Wait(TimeSpan.FromSeconds(5));
+                new HistoryWriter(_dir).Prune(today);
+            });
+
+        try
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            writer.SchedulePrune(new DateTime(2026, 11, 18, 8, 0, 0));
+            sw.Stop();
+
+            Assert.True(sw.Elapsed < TimeSpan.FromMilliseconds(500), $"SchedulePrune bloqueou por {sw.ElapsedMilliseconds} ms");
+            Assert.True(pruneStarted.Wait(TimeSpan.FromSeconds(5)));
+            Assert.NotEqual(callerThreadId, Volatile.Read(ref pruneThreadId));
+        }
+        finally
+        {
+            allowPrune.Set();
+        }
+
+        await writer.WaitForIdleAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.False(File.Exists(velho));
+        Assert.True(File.Exists(novo));
+    }
+
+    [Fact]
+    public async Task Flush_e_Dispose_nao_travam_com_arquivo_bloqueado_e_respeitam_timeout()
+    {
+        var fakeTime = new FakeTimeProvider(new DateTimeOffset(2026, 11, 18, 12, 0, 0, TimeSpan.Zero));
+        int attempts = 0;
+
+        using (var lockedWriter = new HistoryWriter(
+            _dir,
+            timeProvider: fakeTime,
+            writeDay: (_, _) =>
+            {
+                Interlocked.Increment(ref attempts);
+                throw new IOException("arquivo em uso");
+            }))
+        {
+            lockedWriter.Add(T, S(50, 10));
+            lockedWriter.Add(T.AddMinutes(1), S(55, 20)); // fecha 12:00 -> falha e entra em backoff de 5 s
+            await lockedWriter.WaitForIdleAsync().WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(1, Volatile.Read(ref attempts));
+
+            // Flush fura o backoff ativo, tenta imediatamente e retorna sem travar.
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            lockedWriter.Flush();
+            lockedWriter.Dispose();
+            sw.Stop();
+
+            Assert.Equal(2, Volatile.Read(ref attempts));
+            Assert.True(sw.Elapsed < TimeSpan.FromSeconds(2), $"Flush/Dispose levou {sw.ElapsedMilliseconds} ms");
+        }
+
+        // Quando o disco trava de verdade, Flush respeita o timeout limitado.
+        using var writeStarted = new ManualResetEventSlim(false);
+        using var releaseWrite = new ManualResetEventSlim(false);
+        using var stalledWriter = new HistoryWriter(
+            _dir,
+            writeDay: (_, _) =>
+            {
+                writeStarted.Set();
+                releaseWrite.Wait(TimeSpan.FromSeconds(5));
+            });
+
+        try
+        {
+            stalledWriter.Add(T, S(50, 10));
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            stalledWriter.Flush(timeoutMs: 120);
+            sw.Stop();
+
+            Assert.True(writeStarted.IsSet);
+            Assert.True(sw.Elapsed < TimeSpan.FromSeconds(2), $"Flush ignorou timeout ({sw.ElapsedMilliseconds} ms)");
+        }
+        finally
+        {
+            releaseWrite.Set();
+        }
+    }
+
+    [Fact]
+    public async Task Fila_pendente_mantem_limite_de_1440_linhas_e_ordem_cronologica_apos_falha()
+    {
+        var fakeTime = new FakeTimeProvider(new DateTimeOffset(2026, 11, 18, 12, 0, 0, TimeSpan.Zero));
+        bool shouldFail = true;
+        var written = new List<string>();
+
+        using var writer = new HistoryWriter(
+            _dir,
+            timeProvider: fakeTime,
+            writeDay: (_, lines) =>
+            {
+                if (Volatile.Read(ref shouldFail)) throw new IOException("bloqueado");
+                lock (written) written.AddRange(lines);
+            });
+
+        // Gera 1.450 minutos fechados enquanto o disco falha: apenas os 1.440 mais recentes devem sobreviver em ordem.
+        var start = new DateTime(2026, 11, 18, 0, 0, 0);
+        for (int i = 0; i <= 1450; i++)
+            writer.Add(start.AddMinutes(i), S(40 + (i % 10), 10));
+
+        await writer.WaitForIdleAsync().WaitAsync(TimeSpan.FromSeconds(5));
+
+        Volatile.Write(ref shouldFail, false);
+        writer.Flush(); // fecha o minuto 1450 também -> mantém os últimos 1.440
+
+        lock (written)
+        {
+            Assert.Equal(HistoryWriter.MaxPendingRows, written.Count);
+            Assert.StartsWith(start.AddMinutes(11).ToString("yyyy-MM-dd HH:mm", System.Globalization.CultureInfo.InvariantCulture) + ";", written[0]);
+            Assert.StartsWith(start.AddMinutes(1450).ToString("yyyy-MM-dd HH:mm", System.Globalization.CultureInfo.InvariantCulture) + ";", written[^1]);
+        }
+    }
+
+    private sealed class FakeTimeProvider(DateTimeOffset start) : TimeProvider
+    {
+        private readonly object _lock = new();
+        private readonly List<FakeTimer> _timers = [];
+        private DateTimeOffset _utcNow = start;
+
+        public override DateTimeOffset GetUtcNow()
+        {
+            lock (_lock) return _utcNow;
+        }
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            var timer = new FakeTimer(this, callback, state, dueTime, period);
+            lock (_lock)
+            {
+                if (dueTime != Timeout.InfiniteTimeSpan)
+                    _timers.Add(timer);
+            }
+            return timer;
+        }
+
+        public void Advance(TimeSpan delta)
+        {
+            List<FakeTimer>? due = null;
+            lock (_lock)
+            {
+                _utcNow += delta;
+                for (int i = _timers.Count - 1; i >= 0; i--)
+                {
+                    var t = _timers[i];
+                    if (t.Disposed)
+                    {
+                        _timers.RemoveAt(i);
+                        continue;
+                    }
+                    if (t.FireAt <= _utcNow)
+                    {
+                        due ??= [];
+                        due.Add(t);
+                        if (t.Period == Timeout.InfiniteTimeSpan || t.Period <= TimeSpan.Zero)
+                            _timers.RemoveAt(i);
+                        else
+                            t.FireAt = _utcNow + t.Period;
+                    }
+                }
+            }
+
+            if (due is null) return;
+            foreach (var t in due) t.Invoke();
+        }
+
+        internal void UpdateTimer(FakeTimer timer, TimeSpan dueTime, TimeSpan period)
+        {
+            lock (_lock)
+            {
+                if (timer.Disposed) return;
+                timer.Period = period;
+                if (dueTime == Timeout.InfiniteTimeSpan)
+                {
+                    _timers.Remove(timer);
+                }
+                else
+                {
+                    timer.FireAt = _utcNow + dueTime;
+                    if (!_timers.Contains(timer)) _timers.Add(timer);
+                }
+            }
+        }
+
+        internal void RemoveTimer(FakeTimer timer)
+        {
+            lock (_lock)
+            {
+                timer.Disposed = true;
+                _timers.Remove(timer);
+            }
+        }
+
+        internal sealed class FakeTimer : ITimer
+        {
+            private readonly FakeTimeProvider _owner;
+            private readonly TimerCallback _callback;
+            private readonly object? _state;
+
+            public DateTimeOffset FireAt;
+            public TimeSpan Period;
+            public bool Disposed;
+
+            public FakeTimer(FakeTimeProvider owner, TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+            {
+                _owner = owner;
+                _callback = callback;
+                _state = state;
+                Period = period;
+                FireAt = dueTime == Timeout.InfiniteTimeSpan ? DateTimeOffset.MaxValue : owner.GetUtcNow() + dueTime;
+            }
+
+            public bool Change(TimeSpan dueTime, TimeSpan period)
+            {
+                if (Disposed) return false;
+                _owner.UpdateTimer(this, dueTime, period);
+                return true;
+            }
+
+            public void Invoke()
+            {
+                if (!Disposed) _callback(_state);
+            }
+
+            public void Dispose() => _owner.RemoveTimer(this);
+
+            public ValueTask DisposeAsync()
+            {
+                Dispose();
+                return ValueTask.CompletedTask;
+            }
+        }
     }
 }
 
@@ -6310,7 +6700,7 @@ public class BackgroundTimersTests
         string dir = Path.Combine(Path.GetTempPath(), "thermobook-tests", "drain-hist-" + Guid.NewGuid().ToString("N"));
         try
         {
-            var history = new HistoryWriter(dir);
+            using var history = new HistoryWriter(dir);
             var sampleTime = new DateTime(2026, 11, 18, 12, 30, 0);
             int exiting = 0;
             int busy = 0;
