@@ -3821,25 +3821,30 @@ public class TweaksTests
             elevated: _ => pendente.Task,
             listApps: () => [], removeApp: _ => Task.CompletedTask, defenderStatus: () => "", confirm: _ => true,
             getSchedule: () => salva, setSchedule: s => salva = s, readLog: () => null);
+        tela.ShowApps(Apps);
 
         Button[] acoes = [tela.CleanButton, tela.ScheduleApply, tela.ApplyTweaksButton, tela.UndoTweaksButton, tela.SelectUnappliedButton, tela.RemoveAppsButton];
 
         var limpeza = tela.CleanAsync();
         Assert.Equal("Trabalhando...", tela.CleanStatus.Text);
+        Assert.Equal(Theme.Accent, tela.CleanStatus.ForeColor);
         Assert.All(acoes, b => Assert.False(b.Enabled));
         pendente.SetResult(new(TaskOutcome.Ok, "1,2 GB liberados"));
         await limpeza;
         Assert.Equal("1,2 GB liberados", tela.CleanStatus.Text);
+        Assert.Equal(Theme.TempOk, tela.CleanStatus.ForeColor);
         Assert.All(acoes, b => Assert.True(b.Enabled));
 
         pendente = new();
         tela.ScheduleKind.SelectedIndex = 1;
         var agendamento = tela.ApplyScheduleAsync();
         Assert.Equal("Trabalhando...", tela.ScheduleStatus.Text);
+        Assert.Equal(Theme.Accent, tela.ScheduleStatus.ForeColor);
         Assert.All(acoes, b => Assert.False(b.Enabled));
         pendente.SetResult(new(TaskOutcome.Ok, "Agendamento salvo."));
         await agendamento;
         Assert.Equal("Agendamento salvo.", tela.ScheduleStatus.Text);
+        Assert.Equal(Theme.TempOk, tela.ScheduleStatus.ForeColor);
         Assert.All(acoes, b => Assert.True(b.Enabled));
     }
 
@@ -3875,8 +3880,247 @@ public class TweaksTests
         await tela.LoadInitialDataAsync();
 
         Assert.Contains("Defender", tela.DefenderLabel.Text);
-        Assert.Contains("WMI indisponível", tela.DefenderLabel.Text);
+        Assert.DoesNotContain("WMI indisponível", tela.DefenderLabel.Text);
+        Assert.Equal(Theme.TempHot, tela.DefenderLabel.ForeColor);
+        Assert.True(tela.RetryDefenderButton.Visible);
+        Assert.True(tela.RetryDefenderButton.Enabled);
+        Assert.Equal("Tentar novamente", tela.RetryDefenderButton.Text);
         Assert.Equal(Apps.Length, tela.AppBoxes.Count);
+    }
+
+    [Fact]
+    public async Task LoadApps_falha_mostra_erro_em_TempHot_desabilita_remover_e_permite_tentar_novamente()
+    {
+        using var raiz = new Raiz();
+        int chamadasApps = 0, chamadasDefender = 0;
+        using var tela = new ToolsPage(new(), _ => { }, raiz.Key,
+            elevated: _ => Task.FromResult(new TaskReport(TaskOutcome.Ok, "ok")),
+            listApps: () => ++chamadasApps == 1 ? throw new InvalidOperationException("COM 0x80070005") : Apps,
+            removeApp: _ => Task.CompletedTask,
+            defenderStatus: () => { chamadasDefender++; return "Defender ativo."; },
+            confirm: _ => true);
+
+        await tela.LoadInitialDataAsync();
+
+        Assert.Equal(Theme.TempHot, tela.AppsNote.ForeColor);
+        Assert.DoesNotContain("0x80070005", tela.AppsNote.Text);
+        Assert.False(tela.RemoveAppsButton.Enabled);
+        Assert.True(tela.RetryAppsButton.Visible);
+        Assert.True(tela.RetryAppsButton.Enabled);
+        Assert.Equal("Tentar novamente", tela.RetryAppsButton.Text);
+        Assert.Equal("Defender ativo.", tela.DefenderLabel.Text);
+        Assert.Equal(Theme.Muted, tela.DefenderLabel.ForeColor);
+        Assert.False(tela.RetryDefenderButton.Visible);
+
+        tela.RetryAppsButton.PerformClick();
+        await tela.AppsLoadTask;
+
+        Assert.Equal(2, chamadasApps);
+        Assert.Equal(1, chamadasDefender); // seção saudável não é recarregada
+        Assert.Equal(Apps.Length, tela.AppBoxes.Count);
+        Assert.Equal(Theme.Muted, tela.AppsNote.ForeColor);
+        Assert.False(tela.RetryAppsButton.Visible);
+        Assert.True(tela.RemoveAppsButton.Enabled);
+    }
+
+    [Fact]
+    public async Task LoadDefender_falha_e_tentar_novamente_recarrega_so_o_Defender()
+    {
+        using var raiz = new Raiz();
+        int chamadasApps = 0, chamadasDefender = 0;
+        using var tela = new ToolsPage(new(), _ => { }, raiz.Key,
+            elevated: _ => Task.FromResult(new TaskReport(TaskOutcome.Ok, "ok")),
+            listApps: () => { chamadasApps++; return Apps; },
+            removeApp: _ => Task.CompletedTask,
+            defenderStatus: () => ++chamadasDefender == 1 ? throw new InvalidOperationException("WMI timeout") : "Defender ativo.",
+            confirm: _ => true);
+
+        await tela.LoadInitialDataAsync();
+
+        Assert.Equal(Theme.TempHot, tela.DefenderLabel.ForeColor);
+        Assert.DoesNotContain("WMI timeout", tela.DefenderLabel.Text);
+        Assert.True(tela.RetryDefenderButton.Visible);
+        Assert.Contains(tela.RetryDefenderButton, tela.BottomBar.Controls.Cast<Control>());
+
+        tela.RetryDefenderButton.PerformClick();
+        await tela.DefenderLoadTask;
+
+        Assert.Equal(1, chamadasApps); // apps saudáveis não são recarregados
+        Assert.Equal(2, chamadasDefender);
+        Assert.Equal("Defender ativo.", tela.DefenderLabel.Text);
+        Assert.Equal(Theme.Muted, tela.DefenderLabel.ForeColor);
+        Assert.False(tela.RetryDefenderButton.Visible);
+        Assert.DoesNotContain(tela.RetryDefenderButton, tela.BottomBar.Controls.Cast<Control>());
+    }
+
+    [Fact]
+    public async Task RemoveAppsButton_fica_desabilitado_durante_carga_inicial_e_quando_lista_vazia()
+    {
+        using var raiz = new Raiz();
+        var iniciou = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var liberar = new ManualResetEventSlim();
+        IReadOnlyList<BloatApp> retorno = [];
+        using var tela = new ToolsPage(new(), _ => { }, raiz.Key,
+            elevated: _ => Task.FromResult(new TaskReport(TaskOutcome.Ok, "ok")),
+            listApps: () => { iniciou.TrySetResult(); liberar.Wait(); return retorno; },
+            removeApp: _ => Task.CompletedTask,
+            defenderStatus: () => "Defender ativo.",
+            confirm: _ => true);
+
+        Assert.False(tela.RemoveAppsButton.Enabled);
+
+        var carga = tela.LoadInitialDataAsync();
+        await iniciou.Task;
+        Assert.False(tela.RemoveAppsButton.Enabled);
+        Assert.Equal(Theme.Accent, tela.AppsNote.ForeColor);
+
+        liberar.Set();
+        await carga;
+        Assert.False(tela.RemoveAppsButton.Enabled);
+        Assert.Equal(Theme.Muted, tela.AppsNote.ForeColor);
+
+        retorno = Apps;
+        await tela.LoadAppsAsync();
+        Assert.True(tela.RemoveAppsButton.Enabled);
+    }
+
+    [Fact]
+    public async Task Acoes_elevadas_aplicam_cores_semanticas_por_TaskOutcome()
+    {
+        foreach (var (outcome, corEsperada) in new[]
+        {
+            (TaskOutcome.Ok, Theme.TempOk),
+            (TaskOutcome.Cancelled, Theme.TempWarm),
+            (TaskOutcome.Failed, Theme.TempHot),
+        })
+        {
+            using var raiz = new Raiz();
+            CleanupSchedule? salva = null;
+            using var tela = new ToolsPage(new(), _ => { }, raiz.Key,
+                elevated: _ => Task.FromResult(new TaskReport(outcome, "resultado")),
+                listApps: () => [], removeApp: _ => Task.CompletedTask, defenderStatus: () => "", confirm: _ => true,
+                getSchedule: () => salva, setSchedule: s => salva = s, readLog: () => null);
+
+            await tela.CleanAsync();
+            Assert.Equal(corEsperada, tela.CleanStatus.ForeColor);
+
+            tela.ScheduleKind.SelectedIndex = 1;
+            await tela.ApplyScheduleAsync();
+            Assert.Equal(corEsperada, tela.ScheduleStatus.ForeColor);
+
+            tela.Trim.Checked = true;
+            await tela.ApplyTweaksAsync();
+            Assert.Equal(corEsperada, tela.TweaksStatus.ForeColor);
+
+            Assert.True(Tweaks.ApplyMachine(raiz.Key));
+            var machine = Tweaks.All.First(t => t.Machine);
+            tela.TweakBoxes[machine].Checked = true;
+            await tela.UndoAsync();
+            Assert.Equal(corEsperada, tela.TweaksStatus.ForeColor);
+        }
+    }
+
+    [Fact]
+    public async Task RemoveApps_mostra_progresso_por_app_e_colore_resumo_final()
+    {
+        BloatApp[] tres = [new("A", "App A", "A_1"), new("B", "App B", "B_1"), new("C", "App C", "C_1")];
+
+        // Sucesso total: progresso 1..3 em Theme.Accent e resumo final em Theme.TempOk
+        {
+            using var raiz = new Raiz();
+            List<(string Text, Color Color)> passos = [];
+            ToolsPage? telaRef = null;
+            using var tela = new ToolsPage(new(), _ => { }, raiz.Key,
+                elevated: _ => Task.FromResult(new TaskReport(TaskOutcome.Ok, "ok")),
+                listApps: () => tres,
+                removeApp: _ =>
+                {
+                    passos.Add((telaRef!.AppsStatus.Text, telaRef.AppsStatus.ForeColor));
+                    return Task.CompletedTask;
+                },
+                defenderStatus: () => "", confirm: _ => true);
+            telaRef = tela;
+            tela.ShowApps(tres);
+            foreach (var (_, box) in tela.AppBoxes) box.Checked = true;
+
+            await tela.RemoveAppsAsync();
+
+            Assert.Equal([
+                ("Removendo 1 de 3: App A...", Theme.Accent),
+                ("Removendo 2 de 3: App B...", Theme.Accent),
+                ("Removendo 3 de 3: App C...", Theme.Accent),
+            ], passos);
+            Assert.Equal(Theme.TempOk, tela.AppsStatus.ForeColor);
+            Assert.False(tela.RemoveAppsButton.Enabled); // todos removidos
+        }
+
+        // Sucesso parcial: resumo em Theme.TempWarm e sem ex.Message cru
+        {
+            using var raiz = new Raiz();
+            using var tela = new ToolsPage(new(), _ => { }, raiz.Key,
+                elevated: _ => Task.FromResult(new TaskReport(TaskOutcome.Ok, "ok")),
+                listApps: () => tres,
+                removeApp: fullName => fullName == "B_1"
+                    ? Task.FromException(new InvalidOperationException("HRESULT 0x80073CFA"))
+                    : Task.CompletedTask,
+                defenderStatus: () => "", confirm: _ => true);
+            tela.ShowApps(tres);
+            foreach (var (_, box) in tela.AppBoxes) box.Checked = true;
+
+            await tela.RemoveAppsAsync();
+
+            Assert.Equal(Theme.TempWarm, tela.AppsStatus.ForeColor);
+            Assert.Contains("Removido: App A.", tela.AppsStatus.Text);
+            Assert.Contains("App B", tela.AppsStatus.Text);
+            Assert.DoesNotContain("0x80073CFA", tela.AppsStatus.Text);
+            Assert.True(tela.RemoveAppsButton.Enabled); // ainda resta App B
+        }
+
+        // Falha total: resumo em Theme.TempHot e sem ex.Message cru
+        {
+            using var raiz = new Raiz();
+            using var tela = new ToolsPage(new(), _ => { }, raiz.Key,
+                elevated: _ => Task.FromResult(new TaskReport(TaskOutcome.Ok, "ok")),
+                listApps: () => Apps,
+                removeApp: _ => Task.FromException(new InvalidOperationException("deployment blocked")),
+                defenderStatus: () => "", confirm: _ => true);
+            tela.ShowApps(Apps);
+            tela.AppBoxes[0].Box.Checked = true;
+
+            await tela.RemoveAppsAsync();
+
+            Assert.Equal(Theme.TempHot, tela.AppsStatus.ForeColor);
+            Assert.DoesNotContain("deployment blocked", tela.AppsStatus.Text);
+        }
+    }
+
+    [Fact]
+    public async Task Desfazer_com_apenas_ajustes_nao_aplicados_marcados_avisa_sem_confirmar_nem_desfazer()
+    {
+        using var raiz = new Raiz();
+        List<string> elevadas = [], removidos = [], perguntas = [];
+        using var tela = Tela(raiz, elevadas, removidos, confirma: true, perguntas);
+
+        var hkcu = Tweaks.All.Where(t => !t.Machine).Take(2).ToArray();
+        tela.TweakBoxes[hkcu[0]].Checked = true;
+        await tela.ApplyTweaksAsync();
+
+        // Marca apenas um ajuste ainda NÃO aplicado e clica em Desfazer
+        tela.TweakBoxes[hkcu[1]].Checked = true;
+        await tela.UndoAsync();
+
+        Assert.Empty(perguntas);
+        Assert.Equal(hkcu[0].Value, raiz.Valor(hkcu[0]));
+        Assert.Equal(Theme.TempWarm, tela.TweaksStatus.ForeColor);
+        Assert.Contains("Nenhum dos ajustes marcados", tela.TweaksStatus.Text);
+
+        // Desmarcando tudo, preserva o fluxo de confirmação para desfazer todos os aplicados
+        tela.TweakBoxes[hkcu[1]].Checked = false;
+        await tela.UndoAsync();
+
+        Assert.Single(perguntas);
+        Assert.Null(raiz.Valor(hkcu[0]));
+        Assert.Equal(Theme.TempOk, tela.TweaksStatus.ForeColor);
     }
 
     [Fact]
