@@ -76,37 +76,89 @@ internal static class HistoryReader
 /// <summary>
 /// Histórico (fase 16): junta as leituras de cada minuto e grava uma linha em <c>AAAA-MM-DD.csv</c> (um arquivo por dia).
 /// Formato para o Excel em português: <c>;</c> entre colunas e vírgula decimal. Temperatura = máxima do minuto; o resto, a média.
-/// Não consulta sensor: só recebe leituras. Quem chama decide a thread (a gravação em disco acontece em <see cref="Add"/> e <see cref="Flush"/>).
+/// Não consulta sensor: só recebe leituras em memória em <see cref="Add"/> e grava/limpa em segundo plano com backoff exponencial.
 /// </summary>
-internal sealed partial class HistoryWriter(string dir)
+internal sealed partial class HistoryWriter : IDisposable
 {
     internal const string Header = "hora;temperatura_c;cpu_pct;gpu_pct;gpu_temperatura_c;ram_pct;modo";
     internal const int KeepDays = 30;
+    internal const int MaxPendingRows = 1440;
+    internal static readonly TimeSpan InitialBackoff = TimeSpan.FromSeconds(5);
+    internal static readonly TimeSpan MaxBackoff = TimeSpan.FromSeconds(60);
 
     private static readonly CultureInfo Pt = CultureInfo.GetCultureInfo("pt-BR");
 
     [GeneratedRegex(@"^(\d{4}-\d{2}-\d{2})\.csv$", RegexOptions.CultureInvariant)]
     private static partial Regex FileName();
 
+    private readonly string _dir;
+    private readonly TimeProvider _timeProvider;
+    private readonly Action<DateTime, IReadOnlyList<string>> _writeDay;
+    private readonly Action<DateTime> _pruneDay;
+
     private readonly object _gate = new();
-    private readonly List<(DateTime Minute, string Line)> _pending = []; // linhas que não foram para o disco (ex.: arquivo aberto no Excel)
+    private readonly List<(DateTime Minute, string Line)> _pending = []; // linhas que ainda não foram para o disco (ex.: arquivo aberto no Excel)
+    private readonly List<TaskCompletionSource<bool>> _flushWaiters = [];
+    private readonly List<TaskCompletionSource<bool>> _idleWaiters = [];
+    private readonly SemaphoreSlim _signal = new(0, 1);
+    private readonly CancellationTokenSource _cts = new();
+
     private DateTime? _minute;
     private double _tempMax = double.NaN;
     private readonly double[] _sum = new double[4]; // cpu, gpu, gpu°C, ram
     private readonly int[] _count = new int[4];
     private string _mode = "";
 
+    private DateTime? _pendingPruneDate;
+    private TimeSpan _backoff = TimeSpan.Zero;
+    private DateTimeOffset? _nextRetryAt;
+    private bool _flushRequested;
+    private bool _writing;
+    private bool _isIdle = true;
+    private bool _disposed;
+    private Task? _workerTask;
+
+    public HistoryWriter(string dir)
+        : this(dir, TimeProvider.System, writeDay: null, pruneDay: null)
+    {
+    }
+
+    internal HistoryWriter(
+        string dir,
+        TimeProvider? timeProvider = null,
+        Action<DateTime, IReadOnlyList<string>>? writeDay = null,
+        Action<DateTime>? pruneDay = null)
+    {
+        _dir = dir;
+        _timeProvider = timeProvider ?? TimeProvider.System;
+        _writeDay = writeDay ?? WriteDayToDisk;
+        _pruneDay = pruneDay ?? ExecutePrune;
+    }
+
     public static string DefaultDir => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "ThermoBook", "historico");
 
-    internal string PathFor(DateTime day) => Path.Combine(dir, day.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) + ".csv");
+    internal string PathFor(DateTime day) => Path.Combine(_dir, day.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) + ".csv");
 
-    /// <summary>Soma a leitura ao minuto de <paramref name="now"/>; ao entrar num minuto novo, grava o anterior.</summary>
+    internal static TimeSpan NextBackoff(TimeSpan current) =>
+        current <= TimeSpan.Zero
+            ? InitialBackoff
+            : TimeSpan.FromTicks(Math.Min(current.Ticks * 2, MaxBackoff.Ticks));
+
+    /// <summary>Soma a leitura ao minuto de <paramref name="now"/>; ao entrar num minuto novo, enfileira o anterior para gravação em segundo plano.</summary>
     public void Add(DateTime now, HistorySample sample)
     {
+        bool shouldSignal = false;
         lock (_gate)
         {
+            if (_disposed) return;
             var minute = new DateTime(now.Year, now.Month, now.Day, now.Hour, now.Minute, 0);
-            if (_minute is { } m && minute != m) { Close(); }
+            if (_minute is { } m && minute != m)
+            {
+                CloseLocked();
+                _isIdle = false;
+                EnsureWorkerStartedLocked();
+                shouldSignal = true;
+            }
             _minute = minute;
             if (double.IsFinite(sample.Temp) && (double.IsNaN(_tempMax) || sample.Temp > _tempMax)) _tempMax = sample.Temp;
             Accumulate(0, sample.Cpu);
@@ -114,8 +166,9 @@ internal sealed partial class HistoryWriter(string dir)
             Accumulate(2, sample.GpuTemp);
             Accumulate(3, sample.Ram);
             _mode = sample.Mode;
-            WritePending();
         }
+
+        if (shouldSignal) SignalWorker();
     }
 
     private void Accumulate(int index, double value)
@@ -123,17 +176,57 @@ internal sealed partial class HistoryWriter(string dir)
         if (double.IsFinite(value)) { _sum[index] += value; _count[index]++; }
     }
 
-    /// <summary>Fecha o minuto em andamento (ao sair do app) e tenta gravar o que sobrou.</summary>
-    public void Flush()
+    /// <summary>Agenda a limpeza de arquivos com mais de <see cref="KeepDays"/> dias no worker em segundo plano sem bloquear quem chama.</summary>
+    public void SchedulePrune(DateTime today)
     {
         lock (_gate)
         {
-            if (_minute is not null) Close();
-            WritePending();
+            if (_disposed) return;
+            _pendingPruneDate = today.Date;
+            _isIdle = false;
+            EnsureWorkerStartedLocked();
         }
+        SignalWorker();
     }
 
-    private void Close()
+    /// <summary>Fecha o minuto em andamento (ao sair do app), fura qualquer backoff ativo e aguarda a tentativa de gravação até o limite informado.</summary>
+    public void Flush(int timeoutMs = BackgroundTimers.ShutdownDrainTimeoutMs)
+    {
+        TaskCompletionSource<bool>? waiter = null;
+        lock (_gate)
+        {
+            if (_disposed) return;
+            if (_minute is not null) CloseLocked();
+            if (_pending.Count == 0 && !_writing) return;
+
+            waiter = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _flushWaiters.Add(waiter);
+            _flushRequested = true;
+            _isIdle = false;
+            EnsureWorkerStartedLocked();
+        }
+
+        SignalWorker();
+        waiter.Task.Wait(Math.Max(0, timeoutMs));
+    }
+
+    /// <summary>Aguarda o worker em segundo plano concluir qualquer gravação/poda imediata sem fechar o minuto em andamento.</summary>
+    internal Task WaitForIdleAsync(CancellationToken ct = default)
+    {
+        TaskCompletionSource<bool> waiter;
+        lock (_gate)
+        {
+            if (_disposed || (_isIdle && IsIdleLocked(_timeProvider.GetUtcNow())))
+                return Task.CompletedTask;
+
+            waiter = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _idleWaiters.Add(waiter);
+        }
+
+        return ct.CanBeCanceled ? waiter.Task.WaitAsync(ct) : waiter.Task;
+    }
+
+    private void CloseLocked()
     {
         string Avg(int i) => _count[i] == 0 ? "" : (_sum[i] / _count[i]).ToString("0.0", Pt);
         string temp = double.IsNaN(_tempMax) ? "" : _tempMax.ToString("0.0", Pt);
@@ -144,40 +237,228 @@ internal sealed partial class HistoryWriter(string dir)
         _tempMax = double.NaN;
         Array.Clear(_sum);
         Array.Clear(_count);
-        if (_pending.Count > 1440) _pending.RemoveRange(0, _pending.Count - 1440); // no máximo um dia de espera
+        TrimPendingLocked();
     }
 
-    /// <summary>Grava as linhas guardadas, cada uma no arquivo do seu dia. O que falhar fica para a próxima tentativa.</summary>
-    private void WritePending()
+    private void TrimPendingLocked()
     {
-        if (_pending.Count == 0) return;
-        var failed = new List<(DateTime, string)>();
-        foreach (var day in _pending.GroupBy(p => p.Minute.Date))
+        if (_pending.Count > MaxPendingRows)
+            _pending.RemoveRange(0, _pending.Count - MaxPendingRows); // no máximo um dia de espera
+    }
+
+    private void EnsureWorkerStartedLocked()
+    {
+        if (_workerTask is null && !_disposed)
+            _workerTask = Task.Run(WorkerLoopAsync);
+    }
+
+    private void SignalWorker()
+    {
+        if (_signal.CurrentCount == 0)
         {
+            try { _signal.Release(); }
+            catch (SemaphoreFullException) { }
+            catch (ObjectDisposedException) { }
+        }
+    }
+
+    private bool IsIdleLocked(DateTimeOffset now) =>
+        !_writing
+        && _pendingPruneDate is null
+        && !_flushRequested
+        && (_pending.Count == 0 || (_nextRetryAt is { } retryAt && now < retryAt));
+
+    private async Task WorkerLoopAsync()
+    {
+        var ct = _cts.Token;
+        try
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                DateTime? pruneDate = null;
+                List<(DateTime Minute, string Line)>? batch = null;
+                List<TaskCompletionSource<bool>>? activeFlushWaiters = null;
+                TimeSpan? waitDelay = null;
+
+                lock (_gate)
+                {
+                    var now = _timeProvider.GetUtcNow();
+
+                    if (_pendingPruneDate is { } pd)
+                    {
+                        pruneDate = pd;
+                        _pendingPruneDate = null;
+                        _writing = true;
+                        _isIdle = false;
+                    }
+                    else if (_pending.Count > 0 && (_flushRequested || _nextRetryAt is null || now >= _nextRetryAt.Value))
+                    {
+                        batch = [.. _pending];
+                        _pending.Clear();
+                        if (_flushWaiters.Count > 0)
+                        {
+                            activeFlushWaiters = [.. _flushWaiters];
+                            _flushWaiters.Clear();
+                        }
+                        _flushRequested = false;
+                        _writing = true;
+                        _isIdle = false;
+                    }
+                    else
+                    {
+                        if (_pending.Count == 0 && _flushWaiters.Count > 0)
+                        {
+                            activeFlushWaiters = [.. _flushWaiters];
+                            _flushWaiters.Clear();
+                            _flushRequested = false;
+                        }
+
+                        if (_pending.Count > 0 && _nextRetryAt is { } retryAt)
+                        {
+                            var remaining = retryAt - now;
+                            waitDelay = remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero;
+                        }
+                    }
+                }
+
+                if (pruneDate is { } dateToPrune)
+                {
+                    _pruneDay(dateToPrune);
+                    lock (_gate) _writing = false;
+                    continue;
+                }
+
+                if (batch is not null)
+                {
+                    var failed = WriteBatch(batch);
+                    List<TaskCompletionSource<bool>>? extraFlushWaiters = null;
+
+                    lock (_gate)
+                    {
+                        _writing = false;
+                        if (failed.Count > 0)
+                        {
+                            _pending.InsertRange(0, failed);
+                            TrimPendingLocked();
+                            _backoff = NextBackoff(_backoff);
+                            _nextRetryAt = _timeProvider.GetUtcNow() + _backoff;
+                        }
+                        else
+                        {
+                            _backoff = TimeSpan.Zero;
+                            _nextRetryAt = null;
+                            if (_pending.Count == 0 && _flushWaiters.Count > 0)
+                            {
+                                extraFlushWaiters = [.. _flushWaiters];
+                                _flushWaiters.Clear();
+                                _flushRequested = false;
+                            }
+                        }
+                    }
+
+                    CompleteAll(activeFlushWaiters);
+                    CompleteAll(extraFlushWaiters);
+                    continue;
+                }
+
+                CompleteAll(activeFlushWaiters);
+
+                await WaitForSignalOrDelayAsync(waitDelay, ct).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        finally
+        {
+            CompleteAllPendingWaiters();
+        }
+    }
+
+    private void PublishIdleIfReady()
+    {
+        List<TaskCompletionSource<bool>>? doneIdle = null;
+        lock (_gate)
+        {
+            if (IsIdleLocked(_timeProvider.GetUtcNow()))
+            {
+                _isIdle = true;
+                if (_idleWaiters.Count > 0)
+                {
+                    doneIdle = [.. _idleWaiters];
+                    _idleWaiters.Clear();
+                }
+            }
+        }
+        CompleteAll(doneIdle);
+    }
+
+    private async Task WaitForSignalOrDelayAsync(TimeSpan? delay, CancellationToken ct)
+    {
+        if (delay is null)
+        {
+            var waitTask = _signal.WaitAsync(ct);
+            PublishIdleIfReady();
+            await waitTask.ConfigureAwait(false);
+            lock (_gate) _isIdle = false;
+            return;
+        }
+
+        if (delay.Value <= TimeSpan.Zero) return;
+
+        using var delayCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var signalTask = _signal.WaitAsync(delayCts.Token);
+        var delayTask = Task.Delay(delay.Value, _timeProvider, delayCts.Token);
+        PublishIdleIfReady();
+        await Task.WhenAny(signalTask, delayTask).ConfigureAwait(false);
+        lock (_gate) _isIdle = false;
+        delayCts.Cancel();
+        try { await signalTask.ConfigureAwait(false); } catch (OperationCanceledException) { }
+        try { await delayTask.ConfigureAwait(false); } catch (OperationCanceledException) { }
+    }
+
+    private List<(DateTime Minute, string Line)> WriteBatch(List<(DateTime Minute, string Line)> batch)
+    {
+        var failed = new List<(DateTime Minute, string Line)>();
+        foreach (var day in batch.GroupBy(p => p.Minute.Date))
+        {
+            var rows = day.ToList();
+            var lines = new string[rows.Count];
+            for (int i = 0; i < rows.Count; i++) lines[i] = rows[i].Line;
+
             try
             {
-                Directory.CreateDirectory(dir);
-                string path = PathFor(day.Key);
-                bool isNew = !File.Exists(path) || new FileInfo(path).Length == 0;
-                // UTF-8 com BOM: o Excel reconhece os acentos do nome do modo.
-                using var file = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.Read);
-                using var w = new StreamWriter(file, new UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
-                if (isNew) w.WriteLine(Header);
-                foreach (var (_, line) in day) w.WriteLine(line);
+                _writeDay(day.Key, lines);
             }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { failed.AddRange(day); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                failed.AddRange(rows);
+            }
         }
-        _pending.Clear();
-        _pending.AddRange(failed);
+        return failed;
+    }
+
+    private void WriteDayToDisk(DateTime day, IReadOnlyList<string> lines)
+    {
+        Directory.CreateDirectory(_dir);
+        string path = PathFor(day);
+        bool isNew = !File.Exists(path) || new FileInfo(path).Length == 0;
+        // UTF-8 com BOM: o Excel reconhece os acentos do nome do modo.
+        using var file = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.Read);
+        using var w = new StreamWriter(file, new UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
+        if (isNew) w.WriteLine(Header);
+        foreach (var line in lines) w.WriteLine(line);
     }
 
     /// <summary>Apaga os arquivos com mais de <see cref="KeepDays"/> dias (pelo nome da data). Só mexe em <c>AAAA-MM-DD.csv</c>.</summary>
-    public void Prune(DateTime today)
+    public void Prune(DateTime today) => _pruneDay(today);
+
+    private void ExecutePrune(DateTime today)
     {
         try
         {
-            if (!Directory.Exists(dir)) return;
-            foreach (var path in Directory.EnumerateFiles(dir))
+            if (!Directory.Exists(_dir)) return;
+            foreach (var path in Directory.EnumerateFiles(_dir))
             {
                 var m = FileName().Match(Path.GetFileName(path));
                 if (!m.Success || !DateTime.TryParseExact(m.Groups[1].Value, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var day)) continue;
@@ -186,5 +467,51 @@ internal sealed partial class HistoryWriter(string dir)
             }
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+    }
+
+    private void CompleteAllPendingWaiters()
+    {
+        List<TaskCompletionSource<bool>> flushWaiters;
+        List<TaskCompletionSource<bool>> idleWaiters;
+        lock (_gate)
+        {
+            flushWaiters = [.. _flushWaiters];
+            _flushWaiters.Clear();
+            idleWaiters = [.. _idleWaiters];
+            _idleWaiters.Clear();
+            _flushRequested = false;
+            _writing = false;
+        }
+        CompleteAll(flushWaiters);
+        CompleteAll(idleWaiters);
+    }
+
+    private static void CompleteAll(List<TaskCompletionSource<bool>>? waiters)
+    {
+        if (waiters is null) return;
+        foreach (var waiter in waiters) waiter.TrySetResult(true);
+    }
+
+    public void Dispose()
+    {
+        Task? worker;
+        lock (_gate)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            worker = _workerTask;
+        }
+
+        _cts.Cancel();
+        SignalWorker();
+
+        bool workerExited = worker is null || worker.Wait(BackgroundTimers.ShutdownDrainTimeoutMs);
+        CompleteAllPendingWaiters();
+
+        if (workerExited)
+        {
+            _cts.Dispose();
+            _signal.Dispose();
+        }
     }
 }
