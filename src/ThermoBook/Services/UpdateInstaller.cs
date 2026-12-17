@@ -42,7 +42,7 @@ internal static class UpdateInstaller
             string hash = "";
             long total = 0;
             bool exceededLimit = false;
-            using (var sha = SHA256.Create())
+            using (var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256))
             {
                 await using var source = await response.Content.ReadAsStreamAsync(cancel);
                 await using var file = new FileStream(part, FileMode.Create, FileAccess.Write, FileShare.None);
@@ -56,15 +56,14 @@ internal static class UpdateInstaller
                         exceededLimit = true;
                         break;
                     }
-                    sha.TransformBlock(buffer, 0, read, null, 0);
+                    sha.AppendData(buffer.AsSpan(0, read));
                     await file.WriteAsync(buffer.AsMemory(0, read), cancel);
                     int percent = info.Size > 0 ? (int)Math.Min(100, total * 100 / info.Size) : 0;
                     if (percent != lastPercent) { lastPercent = percent; progress?.Report(percent); }
                 }
                 if (!exceededLimit)
                 {
-                    sha.TransformFinalBlock([], 0, 0);
-                    hash = Convert.ToHexStringLower(sha.Hash!);
+                    hash = Convert.ToHexStringLower(sha.GetHashAndReset());
                 }
             }
             if (exceededLimit) return Fail(part, "O instalador é maior do que o esperado.");
