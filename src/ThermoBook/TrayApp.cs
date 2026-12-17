@@ -44,6 +44,7 @@ internal sealed record UpdateUiState(
 internal sealed class TrayApp : ApplicationContext
 {
     private const string SamsungSettingsPackage = "SAMSUNGELECTRONICSCO.LTD.SamsungSettings1.5_3c1yjt4zspk6g";
+    internal const int SuspendFlushTimeoutMs = 500;
 
     private readonly SettingsStore _store;
     private volatile Settings _settings;
@@ -65,7 +66,7 @@ internal sealed class TrayApp : ApplicationContext
     private readonly QuickPanel _quick;
     private readonly ModeStore _modeState = new();
     private bool _fullscreenApp;
-    private readonly PlanWatcher _planWatcher;
+    private readonly SystemActivityMonitor _activityMonitor;
     private readonly HotkeyWindow _hotkeyWindow;
     private readonly System.Windows.Forms.Timer _timer = new() { Interval = SensorService.ActivePollIntervalMs };
     private Icon _icon;
@@ -204,38 +205,51 @@ internal sealed class TrayApp : ApplicationContext
         _modeState.Changed += OnModeStateChanged; // antes da primeira leitura: todas as janelas recebem o estado inicial
         ReapplySavedProfile();
         if (BackgroundMode.IsOn(_settings)) ApplyBackground(); // continua ligado depois de fechar o app ou reiniciar o PC
-        _planWatcher = new PlanWatcher(OnPlanChanged);
         _hotkeyWindow = new HotkeyWindow(DisplayService.TurnOff);
         if (!_hotkeyWindow.Register(_settings.Hotkey))
             ShowError($"Não consegui registrar o atalho {_settings.Hotkey} (já em uso ou inválido). O ThermoBook segue sem ele.");
         RefreshPowerState(syncControls: true);
-        _sensors.SnapshotUpdated += RecordHistory;
+        _sensors.SnapshotUpdated += OnSensorSnapshot;
         UpdatePillVisibility();
         _processTimerActive = BackgroundTimers.ShouldPollProcesses(_settings);
         var (procDue, procPeriod) = BackgroundTimers.Schedule(_processTimerActive, 0, BackgroundTimers.ProcessPollPeriodMs);
         _processTimer = new System.Threading.Timer(_ => PollProcesses(), null, procDue, procPeriod);
         // Primeira procura 30 s depois de abrir (não disputa a partida); depois confere de hora em hora se já passou um dia.
         _updateTimer = new System.Threading.Timer(_ => StartUpdateCheck(), null, 30_000, 3_600_000);
+        _activityMonitor = new SystemActivityMonitor(OnPlanChanged, OnActivityModeChanged);
         _timer.Tick += (_, _) => OnTick();
-        _timer.Start();
         if (showPanel) ShowPanel();
+        SyncBackgroundTimers();
         SyncSensorPolling();
     }
 
+    private SystemActivityMode ActivityMode => _activityMonitor?.Mode ?? SystemActivityMode.Active;
+
     private bool IsAnyUiVisible =>
-        (_panel.Visible && _panel.WindowState != FormWindowState.Minimized) || _pill.Visible || _flyout.IsActive || _menuOpen;
+        ActivityMode == SystemActivityMode.Active
+        && ((_panel.Visible && _panel.WindowState != FormWindowState.Minimized) || _pill.Visible || _flyout.IsActive || _menuOpen);
 
     private SensorDemand CurrentSensorDemand =>
-        SensorService.ComputeDemand(_panel.IsMonitorVisible, _pill.Visible, _flyout.IsActive)
-        | (_menuOpen ? SensorDemand.ActiveCadence : SensorDemand.None);
+        ActivityMode != SystemActivityMode.Active
+            ? SensorDemand.None
+            : SensorService.ComputeDemand(_panel.IsMonitorVisible, _pill.Visible, _flyout.IsActive)
+              | (_menuOpen ? SensorDemand.ActiveCadence : SensorDemand.None);
 
     private void SyncSensorPolling()
     {
         if (IsExiting) return;
+        var mode = ActivityMode;
         var demand = CurrentSensorDemand;
         _sensors.SetDemand(demand);
+        _sensors.SetPaused(SystemActivityPolicy.ShouldPauseSensors(_settings, mode));
+        if (mode != SystemActivityMode.Active)
+        {
+            if (_timer.Enabled) _timer.Stop();
+            return;
+        }
         int interval = SensorService.PollIntervalMs(IsAnyUiVisible || demand.HasFlag(SensorDemand.ActiveCadence));
         if (_timer.Interval != interval) _timer.Interval = interval;
+        if (!_timer.Enabled) _timer.Start();
     }
 
     private static int IconSize => SystemInformation.SmallIconSize.Width;
@@ -249,7 +263,7 @@ internal sealed class TrayApp : ApplicationContext
     {
         if (IsExiting || _panel.IsDisposed) return;
         if (tab is { } t) _panel.ShowTab(t);
-        if (_panel.Tab == PanelTab.Monitor)
+        if (_panel.Tab == PanelTab.Monitor && ActivityMode == SystemActivityMode.Active)
             _sensors.SetDemand(SensorService.ComputeDemand(monitorVisible: true, _pill.Visible, _flyout.IsActive));
         RefreshPowerState(syncControls: true);
         _panel.Show();
@@ -262,9 +276,46 @@ internal sealed class TrayApp : ApplicationContext
     /// <summary>Outro programa trocou o plano de energia: o modo salvo é gravado no plano novo.</summary>
     private void OnPlanChanged()
     {
+        if (IsExiting || _panel.IsDisposed) return;
+        if (_panel.InvokeRequired)
+        {
+            PostToUi(OnPlanChanged);
+            return;
+        }
         ReapplySavedProfile();
         if (BackgroundMode.IsOn(_settings)) ApplyBackground();
         RefreshPowerState(syncControls: true);
+    }
+
+    /// <summary>Coordena timers, coleta de sensores e flush do histórico ao alternar entre ativo, ocioso e suspenso.</summary>
+    private void OnActivityModeChanged(SystemActivityMode previous, SystemActivityMode current)
+    {
+        if (IsExiting || _panel.IsDisposed) return;
+        if (_panel.InvokeRequired)
+        {
+            PostToUi(() => ApplyActivityModeChange(previous, current));
+            return;
+        }
+        ApplyActivityModeChange(previous, current);
+    }
+
+    private void ApplyActivityModeChange(SystemActivityMode previous, SystemActivityMode current)
+    {
+        if (IsExiting || _panel.IsDisposed) return;
+        SyncBackgroundTimers();
+        SyncSensorPolling();
+
+        if (current == SystemActivityMode.Suspended)
+        {
+            _history.Flush(SuspendFlushTimeoutMs);
+            return;
+        }
+
+        if (current == SystemActivityMode.Active)
+        {
+            RefreshPowerState(syncControls: true);
+            _sensors.Wake();
+        }
     }
 
     /// <summary>Liga no plano ativo (guarda o snapshot dele se ainda não houver).</summary>
@@ -346,6 +397,7 @@ internal sealed class TrayApp : ApplicationContext
         SaveSettings(next);
         SyncBackgroundTimers();
         UpdatePillVisibility();
+        SyncSensorPolling();
         SyncSettingsViews();
         if (updateChange.TriggerCheck) StartUpdateCheck(manual: false);
         return error;
@@ -353,8 +405,8 @@ internal sealed class TrayApp : ApplicationContext
 
     private void SyncBackgroundTimers()
     {
-        if (IsExiting) return;
-        bool pollProcesses = BackgroundTimers.ShouldPollProcesses(_settings);
+        if (IsExiting || _processTimer is null) return;
+        bool pollProcesses = BackgroundTimers.ShouldPollProcesses(_settings, ActivityMode);
         if (BackgroundTimers.Apply(_processTimer, ref _processTimerActive, pollProcesses, 0, BackgroundTimers.ProcessPollPeriodMs) && !pollProcesses)
             _running = AutoMode.EmptyProcessSet;
     }
@@ -698,6 +750,16 @@ internal sealed class TrayApp : ApplicationContext
         }
     }
 
+    /// <summary>Thread de sensores (nunca a da interface): grava histórico e mantém proteção térmica/automática em modo ocioso.</summary>
+    private void OnSensorSnapshot(Snapshot s)
+    {
+        if (IsExiting) return;
+        RecordHistory(s);
+        var settings = _settings;
+        if (ActivityMode == SystemActivityMode.Idle && (settings.AutoCool || settings.Auto is { Enabled: true }))
+            PostToUi(() => RunIdleBackgroundChecks(s));
+    }
+
     /// <summary>Thread de sensores (nunca a da interface): soma cada leitura nova ao minuto e enfileira gravação/poda em segundo plano.</summary>
     private void RecordHistory(Snapshot s)
     {
@@ -710,6 +772,14 @@ internal sealed class TrayApp : ApplicationContext
             _history.Add(now, HistorySample.From(s, _modeName));
         }
         catch (Exception ex) { Debug.WriteLine(ex); } // exceção na gravação não derruba o loop de sensores
+    }
+
+    /// <summary>Executa apenas proteção térmica e modo automático quando o timer da interface está pausado em modo ocioso.</summary>
+    private void RunIdleBackgroundChecks(Snapshot s)
+    {
+        if (IsExiting || _panel.IsDisposed || ActivityMode != SystemActivityMode.Idle) return;
+        if (s.TempMax is { } temp && _alert.Check(temp, DateTime.Now)) OnOverheat(temp);
+        RunAutoMode();
     }
 
     /// <summary>Thread do timer: só lista processos se alguma regra de programa estiver valendo.</summary>
@@ -763,8 +833,9 @@ internal sealed class TrayApp : ApplicationContext
         if (show)
         {
             if (!IsAnyUiVisible) RefreshPowerState();
-            _sensors.SetDemand(SensorService.ComputeDemand(_panel.IsMonitorVisible, pillVisible: true, _flyout.IsActive)
-                | (_menuOpen ? SensorDemand.ActiveCadence : SensorDemand.None));
+            if (ActivityMode == SystemActivityMode.Active)
+                _sensors.SetDemand(SensorService.ComputeDemand(_panel.IsMonitorVisible, pillVisible: true, _flyout.IsActive)
+                    | (_menuOpen ? SensorDemand.ActiveCadence : SensorDemand.None));
             if (_sensors.Latest is { } s && !ReferenceEquals(s, _lastPillSnapshot))
             {
                 _lastPillSnapshot = s;
@@ -798,11 +869,11 @@ internal sealed class TrayApp : ApplicationContext
 
     private void OnTick()
     {
-        if (IsExiting || _panel.IsDisposed) return;
+        if (IsExiting || _panel.IsDisposed || ActivityMode != SystemActivityMode.Active) return;
         long nowMs = Environment.TickCount64;
         if (_tickScheduler.ShouldCheckFullscreen(_settings.ShowPill, nowMs)) UpdatePillVisibility();
         SyncSensorPolling();
-        // Só atualiza o que é mostrado quando alguma janela está visível; a reaplicação vem do PlanWatcher.
+        // Só atualiza o que é mostrado quando alguma janela está visível; a reaplicação vem do SystemActivityMonitor.
         if (_tickScheduler.ShouldRefreshPower(IsAnyUiVisible, nowMs)) RefreshPowerState();
         RunAutoMode();
 
@@ -969,7 +1040,7 @@ internal sealed class TrayApp : ApplicationContext
         _shutdown.Cancel();
         _timer.Stop();
         _timer.Dispose();
-        _sensors.SnapshotUpdated -= RecordHistory;
+        _sensors.SnapshotUpdated -= OnSensorSnapshot;
         _sensors.Dispose(); // encerra a thread de sensores antes de dar Flush no histórico
         var drainSw = Stopwatch.StartNew();
         bool timersDrained = BackgroundTimers.DrainAll(
@@ -982,7 +1053,7 @@ internal sealed class TrayApp : ApplicationContext
         bool installDrained = WaitTask(Volatile.Read(ref _installTask), remainingMs);
         _history.Flush(); // o minuto em andamento não se perde ao sair
         _history.Dispose();
-        _planWatcher.Dispose();
+        _activityMonitor.Dispose();
         _hotkeyWindow.Dispose();
         _tray.Visible = false;
         _tray.Dispose();
@@ -997,39 +1068,6 @@ internal sealed class TrayApp : ApplicationContext
         if (ShouldDisposeShutdown(timersDrained, updateCheckDrained, installDrained))
             _shutdown.Dispose();
         base.ExitThreadCore();
-    }
-
-    /// <summary>Janela invisível que recebe o aviso de troca do plano de energia ativo.</summary>
-    private sealed class PlanWatcher : NativeWindow, IDisposable
-    {
-        private const int WM_POWERBROADCAST = 0x218, PBT_POWERSETTINGCHANGE = 0x8013;
-        private readonly Action _onChange;
-        private readonly IntPtr _registration;
-        private Guid _plan = PowerService.ActivePlan();
-
-        public PlanWatcher(Action onChange)
-        {
-            _onChange = onChange;
-            CreateHandle(new CreateParams());
-            _registration = PowerService.RegisterPlanChange(Handle);
-        }
-
-        protected override void WndProc(ref Message m)
-        {
-            if (m.Msg == WM_POWERBROADCAST && (int)m.WParam == PBT_POWERSETTINGCHANGE)
-            {
-                // Só reage a troca de plano de verdade: o aviso também chega ao registrar e quando o próprio app reativa o plano (Commit), o que daria laço.
-                var plan = PowerService.ActivePlan();
-                if (plan != _plan) { _plan = plan; _onChange(); }
-            }
-            base.WndProc(ref m);
-        }
-
-        public void Dispose()
-        {
-            if (_registration != IntPtr.Zero) PowerService.UnregisterPlanChange(_registration);
-            DestroyHandle();
-        }
     }
 
     /// <summary>Janela invisível que recebe WM_HOTKEY do atalho de desligar a tela.</summary>
