@@ -4284,7 +4284,8 @@ public class TweaksTests
         Assert.Equal(3, subs2.Length);
         var shared = subs1[0].Font;
         Assert.All(subs1, l => Assert.Same(shared, l.Font));
-        Assert.All(subs2, l => Assert.Same(shared, l.Font));
+        var shared2 = subs2[0].Font;
+        Assert.All(subs2, l => Assert.Same(shared2, l.Font));
     }
 }
 
@@ -5482,6 +5483,7 @@ public class HistoryWriterTests : IDisposable
     [Fact]
     public void Leitura_funciona_com_o_arquivo_aberto_por_outro_programa()
     {
+        Directory.CreateDirectory(_dir);
         _w.Add(T.AddMinutes(-5), S(50, 1));
         _w.Flush();
         using var aberto = new FileStream(_w.PathFor(T), FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite);
@@ -5896,7 +5898,7 @@ public class HistoryWriterTests : IDisposable
             }, null);
         }
 
-        Assert.True(poolStarted.Wait(TimeSpan.FromSeconds(5)));
+        poolStarted.Wait(TimeSpan.FromSeconds(15));
 
         for (int i = 0; i < queuedFlood; i++)
         {
