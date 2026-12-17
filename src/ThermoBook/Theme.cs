@@ -3,9 +3,115 @@ using System.Runtime.InteropServices;
 
 namespace ThermoBook;
 
+/// <summary>Controle ou página que reescala fontes e layout quando o formulário muda de DPI.</summary>
+internal interface IDpiScalable
+{
+    void RescaleDpi(int oldDpi, int newDpi);
+}
+
 /// <summary>Cores do DESIGN.md, botão escuro, menu AMOLED e tema nativo seletivo para controles WinForms.</summary>
 internal static partial class Theme
 {
+    internal enum FontRole
+    {
+        Header,
+        SubHeader,
+    }
+
+    /// <summary>
+    /// Gerencia fontes semânticas por formulário ou página e as reescala em mudanças de DPI,
+    /// atribuindo as novas instâncias aos controles antes de descartar as anteriores.
+    /// </summary>
+    internal sealed class DpiFontSet : IDisposable
+    {
+        private readonly Dictionary<FontRole, Font> _fonts = [];
+        private readonly List<(Control Control, FontRole Role)> _bindings = [];
+        private float _scale = 1f;
+        private bool _disposed;
+
+        internal float Scale => _scale;
+
+        /// <summary>Retorna o fator de escala entre dois DPIs, ou 1 quando não há transição válida.</summary>
+        internal static float ScaleFactor(int oldDpi, int newDpi) =>
+            oldDpi > 0 && newDpi > 0 && newDpi != oldDpi ? (float)newDpi / oldDpi : 1f;
+
+        /// <summary>Cria a fonte correspondente ao papel semântico no fator de escala informado.</summary>
+        internal static Font CreateRoleFont(FontRole role, float scale = 1f) => role switch
+        {
+            FontRole.Header => new Font("Segoe UI Semibold", 11f * scale),
+            FontRole.SubHeader => new Font("Segoe UI Semibold", 9.5f * scale),
+            _ => throw new ArgumentOutOfRangeException(nameof(role), role, null),
+        };
+
+        /// <summary>Cria uma cópia reescalada da fonte mantendo família, estilo e unidade.</summary>
+        internal static Font RescaleFont(Font source, float factor) =>
+            new(source.FontFamily, source.Size * factor, source.Style, source.Unit);
+
+        /// <summary>Retorna a fonte ativa do papel semântico, criando-a sob demanda.</summary>
+        public Font Get(FontRole role)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (!_fonts.TryGetValue(role, out var font))
+            {
+                font = CreateRoleFont(role, _scale);
+                _fonts[role] = font;
+            }
+            return font;
+        }
+
+        /// <summary>Associa um controle a um papel semântico para acompanhar mudanças de DPI.</summary>
+        public T Bind<T>(T control, FontRole role) where T : Control
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            control.Font = Get(role);
+            _bindings.Add((control, role));
+            return control;
+        }
+
+        /// <summary>Reescala todas as fontes gerenciadas e reaplica nos controles vivos antes de descartar as antigas.</summary>
+        public bool Rescale(int oldDpi, int newDpi)
+        {
+            if (_disposed) return false;
+            float factor = ScaleFactor(oldDpi, newDpi);
+            if (factor == 1f) return false;
+
+            _scale *= factor;
+            var previous = new List<Font>(_fonts.Count);
+            foreach (var role in _fonts.Keys.ToArray())
+            {
+                previous.Add(_fonts[role]);
+                _fonts[role] = CreateRoleFont(role, _scale);
+            }
+
+            for (int i = _bindings.Count - 1; i >= 0; i--)
+            {
+                var (control, role) = _bindings[i];
+                if (control.IsDisposed || control.Disposing)
+                {
+                    _bindings.RemoveAt(i);
+                    continue;
+                }
+                if (_fonts.TryGetValue(role, out var next))
+                    control.Font = next;
+            }
+
+            foreach (var old in previous)
+                old.Dispose();
+
+            return true;
+        }
+
+        public void Dispose()
+        {
+            if (_disposed) return;
+            _disposed = true;
+            _bindings.Clear();
+            foreach (var font in _fonts.Values)
+                font.Dispose();
+            _fonts.Clear();
+        }
+    }
+
     public static readonly Color Bg = Color.Black, Raised = Color.FromArgb(0x14, 0x14, 0x14), Border = Color.FromArgb(0x24, 0x24, 0x24),
         Fg = Color.FromArgb(0xF4, 0xF4, 0xF6), Muted = Color.FromArgb(0xA9, 0xAB, 0xB5), Accent = Color.FromArgb(0x40, 0x9C, 0xFF);
 
@@ -17,7 +123,6 @@ internal static partial class Theme
     internal const string DarkExplorerTheme = "DarkMode_Explorer";
 
     private static readonly DarkMenuRenderer MenuRenderer = new();
-    private static readonly Font HeaderFont = new("Segoe UI Semibold", 11f);
 
     /// <summary>Cor do anel de foco: <see cref="Accent"/> normalmente, ou <see cref="Fg"/> quando o botão já está destacado em <see cref="Accent"/>.</summary>
     internal static Color FocusBorderColor(Button b) => b.BackColor == Accent ? Fg : Accent;
@@ -49,8 +154,16 @@ internal static partial class Theme
         if (baseName.Length > 0) b.AccessibleName = on ? $"{baseName}, selecionado" : baseName;
     }
 
-    public static Label Header(string text) =>
-        new() { Text = text, AutoSize = true, Font = HeaderFont, ForeColor = Fg, Margin = new Padding(0, 10, 0, 4) };
+    public static Label Header(string text, DpiFontSet? fonts = null)
+    {
+        var label = new Label { Text = text, AutoSize = true, ForeColor = Fg, Margin = new Padding(0, 10, 0, 4) };
+        if (fonts is not null)
+            return fonts.Bind(label, FontRole.Header);
+        var ownedFont = DpiFontSet.CreateRoleFont(FontRole.Header);
+        label.Font = ownedFont;
+        label.Disposed += (_, _) => ownedFont.Dispose();
+        return label;
+    }
 
     public static Label Note(string text) =>
         new() { Text = text, AutoSize = true, ForeColor = Muted, MaximumSize = new Size(640, 0), Margin = new Padding(3, 0, 3, 6) };

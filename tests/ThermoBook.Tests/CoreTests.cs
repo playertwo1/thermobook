@@ -765,7 +765,89 @@ public class SettingsPageTests
         pagina.Hotkey.Text = "Ctrl+Alt+K";
         pagina.ApplyHotkey();
         Assert.Equal("em uso", pagina.HotkeyStatus.Text);
+        Assert.Equal(Theme.TempHot, pagina.HotkeyStatus.ForeColor);
         Assert.Equal(HotkeyService.Default, pagina.Hotkey.Text);
+    }
+
+    [Fact]
+    public void Atalho_invalido_e_conflito_usam_TempHot_e_sucesso_usa_Muted()
+    {
+        List<Settings> salvas = [];
+        using var pagina = Pagina(salvas, next => next.Hotkey == "Ctrl+Alt+J" ? "em uso" : null);
+
+        pagina.Hotkey.Text = "K";
+        pagina.ApplyHotkey();
+        Assert.Equal("Atalho inválido.", pagina.HotkeyStatus.Text);
+        Assert.Equal(Theme.TempHot, pagina.HotkeyStatus.ForeColor);
+        Assert.True(pagina.HotkeyStatus.Visible);
+
+        pagina.Hotkey.Text = "Ctrl+Alt+J";
+        pagina.ApplyHotkey();
+        Assert.Equal("em uso", pagina.HotkeyStatus.Text);
+        Assert.Equal(Theme.TempHot, pagina.HotkeyStatus.ForeColor);
+        Assert.True(pagina.HotkeyStatus.Visible);
+
+        pagina.Hotkey.Text = "Ctrl+Alt+K";
+        pagina.ApplyHotkey();
+        Assert.Equal("Atalho registrado.", pagina.HotkeyStatus.Text);
+        Assert.Equal(Theme.Muted, pagina.HotkeyStatus.ForeColor);
+        Assert.True(pagina.HotkeyStatus.Visible);
+
+        pagina.Hotkey.Text = "";
+        pagina.ApplyHotkey();
+        Assert.Equal("Atalho desligado.", pagina.HotkeyStatus.Text);
+        Assert.Equal(Theme.Muted, pagina.HotkeyStatus.ForeColor);
+        Assert.True(pagina.HotkeyStatus.Visible);
+    }
+
+    [Fact]
+    public void Mostrar_com_atalho_sem_foco_restaura_texto_e_limpa_erro_invalido()
+    {
+        List<Settings> salvas = [];
+        using var pagina = Pagina(salvas);
+        pagina.Hotkey.Text = "K";
+        pagina.ApplyHotkey();
+        Assert.Equal("Atalho inválido.", pagina.HotkeyStatus.Text);
+        Assert.Equal(Theme.TempHot, pagina.HotkeyStatus.ForeColor);
+
+        pagina.Show(new Settings(Hotkey: "Ctrl+Alt+Shift+D"), startup: false);
+
+        Assert.Equal("Ctrl+Alt+Shift+D", pagina.Hotkey.Text);
+        Assert.Equal("", pagina.HotkeyStatus.Text);
+        Assert.Equal(Theme.Muted, pagina.HotkeyStatus.ForeColor);
+        Assert.False(pagina.HotkeyStatus.Visible);
+    }
+
+    [Fact]
+    public void ComputeWrapWidth_calcula_largura_responsiva_e_respeita_minimo()
+    {
+        Assert.Equal(761, SettingsPage.ComputeWrapWidth(viewportWidth: 800, paddingHorizontal: 24, labelMarginHorizontal: 15));
+        Assert.Equal(120, SettingsPage.ComputeWrapWidth(viewportWidth: 100, paddingHorizontal: 24, labelMarginHorizontal: 15));
+    }
+
+    [Fact]
+    public void Conflito_longo_de_atalho_em_820x600_quebra_sem_rolagem_horizontal()
+    {
+        const string conflito = "Não consegui registrar Ctrl+Alt+Shift+F12 (já em uso por outro programa). Ficou o atalho anterior.";
+        List<Settings> salvas = [];
+        using var pagina = Pagina(salvas, _ => conflito);
+        using var form = new MainForm(_ => { }, (_, _) => { }, openFan: null, new Panel(), pagina);
+        form.Size = new Size(820, 600);
+        form.Show();
+        form.ShowTab(PanelTab.Settings);
+
+        pagina.Hotkey.Text = "Ctrl+Alt+Shift+F12";
+        pagina.ApplyHotkey();
+        pagina.PerformLayout();
+        pagina.ListPanel.PerformLayout();
+
+        Assert.Same(pagina.ListPanel, pagina.HotkeyStatus.Parent);
+        Assert.True(pagina.HotkeyStatus.Visible);
+        Assert.Equal(conflito, pagina.HotkeyStatus.Text);
+        Assert.Equal(Theme.TempHot, pagina.HotkeyStatus.ForeColor);
+        Assert.True(pagina.HotkeyStatus.MaximumSize.Width > 0);
+        Assert.True(pagina.HotkeyStatus.MaximumSize.Width <= pagina.ListPanel.ClientSize.Width);
+        Assert.False(pagina.ListPanel.HorizontalScroll.Visible);
     }
 
     [Fact]
@@ -6511,12 +6593,16 @@ public class ThemeTests
     }
 
     [Fact]
-    public void Theme_Header_reutiliza_fonte_estatica_e_preserva_estilo_apos_descarte()
+    public void Theme_Header_com_DpiFontSet_reutiliza_fonte_por_formulario_e_preserva_estilo_apos_descarte()
     {
-        using var first = Theme.Header("Seção 1");
-        using var second = Theme.Header("Seção 2");
+        using var fontsA = new Theme.DpiFontSet();
+        using var fontsB = new Theme.DpiFontSet();
+        using var first = Theme.Header("Seção 1", fontsA);
+        using var second = Theme.Header("Seção 2", fontsA);
+        using var other = Theme.Header("Outra", fontsB);
 
         Assert.Same(first.Font, second.Font);
+        Assert.NotSame(first.Font, other.Font);
         Assert.Equal("Seção 1", first.Text);
         Assert.Equal("Seção 2", second.Text);
         Assert.True(first.AutoSize);
@@ -6531,8 +6617,93 @@ public class ThemeTests
         Assert.Equal(11f, second.Font.Size);
         Assert.True(second.Font.Height > 0);
 
-        using var third = Theme.Header("Seção 3");
+        using var third = Theme.Header("Seção 3", fontsA);
         Assert.Same(second.Font, third.Font);
+    }
+
+    [Fact]
+    public void DpiFontSet_ScaleFactor_retorna_fator_valido_e_ignora_dpi_igual()
+    {
+        Assert.Equal(1f, Theme.DpiFontSet.ScaleFactor(96, 96));
+        Assert.Equal(1f, Theme.DpiFontSet.ScaleFactor(0, 144));
+        Assert.Equal(1f, Theme.DpiFontSet.ScaleFactor(96, 0));
+        Assert.Equal(1.5f, Theme.DpiFontSet.ScaleFactor(96, 144), precision: 4);
+        Assert.Equal(2f / 3f, Theme.DpiFontSet.ScaleFactor(144, 96), precision: 4);
+    }
+
+    [Fact]
+    public void DpiFontSet_Rescale_atualiza_controles_antes_de_descartar_fonte_anterior()
+    {
+        using var fonts = new Theme.DpiFontSet();
+        using var header = Theme.Header("Seção", fonts);
+        var initialFont = header.Font;
+
+        Assert.False(fonts.Rescale(96, 96));
+        Assert.Same(initialFont, header.Font);
+
+        Assert.True(fonts.Rescale(96, 144));
+        Assert.NotSame(initialFont, header.Font);
+        Assert.Equal(16.5f, header.Font.Size, precision: 2);
+        Assert.True(header.Font.Height > 0);
+        Assert.Throws<ArgumentException>(() => initialFont.Height);
+    }
+
+    [Fact]
+    public void MainForm_RescaleDpi_reescala_aba_ativa_cartoes_graficos_e_cabecalhos_das_paginas()
+    {
+        using var tools = new ToolsPage([], _ => { }, elevated: _ => Task.FromResult(new TaskReport(TaskOutcome.Ok, "")),
+            listApps: () => [], removeApp: _ => Task.CompletedTask, defenderStatus: () => "ok", confirm: _ => true,
+            getSchedule: () => null, setSchedule: _ => { }, readLog: () => null);
+        using var settings = new SettingsPage(_ => null, _ => { });
+        using var form = new MainForm(_ => { }, (_, _) => { }, openFan: null, tools, settings, _ => []);
+
+        var initialTabFont = form.ActiveTabFont;
+        var initialModesHeader = form.ModesHeaderFont;
+        var initialToolsHeader = tools.HeaderFont;
+        var initialToolsSubHeader = tools.SubHeaderFont;
+        var initialSettingsHeader = settings.HeaderFont;
+        float initialTabSize = initialTabFont.Size;
+        float initialModesHeaderSize = initialModesHeader.Size;
+        float initialToolsHeaderSize = initialToolsHeader.Size;
+        float initialToolsSubHeaderSize = initialToolsSubHeader.Size;
+        float initialSettingsHeaderSize = initialSettingsHeader.Size;
+        var initialCardSizes = form.AllCardFonts.Select(c => (c.Value.Size, c.Title.Size, c.Day.Size)).ToArray();
+        int invalidationsBefore = form.TotalGraphInvalidations;
+
+        Assert.NotSame(initialModesHeader, initialToolsHeader);
+        Assert.NotSame(initialModesHeader, initialSettingsHeader);
+        Assert.NotSame(initialToolsHeader, initialSettingsHeader);
+
+        // Mesmo DPI não troca nem descarta fontes em uso.
+        form.RescaleDpi(96, 96);
+        Assert.Same(initialTabFont, form.ActiveTabFont);
+        Assert.Same(initialModesHeader, form.ModesHeaderFont);
+        Assert.Equal(invalidationsBefore, form.TotalGraphInvalidations);
+
+        // Transição 96 -> 144 DPI (1.5x)
+        form.RescaleDpi(96, 144);
+
+        Assert.NotSame(initialTabFont, form.ActiveTabFont);
+        Assert.Equal(initialTabSize * 1.5f, form.ActiveTabFont.Size, precision: 2);
+
+        form.ShowTab(PanelTab.Modes);
+        Assert.Equal(initialTabSize * 1.5f, form.ActiveTabFont.Size, precision: 2);
+
+        Assert.Equal(initialModesHeaderSize * 1.5f, form.ModesHeaderFont.Size, precision: 2);
+        Assert.Equal(initialToolsHeaderSize * 1.5f, tools.HeaderFont.Size, precision: 2);
+        Assert.Equal(initialToolsSubHeaderSize * 1.5f, tools.SubHeaderFont.Size, precision: 2);
+        Assert.Equal(initialSettingsHeaderSize * 1.5f, settings.HeaderFont.Size, precision: 2);
+
+        var scaledCards = form.AllCardFonts;
+        Assert.Equal(6, scaledCards.Length);
+        for (int i = 0; i < scaledCards.Length; i++)
+        {
+            Assert.Equal(initialCardSizes[i].Item1 * 1.5f, scaledCards[i].Value.Size, precision: 2);
+            Assert.Equal(initialCardSizes[i].Item2 * 1.5f, scaledCards[i].Title.Size, precision: 2);
+            Assert.Equal(initialCardSizes[i].Item3 * 1.5f, scaledCards[i].Day.Size, precision: 2);
+        }
+
+        Assert.Equal(invalidationsBefore + 6, form.TotalGraphInvalidations);
     }
 
     [Fact]
