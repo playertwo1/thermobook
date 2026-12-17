@@ -159,7 +159,7 @@ internal sealed class SettingsPage : UserControl
     }
 
     /// <summary>Mostra o estado atual da verificação/download de atualização e ajusta os botões inline.</summary>
-    public void ShowUpdate(UpdateUiState state)
+    public void ShowUpdate(UpdateUiState state, bool installing = false)
     {
         switch (state.Kind)
         {
@@ -169,7 +169,7 @@ internal sealed class SettingsPage : UserControl
                 UpdateProgress.Visible = false;
                 UpdateProgress.Percent = 0;
                 CheckNow.Text = "Verificar agora";
-                CheckNow.Enabled = true;
+                CheckNow.Enabled = !installing;
                 UpdateNow.Text = "Atualizar agora";
                 UpdateNow.Visible = false;
                 UpdateNow.Enabled = false;
@@ -181,7 +181,7 @@ internal sealed class SettingsPage : UserControl
                 UpdateProgress.Visible = false;
                 UpdateProgress.Percent = 0;
                 CheckNow.Text = "Verificar agora";
-                CheckNow.Enabled = true;
+                CheckNow.Enabled = !installing;
                 UpdateNow.Text = "Atualizar agora";
                 UpdateNow.Visible = false;
                 UpdateNow.Enabled = false;
@@ -205,7 +205,7 @@ internal sealed class SettingsPage : UserControl
                 UpdateProgress.Visible = false;
                 UpdateProgress.Percent = 0;
                 CheckNow.Text = "Verificar agora";
-                CheckNow.Enabled = true;
+                CheckNow.Enabled = !installing;
                 UpdateNow.Text = "Atualizar agora";
                 UpdateNow.Visible = false;
                 UpdateNow.Enabled = false;
@@ -219,10 +219,10 @@ internal sealed class SettingsPage : UserControl
                 UpdateProgress.Visible = false;
                 UpdateProgress.Percent = 0;
                 CheckNow.Text = "Verificar agora";
-                CheckNow.Enabled = true;
+                CheckNow.Enabled = !installing;
                 UpdateNow.Text = "Atualizar agora";
                 UpdateNow.Visible = true;
-                UpdateNow.Enabled = true;
+                UpdateNow.Enabled = !installing;
                 break;
 
             case UpdateUiKind.CheckFailed:
@@ -233,7 +233,7 @@ internal sealed class SettingsPage : UserControl
                 UpdateProgress.Visible = false;
                 UpdateProgress.Percent = 0;
                 CheckNow.Text = "Tentar novamente";
-                CheckNow.Enabled = true;
+                CheckNow.Enabled = !installing;
                 UpdateNow.Text = "Atualizar agora";
                 UpdateNow.Visible = false;
                 UpdateNow.Enabled = false;
@@ -262,10 +262,10 @@ internal sealed class SettingsPage : UserControl
                 UpdateProgress.Visible = false;
                 UpdateProgress.Percent = 0;
                 CheckNow.Text = "Verificar agora";
-                CheckNow.Enabled = true;
+                CheckNow.Enabled = !installing;
                 UpdateNow.Text = "Atualizar agora";
                 UpdateNow.Visible = state.Info is not null;
-                UpdateNow.Enabled = state.Info is not null;
+                UpdateNow.Enabled = state.Info is not null && !installing;
                 break;
         }
     }

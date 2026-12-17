@@ -79,6 +79,19 @@ internal static partial class UpdateService
     [GeneratedRegex(@"^sha256:([0-9a-fA-F]{64})$", RegexOptions.CultureInvariant)]
     private static partial Regex Digest();
 
+    internal static readonly HttpClient SharedHttp = CreateHttpClient();
+
+    private static HttpClient CreateHttpClient(HttpMessageHandler? handler = null)
+    {
+        var http = handler is null
+            ? new HttpClient(new SocketsHttpHandler { PooledConnectionLifetime = TimeSpan.FromMinutes(5) })
+            : new HttpClient(handler, disposeHandler: false);
+        http.Timeout = TimeSpan.FromSeconds(10);
+        http.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("ThermoBook", "1"));
+        http.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/vnd.github+json"));
+        return http;
+    }
+
     /// <summary>Hora de olhar de novo: nunca olhou, ou já passou um dia (também se o relógio foi para trás).</summary>
     internal static bool Due(DateTime? lastCheck, DateTime now) => lastCheck is not { } t || now - t >= TimeSpan.FromDays(1) || t > now;
 
@@ -91,10 +104,8 @@ internal static partial class UpdateService
             return UpdateCheckResult.Failed("Não foi possível identificar a versão atual do aplicativo.");
         try
         {
-            using var http = handler is null ? new HttpClient() : new HttpClient(handler, disposeHandler: false);
-            http.Timeout = TimeSpan.FromSeconds(10);
-            http.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("ThermoBook", "1"));
-            http.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/vnd.github+json"));
+            using var ownedHttp = handler is null ? null : CreateHttpClient(handler);
+            var http = ownedHttp ?? SharedHttp;
             using var response = await http.GetAsync(ReleasesUrl, cancel);
             if (!response.IsSuccessStatusCode)
                 return UpdateCheckResult.Failed(FormatHttpError(response.StatusCode));

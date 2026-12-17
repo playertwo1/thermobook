@@ -86,7 +86,9 @@ internal sealed class TrayApp : ApplicationContext
     private System.Threading.Timer _updateTimer = null!;
     private readonly object _updateCheckLock = new();
     private Task _updateCheckTask = Task.CompletedTask;
-    private bool _updateBalloonShown, _installing;
+    private Task _installTask = Task.CompletedTask;
+    private bool _updateBalloonShown;
+    private volatile bool _installing;
     private readonly HistoryWriter _history = new(HistoryWriter.DefaultDir);
     private readonly CancellationTokenSource _shutdown = new();
     private int _exiting;
@@ -109,7 +111,7 @@ internal sealed class TrayApp : ApplicationContext
             : null;
         var tools = new ToolsPage(new(_settings.TweakBackup ?? []), b => SaveSettings(_settings with { TweakBackup = b }),
             getSchedule: () => _settings.CleanupAuto, setSchedule: s => SaveSettings(_settings with { CleanupAuto = s }));
-        _settingsPage = new SettingsPage(ChangeSettings, SetStartup, () => _ = InstallUpdateAsync(), () => StartUpdateCheck(manual: true));
+        _settingsPage = new SettingsPage(ChangeSettings, SetStartup, StartInstallUpdate, () => StartUpdateCheck(manual: true));
         _updateState = InitialUpdateState(_settings, DateTime.Now, Application.ProductVersion);
         _panel = new MainForm(m => ApplyMode(m), (turbo, limit) => ApplyPower(turbo, limit), openFan, tools, _settingsPage);
         _panel.MonitorVisibilityChanged += SyncSensorPolling;
@@ -156,7 +158,7 @@ internal sealed class TrayApp : ApplicationContext
         _autoModeItem = new ToolStripMenuItem("Modo automático") { CheckOnClick = true, ToolTipText = "Troca o modo pela tomada/bateria e por programas abertos (regras em Configurações)." };
         _autoModeItem.Click += (_, _) => ChangeSettings(s => s with { Auto = (s.Auto ?? AutoRules.Default) with { Enabled = _autoModeItem.Checked } });
         _menu.Items.Add(_autoModeItem);
-        _updateItem = new ToolStripMenuItem("Atualizar", null, (_, _) => _ = InstallUpdateAsync()) { Visible = false, Font = _menuBoldFont };
+        _updateItem = new ToolStripMenuItem("Atualizar", null, (_, _) => StartInstallUpdate()) { Visible = false, Font = _menuBoldFont };
         _menu.Items.Add(_updateItem);
         if (openFan is not null)
             _menu.Items.Add("Ventoinha (Configurações Samsung)...", null, (_, _) => openFan());
@@ -195,7 +197,7 @@ internal sealed class TrayApp : ApplicationContext
         _tray.BalloonTipClicked += (_, _) =>
         {
             if (_alertBalloonShown) ApplyMode(Cold);
-            else if (_updateBalloonShown) _ = InstallUpdateAsync();
+            else if (_updateBalloonShown) StartInstallUpdate();
         };
 
         _modeState.Changed += OnModeStateChanged; // antes da primeira leitura: todas as janelas recebem o estado inicial
@@ -543,8 +545,8 @@ internal sealed class TrayApp : ApplicationContext
     }
 
     /// <summary>Só descarta o <see cref="CancellationTokenSource"/> se nenhuma rotina assíncrona ainda puder ler o token.</summary>
-    internal static bool ShouldDisposeShutdown(bool timersDrained, bool updateCheckDrained, bool installing) =>
-        timersDrained && updateCheckDrained && !installing;
+    internal static bool ShouldDisposeShutdown(bool timersDrained, bool updateCheckDrained, bool installDrained) =>
+        timersDrained && updateCheckDrained && installDrained;
 
     private void OnUpdateChecking()
     {
@@ -573,7 +575,7 @@ internal sealed class TrayApp : ApplicationContext
         _updateItem.Visible = _update is not null;
         if (_update is not null) _updateItem.Text = $"Atualizar para a versão {_update.Version}...";
         _updateItem.Enabled = !_installing;
-        _settingsPage.ShowUpdate(_updateState);
+        _settingsPage.ShowUpdate(_updateState, _installing);
     }
 
     private void OnUpdateProgress(UpdateInfo info, int percent)
@@ -588,35 +590,111 @@ internal sealed class TrayApp : ApplicationContext
         public void Report(int value) => report(value);
     }
 
-    private async Task InstallUpdateAsync()
+    /// <summary>Inicia a confirmação e o download da atualização e guarda a tarefa ativa para drenagem no encerramento.</summary>
+    private void StartInstallUpdate()
     {
         if (IsExiting || _panel.IsDisposed || _update is not { } info || _installing) return;
-        if (MessageBox.Show($"Instalar o ThermoBook {info.Version} agora?\n\nO app baixa o instalador, confere o SHA-256 e fecha para atualizar; depois volta sozinho. Suas configurações ficam.",
-                "ThermoBook", MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
-        if (IsExiting || _panel.IsDisposed) return;
-        var token = _shutdown.Token;
-        _installing = true;
-        _updateState = UpdateUiState.Downloading(info, 0);
-        ShowUpdate();
-        _tray.ShowBalloonTip(5000, "ThermoBook", "Baixando a atualização...", ToolTipIcon.Info);
-        _updateBalloonShown = false;
+        Volatile.Write(ref _installTask, InstallUpdateAsync(info));
+    }
+
+    private Task InstallUpdateAsync(UpdateInfo info)
+    {
         var progress = new CallbackProgress(pct => PostToUi(() => OnUpdateProgress(info, pct)));
-        var result = await UpdateInstaller.DownloadAsync(info, UpdateInstaller.DefaultDir, progress: progress, cancel: token);
-        if (IsExiting || token.IsCancellationRequested || _panel.IsDisposed)
+        return RunInstallUpdateAsync(
+            info,
+            isExiting: () => IsExiting || _panel.IsDisposed,
+            getInstalling: () => _installing,
+            setInstalling: v => _installing = v,
+            refreshUi: () =>
+            {
+                if (IsExiting || _panel.IsDisposed) return;
+                if (!_panel.InvokeRequired) ShowUpdate();
+                else PostToUi(ShowUpdate);
+            },
+            confirm: () => MessageBox.Show(
+                $"Instalar o ThermoBook {info.Version} agora?\n\nO app baixa o instalador, confere o SHA-256 e fecha para atualizar; depois volta sozinho. Suas configurações ficam.",
+                "ThermoBook", MessageBoxButtons.OKCancel, MessageBoxIcon.Question) == DialogResult.OK,
+            getShutdownToken: () => _shutdown.Token,
+            onDownloadStart: () =>
+            {
+                _updateState = UpdateUiState.Downloading(info, 0);
+                ShowUpdate();
+                _tray.ShowBalloonTip(5000, "ThermoBook", "Baixando a atualização...", ToolTipIcon.Info);
+                _updateBalloonShown = false;
+            },
+            downloadAsync: (upd, token) => UpdateInstaller.DownloadAsync(upd, UpdateInstaller.DefaultDir, progress: progress, cancel: token),
+            startInstaller: path => UpdateInstaller.Start(path),
+            onExit: () => PostToUi(ExitThread),
+            onError: error => PostToUi(() =>
+            {
+                _updateState = UpdateUiState.InstallFailed(info, error);
+                ShowUpdate();
+                ShowError(error);
+            }));
+    }
+
+    /// <summary>Executa a instalação com guarda de reentrância antes da confirmação e limpeza garantida em <c>finally</c>.</summary>
+    internal static async Task RunInstallUpdateAsync(
+        UpdateInfo info,
+        Func<bool> isExiting,
+        Func<bool> getInstalling,
+        Action<bool> setInstalling,
+        Action refreshUi,
+        Func<bool> confirm,
+        Func<CancellationToken> getShutdownToken,
+        Action onDownloadStart,
+        Func<UpdateInfo, CancellationToken, Task<DownloadResult>> downloadAsync,
+        Func<string, bool> startInstaller,
+        Action onExit,
+        Action<string> onError)
+    {
+        if (isExiting() || getInstalling()) return;
+        setInstalling(true);
+        refreshUi();
+
+        bool shouldExit = false;
+        bool refreshOnFinally = true;
+        string? error = null;
+        CancellationToken token = default;
+        try
         {
-            _installing = false;
-            return;
+            if (!confirm()) return;
+            if (isExiting()) { refreshOnFinally = false; return; }
+            token = getShutdownToken();
+            onDownloadStart();
+            var result = await downloadAsync(info, token).ConfigureAwait(false);
+            if (isExiting() || token.IsCancellationRequested)
+            {
+                refreshOnFinally = false;
+                return;
+            }
+            if (result.Path is { } path && startInstaller(path))
+            {
+                refreshOnFinally = false;
+                shouldExit = true;
+                return;
+            }
+            refreshOnFinally = false;
+            error = result.Error ?? "Não consegui iniciar o instalador.";
         }
-        if (result.Path is { } path && UpdateInstaller.Start(path))
+        catch (ObjectDisposedException) when (isExiting()) { refreshOnFinally = false; }
+        catch (OperationCanceledException) when (isExiting() || token.IsCancellationRequested) { refreshOnFinally = false; }
+        finally
         {
-            ExitThread(); // o instalador abre o app de novo no fim
-            return;
+            setInstalling(false);
+            if (shouldExit)
+            {
+                onExit();
+            }
+            else if (error is not null)
+            {
+                if (!isExiting()) onError(error);
+            }
+            else if (refreshOnFinally && !isExiting())
+            {
+                refreshUi();
+            }
         }
-        string error = result.Error ?? "Não consegui iniciar o instalador.";
-        _installing = false;
-        _updateState = UpdateUiState.InstallFailed(info, error);
-        ShowUpdate();
-        ShowError(error);
     }
 
     /// <summary>Thread de sensores (nunca a da interface): soma cada leitura nova ao minuto e grava quando ele fecha.</summary>
@@ -864,6 +942,8 @@ internal sealed class TrayApp : ApplicationContext
             totalTimeoutMs: BackgroundTimers.ShutdownDrainTimeoutMs);
         int remainingMs = (int)Math.Max(0, BackgroundTimers.ShutdownDrainTimeoutMs - drainSw.ElapsedMilliseconds);
         bool updateCheckDrained = WaitTask(Volatile.Read(ref _updateCheckTask), remainingMs);
+        remainingMs = (int)Math.Max(0, BackgroundTimers.ShutdownDrainTimeoutMs - drainSw.ElapsedMilliseconds);
+        bool installDrained = WaitTask(Volatile.Read(ref _installTask), remainingMs);
         _history.Flush(); // o minuto em andamento não se perde ao sair
         _planWatcher.Dispose();
         _hotkeyWindow.Dispose();
@@ -877,7 +957,7 @@ internal sealed class TrayApp : ApplicationContext
         _menu.Dispose();
         _menuBoldFont.Dispose();
         _icon.Dispose();
-        if (ShouldDisposeShutdown(timersDrained, updateCheckDrained, _installing))
+        if (ShouldDisposeShutdown(timersDrained, updateCheckDrained, installDrained))
             _shutdown.Dispose();
         base.ExitThreadCore();
     }
