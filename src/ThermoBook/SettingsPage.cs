@@ -291,8 +291,8 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
                 CheckNow.Text = "Tentar novamente";
                 CheckNow.Enabled = !installing;
                 UpdateNow.Text = "Atualizar agora";
-                UpdateNow.Visible = false;
-                UpdateNow.Enabled = false;
+                UpdateNow.Visible = state.Info is not null;
+                UpdateNow.Enabled = state.Info is not null && !installing;
                 break;
 
             case UpdateUiKind.Downloading:
@@ -363,8 +363,11 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
                 if (_percent == clamped) return;
                 _percent = clamped;
                 Invalidate();
+                AccessibilityNotifyClients(AccessibleEvents.ValueChange, -1);
             }
         }
+
+        protected override AccessibleObject CreateAccessibilityInstance() => new UpdateProgressBarAccessibleObject(this);
 
         protected override void OnPaint(PaintEventArgs e)
         {
@@ -375,6 +378,11 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
             if (fillWidth <= 0) return;
             using var fill = new SolidBrush(Theme.Accent);
             e.Graphics.FillRectangle(fill, new Rectangle(0, 0, fillWidth, Height));
+        }
+
+        private sealed class UpdateProgressBarAccessibleObject(UpdateProgressBar owner) : ControlAccessibleObject(owner)
+        {
+            public override string? Value => $"{owner._percent}%";
         }
     }
 
