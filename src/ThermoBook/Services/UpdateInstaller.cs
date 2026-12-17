@@ -16,11 +16,22 @@ internal sealed record DownloadResult(string? Path, string? Error);
 internal static class UpdateInstaller
 {
     internal const long MaxBytes = 400L << 20; // o instalador tem ~40 MB; muito acima disso não é ele
+    internal static readonly HttpClient SharedHttp = CreateHttpClient();
 
     internal static string DefaultDir => Path.Combine(Path.GetTempPath(), "ThermoBook-Update");
 
+    private static HttpClient CreateHttpClient(HttpMessageHandler? handler = null)
+    {
+        var http = handler is null
+            ? new HttpClient(new SocketsHttpHandler { PooledConnectionLifetime = TimeSpan.FromMinutes(5) })
+            : new HttpClient(handler, disposeHandler: false);
+        http.Timeout = TimeSpan.FromMinutes(10);
+        http.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("ThermoBook", "1"));
+        return http;
+    }
+
     internal static async Task<DownloadResult> DownloadAsync(UpdateInfo info, string dir, IProgress<int>? progress = null,
-        HttpMessageHandler? handler = null, CancellationToken cancel = default)
+        HttpMessageHandler? handler = null, CancellationToken cancel = default, long maxBytes = MaxBytes)
     {
         if (info.Sha256 is null) return new(null, "A Release não informa a impressão digital (SHA-256) do instalador; por segurança não instalo sem conferir.");
         if (!info.DownloadUrl.StartsWith($"https://github.com/{UpdateService.Repo}/releases/download/", StringComparison.Ordinal))
@@ -32,16 +43,16 @@ internal static class UpdateInstaller
         try
         {
             Directory.CreateDirectory(dir);
-            using var http = handler is null ? new HttpClient() : new HttpClient(handler, disposeHandler: false);
-            http.Timeout = TimeSpan.FromMinutes(10);
-            http.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("ThermoBook", "1"));
+            using var ownedHttp = handler is null ? null : CreateHttpClient(handler);
+            var http = ownedHttp ?? SharedHttp;
             using var response = await http.GetAsync(info.DownloadUrl, HttpCompletionOption.ResponseHeadersRead, cancel);
             if (!response.IsSuccessStatusCode) return new(null, $"O download falhou (HTTP {(int)response.StatusCode}).");
             long? length = response.Content.Headers.ContentLength;
-            if (length > MaxBytes || (info.Size > 0 && length is { } l && l != info.Size)) return new(null, "O tamanho do instalador não bate com o da Release.");
+            if (length > maxBytes || (info.Size > 0 && length is { } l && l != info.Size)) return new(null, "O tamanho do instalador não bate com o da Release.");
 
-            string hash;
+            string hash = "";
             long total = 0;
+            bool exceededLimit = false;
             using (var sha = SHA256.Create())
             {
                 await using var source = await response.Content.ReadAsStreamAsync(cancel);
@@ -51,15 +62,23 @@ internal static class UpdateInstaller
                 while ((read = await source.ReadAsync(buffer, cancel)) > 0)
                 {
                     total += read;
-                    if (total > MaxBytes) return Fail(part, "O instalador é maior do que o esperado.");
+                    if (total > maxBytes)
+                    {
+                        exceededLimit = true;
+                        break;
+                    }
                     sha.TransformBlock(buffer, 0, read, null, 0);
                     await file.WriteAsync(buffer.AsMemory(0, read), cancel);
                     int percent = info.Size > 0 ? (int)Math.Min(100, total * 100 / info.Size) : 0;
                     if (percent != lastPercent) { lastPercent = percent; progress?.Report(percent); }
                 }
-                sha.TransformFinalBlock([], 0, 0);
-                hash = Convert.ToHexStringLower(sha.Hash!);
+                if (!exceededLimit)
+                {
+                    sha.TransformFinalBlock([], 0, 0);
+                    hash = Convert.ToHexStringLower(sha.Hash!);
+                }
             }
+            if (exceededLimit) return Fail(part, "O instalador é maior do que o esperado.");
             if (info.Size > 0 && total != info.Size) return Fail(part, "O download veio incompleto.");
             if (hash != info.Sha256) return Fail(part, "O instalador baixado não confere com o SHA-256 da Release; não vou executá-lo.");
 
@@ -87,7 +106,11 @@ internal static class UpdateInstaller
     {
         var psi = new ProcessStartInfo(installer) { UseShellExecute = false };
         foreach (var a in SilentArgs) psi.ArgumentList.Add(a);
-        try { return (start ?? Process.Start)(psi) is not null; }
+        try
+        {
+            using var process = (start ?? Process.Start)(psi);
+            return process is not null;
+        }
         catch (Exception e) when (e is System.ComponentModel.Win32Exception or InvalidOperationException) { return false; }
     }
 }

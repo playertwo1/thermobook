@@ -4832,6 +4832,68 @@ public class UpdateInstallerTests : IDisposable
         Assert.False(UpdateInstaller.Start(@"C:\Temp\x.exe", _ => throw new System.ComponentModel.Win32Exception(2)));
     }
 
+    private sealed class TrackedProcess : System.Diagnostics.Process
+    {
+        public bool IsDisposed { get; private set; }
+        protected override void Dispose(bool disposing)
+        {
+            IsDisposed = true;
+            base.Dispose(disposing);
+        }
+    }
+
+    private sealed class ChunkedContent(byte[] data) : HttpContent
+    {
+        protected override Task SerializeToStreamAsync(Stream stream, System.Net.TransportContext? context) =>
+            stream.WriteAsync(data, 0, data.Length);
+        protected override bool TryComputeLength(out long length)
+        {
+            length = -1;
+            return false;
+        }
+    }
+
+    [Fact]
+    public async Task Stream_acima_do_limite_fecha_arquivo_e_nao_deixa_part_orfao()
+    {
+        byte[] excesso = new byte[4096];
+        Array.Fill(excesso, (byte)'a');
+        var fake = new Fake(() => new(System.Net.HttpStatusCode.OK) { Content = new ChunkedContent(excesso) });
+
+        var r = await UpdateInstaller.DownloadAsync(Info(size: 0), _dir, null, fake, maxBytes: 1024);
+
+        Assert.Null(r.Path);
+        Assert.Contains("maior do que o esperado", r.Error);
+        Assert.Empty(Directory.GetFiles(_dir, "*.part"));
+        Assert.Empty(Directory.GetFiles(_dir));
+    }
+
+    [Fact]
+    public void Start_descarta_o_handle_do_Process_apos_iniciar()
+    {
+        var proc = new TrackedProcess();
+        Assert.True(UpdateInstaller.Start(@"C:\Temp\x.exe", _ => proc));
+        Assert.True(proc.IsDisposed);
+
+        Assert.False(UpdateInstaller.Start(@"C:\Temp\x.exe", _ => null));
+    }
+
+    [Fact]
+    public void HttpClient_compartilhado_reaproveita_instancia_e_mantem_cabecalhos()
+    {
+        Assert.Same(UpdateInstaller.SharedHttp, UpdateInstaller.SharedHttp);
+        Assert.Equal(TimeSpan.FromMinutes(10), UpdateInstaller.SharedHttp.Timeout);
+        Assert.Contains(UpdateInstaller.SharedHttp.DefaultRequestHeaders.UserAgent,
+            ua => ua.Product is { Name: "ThermoBook", Version: "1" });
+
+        Assert.Same(UpdateService.SharedHttp, UpdateService.SharedHttp);
+        Assert.Equal(TimeSpan.FromSeconds(10), UpdateService.SharedHttp.Timeout);
+        Assert.Contains(UpdateService.SharedHttp.DefaultRequestHeaders.UserAgent,
+            ua => ua.Product is { Name: "ThermoBook", Version: "1" });
+        Assert.Contains(UpdateService.SharedHttp.DefaultRequestHeaders.Accept,
+            a => a.MediaType == "application/vnd.github+json");
+    }
+
     [Fact]
     public void Release_com_nome_de_instalador_com_caminho_e_ignorada()
     {
@@ -6685,10 +6747,132 @@ public class BackgroundTimersTests
         tcs.SetResult();
         Assert.True(TrayApp.WaitTask(tcs.Task, timeoutMs: 2000));
 
-        Assert.True(TrayApp.ShouldDisposeShutdown(timersDrained: true, updateCheckDrained: true, installing: false));
-        Assert.False(TrayApp.ShouldDisposeShutdown(timersDrained: false, updateCheckDrained: true, installing: false));
-        Assert.False(TrayApp.ShouldDisposeShutdown(timersDrained: true, updateCheckDrained: false, installing: false));
-        Assert.False(TrayApp.ShouldDisposeShutdown(timersDrained: true, updateCheckDrained: true, installing: true));
+        Assert.True(TrayApp.ShouldDisposeShutdown(timersDrained: true, updateCheckDrained: true, installDrained: true));
+        Assert.False(TrayApp.ShouldDisposeShutdown(timersDrained: false, updateCheckDrained: true, installDrained: true));
+        Assert.False(TrayApp.ShouldDisposeShutdown(timersDrained: true, updateCheckDrained: false, installDrained: true));
+        Assert.False(TrayApp.ShouldDisposeShutdown(timersDrained: true, updateCheckDrained: true, installDrained: false));
+    }
+
+    [Fact]
+    public async Task RunInstallUpdateAsync_bloqueia_reentrancia_na_confirmacao_e_preserva_update_nas_configuracoes()
+    {
+        var info = new UpdateInfo(AppVersion.Parse("0.4.0")!, "v0.4.0",
+            "https://github.com/playertwo1/thermobook/releases/download/v0.4.0/ThermoBook-Setup-0.4.0.exe",
+            "ThermoBook-Setup-0.4.0.exe", 1024, new string('a', 64),
+            "https://github.com/playertwo1/thermobook/releases/tag/v0.4.0");
+        bool installing = false;
+        int confirmCalls = 0, downloadCalls = 0;
+        List<bool> refreshStates = [];
+        UpdateInfo? updateAfterSettingsChange = null;
+
+        await TrayApp.RunInstallUpdateAsync(
+            info,
+            isExiting: () => false,
+            getInstalling: () => installing,
+            setInstalling: v => installing = v,
+            refreshUi: () => refreshStates.Add(installing),
+            confirm: () =>
+            {
+                confirmCalls++;
+                Assert.True(installing);
+
+                // Tentativa reentrante enquanto o diálogo modal está aberto retorna imediatamente.
+                var reentrant = TrayApp.RunInstallUpdateAsync(
+                    info,
+                    isExiting: () => false,
+                    getInstalling: () => installing,
+                    setInstalling: v => installing = v,
+                    refreshUi: () => refreshStates.Add(installing),
+                    confirm: () => { confirmCalls++; return true; },
+                    getShutdownToken: () => CancellationToken.None,
+                    onDownloadStart: () => { },
+                    downloadAsync: (_, _) => { downloadCalls++; return Task.FromResult(new DownloadResult(null, "erro")); },
+                    startInstaller: _ => true,
+                    onExit: () => { },
+                    onError: _ => { });
+                Assert.True(reentrant.IsCompletedSuccessfully);
+
+                // Troca de configurações durante a confirmação observa installing == true e preserva _update.
+                var prev = new Settings(CheckUpdates: true, UpdateBeta: false);
+                var change = TrayApp.PrepareUpdateSettingsChange(prev, prev with { CheckUpdates = false }, installing, info, UpdateUiState.Available(info));
+                updateAfterSettingsChange = change.NextUpdate;
+
+                return false; // usuário cancela o diálogo
+            },
+            getShutdownToken: () => CancellationToken.None,
+            onDownloadStart: () => { },
+            downloadAsync: (_, _) => { downloadCalls++; return Task.FromResult(new DownloadResult(null, "erro")); },
+            startInstaller: _ => true,
+            onExit: () => { },
+            onError: _ => { });
+
+        Assert.Equal(1, confirmCalls);
+        Assert.Equal(0, downloadCalls);
+        Assert.Same(info, updateAfterSettingsChange);
+        Assert.False(installing);
+        Assert.Equal([true, false], refreshStates);
+    }
+
+    [Fact]
+    public async Task RunInstallUpdateAsync_drena_no_encerramento_e_permite_descartar_shutdown()
+    {
+        var info = new UpdateInfo(AppVersion.Parse("0.4.0")!, "v0.4.0",
+            "https://github.com/playertwo1/thermobook/releases/download/v0.4.0/ThermoBook-Setup-0.4.0.exe",
+            "ThermoBook-Setup-0.4.0.exe", 1024, new string('a', 64),
+            "https://github.com/playertwo1/thermobook/releases/tag/v0.4.0");
+        using var shutdown = new CancellationTokenSource();
+        var downloadStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        bool exiting = false, installing = false, onExitCalled = false, onErrorCalled = false;
+
+        var installTask = TrayApp.RunInstallUpdateAsync(
+            info,
+            isExiting: () => exiting,
+            getInstalling: () => installing,
+            setInstalling: v => installing = v,
+            refreshUi: () => { },
+            confirm: () => true,
+            getShutdownToken: () => shutdown.Token,
+            onDownloadStart: () => { },
+            downloadAsync: async (_, token) =>
+            {
+                downloadStarted.SetResult();
+                await Task.Delay(Timeout.InfiniteTimeSpan, token);
+                return new DownloadResult(null, "cancelado");
+            },
+            startInstaller: _ => true,
+            onExit: () => onExitCalled = true,
+            onError: _ => onErrorCalled = true);
+
+        await downloadStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        exiting = true;
+        shutdown.Cancel();
+
+        bool installDrained = TrayApp.WaitTask(installTask, BackgroundTimers.ShutdownDrainTimeoutMs);
+        Assert.True(installDrained);
+        Assert.True(TrayApp.ShouldDisposeShutdown(timersDrained: true, updateCheckDrained: true, installDrained: installDrained));
+        Assert.False(installing);
+        Assert.False(onExitCalled);
+        Assert.False(onErrorCalled);
+    }
+
+    [Fact]
+    public void SettingsPage_ShowUpdate_desabilita_e_reabilita_botoes_conforme_installing()
+    {
+        var info = new UpdateInfo(AppVersion.Parse("0.4.0")!, "v0.4.0",
+            "https://github.com/playertwo1/thermobook/releases/download/v0.4.0/ThermoBook-Setup-0.4.0.exe",
+            "ThermoBook-Setup-0.4.0.exe", 1024, new string('a', 64),
+            "https://github.com/playertwo1/thermobook/releases/tag/v0.4.0");
+        using var pagina = new SettingsPage(_ => null, _ => { });
+
+        pagina.ShowUpdate(UpdateUiState.Available(info), installing: true);
+        Assert.True(pagina.UpdateNow.Visible);
+        Assert.False(pagina.UpdateNow.Enabled);
+        Assert.False(pagina.CheckNow.Enabled);
+
+        pagina.ShowUpdate(UpdateUiState.Available(info), installing: false);
+        Assert.True(pagina.UpdateNow.Visible);
+        Assert.True(pagina.UpdateNow.Enabled);
+        Assert.True(pagina.CheckNow.Enabled);
     }
 }
 
