@@ -32,8 +32,8 @@ internal sealed record UpdateUiState(
         new(UpdateUiKind.UpToDate, CheckedAt: checkedAt, CurrentVersion: currentVersion);
     public static UpdateUiState Available(UpdateInfo info, DateTime? checkedAt = null) =>
         new(UpdateUiKind.Available, Info: info, CheckedAt: checkedAt);
-    public static UpdateUiState CheckFailed(string error) =>
-        new(UpdateUiKind.CheckFailed, Error: error);
+    public static UpdateUiState CheckFailed(string error, UpdateInfo? info = null) =>
+        new(UpdateUiKind.CheckFailed, Info: info, Error: error);
     public static UpdateUiState Downloading(UpdateInfo info, int percent) =>
         new(UpdateUiKind.Downloading, Info: info, ProgressPercent: Math.Clamp(percent, 0, 100));
     public static UpdateUiState InstallFailed(UpdateInfo info, string error) =>
@@ -525,7 +525,7 @@ internal sealed class TrayApp : ApplicationContext
                 string error = string.IsNullOrWhiteSpace(result.Error)
                     ? "Não foi possível verificar atualizações."
                     : result.Error;
-                return (current, false, currentUpdate, UpdateUiState.CheckFailed(error), false);
+                return (current, false, currentUpdate, UpdateUiState.CheckFailed(error, currentUpdate), false);
             }
         }
     }

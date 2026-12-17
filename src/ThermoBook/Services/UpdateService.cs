@@ -71,7 +71,7 @@ internal static partial class UpdateService
 {
     internal const string Repo = "playertwo1/thermobook";
     internal const string ReleasesUrl = $"https://api.github.com/repos/{Repo}/releases?per_page=10";
-    private const string DownloadPrefix = $"https://github.com/{Repo}/releases/download/";
+    internal const string DownloadPrefix = $"https://github.com/{Repo}/releases/download/";
 
     [GeneratedRegex(@"^ThermoBook-Setup-.+\.exe$", RegexOptions.CultureInvariant)]
     private static partial Regex Installer();
@@ -79,18 +79,27 @@ internal static partial class UpdateService
     [GeneratedRegex(@"^sha256:([0-9a-fA-F]{64})$", RegexOptions.CultureInvariant)]
     private static partial Regex Digest();
 
-    internal static readonly HttpClient SharedHttp = CreateHttpClient();
+    internal static readonly HttpClient SharedHttp = CreateHttpClient(TimeSpan.FromSeconds(10), "application/vnd.github+json");
 
-    private static HttpClient CreateHttpClient(HttpMessageHandler? handler = null)
+    internal static HttpClient CreateHttpClient(TimeSpan timeout, string? accept = null, HttpMessageHandler? handler = null)
     {
         var http = handler is null
             ? new HttpClient(new SocketsHttpHandler { PooledConnectionLifetime = TimeSpan.FromMinutes(5) })
             : new HttpClient(handler, disposeHandler: false);
-        http.Timeout = TimeSpan.FromSeconds(10);
+        http.Timeout = timeout;
         http.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("ThermoBook", "1"));
-        http.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/vnd.github+json"));
+        if (!string.IsNullOrEmpty(accept))
+            http.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue(accept));
         return http;
     }
+
+    internal static (HttpClient Client, HttpClient? Owned) ResolveHttpClient(HttpClient shared, HttpMessageHandler? handler)
+    {
+        var owned = handler is null ? null : CreateHttpClient(shared.Timeout, shared.DefaultRequestHeaders.Accept.FirstOrDefault()?.MediaType, handler);
+        return (owned ?? shared, owned);
+    }
+
+    internal static bool IsTrustedDownloadUrl(string url) => url.StartsWith(DownloadPrefix, StringComparison.Ordinal);
 
     /// <summary>Hora de olhar de novo: nunca olhou, ou já passou um dia (também se o relógio foi para trás).</summary>
     internal static bool Due(DateTime? lastCheck, DateTime now) => lastCheck is not { } t || now - t >= TimeSpan.FromDays(1) || t > now;
@@ -104,8 +113,8 @@ internal static partial class UpdateService
             return UpdateCheckResult.Failed("Não foi possível identificar a versão atual do aplicativo.");
         try
         {
-            using var ownedHttp = handler is null ? null : CreateHttpClient(handler);
-            var http = ownedHttp ?? SharedHttp;
+            var (http, ownedHttp) = ResolveHttpClient(SharedHttp, handler);
+            using var _ = ownedHttp;
             using var response = await http.GetAsync(ReleasesUrl, cancel);
             if (!response.IsSuccessStatusCode)
                 return UpdateCheckResult.Failed(FormatHttpError(response.StatusCode));
@@ -165,7 +174,7 @@ internal static partial class UpdateService
         {
             string name = Str(a, "name"), url = Str(a, "browser_download_url");
             // Só instalador com o nome esperado e baixado do próprio repositório, por HTTPS.
-            if (!Installer().IsMatch(name) || name.IndexOfAny(['\\', '/', ':']) >= 0 || !url.StartsWith(DownloadPrefix, StringComparison.Ordinal)) continue; // nome vira arquivo: sem caminho
+            if (!Installer().IsMatch(name) || name.IndexOfAny(['\\', '/', ':']) >= 0 || !IsTrustedDownloadUrl(url)) continue; // nome vira arquivo: sem caminho
             long size = a.TryGetProperty("size", out var s) && s.ValueKind == JsonValueKind.Number && s.TryGetInt64(out long n) ? n : 0;
             var m = Digest().Match(Str(a, "digest"));
             return (name, url, size, m.Success ? m.Groups[1].Value.ToLowerInvariant() : null);

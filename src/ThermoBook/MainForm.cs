@@ -28,7 +28,10 @@ internal sealed partial class MainForm : Form
     private readonly Button[] _tabButtons = new Button[TabNames.Length];
     private readonly Control[] _pages;
     private readonly Icon? _icon;
-    private readonly Font _baseFont, _bold;
+    private readonly Font _baseFont;
+    private readonly Theme.DpiFontSet _fonts = new();
+    private Font _bold;
+    private readonly Action<bool> _updateModesWrap;
     private readonly ToolTip _tip = new();
     private readonly Button _live, _day;
     private readonly Func<DateTime, IReadOnlyList<HistoryPoint>> _readHistory;
@@ -80,6 +83,12 @@ internal sealed partial class MainForm : Form
     internal (string Title, Color Color) RamCardMeta => (_ram.Title, _ram.CardColor);
     internal (string Title, Color Color) DiskCardMeta => (_disk.Title, _disk.CardColor);
     internal (string Title, Color Color) BatteryCardMeta => (_bat.Title, _bat.CardColor);
+    internal Font ActiveTabFont => _tabButtons[(int)Tab].Font;
+    internal Font ModesHeaderFont => _fonts.Get(Theme.FontRole.Header);
+    internal (Font Value, Font Title, Font Day)[] AllCardFonts =>
+        [(_temp.ValueFont, _temp.TitleFont, _temp.DayFont), (_cpu.ValueFont, _cpu.TitleFont, _cpu.DayFont),
+         (_gpu.ValueFont, _gpu.TitleFont, _gpu.DayFont), (_ram.ValueFont, _ram.TitleFont, _ram.DayFont),
+         (_disk.ValueFont, _disk.TitleFont, _disk.DayFont), (_bat.ValueFont, _bat.TitleFont, _bat.DayFont)];
 
     /// <summary>Os gráficos mostram as últimas 24 h do histórico em vez do último minuto.</summary>
     internal bool DayMode { get; private set; }
@@ -156,7 +165,7 @@ internal sealed partial class MainForm : Form
         // Aba Modos: os 6 modos com descrição e, embaixo, os controles avançados da v0.1.
         var modes = new FlowLayoutPanel { FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoScroll = true, Padding = new Padding(12) };
         Theme.ApplyDarkExplorer(modes);
-        modes.Controls.Add(Theme.Header("Modo de energia"));
+        modes.Controls.Add(Theme.Header("Modo de energia", _fonts));
         var table = new TableLayoutPanel { AutoSize = true, ColumnCount = 2, Margin = new Padding(8, 0, 0, 0) };
         var modeDescriptions = new List<Label>();
         foreach (var p in PowerService.Modes)
@@ -175,7 +184,7 @@ internal sealed partial class MainForm : Form
         _current = new Label { AutoSize = true, ForeColor = Fg, Margin = new Padding(12, 8, 3, 0) };
         modes.Controls.Add(_current);
 
-        modes.Controls.Add(Theme.Header("Avançado"));
+        modes.Controls.Add(Theme.Header("Avançado", _fonts));
         var advancedNote = Theme.Note("Turbo e limite da CPU à mão. A combinação aparece como \"Personalizado\" e não é reaplicada ao abrir o app.");
         modes.Controls.Add(advancedNote);
         _turbo = new ComboBox
@@ -217,7 +226,7 @@ internal sealed partial class MainForm : Form
         modes.Controls.Add(advanced);
         if (openFan is not null)
         {
-            modes.Controls.Add(Theme.Header("Ventoinha"));
+            modes.Controls.Add(Theme.Header("Ventoinha", _fonts));
             var fan = Theme.Button("Abrir Configurações Samsung...");
             fan.Margin = new Padding(12, 3, 3, 3);
             fan.Click += (_, _) => openFan();
@@ -226,10 +235,10 @@ internal sealed partial class MainForm : Form
         }
 
         int lastModesViewportWidth = -1;
-        void UpdateModesWrap()
+        void UpdateModesWrap(bool force = false)
         {
             int viewportW = modes.ClientSize.Width > 0 ? modes.ClientSize.Width : ClientSize.Width;
-            if (viewportW <= 0 || viewportW == lastModesViewportWidth) return;
+            if (viewportW <= 0 || (!force && viewportW == lastModesViewportWidth)) return;
             lastModesViewportWidth = viewportW;
             int buttonColW = _profileButtons.Values.Max(b => b.Width + b.Margin.Horizontal);
             int descMarginH = modeDescriptions.Count > 0 ? modeDescriptions[0].Margin.Horizontal : 0;
@@ -244,6 +253,7 @@ internal sealed partial class MainForm : Form
             advanced.MaximumSize = new Size(advancedMaxW, 0);
             modes.ResumeLayout(true);
         }
+        _updateModesWrap = UpdateModesWrap;
         modes.SizeChanged += (_, _) => UpdateModesWrap();
         modes.VisibleChanged += (_, _) => { if (modes.Visible) UpdateModesWrap(); };
 
@@ -370,11 +380,44 @@ internal sealed partial class MainForm : Form
         base.OnFormClosing(e);
     }
 
+    protected override void OnDpiChanged(DpiChangedEventArgs e)
+    {
+        base.OnDpiChanged(e);
+        RescaleDpi(e.DeviceDpiOld, e.DeviceDpiNew);
+    }
+
+    /// <summary>Reescala fontes não herdadas do painel, cartões e páginas filhas ao trocar de DPI.</summary>
+    internal void RescaleDpi(int oldDpi, int newDpi)
+    {
+        float factor = Theme.DpiFontSet.ScaleFactor(oldDpi, newDpi);
+        if (factor == 1f) return;
+
+        _fonts.Rescale(oldDpi, newDpi);
+
+        var prevBold = _bold;
+        var nextBold = Theme.DpiFontSet.RescaleFont(prevBold, factor);
+        _bold = nextBold;
+        for (int i = 0; i < _tabButtons.Length; i++)
+            if (i == (int)Tab || ReferenceEquals(_tabButtons[i].Font, prevBold))
+                _tabButtons[i].Font = nextBold;
+        prevBold.Dispose();
+
+        foreach (var card in new[] { _temp, _cpu, _gpu, _ram, _disk, _bat })
+            card.RescaleDpi(oldDpi, newDpi);
+
+        foreach (var page in _pages)
+            if (page is IDpiScalable scalable)
+                scalable.RescaleDpi(oldDpi, newDpi);
+
+        _updateModesWrap(true);
+    }
+
     protected override void Dispose(bool disposing)
     {
         base.Dispose(disposing);
         if (!disposing) return;
         _tip.Dispose();
+        _fonts.Dispose();
         _bold.Dispose();
         _baseFont.Dispose();
         _icon?.Dispose();
@@ -713,11 +756,11 @@ internal sealed partial class MainForm : Form
         private static readonly float[] GridRatios = [0.25f, 0.5f, 0.75f];
 
         private readonly string _title, _unit;
-        private readonly Label _value, _detail;
+        private readonly Label _titleLabel, _value, _detail;
         private readonly Graph _graph;
         private readonly List<double> _history = [];
         private readonly double _min, _max;
-        private readonly Font _valueFont, _titleFont, _dayFont;
+        private Font _valueFont, _titleFont, _dayFont;
         private readonly Pen _gridPen = new(Color.FromArgb(55, 55, 62));
         private readonly SolidBrush _dimBrush = new(Dim);
         private Pen? _seriesPen;
@@ -747,19 +790,49 @@ internal sealed partial class MainForm : Form
             _dayFont = new Font("Segoe UI", 8f);
             _detail = new Label { Dock = DockStyle.Top, AutoSize = true, Padding = new Padding(0, 0, 0, 2), ForeColor = Dim, Text = "...", AutoEllipsis = true };
             _value = new Label { Dock = DockStyle.Top, AutoSize = true, Padding = new Padding(0, 2, 0, 2), Font = _valueFont, ForeColor = color, Text = "--" };
-            var t = new Label { Dock = DockStyle.Top, AutoSize = true, Padding = new Padding(0, 0, 0, 2), Font = _titleFont, ForeColor = Dim, Text = title.ToUpper() };
+            _titleLabel = new Label { Dock = DockStyle.Top, AutoSize = true, Padding = new Padding(0, 0, 0, 2), Font = _titleFont, ForeColor = Dim, Text = title.ToUpper() };
             _graph.Paint += DrawGraph;
-            Controls.AddRange([_graph, _detail, _value, t]);
+            Controls.AddRange([_graph, _detail, _value, _titleLabel]);
         }
 
         public string Title => _title;
         public Color CardColor => _color;
+        public Font ValueFont => _valueFont;
+        public Font TitleFont => _titleFont;
+        public Font DayFont => _dayFont;
         public int HistoryCount => _history.Count;
         public string ValueText => _value.Text;
         public string DetailText => _detail.Text;
         public int GraphInvalidationCount => _graph.InvalidationCount;
         public int SummaryFormatCount { get; private set; }
         public Control GraphControl => _graph;
+
+        public void RescaleDpi(int oldDpi, int newDpi)
+        {
+            float factor = Theme.DpiFontSet.ScaleFactor(oldDpi, newDpi);
+            if (factor == 1f) return;
+
+            var prevValue = _valueFont;
+            var prevTitle = _titleFont;
+            var prevDay = _dayFont;
+
+            var nextValue = Theme.DpiFontSet.RescaleFont(prevValue, factor);
+            var nextTitle = Theme.DpiFontSet.RescaleFont(prevTitle, factor);
+            var nextDay = Theme.DpiFontSet.RescaleFont(prevDay, factor);
+
+            _valueFont = nextValue;
+            _titleFont = nextTitle;
+            _dayFont = nextDay;
+
+            _value.Font = nextValue;
+            _titleLabel.Font = nextTitle;
+
+            prevValue.Dispose();
+            prevTitle.Dispose();
+            prevDay.Dispose();
+
+            _graph.InvalidateGraph();
+        }
 
         private string FormatCurrentGraphSummary()
         {
