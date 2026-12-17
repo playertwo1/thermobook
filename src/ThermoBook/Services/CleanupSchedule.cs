@@ -9,12 +9,13 @@ namespace ThermoBook.Services;
 internal enum ScheduleFrequency { Weekly, Monthly }
 
 /// <summary>Quando a limpeza agendada roda. <paramref name="Day"/>: dia da semana (0 = domingo) se semanal; dia do mês (1–28) se mensal.</summary>
-internal sealed record CleanupSchedule(ScheduleFrequency Frequency, int Day, int Hour, int Minute)
+internal sealed partial record CleanupSchedule(ScheduleFrequency Frequency, int Day, int Hour, int Minute)
 {
     /// <summary>Proposta A3: domingo às 12 h.</summary>
     public static CleanupSchedule Default => new(ScheduleFrequency.Weekly, 0, 12, 0);
 
-    private static readonly Regex Token = new(@"^(semanal|mensal):(\d{1,2}):(\d{1,2}):(\d{1,2})$", RegexOptions.CultureInvariant);
+    [GeneratedRegex(@"^(semanal|mensal):(\d{1,2}):(\d{1,2}):(\d{1,2})$", RegexOptions.CultureInvariant)]
+    private static partial Regex Token();
 
     /// <summary>Forma que viaja no nome da tarefa elevada, ex.: <c>semanal:0:12:00</c>. Gramática fechada: nada além disto é aceito.</summary>
     public string Format() =>
@@ -23,7 +24,7 @@ internal sealed record CleanupSchedule(ScheduleFrequency Frequency, int Day, int
     public static bool TryParse(string text, out CleanupSchedule schedule)
     {
         schedule = Default;
-        var m = Token.Match(text);
+        var m = Token().Match(text);
         if (!m.Success) return false;
         var f = m.Groups[1].Value == "semanal" ? ScheduleFrequency.Weekly : ScheduleFrequency.Monthly;
         int day = int.Parse(m.Groups[2].Value), hour = int.Parse(m.Groups[3].Value), minute = int.Parse(m.Groups[4].Value);

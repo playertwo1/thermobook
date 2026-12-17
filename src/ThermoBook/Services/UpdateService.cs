@@ -7,16 +7,17 @@ using System.Text.RegularExpressions;
 namespace ThermoBook.Services;
 
 /// <summary>Versão no formato das tags (<c>v0.2.0</c>, <c>0.2.0-beta.1</c>). Pré-lançamento é menor que a versão final, como no SemVer.</summary>
-internal sealed record AppVersion(int Major, int Minor, int Patch, string[] Pre) : IComparable<AppVersion>
+internal sealed partial record AppVersion(int Major, int Minor, int Patch, string[] Pre) : IComparable<AppVersion>
 {
-    private static readonly Regex Format = new(@"^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+.*)?$", RegexOptions.CultureInvariant);
+    [GeneratedRegex(@"^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+.*)?$", RegexOptions.CultureInvariant)]
+    private static partial Regex Format();
 
     public bool IsPrerelease => Pre.Length > 0;
 
     /// <summary>Aceita o "+commit" que o .NET põe na versão do app (<c>0.1.0+dd49748…</c>); ignora-o.</summary>
     public static AppVersion? Parse(string? text)
     {
-        if (text is null || Format.Match(text.Trim()) is not { Success: true } m) return null;
+        if (text is null || Format().Match(text.Trim()) is not { Success: true } m) return null;
         return new(int.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture), int.Parse(m.Groups[2].Value, CultureInfo.InvariantCulture),
             int.Parse(m.Groups[3].Value, CultureInfo.InvariantCulture), m.Groups[4].Success ? m.Groups[4].Value.Split('.') : []);
     }
@@ -66,14 +67,18 @@ internal sealed record UpdateCheckResult(UpdateCheckStatus Status, UpdateInfo? I
 /// Atualização automática, parte 1 (fase 17): pergunta à API de Releases do GitHub se há versão mais nova. Não baixa nem instala nada.
 /// Nenhum dado do usuário vai junto (User-Agent genérico). Erros voltam como <see cref="UpdateCheckStatus.Failed"/> com motivo claro em PT-BR.
 /// </summary>
-internal static class UpdateService
+internal static partial class UpdateService
 {
     internal const string Repo = "playertwo1/thermobook";
     internal const string ReleasesUrl = $"https://api.github.com/repos/{Repo}/releases?per_page=10";
     private const string DownloadPrefix = $"https://github.com/{Repo}/releases/download/";
 
-    private static readonly Regex Installer = new(@"^ThermoBook-Setup-.+\.exe$", RegexOptions.CultureInvariant);
-    private static readonly Regex Digest = new(@"^sha256:([0-9a-fA-F]{64})$", RegexOptions.CultureInvariant);
+    [GeneratedRegex(@"^ThermoBook-Setup-.+\.exe$", RegexOptions.CultureInvariant)]
+    private static partial Regex Installer();
+
+    [GeneratedRegex(@"^sha256:([0-9a-fA-F]{64})$", RegexOptions.CultureInvariant)]
+    private static partial Regex Digest();
+
     internal static readonly HttpClient SharedHttp = CreateHttpClient();
 
     private static HttpClient CreateHttpClient(HttpMessageHandler? handler = null)
@@ -160,9 +165,9 @@ internal static class UpdateService
         {
             string name = Str(a, "name"), url = Str(a, "browser_download_url");
             // Só instalador com o nome esperado e baixado do próprio repositório, por HTTPS.
-            if (!Installer.IsMatch(name) || name.IndexOfAny(['\\', '/', ':']) >= 0 || !url.StartsWith(DownloadPrefix, StringComparison.Ordinal)) continue; // nome vira arquivo: sem caminho
+            if (!Installer().IsMatch(name) || name.IndexOfAny(['\\', '/', ':']) >= 0 || !url.StartsWith(DownloadPrefix, StringComparison.Ordinal)) continue; // nome vira arquivo: sem caminho
             long size = a.TryGetProperty("size", out var s) && s.ValueKind == JsonValueKind.Number && s.TryGetInt64(out long n) ? n : 0;
-            var m = Digest.Match(Str(a, "digest"));
+            var m = Digest().Match(Str(a, "digest"));
             return (name, url, size, m.Success ? m.Groups[1].Value.ToLowerInvariant() : null);
         }
         return null;
