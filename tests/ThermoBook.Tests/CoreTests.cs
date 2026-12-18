@@ -7858,6 +7858,338 @@ public class BackgroundTimersTests
         Assert.False(betaDesligado.TriggerCheck);
     }
 
+    private sealed class UpdateCheckTestState
+    {
+        public readonly object Lock = new();
+        public Task ActiveTask = Task.CompletedTask;
+        public long Generation;
+        public CancellationTokenSource? ActiveCts;
+    }
+
+    [Fact]
+    public async Task UpdateCheck_desligar_CheckUpdates_no_meio_cancela_verificacao_e_preserva_estado_Disabled()
+    {
+        using var shutdown = new CancellationTokenSource();
+        var state = new UpdateCheckTestState();
+
+        var settings = new Settings(CheckUpdates: true, UpdateBeta: false, LastUpdateCheck: null);
+        UpdateInfo? currentUpdate = null;
+        var uiState = UpdateUiState.Idle();
+        int onCheckedCalls = 0;
+
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var canceled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        bool startedFirst = TrayApp.TryStartUpdateCheck(
+            state.Lock,
+            ref state.ActiveTask,
+            ref state.Generation,
+            ref state.ActiveCts,
+            isBlocked: () => false,
+            supersede: false,
+            startCheck: (gen, checkCts) => RunTrackedAsync(
+                state,
+                checkCts,
+                () => TrayApp.RunUpdateCheckAsync(
+                    isExiting: () => false,
+                    shutdown: shutdown,
+                    getSettings: () => settings,
+                    isInstalling: () => false,
+                    checkAsync: async (_, token) =>
+                    {
+                        started.TrySetResult();
+                        try
+                        {
+                            await Task.Delay(Timeout.InfiniteTimeSpan, token);
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            canceled.TrySetResult();
+                            throw;
+                        }
+                        return UpdateCheckResult.UpToDate();
+                    },
+                    onChecked: _ => Interlocked.Increment(ref onCheckedCalls),
+                    manual: false,
+                    checkToken: checkCts.Token)));
+
+        Assert.True(startedFirst);
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        // Usuário desliga CheckUpdates enquanto a requisição está em andamento.
+        long invalidatedGen = TrayApp.InvalidateUpdateCheck(state.Lock, ref state.Generation, ref state.ActiveCts);
+        var change = TrayApp.PrepareUpdateSettingsChange(settings, settings with { CheckUpdates = false }, installing: false, currentUpdate, uiState);
+        settings = change.AdjustedNext;
+        currentUpdate = change.NextUpdate;
+        uiState = change.NextUiState;
+
+        await canceled.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await state.ActiveTask.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal(2, invalidatedGen);
+        Assert.Null(state.ActiveCts);
+        Assert.Equal(0, Volatile.Read(ref onCheckedCalls));
+        Assert.False(change.TriggerCheck);
+        Assert.Equal(UpdateUiKind.Disabled, uiState.Kind);
+        Assert.Null(currentUpdate);
+        Assert.Null(settings.LastUpdateCheck);
+    }
+
+    [Fact]
+    public async Task UpdateCheck_alternar_UpdateBeta_no_meio_cancela_anterior_e_executa_nova_verificacao()
+    {
+        using var shutdown = new CancellationTokenSource();
+        var state = new UpdateCheckTestState();
+
+        var settings = new Settings(CheckUpdates: true, UpdateBeta: false, LastUpdateCheck: null);
+        UpdateInfo? currentUpdate = null;
+        var uiState = UpdateUiState.Idle();
+        var betaInfo = new UpdateInfo(AppVersion.Parse("0.4.0-beta.1")!, "v0.4.0-beta.1",
+            "https://github.com/playertwo1/thermobook/releases/download/v0.4.0-beta.1/ThermoBook-Setup-0.4.0-beta.1.exe",
+            "ThermoBook-Setup-0.4.0-beta.1.exe", 10, null, "https://github.com/playertwo1/thermobook/releases/tag/v0.4.0-beta.1");
+
+        var firstStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var firstCanceled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var checkedBetaFlags = new List<bool>();
+
+        Task StartCheck(bool manual, long gen, CancellationTokenSource checkCts) => RunTrackedAsync(
+            state,
+            checkCts,
+            () => TrayApp.RunUpdateCheckAsync(
+                isExiting: () => false,
+                shutdown: shutdown,
+                getSettings: () => settings,
+                isInstalling: () => false,
+                checkAsync: async (s, token) =>
+                {
+                    lock (checkedBetaFlags) checkedBetaFlags.Add(s.UpdateBeta);
+                    if (!s.UpdateBeta)
+                    {
+                        firstStarted.TrySetResult();
+                        try
+                        {
+                            await Task.Delay(Timeout.InfiniteTimeSpan, token);
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            firstCanceled.TrySetResult();
+                            throw;
+                        }
+                    }
+                    return UpdateCheckResult.Available(betaInfo);
+                },
+                onChecked: result =>
+                {
+                    if (!TrayApp.IsCurrentUpdateCheckGeneration(gen, ref state.Generation)) return;
+                    var applied = TrayApp.ApplyUpdateCheckResult(settings, result, new DateTime(2026, 11, 18, 12, 0, 0), "0.3.0", manual, currentUpdate);
+                    currentUpdate = applied.NextUpdate;
+                    uiState = applied.UiState;
+                    if (applied.SettingsChanged) settings = applied.NextSettings;
+                },
+                manual: manual,
+                checkToken: checkCts.Token));
+
+        Assert.True(TrayApp.TryStartUpdateCheck(state.Lock, ref state.ActiveTask, ref state.Generation, ref state.ActiveCts, () => false, supersede: false, (g, c) => StartCheck(false, g, c)));
+        var firstTask = state.ActiveTask;
+        await firstStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        // Usuário liga UpdateBeta no meio da busca estável: invalida a anterior e dispara nova com supersede.
+        TrayApp.InvalidateUpdateCheck(state.Lock, ref state.Generation, ref state.ActiveCts);
+        var change = TrayApp.PrepareUpdateSettingsChange(settings, settings with { UpdateBeta = true }, installing: false, currentUpdate, uiState);
+        settings = change.AdjustedNext;
+        currentUpdate = change.NextUpdate;
+        uiState = change.NextUiState;
+        Assert.True(change.TriggerCheck);
+
+        Assert.True(TrayApp.TryStartUpdateCheck(state.Lock, ref state.ActiveTask, ref state.Generation, ref state.ActiveCts, () => false, supersede: true, (g, c) => StartCheck(false, g, c)));
+        var secondTask = state.ActiveTask;
+
+        await firstCanceled.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await Task.WhenAll(firstTask, secondTask).WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal([false, true], checkedBetaFlags);
+        Assert.Equal(UpdateUiKind.Available, uiState.Kind);
+        Assert.Equal(betaInfo, currentUpdate);
+        Assert.NotNull(settings.LastUpdateCheck);
+        Assert.Null(state.ActiveCts);
+    }
+
+    [Fact]
+    public async Task UpdateCheck_manual_substitui_automatica_em_andamento_enquanto_timer_nao_sobrepoe()
+    {
+        using var shutdown = new CancellationTokenSource();
+        var state = new UpdateCheckTestState();
+
+        var settings = new Settings(CheckUpdates: true, UpdateBeta: false, LastUpdateCheck: null);
+        var autoStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var autoCanceled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var appliedResults = new List<(bool Manual, UpdateCheckStatus Status)>();
+
+        Task StartCheck(bool manual, long gen, CancellationTokenSource checkCts) => RunTrackedAsync(
+            state,
+            checkCts,
+            () => TrayApp.RunUpdateCheckAsync(
+                isExiting: () => false,
+                shutdown: shutdown,
+                getSettings: () => settings,
+                isInstalling: () => false,
+                checkAsync: async (_, token) =>
+                {
+                    if (!manual)
+                    {
+                        autoStarted.TrySetResult();
+                        try
+                        {
+                            await Task.Delay(Timeout.InfiniteTimeSpan, token);
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            autoCanceled.TrySetResult();
+                            throw;
+                        }
+                    }
+                    return UpdateCheckResult.UpToDate();
+                },
+                onChecked: result =>
+                {
+                    if (!TrayApp.IsCurrentUpdateCheckGeneration(gen, ref state.Generation)) return;
+                    appliedResults.Add((manual, result.Status));
+                },
+                manual: manual,
+                checkToken: checkCts.Token));
+
+        Assert.True(TrayApp.TryStartUpdateCheck(state.Lock, ref state.ActiveTask, ref state.Generation, ref state.ActiveCts, () => false, supersede: false, (g, c) => StartCheck(false, g, c)));
+        var autoTask = state.ActiveTask;
+        long genAfterAuto = Interlocked.Read(ref state.Generation);
+        await autoStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        // Timer horário (supersede: false) não interrompe nem avança geração enquanto uma busca está rodando.
+        Assert.False(TrayApp.TryStartUpdateCheck(state.Lock, ref state.ActiveTask, ref state.Generation, ref state.ActiveCts, () => false, supersede: false, (g, c) => StartCheck(false, g, c)));
+        Assert.Equal(genAfterAuto, Interlocked.Read(ref state.Generation));
+
+        // Clique manual (supersede: true) cancela a busca automática e conclui imediatamente.
+        Assert.True(TrayApp.TryStartUpdateCheck(state.Lock, ref state.ActiveTask, ref state.Generation, ref state.ActiveCts, () => false, supersede: true, (g, c) => StartCheck(true, g, c)));
+        var manualTask = state.ActiveTask;
+
+        await autoCanceled.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await Task.WhenAll(autoTask, manualTask).WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Single(appliedResults);
+        Assert.Equal((true, UpdateCheckStatus.UpToDate), appliedResults[0]);
+        Assert.Null(state.ActiveCts);
+    }
+
+    [Fact]
+    public async Task UpdateCheck_ignora_callbacks_enfileirados_antes_do_cancelamento()
+    {
+        using var shutdown = new CancellationTokenSource();
+        var state = new UpdateCheckTestState();
+
+        var settings = new Settings(CheckUpdates: true, UpdateBeta: false, LastUpdateCheck: null);
+        UpdateInfo? currentUpdate = null;
+        var uiState = UpdateUiState.Idle();
+        bool balloonShown = false;
+        var uiQueue = new List<Action>();
+
+        var info = new UpdateInfo(AppVersion.Parse("0.4.0")!, "v0.4.0",
+            "https://github.com/playertwo1/thermobook/releases/download/v0.4.0/ThermoBook-Setup-0.4.0.exe",
+            "ThermoBook-Setup-0.4.0.exe", 10, null, "https://github.com/playertwo1/thermobook/releases/tag/v0.4.0");
+
+        // Simula uma verificação que enfileira OnUpdateChecking e OnUpdateChecked na UI antes de ser invalidada.
+        Assert.True(TrayApp.TryStartUpdateCheck(
+            state.Lock,
+            ref state.ActiveTask,
+            ref state.Generation,
+            ref state.ActiveCts,
+            isBlocked: () => false,
+            supersede: false,
+            startCheck: (gen, checkCts) => RunTrackedAsync(
+                state,
+                checkCts,
+                () => TrayApp.RunUpdateCheckAsync(
+                    isExiting: () => false,
+                    shutdown: shutdown,
+                    getSettings: () => settings,
+                    isInstalling: () => false,
+                    checkAsync: (_, _) => Task.FromResult(UpdateCheckResult.Available(info)),
+                    onChecking: () => uiQueue.Add(() =>
+                    {
+                        if (!TrayApp.IsCurrentUpdateCheckGeneration(gen, ref state.Generation)) return;
+                        uiState = UpdateUiState.Checking();
+                    }),
+                    onChecked: result => uiQueue.Add(() =>
+                    {
+                        if (!TrayApp.IsCurrentUpdateCheckGeneration(gen, ref state.Generation)) return;
+                        var applied = TrayApp.ApplyUpdateCheckResult(settings, result, new DateTime(2026, 11, 18, 12, 0, 0), "0.3.0", manual: false, currentUpdate);
+                        currentUpdate = applied.NextUpdate;
+                        uiState = applied.UiState;
+                        if (applied.SettingsChanged) settings = applied.NextSettings;
+                        if (applied.NotifyBalloon) balloonShown = true;
+                    }),
+                    manual: false,
+                    checkToken: checkCts.Token))));
+
+        await state.ActiveTask.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(2, uiQueue.Count);
+
+        // Antes dos callbacks rodarem na thread da UI, o usuário desliga CheckUpdates.
+        TrayApp.InvalidateUpdateCheck(state.Lock, ref state.Generation, ref state.ActiveCts);
+        var change = TrayApp.PrepareUpdateSettingsChange(settings, settings with { CheckUpdates = false }, installing: false, currentUpdate, uiState);
+        settings = change.AdjustedNext;
+        currentUpdate = change.NextUpdate;
+        uiState = change.NextUiState;
+
+        // Agora a fila da UI drena os callbacks obsoletos: ambos devem ser descartados pela geração.
+        foreach (var callback in uiQueue) callback();
+
+        Assert.Equal(UpdateUiKind.Disabled, uiState.Kind);
+        Assert.Null(currentUpdate);
+        Assert.Null(settings.LastUpdateCheck);
+        Assert.False(balloonShown);
+    }
+
+    [Fact]
+    public async Task RunUpdateCheckAsync_tolera_shutdown_descartado_com_checkToken_ativo()
+    {
+        var shutdown = new CancellationTokenSource();
+        shutdown.Cancel();
+        shutdown.Dispose();
+        using var checkCts = new CancellationTokenSource();
+
+        int checks = 0;
+        int calledCheck = 0;
+
+        await TrayApp.RunUpdateCheckAsync(
+            isExiting: () => Interlocked.Increment(ref checks) > 1,
+            shutdown: shutdown,
+            getSettings: () => new Settings(CheckUpdates: true, LastUpdateCheck: null),
+            isInstalling: () => false,
+            checkAsync: (_, _) =>
+            {
+                Interlocked.Increment(ref calledCheck);
+                return Task.FromResult(UpdateCheckResult.UpToDate());
+            },
+            onChecked: _ => { },
+            checkToken: checkCts.Token);
+
+        Assert.Equal(0, calledCheck);
+    }
+
+    private static async Task RunTrackedAsync(
+        UpdateCheckTestState state,
+        CancellationTokenSource checkCts,
+        Func<Task> body)
+    {
+        try
+        {
+            await body().ConfigureAwait(false);
+        }
+        finally
+        {
+            TrayApp.ReleaseUpdateCheckCts(state.Lock, ref state.ActiveCts, checkCts);
+        }
+    }
+
     [Fact]
     public void InitialUpdateState_mostra_Idle_antes_da_primeira_verificacao_e_Disabled_quando_desligado()
     {
