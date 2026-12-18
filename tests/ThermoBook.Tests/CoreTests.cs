@@ -2989,6 +2989,184 @@ public class BackgroundModeTests
 
         var antigo = System.Text.Json.JsonSerializer.Deserialize<Settings>("""{ "Profile": "Frio" }""")!;
         Assert.False(BackgroundMode.IsOn(antigo));
+        Assert.Null(antigo.BackgroundUntilUtc);
+    }
+
+    [Fact]
+    public void Ligar_temporizado_salva_prazo_utc_antes_de_gravar_e_desligar_limpa_tudo()
+    {
+        var sys = Sistema(ValoresP1);
+        var agora = new DateTime(2026, 12, 18, 12, 0, 0, DateTimeKind.Utc);
+
+        var s = BackgroundMode.Enable(new Settings(), P1, sys.Read, sys.Write, sys.Save, TimeSpan.FromMinutes(30), agora);
+
+        Assert.True(BackgroundMode.IsOn(s));
+        Assert.Equal(agora.AddMinutes(30), s.BackgroundUntilUtc);
+        Assert.Single(sys.Saves);
+        var (salvo, estadoAntes) = sys.Saves[0];
+        Assert.Equal(agora.AddMinutes(30), salvo.BackgroundUntilUtc);
+        Assert.Equal((1u, 2u), estadoAntes[(P1, Lid)]);
+        AssertPlano(sys, P1, (0, 0), (0, 0), (0, 0));
+
+        var desligado = BackgroundMode.Disable(s, sys.Write, sys.Save);
+        Assert.False(BackgroundMode.IsOn(desligado));
+        Assert.Null(desligado.BackgroundPlans);
+        Assert.Null(desligado.BackgroundUntilUtc);
+        AssertPlano(sys, P1, (1, 2), (900, 300), (3600, 1800));
+    }
+
+    [Fact]
+    public void Trocar_duracao_ou_mudar_para_indefinido_preserva_snapshot_original()
+    {
+        var sys = Sistema(ValoresP1);
+        var t0 = new DateTime(2026, 12, 18, 12, 0, 0, DateTimeKind.Utc);
+        var t1 = t0.AddMinutes(10);
+
+        var s1 = BackgroundMode.Enable(new Settings(), P1, sys.Read, sys.Write, sys.Save, TimeSpan.FromMinutes(30), t0);
+        var s2 = BackgroundMode.Enable(s1, P1, sys.Read, sys.Write, sys.Save, TimeSpan.FromHours(2), t1);
+        Assert.Equal(t1.AddHours(2), s2.BackgroundUntilUtc);
+        Assert.Equal(new PairValue(1, 2), s2.BackgroundPlans![P1.ToString()]["lid"]);
+
+        var s3 = BackgroundMode.Enable(s2, P1, sys.Read, sys.Write, sys.Save, duration: null, nowUtc: t1.AddMinutes(5));
+        Assert.Null(s3.BackgroundUntilUtc);
+        Assert.Equal(new PairValue(1, 2), s3.BackgroundPlans![P1.ToString()]["lid"]);
+
+        BackgroundMode.Disable(s3, sys.Write, sys.Save);
+        AssertPlano(sys, P1, (1, 2), (900, 300), (3600, 1800));
+    }
+
+    [Fact]
+    public void EnableUntil_em_novo_plano_captura_snapshot_e_mantem_prazo()
+    {
+        var sys = Sistema([.. ValoresP1, .. ValoresP2]);
+        var t0 = new DateTime(2026, 12, 18, 12, 0, 0, DateTimeKind.Utc);
+        var prazo = t0.AddHours(1);
+
+        var s1 = BackgroundMode.Enable(new Settings(), P1, sys.Read, sys.Write, sys.Save, TimeSpan.FromHours(1), t0);
+        var s2 = BackgroundMode.EnableUntil(s1, P2, sys.Read, sys.Write, sys.Save, s1.BackgroundUntilUtc);
+
+        Assert.Equal(prazo, s2.BackgroundUntilUtc);
+        Assert.Equal(2, s2.BackgroundPlans!.Count);
+        AssertPlano(sys, P2, (0, 0), (0, 0), (0, 0));
+
+        BackgroundMode.Disable(s2, sys.Write, sys.Save);
+        AssertPlano(sys, P1, (1, 2), (900, 300), (3600, 1800));
+        AssertPlano(sys, P2, (4, 4), (120, 60), (1800, 900));
+    }
+
+    [Fact]
+    public void IsExpired_e_Remaining_cobrem_desligado_indefinido_ativo_e_expirado()
+    {
+        var sys = Sistema(ValoresP1);
+        var t0 = new DateTime(2026, 12, 18, 12, 0, 0, DateTimeKind.Utc);
+
+        var off = new Settings();
+        Assert.False(BackgroundMode.IsExpired(off, t0));
+        Assert.Null(BackgroundMode.Remaining(off, t0));
+
+        var indefinido = BackgroundMode.Enable(new Settings(), P1, sys.Read, sys.Write, sys.Save);
+        Assert.False(BackgroundMode.IsExpired(indefinido, t0.AddDays(5)));
+        Assert.Null(BackgroundMode.Remaining(indefinido, t0.AddDays(5)));
+
+        var timed = BackgroundMode.Enable(new Settings(), P1, sys.Read, sys.Write, sys.Save, TimeSpan.FromMinutes(30), t0);
+        Assert.False(BackgroundMode.IsExpired(timed, t0.AddMinutes(29)));
+        Assert.Equal(TimeSpan.FromMinutes(1), BackgroundMode.Remaining(timed, t0.AddMinutes(29)));
+
+        Assert.True(BackgroundMode.IsExpired(timed, t0.AddMinutes(30)));
+        Assert.Equal(TimeSpan.Zero, BackgroundMode.Remaining(timed, t0.AddMinutes(30)));
+
+        Assert.True(BackgroundMode.IsExpired(timed, t0.AddMinutes(45)));
+        Assert.Equal(TimeSpan.Zero, BackgroundMode.Remaining(timed, t0.AddMinutes(45)));
+    }
+
+    [Theory]
+    [InlineData(-5, "0 min")]
+    [InlineData(0, "0 min")]
+    [InlineData(1, "< 1 min")]
+    [InlineData(59, "< 1 min")]
+    [InlineData(60, "1 min")]
+    [InlineData(1800, "30 min")]
+    [InlineData(3570, "1h")]
+    [InlineData(3600, "1h")]
+    [InlineData(3900, "1h 05m")]
+    [InlineData(5400, "1h 30m")]
+    [InlineData(7200, "2h")]
+    public void FormatRemaining_formata_contagem_compacta(int segundos, string esperado)
+    {
+        Assert.Equal(esperado, BackgroundMode.FormatRemaining(TimeSpan.FromSeconds(segundos)));
+    }
+
+    [Fact]
+    public void SettingsStore_carrega_legado_sem_BackgroundUntilUtc_e_persiste_com_prazo()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "tb-bg-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            Directory.CreateDirectory(dir);
+            var path = Path.Combine(dir, "settings.json");
+            var store = new SettingsStore(path);
+
+            File.WriteAllText(path, $$"""
+            {
+              "Profile": "Frio",
+              "BackgroundPlans": {
+                "{{P1}}": { "lid": { "Ac": 1, "Dc": 2 } }
+              }
+            }
+            """);
+            var legado = store.Load();
+            Assert.True(BackgroundMode.IsOn(legado));
+            Assert.Null(legado.BackgroundUntilUtc);
+
+            var prazo = new DateTime(2026, 12, 18, 15, 30, 0, DateTimeKind.Utc);
+            store.Save(legado with { BackgroundUntilUtc = prazo });
+            var recarregado = store.Load();
+            Assert.True(BackgroundMode.IsOn(recarregado));
+            Assert.Equal(prazo, recarregado.BackgroundUntilUtc);
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void ExpiryDueTimeMs_calcula_atraso_para_timer_unico()
+    {
+        var now = new DateTime(2026, 12, 18, 12, 0, 0, DateTimeKind.Utc);
+        Assert.Equal(Timeout.Infinite, BackgroundTimers.ExpiryDueTimeMs(null, now));
+        Assert.Equal(0, BackgroundTimers.ExpiryDueTimeMs(now, now));
+        Assert.Equal(0, BackgroundTimers.ExpiryDueTimeMs(now.AddMinutes(-5), now));
+        Assert.Equal(30_000, BackgroundTimers.ExpiryDueTimeMs(now.AddSeconds(30), now));
+        Assert.Equal(int.MaxValue, BackgroundTimers.ExpiryDueTimeMs(now.AddDays(60), now));
+    }
+
+    [Fact]
+    public void Flyout_Pill_e_QuickPanel_mostram_contagem_regressiva_do_segundo_plano()
+    {
+        var now = new DateTime(2026, 12, 18, 12, 0, 0, DateTimeKind.Utc);
+        var until = now.AddMinutes(45);
+        var snap = new Snapshot(20, 2.4, 100, 10, 10, 0, 0, 8e9, 32e9, 5, 0, 0, 200e9, [54]);
+        var frio = PowerService.ModeByName("Frio");
+
+        var flyoutTimed = FlyoutText.Lines(snap, frio, background: true, backgroundUntilUtc: until, nowUtc: now);
+        Assert.Contains(flyoutTimed, l => l.Text == "Segundo plano: ligado (45 min restantes)");
+
+        var flyoutIndef = FlyoutText.Lines(snap, frio, background: true, backgroundUntilUtc: null, nowUtc: now);
+        Assert.Contains(flyoutIndef, l => l.Text == "Segundo plano: ligado");
+
+        Assert.True(PillFlyout.NeedsRefresh(true, snap, snap, null, null, TopApps.Empty, TopApps.Empty, frio, frio, true, true, false, false, "44 min", "45 min"));
+        Assert.False(PillFlyout.NeedsRefresh(true, snap, snap, null, null, TopApps.Empty, TopApps.Empty, frio, frio, true, true, false, false, "45 min", "45 min"));
+
+        var pillState = new PillState(54, 13, 2, 61, 8);
+        Assert.Equal("Modo de energia: Frio, segundo plano ligado (45 min restantes)",
+            PillForm.RowName(PillLayout.Mode, pillState, frio, background: true, backgroundUntilUtc: until, nowUtc: now));
+        Assert.Equal("Modo de energia: Frio, segundo plano ligado",
+            PillForm.RowName(PillLayout.Mode, pillState, frio, background: true, backgroundUntilUtc: null, nowUtc: now));
+
+        Assert.Equal("Segundo\nplano desligado", QuickPanel.FormatBackgroundButtonText(false, until, now));
+        Assert.Equal("Segundo\nplano ligado", QuickPanel.FormatBackgroundButtonText(true, null, now));
+        Assert.Equal("Segundo plano\n45 min", QuickPanel.FormatBackgroundButtonText(true, until, now));
     }
 }
 
