@@ -20,12 +20,15 @@ namespace ThermoBook.Services;
 /// <param name="UpdateBeta">A procura também considera pré-lançamentos.</param>
 /// <param name="LastUpdateCheck">Quando a procura rodou pela última vez (uma por dia).</param>
 /// <param name="NotifiedVersion">Tag da versão já avisada por balão (avisa uma vez por versão).</param>
+/// <param name="CycleModeHotkey">Atalho global para alternar entre os modos de energia, ex.: "Ctrl+Alt+Shift+M". Vazio desliga o atalho.</param>
+/// <param name="QuickPanelHotkey">Atalho global para abrir ou fechar o painel rápido, ex.: "Ctrl+Alt+Shift+P". Vazio desliga o atalho.</param>
 internal sealed record Settings(string? Profile = null, double AlertCelsius = 90, int AlertSeconds = 30, bool AutoCool = false, string Hotkey = HotkeyService.Default,
     Dictionary<string, Dictionary<string, PairValue>>? BackgroundPlans = null,
     string? PillMonitor = null, Dictionary<string, PillPosition>? PillPositions = null,
     bool ShowPill = true, Dictionary<string, int?>? TweakBackup = null, AutoRules? Auto = null,
     CleanupSchedule? CleanupAuto = null, bool History = true,
-    bool CheckUpdates = true, bool UpdateBeta = false, DateTime? LastUpdateCheck = null, string? NotifiedVersion = null);
+    bool CheckUpdates = true, bool UpdateBeta = false, DateTime? LastUpdateCheck = null, string? NotifiedVersion = null,
+    string CycleModeHotkey = HotkeyService.DefaultCycleMode, string QuickPanelHotkey = HotkeyService.DefaultQuickPanel);
 
 /// <summary>Guarda as configurações em %AppData%\ThermoBook\settings.json.</summary>
 internal sealed class SettingsStore(string path)
