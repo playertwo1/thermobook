@@ -30,7 +30,8 @@ internal static class FlyoutText
         return l;
     }
 
-    public static List<FlyoutLine> Lines(Snapshot s, PowerMode? mode, bool background, bool auto = false, TopApps? top = null, string? sensorError = null)
+    public static List<FlyoutLine> Lines(Snapshot s, PowerMode? mode, bool background, bool auto = false, TopApps? top = null,
+        string? sensorError = null, DateTime? backgroundUntilUtc = null, DateTime? nowUtc = null)
     {
         var l = new List<FlyoutLine>();
         if (s.TempMax is null) l.Add(new("Temperatura: indisponível"));
@@ -47,7 +48,11 @@ internal static class FlyoutText
         l.Add(new(s.RamPercent is not null ? $"RAM: {MainForm.Bytes(s.RamUsed)} de {MainForm.Bytes(s.RamTotal)}" : "RAM: indisponível"));
         l.Add(new($"Disco: {Pct(s.DiskActive)}"));
         l.Add(new($"Modo: {mode?.Name ?? "Personalizado"}{(auto ? " · automático" : "")}"));
-        l.Add(new($"Segundo plano: {(background ? "ligado" : "desligado")}"));
+        string bgText = !background ? "desligado"
+            : backgroundUntilUtc is { } until
+                ? $"ligado ({BackgroundMode.FormatRemaining(BackgroundMode.Remaining(until, nowUtc) ?? TimeSpan.Zero)} restantes)"
+                : "ligado";
+        l.Add(new($"Segundo plano: {bgText}"));
         if (!string.IsNullOrWhiteSpace(sensorError))
             l.Add(new($"Sensores: erro na leitura ({sensorError.Trim()})", IsWarning: true));
         l.AddRange(AppLines(top));
@@ -208,6 +213,7 @@ internal sealed class PillFlyout : IDisposable
     private PowerMode? _renderedMode;
     private bool _renderedBackground;
     private bool _renderedAuto;
+    private string? _renderedBackgroundCountdown;
     private bool _hasRendered;
     private bool _wasActive;
     private bool _disposed;
@@ -307,6 +313,13 @@ internal sealed class PillFlyout : IDisposable
         if (_form.Visible) Refresh();
     }
 
+    /// <summary>Atualiza o flyout quando a contagem regressiva ou o estado do segundo plano mudam.</summary>
+    public void RefreshCountdown()
+    {
+        if (_disposed || !_form.Visible) return;
+        Refresh();
+    }
+
     internal static bool NeedsRefresh(
         bool hasRendered,
         Snapshot? latest, Snapshot? renderedSnapshot,
@@ -314,14 +327,16 @@ internal sealed class PillFlyout : IDisposable
         TopApps topApps, TopApps? renderedTopApps,
         PowerMode? mode, PowerMode? renderedMode,
         bool background, bool renderedBackground,
-        bool auto, bool renderedAuto) =>
+        bool auto, bool renderedAuto,
+        string? backgroundCountdown = null, string? renderedBackgroundCountdown = null) =>
         !hasRendered
         || !ReferenceEquals(latest, renderedSnapshot)
         || !string.Equals(sensorError, renderedError, StringComparison.Ordinal)
         || !ReferenceEquals(topApps, renderedTopApps)
         || mode != renderedMode
         || background != renderedBackground
-        || auto != renderedAuto;
+        || auto != renderedAuto
+        || !string.Equals(backgroundCountdown, renderedBackgroundCountdown, StringComparison.Ordinal);
 
     private void Refresh(bool force = false)
     {
@@ -330,8 +345,13 @@ internal sealed class PillFlyout : IDisposable
         var mode = _pill.Mode;
         bool background = _pill.Background;
         bool auto = _pill.Auto;
+        DateTime? backgroundUntilUtc = background ? _pill.BackgroundUntilUtc : null;
+        string? backgroundCountdown = backgroundUntilUtc is { } until
+            ? BackgroundMode.FormatRemaining(BackgroundMode.Remaining(until) ?? TimeSpan.Zero)
+            : null;
         if (!force && !NeedsRefresh(_hasRendered, _latest, _renderedSnapshot, _sensorError, _renderedError,
-                topApps, _renderedTopApps, mode, _renderedMode, background, _renderedBackground, auto, _renderedAuto))
+                topApps, _renderedTopApps, mode, _renderedMode, background, _renderedBackground, auto, _renderedAuto,
+                backgroundCountdown, _renderedBackgroundCountdown))
             return;
 
         _hasRendered = true;
@@ -341,13 +361,14 @@ internal sealed class PillFlyout : IDisposable
         _renderedMode = mode;
         _renderedBackground = background;
         _renderedAuto = auto;
+        _renderedBackgroundCountdown = backgroundCountdown;
         RefreshCount++;
 
         float scale = _pill.DeviceDpi / 96f;
         var area = Screen.FromControl(_pill).WorkingArea;
         int maxWidth = FlyoutForm.ComputeMaxWidth(scale, area.Width);
         List<FlyoutLine> lines = _latest is not null
-            ? FlyoutText.Lines(_latest, mode, background, auto, topApps, _sensorError)
+            ? FlyoutText.Lines(_latest, mode, background, auto, topApps, _sensorError, backgroundUntilUtc)
             : [new($"Sensores: erro na leitura ({_sensorError!.Trim()})", IsWarning: true)];
         _form.SetLines(lines, scale, maxWidth);
         _form.Location = FlyoutPlacement.Place(_pill.Bounds, _pill.PillOrientation, _form.Size, area, (int)Math.Round(GapLogical * scale));

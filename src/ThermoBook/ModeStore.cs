@@ -4,7 +4,8 @@ namespace ThermoBook;
 
 /// <summary>Estado de energia que a interface mostra: modo atual (null = Personalizado), turbo/limite e segundo plano.</summary>
 /// <param name="Auto">O modo atual é o que o modo automático quer (fase 13).</param>
-internal readonly record struct ModeState(PowerMode? Mode, uint Turbo, uint Limit, bool Background, bool Auto = false);
+/// <param name="BackgroundUntilUtc">Horário limite (UTC) do modo segundo plano; null quando desligado ou indefinido.</param>
+internal readonly record struct ModeState(PowerMode? Mode, uint Turbo, uint Limit, bool Background, bool Auto = false, DateTime? BackgroundUntilUtc = null);
 
 /// <summary>
 /// Único lugar do estado do modo. Só o <c>TrayApp</c> lê o sistema e grava aqui; bandeja, pílula, painel rápido e painel completo
