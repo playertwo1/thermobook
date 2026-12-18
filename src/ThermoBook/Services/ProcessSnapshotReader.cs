@@ -113,46 +113,27 @@ internal sealed partial class ProcessSnapshotReader
     internal static unsafe List<string> ParseProcessNames(IntPtr buffer, int length) =>
         ParseProcessNames((byte*)buffer, length);
 
-    internal static unsafe List<ProcRaw> ParseMetrics(byte* buffer, int length)
-    {
-        var list = new List<ProcRaw>(256);
-        int entrySize = sizeof(SYSTEM_PROCESS_INFORMATION);
-        if (buffer is null || length < entrySize)
-            return list;
+    private delegate T EntryProjector<out T>(in SYSTEM_PROCESS_INFORMATION entry, int pid, string name);
 
-        nuint baseAddr = (nuint)buffer;
-        nuint endAddr = baseAddr + (nuint)length;
-        if (endAddr < baseAddr)
-            return list;
-
-        int offset = 0;
-        while (offset >= 0 && length - offset >= entrySize)
-        {
-            SYSTEM_PROCESS_INFORMATION* entry = (SYSTEM_PROCESS_INFORMATION*)(buffer + offset);
-
-            long rawPid = entry->UniqueProcessId.ToInt64();
-            if (rawPid > 4 && rawPid <= int.MaxValue && TryReadProcessName(entry->ImageName, baseAddr, endAddr, out string name))
+    internal static unsafe List<ProcRaw> ParseMetrics(byte* buffer, int length) =>
+        ParseEntries(
+            buffer,
+            length,
+            static (in SYSTEM_PROCESS_INFORMATION entry, int pid, string name) =>
             {
-                long cpu = unchecked(entry->KernelTime + entry->UserTime);
-                ulong ws = (ulong)entry->WorkingSetSize;
+                long cpu = unchecked(entry.KernelTime + entry.UserTime);
+                ulong ws = (ulong)entry.WorkingSetSize;
                 long mem = ws > (ulong)long.MaxValue ? long.MaxValue : (long)ws;
-                ulong io = unchecked(entry->ReadTransferCount + entry->WriteTransferCount);
-                list.Add(new ProcRaw((int)rawPid, name, cpu, mem, io));
-            }
+                ulong io = unchecked(entry.ReadTransferCount + entry.WriteTransferCount);
+                return new ProcRaw(pid, name, cpu, mem, io);
+            });
 
-            uint nextOffset = entry->NextEntryOffset;
-            if (nextOffset == 0 || nextOffset < (uint)entrySize || nextOffset > (uint)(length - offset))
-                break;
+    internal static unsafe List<string> ParseProcessNames(byte* buffer, int length) =>
+        ParseEntries(buffer, length, static (in SYSTEM_PROCESS_INFORMATION _, int _, string name) => name);
 
-            offset += (int)nextOffset;
-        }
-
-        return list;
-    }
-
-    internal static unsafe List<string> ParseProcessNames(byte* buffer, int length)
+    private static unsafe List<T> ParseEntries<T>(byte* buffer, int length, EntryProjector<T> project)
     {
-        var list = new List<string>(256);
+        var list = new List<T>(256);
         int entrySize = sizeof(SYSTEM_PROCESS_INFORMATION);
         if (buffer is null || length < entrySize)
             return list;
@@ -169,7 +150,7 @@ internal sealed partial class ProcessSnapshotReader
 
             long rawPid = entry->UniqueProcessId.ToInt64();
             if (rawPid > 4 && rawPid <= int.MaxValue && TryReadProcessName(entry->ImageName, baseAddr, endAddr, out string name))
-                list.Add(name);
+                list.Add(project(in *entry, (int)rawPid, name));
 
             uint nextOffset = entry->NextEntryOffset;
             if (nextOffset == 0 || nextOffset < (uint)entrySize || nextOffset > (uint)(length - offset))
