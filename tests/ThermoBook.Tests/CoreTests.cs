@@ -8658,4 +8658,435 @@ public class SystemActivityMonitorTests
     }
 }
 
+public class ProcessSnapshotReaderTests
+{
+    private readonly record struct SyntheticEntry(
+        long Pid,
+        string? Name,
+        long KernelTime = 0,
+        long UserTime = 0,
+        ulong WorkingSet = 0,
+        ulong ReadBytes = 0,
+        ulong WriteBytes = 0);
+
+    private static (byte[] Buffer, int Length) BuildSnapshot(
+        IReadOnlyList<SyntheticEntry> entries,
+        out System.Runtime.InteropServices.GCHandle pin)
+    {
+        int structSize = ProcessSnapshotReader.SystemProcessInformationSize;
+        int totalSize = 0;
+        foreach (var e in entries)
+        {
+            int nameBytes = e.Name is null ? 0 : e.Name.Length * 2;
+            int stride = Align8(structSize + nameBytes);
+            totalSize += stride;
+        }
+
+        byte[] buffer = new byte[Math.Max(totalSize, 16)];
+        pin = System.Runtime.InteropServices.GCHandle.Alloc(buffer, System.Runtime.InteropServices.GCHandleType.Pinned);
+        IntPtr baseAddr = pin.AddrOfPinnedObject();
+
+        int offset = 0;
+        for (int i = 0; i < entries.Count; i++)
+        {
+            var e = entries[i];
+            int nameBytes = e.Name is null ? 0 : e.Name.Length * 2;
+            int stride = Align8(structSize + nameBytes);
+            bool isLast = i == entries.Count - 1;
+
+            IntPtr namePtr = IntPtr.Zero;
+            if (e.Name is { Length: > 0 })
+            {
+                int nameOffset = offset + structSize;
+                System.Text.Encoding.Unicode.GetBytes(e.Name, buffer.AsSpan(nameOffset, nameBytes));
+                namePtr = baseAddr + nameOffset;
+            }
+
+            var info = new ProcessSnapshotReader.SYSTEM_PROCESS_INFORMATION
+            {
+                NextEntryOffset = isLast ? 0u : (uint)stride,
+                KernelTime = e.KernelTime,
+                UserTime = e.UserTime,
+                ImageName = new ProcessSnapshotReader.UNICODE_STRING
+                {
+                    Length = (ushort)nameBytes,
+                    MaximumLength = (ushort)nameBytes,
+                    Buffer = namePtr,
+                },
+                UniqueProcessId = new IntPtr(e.Pid),
+                WorkingSetSize = (UIntPtr)e.WorkingSet,
+                ReadTransferCount = e.ReadBytes,
+                WriteTransferCount = e.WriteBytes,
+            };
+
+            System.Runtime.InteropServices.MemoryMarshal.Write(buffer.AsSpan(offset, structSize), in info);
+            offset += stride;
+        }
+
+        return (buffer, totalSize);
+    }
+
+    private static int Align8(int value) => (value + 7) & ~7;
+
+    private static int WriteSnapshotInto(IReadOnlyList<SyntheticEntry> entries, IntPtr dest, int destLength, out int requiredLength, byte[]? scratch = null)
+    {
+        int structSize = ProcessSnapshotReader.SystemProcessInformationSize;
+        int totalSize = 0;
+        foreach (var e in entries)
+        {
+            int nameBytes = e.Name is null ? 0 : e.Name.Length * 2;
+            totalSize += Align8(structSize + nameBytes);
+        }
+
+        requiredLength = totalSize;
+        if (destLength < totalSize)
+            return ProcessSnapshotReader.StatusInfoLengthMismatch;
+
+        byte[] temp = scratch is not null && scratch.Length >= totalSize ? scratch : new byte[totalSize];
+        int offset = 0;
+        for (int i = 0; i < entries.Count; i++)
+        {
+            var e = entries[i];
+            int nameBytes = e.Name is null ? 0 : e.Name.Length * 2;
+            int stride = Align8(structSize + nameBytes);
+            bool isLast = i == entries.Count - 1;
+
+            IntPtr namePtr = IntPtr.Zero;
+            if (e.Name is { Length: > 0 })
+            {
+                int nameOffset = offset + structSize;
+                System.Text.Encoding.Unicode.GetBytes(e.Name, temp.AsSpan(nameOffset, nameBytes));
+                namePtr = dest + nameOffset;
+            }
+
+            var info = new ProcessSnapshotReader.SYSTEM_PROCESS_INFORMATION
+            {
+                NextEntryOffset = isLast ? 0u : (uint)stride,
+                KernelTime = e.KernelTime,
+                UserTime = e.UserTime,
+                ImageName = new ProcessSnapshotReader.UNICODE_STRING
+                {
+                    Length = (ushort)nameBytes,
+                    MaximumLength = (ushort)nameBytes,
+                    Buffer = namePtr,
+                },
+                UniqueProcessId = new IntPtr(e.Pid),
+                WorkingSetSize = (UIntPtr)e.WorkingSet,
+                ReadTransferCount = e.ReadBytes,
+                WriteTransferCount = e.WriteBytes,
+            };
+
+            System.Runtime.InteropServices.MemoryMarshal.Write(temp.AsSpan(offset, structSize), in info);
+            offset += stride;
+        }
+
+        System.Runtime.InteropServices.Marshal.Copy(temp, 0, dest, totalSize);
+        return 0;
+    }
+
+    [Fact]
+    public void SystemProcessInformation_tem_tamanho_compativel_com_ABI_do_Windows()
+    {
+        int expected = IntPtr.Size == 8 ? 256 : 184;
+        Assert.Equal(expected, ProcessSnapshotReader.SystemProcessInformationSize);
+    }
+
+    [Theory]
+    [InlineData("chrome.exe", "chrome")]
+    [InlineData("FFMPEG.EXE", "FFMPEG")]
+    [InlineData("Code.Exe", "Code")]
+    [InlineData("Registry", "Registry")]
+    [InlineData("Memory Compression", "Memory Compression")]
+    [InlineData("app.exe.host", "app.exe.host")]
+    [InlineData(".exe", "")]
+    public void StripExeSuffix_remove_apenas_sufixo_exe_sem_sensibilidade_a_caixa(string input, string expected)
+    {
+        Assert.Equal(expected, ProcessSnapshotReader.StripExeSuffix(input).ToString());
+    }
+
+    [Fact]
+    public void ParseMetrics_extrai_campos_remove_exe_e_filtra_pid_ate_4()
+    {
+        var entries = new[]
+        {
+            new SyntheticEntry(0, null, KernelTime: 999, UserTime: 999, WorkingSet: 4096, ReadBytes: 100, WriteBytes: 200),
+            new SyntheticEntry(4, "System", KernelTime: 500, UserTime: 100, WorkingSet: 8192, ReadBytes: 300, WriteBytes: 400),
+            new SyntheticEntry(-1, "invalid.exe", KernelTime: 10, UserTime: 10, WorkingSet: 100, ReadBytes: 1, WriteBytes: 1),
+            new SyntheticEntry(120, "chrome.exe", KernelTime: 3_000_000, UserTime: 7_000_000, WorkingSet: 256_000_000, ReadBytes: 1_000_000, WriteBytes: 2_500_000),
+            new SyntheticEntry(240, "FFMPEG.EXE", KernelTime: 1_500_000, UserTime: 500_000, WorkingSet: 64_000_000, ReadBytes: 500, WriteBytes: 700),
+            new SyntheticEntry(360, "Registry", KernelTime: 100, UserTime: 200, WorkingSet: 12_000_000, ReadBytes: 0, WriteBytes: 0),
+        };
+
+        var (_, length) = BuildSnapshot(entries, out var pin);
+        try
+        {
+            var metrics = ProcessSnapshotReader.ParseMetrics(pin.AddrOfPinnedObject(), length);
+            Assert.Equal(3, metrics.Count);
+
+            Assert.Equal(new ProcRaw(120, "chrome", 10_000_000, 256_000_000, 3_500_000), metrics[0]);
+            Assert.Equal(new ProcRaw(240, "FFMPEG", 2_000_000, 64_000_000, 1_200), metrics[1]);
+            Assert.Equal(new ProcRaw(360, "Registry", 300, 12_000_000, 0), metrics[2]);
+
+            // Compatibilidade com TopAppsCalc.Compute
+            var cur = new[]
+            {
+                metrics[0] with { CpuTicks = metrics[0].CpuTicks + 10_000_000, IoBytes = metrics[0].IoBytes + 20_000_000 },
+                metrics[1],
+                metrics[2],
+            };
+            var top = TopAppsCalc.Compute(metrics, cur, seconds: 2, cpuCount: 4);
+            Assert.Equal("chrome", Assert.Single(top.Cpu).Name);
+            Assert.Equal("chrome", Assert.Single(top.Disk).Name);
+            Assert.Equal("chrome", top.Memory[0].Name);
+        }
+        finally
+        {
+            pin.Free();
+        }
+    }
+
+    [Fact]
+    public void ParseProcessNames_caminha_snapshot_remove_exe_filtra_pid_e_casa_com_AutoMode()
+    {
+        var entries = new[]
+        {
+            new SyntheticEntry(0, null),
+            new SyntheticEntry(4, "System"),
+            new SyntheticEntry(100, "chrome.exe"),
+            new SyntheticEntry(101, "CHROME.EXE"),
+            new SyntheticEntry(200, "ffmpeg.Exe"),
+            new SyntheticEntry(300, ".exe"), // vazio após strip: ignorado
+            new SyntheticEntry(400, "Registry"),
+        };
+
+        var (_, length) = BuildSnapshot(entries, out var pin);
+        try
+        {
+            var names = ProcessSnapshotReader.ParseProcessNames(pin.AddrOfPinnedObject(), length);
+            Assert.Equal(["chrome", "CHROME", "ffmpeg", "Registry"], names);
+
+            var normalized = AutoMode.NormalizeSet(names);
+            Assert.Contains("chrome", normalized);
+            Assert.Contains("ffmpeg", normalized);
+            Assert.Contains("Registry", normalized);
+            Assert.DoesNotContain("System", normalized);
+        }
+        finally
+        {
+            pin.Free();
+        }
+    }
+
+    [Fact]
+    public void Parse_rejeita_offsets_e_ponteiros_malformados_sem_ler_memoria_fora_dos_limites()
+    {
+        Assert.Empty(ProcessSnapshotReader.ParseMetrics(IntPtr.Zero, 1024));
+        Assert.Empty(ProcessSnapshotReader.ParseProcessNames(IntPtr.Zero, 1024));
+
+        int structSize = ProcessSnapshotReader.SystemProcessInformationSize;
+
+        // 1. Buffer truncado menor que SYSTEM_PROCESS_INFORMATION
+        byte[] tiny = new byte[structSize - 1];
+        var tinyPin = System.Runtime.InteropServices.GCHandle.Alloc(tiny, System.Runtime.InteropServices.GCHandleType.Pinned);
+        try
+        {
+            Assert.Empty(ProcessSnapshotReader.ParseMetrics(tinyPin.AddrOfPinnedObject(), tiny.Length));
+            Assert.Empty(ProcessSnapshotReader.ParseProcessNames(tinyPin.AddrOfPinnedObject(), tiny.Length));
+        }
+        finally
+        {
+            tinyPin.Free();
+        }
+
+        // 2. NextEntryOffset estoura o tamanho do buffer: retorna apenas a primeira entrada válida e para.
+        var (bufOverflow, lenOverflow) = BuildSnapshot(
+            [new SyntheticEntry(100, "ok.exe", KernelTime: 10), new SyntheticEntry(200, "segundo.exe")],
+            out var pinOverflow);
+        try
+        {
+            var first = System.Runtime.InteropServices.MemoryMarshal.Read<ProcessSnapshotReader.SYSTEM_PROCESS_INFORMATION>(bufOverflow);
+            first.NextEntryOffset = (uint)(lenOverflow + 1024);
+            System.Runtime.InteropServices.MemoryMarshal.Write(bufOverflow, in first);
+
+            Assert.Equal("ok", Assert.Single(ProcessSnapshotReader.ParseMetrics(pinOverflow.AddrOfPinnedObject(), lenOverflow)).Name);
+            Assert.Equal("ok", Assert.Single(ProcessSnapshotReader.ParseProcessNames(pinOverflow.AddrOfPinnedObject(), lenOverflow)));
+        }
+        finally
+        {
+            pinOverflow.Free();
+        }
+
+        // 3. NextEntryOffset menor que sizeof(SYSTEM_PROCESS_INFORMATION): não entra em loop nem lê entrada sobreposta.
+        var (bufSmall, lenSmall) = BuildSnapshot(
+            [new SyntheticEntry(100, "ok.exe"), new SyntheticEntry(200, "segundo.exe")],
+            out var pinSmall);
+        try
+        {
+            var first = System.Runtime.InteropServices.MemoryMarshal.Read<ProcessSnapshotReader.SYSTEM_PROCESS_INFORMATION>(bufSmall);
+            first.NextEntryOffset = 8;
+            System.Runtime.InteropServices.MemoryMarshal.Write(bufSmall, in first);
+
+            Assert.Equal("ok", Assert.Single(ProcessSnapshotReader.ParseMetrics(pinSmall.AddrOfPinnedObject(), lenSmall)).Name);
+            Assert.Equal("ok", Assert.Single(ProcessSnapshotReader.ParseProcessNames(pinSmall.AddrOfPinnedObject(), lenSmall)));
+        }
+        finally
+        {
+            pinSmall.Free();
+        }
+
+        // 4. ImageName.Buffer fora dos limites (antes do início, após o fim, comprimento estourando fim e comprimento ímpar)
+        var (bufBadPtr, lenBadPtr) = BuildSnapshot(
+            [
+                new SyntheticEntry(101, "a.exe"),
+                new SyntheticEntry(102, "b.exe"),
+                new SyntheticEntry(103, "c.exe"),
+                new SyntheticEntry(104, "d.exe"),
+                new SyntheticEntry(105, "valido.exe"),
+            ],
+            out var pinBadPtr);
+        try
+        {
+            IntPtr baseAddr = pinBadPtr.AddrOfPinnedObject();
+            int offset = 0;
+
+            // Entrada 0: Buffer antes do início do snapshot
+            var e0 = System.Runtime.InteropServices.MemoryMarshal.Read<ProcessSnapshotReader.SYSTEM_PROCESS_INFORMATION>(bufBadPtr.AsSpan(offset));
+            e0.ImageName.Buffer = baseAddr - 16;
+            System.Runtime.InteropServices.MemoryMarshal.Write(bufBadPtr.AsSpan(offset), in e0);
+            offset += (int)e0.NextEntryOffset;
+
+            // Entrada 1: Buffer além do final do snapshot
+            var e1 = System.Runtime.InteropServices.MemoryMarshal.Read<ProcessSnapshotReader.SYSTEM_PROCESS_INFORMATION>(bufBadPtr.AsSpan(offset));
+            e1.ImageName.Buffer = baseAddr + lenBadPtr + 16;
+            System.Runtime.InteropServices.MemoryMarshal.Write(bufBadPtr.AsSpan(offset), in e1);
+            offset += (int)e1.NextEntryOffset;
+
+            // Entrada 2: Buffer dentro, mas Length ultrapassa o final do snapshot
+            var e2 = System.Runtime.InteropServices.MemoryMarshal.Read<ProcessSnapshotReader.SYSTEM_PROCESS_INFORMATION>(bufBadPtr.AsSpan(offset));
+            e2.ImageName.Buffer = baseAddr + lenBadPtr - 2;
+            e2.ImageName.Length = 16;
+            System.Runtime.InteropServices.MemoryMarshal.Write(bufBadPtr.AsSpan(offset), in e2);
+            offset += (int)e2.NextEntryOffset;
+
+            // Entrada 3: Length ímpar (UTF-16 inválido)
+            var e3 = System.Runtime.InteropServices.MemoryMarshal.Read<ProcessSnapshotReader.SYSTEM_PROCESS_INFORMATION>(bufBadPtr.AsSpan(offset));
+            e3.ImageName.Length = 5;
+            System.Runtime.InteropServices.MemoryMarshal.Write(bufBadPtr.AsSpan(offset), in e3);
+
+            Assert.Equal("valido", Assert.Single(ProcessSnapshotReader.ParseMetrics(baseAddr, lenBadPtr)).Name);
+            Assert.Equal("valido", Assert.Single(ProcessSnapshotReader.ParseProcessNames(baseAddr, lenBadPtr)));
+        }
+        finally
+        {
+            pinBadPtr.Free();
+        }
+    }
+
+    [Fact]
+    public void ReadMetrics_cresce_buffer_em_STATUS_INFO_LENGTH_MISMATCH_e_retorna_vazio_em_falha_persistente()
+    {
+        var entries = Enumerable.Range(10, 40)
+            .Select(pid => new SyntheticEntry(pid, $"app{pid}.exe", KernelTime: pid * 100, UserTime: pid * 50, WorkingSet: (ulong)pid * 1024))
+            .ToArray();
+
+        int calls = 0;
+        var reader = new ProcessSnapshotReader(
+            (int infoClass, IntPtr buffer, int length, out int returnLength) =>
+            {
+                Assert.Equal(ProcessSnapshotReader.SystemProcessInformation, infoClass);
+                calls++;
+                return WriteSnapshotInto(entries, buffer, length, out returnLength);
+            },
+            initialBufferSize: 4096); // menor que 40 * ~272 bytes -> força retry
+
+        var first = reader.ReadMetrics();
+        Assert.Equal(40, first.Count);
+        Assert.Equal(2, calls); // 1 mismatch + 1 sucesso
+
+        // Próxima chamada já usa o tamanho lembrado: exatamente 1 chamada
+        calls = 0;
+        var second = reader.ReadMetrics();
+        Assert.Equal(40, second.Count);
+        Assert.Equal(1, calls);
+
+        // Falha persistente de STATUS_INFO_LENGTH_MISMATCH respeita MaxRetries e devolve vazio
+        int mismatchCalls = 0;
+        var alwaysMismatch = new ProcessSnapshotReader(
+            (int _, IntPtr _, int length, out int returnLength) =>
+            {
+                mismatchCalls++;
+                returnLength = length + 4096;
+                return ProcessSnapshotReader.StatusInfoLengthMismatch;
+            },
+            initialBufferSize: 4096);
+
+        Assert.Empty(alwaysMismatch.ReadMetrics());
+        Assert.Equal(ProcessSnapshotReader.MaxRetries, mismatchCalls);
+
+        // Outro erro NTSTATUS (ex.: STATUS_ACCESS_DENIED) devolve vazio na primeira tentativa sem retry
+        int errorCalls = 0;
+        var accessDenied = new ProcessSnapshotReader(
+            (int _, IntPtr _, int _, out int returnLength) =>
+            {
+                errorCalls++;
+                returnLength = 0;
+                return unchecked((int)0xC0000022);
+            });
+
+        Assert.Empty(accessDenied.ReadProcessNames());
+        Assert.Equal(1, errorCalls);
+    }
+
+    [Fact]
+    public void Diagnostico_300_processos_usa_uma_chamada_por_amostra_e_reutiliza_buffer_do_pool()
+    {
+        const int processCount = 300;
+        var entries = Enumerable.Range(100, processCount)
+            .Select(pid => new SyntheticEntry(
+                pid,
+                $"worker{pid % 25}.exe",
+                KernelTime: pid * 1_000,
+                UserTime: pid * 2_000,
+                WorkingSet: (ulong)pid * 4096,
+                ReadBytes: (ulong)pid * 512,
+                WriteBytes: (ulong)pid * 256))
+            .ToArray();
+
+        byte[] scratch = new byte[512 * 1024];
+        int queryCalls = 0;
+        var reader = new ProcessSnapshotReader(
+            (int _, IntPtr buffer, int length, out int returnLength) =>
+            {
+                queryCalls++;
+                return WriteSnapshotInto(entries, buffer, length, out returnLength, scratch);
+            });
+
+        // Aquecimento para estabilizar tamanho do buffer e pool
+        Assert.Equal(processCount, reader.ReadMetrics().Count);
+        Assert.Equal(processCount, reader.ReadProcessNames().Count);
+
+        queryCalls = 0;
+        long beforeMetrics = GC.GetAllocatedBytesForCurrentThread();
+        var metrics = reader.ReadMetrics();
+        long metricsAlloc = GC.GetAllocatedBytesForCurrentThread() - beforeMetrics;
+
+        Assert.Equal(processCount, metrics.Count);
+        Assert.Equal(1, queryCalls); // 1 chamada em vez de 1 + 4 * 300 = 1201 chamadas de kernel
+
+        queryCalls = 0;
+        long beforeNames = GC.GetAllocatedBytesForCurrentThread();
+        var names = reader.ReadProcessNames();
+        long namesAlloc = GC.GetAllocatedBytesForCurrentThread() - beforeNames;
+
+        Assert.Equal(processCount, names.Count);
+        Assert.Equal(1, queryCalls);
+
+        // O buffer do snapshot (256 KB alugado) é reutilizado do ArrayPool e não realocado por amostra.
+        // Apenas a lista de saída e as strings de nome (sem ".exe") são alocadas.
+        Assert.True(metricsAlloc < 64 * 1024, $"Alocação inesperada em ReadMetrics: {metricsAlloc} bytes");
+        Assert.True(namesAlloc < 64 * 1024, $"Alocação inesperada em ReadProcessNames: {namesAlloc} bytes");
+    }
+}
+
+
 

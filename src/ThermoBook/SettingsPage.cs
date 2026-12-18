@@ -434,14 +434,12 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
     /// <summary>Preenche a lista com os processos abertos (uma vez, ao abrir a lista; não é consulta de sensor).</summary>
     private void FillRunning()
     {
-        var processes = System.Diagnostics.Process.GetProcesses();
-        try
-        {
-            var names = processes.Select(p => p.ProcessName).Distinct(StringComparer.OrdinalIgnoreCase).Order(StringComparer.OrdinalIgnoreCase).ToArray();
-            ProgramName.Items.Clear();
-            ProgramName.Items.AddRange(names);
-        }
-        finally { foreach (var p in processes) p.Dispose(); }
+        var names = ProcessSnapshotReader.Shared.ReadProcessNames()
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Order(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+        ProgramName.Items.Clear();
+        ProgramName.Items.AddRange(names);
     }
 
     private void SetHotkeyStatus(string text, bool isError)
