@@ -518,53 +518,10 @@ internal sealed class IncrementalHistoryReader
         _lastSnapshot = null;
         _reloadGeneration++;
 
-        bool needsSort = false;
-        DateTime lastTime = DateTime.MinValue;
-        long totalBytes = 0;
-        int totalLines = 0;
-
-        for (var day = from.Date; day <= now.Date; day = day.AddDays(1))
-        {
-            string path = HistoryReader.PathFor(_dir, day);
-            DateTime writeUtc = TryGetLastWriteTimeUtc(path);
-            bool ok = HistoryReader.StreamFile(
-                path,
-                startOffset: 0,
-                from,
-                now,
-                _appendPoint,
-                ref _byteBuf,
-                ref _lineBuf,
-                ref _charBuf,
-                ref lastTime,
-                ref needsSort,
-                out long newOffset,
-                out long fileLength,
-                out long bytesRead,
-                out int linesParsed,
-                out bool hasFuturePoints,
-                out bool opened);
-
-            totalBytes += bytesRead;
-            totalLines += linesParsed;
-
-            if (ok && opened)
-            {
-                _files[day] = new FileCursor
-                {
-                    Offset = newOffset,
-                    LastLength = fileLength,
-                    LastWriteUtc = writeUtc,
-                    HasFuturePoints = hasFuturePoints,
-                };
-            }
-        }
+        bool needsSort = StreamDaysLocked(from, now, useExistingCursors: false);
 
         if (needsSort && _count > 1)
             Array.Sort(_buffer, _head, _count, HistoryPointTimeComparer.Instance);
-
-        LastRefreshBytesRead = totalBytes;
-        LastRefreshLinesParsed = totalLines;
     }
 
     private void IncrementalRefreshLocked(DateTime from, DateTime now)
@@ -589,6 +546,28 @@ internal sealed class IncrementalHistoryReader
         }
         _baseIndex += evicted;
 
+        bool needsSort = StreamDaysLocked(from, now, useExistingCursors: true);
+
+        if (needsSort && _count > 1)
+        {
+            // Ordenar in-place corromperia snapshots anteriores já publicados; copia para novo buffer antes de ordenar.
+            if (_hasPublishedBuffer)
+            {
+                var next = new HistoryPoint[Math.Max(InitialBufferCapacity, _count * 2)];
+                Array.Copy(_buffer, _head, next, 0, _count);
+                _buffer = next;
+                _head = 0;
+                _hasPublishedBuffer = false;
+            }
+            Array.Sort(_buffer, _head, _count, HistoryPointTimeComparer.Instance);
+            _baseIndex = 0;
+            _reloadGeneration++;
+            _lastSnapshot = null;
+        }
+    }
+
+    private bool StreamDaysLocked(DateTime from, DateTime now, bool useExistingCursors)
+    {
         bool needsSort = false;
         DateTime lastTime = _count > 0 ? _buffer[_head + _count - 1].Time : DateTime.MinValue;
         long totalBytes = 0;
@@ -597,8 +576,9 @@ internal sealed class IncrementalHistoryReader
         for (var day = from.Date; day <= now.Date; day = day.AddDays(1))
         {
             string path = HistoryReader.PathFor(_dir, day);
-            bool hasCursor = _files.TryGetValue(day, out var cursor);
-            long startOffset = hasCursor ? cursor.Offset : 0;
+            long startOffset = useExistingCursors && _files.TryGetValue(day, out var cursor)
+                ? cursor.Offset
+                : 0;
 
             DateTime writeUtc = TryGetLastWriteTimeUtc(path);
             bool ok = HistoryReader.StreamFile(
@@ -634,25 +614,9 @@ internal sealed class IncrementalHistoryReader
             }
         }
 
-        if (needsSort && _count > 1)
-        {
-            // Ordenar in-place corromperia snapshots anteriores já publicados; copia para novo buffer antes de ordenar.
-            if (_hasPublishedBuffer)
-            {
-                var next = new HistoryPoint[Math.Max(InitialBufferCapacity, _count * 2)];
-                Array.Copy(_buffer, _head, next, 0, _count);
-                _buffer = next;
-                _head = 0;
-                _hasPublishedBuffer = false;
-            }
-            Array.Sort(_buffer, _head, _count, HistoryPointTimeComparer.Instance);
-            _baseIndex = 0;
-            _reloadGeneration++;
-            _lastSnapshot = null;
-        }
-
         LastRefreshBytesRead = totalBytes;
         LastRefreshLinesParsed = totalLines;
+        return needsSort;
     }
 
     private void AppendPointLocked(HistoryPoint point)
