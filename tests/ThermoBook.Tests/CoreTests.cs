@@ -3982,6 +3982,8 @@ public class QuickPanelTests
     {
         using var painel = AbrirComPresets();
         var menu = Assert.IsType<ContextMenuStrip>(painel.BackgroundMenu);
+        // Sem fechamento automático: o motivo do fechamento vem só do teste, não de uma troca de foco do SO.
+        menu.AutoClose = false;
         var frio = Botao(painel, "Frio");
 
         Segundo(painel).PerformClick();
@@ -4003,11 +4005,14 @@ public class QuickPanelTests
     {
         using var painel = AbrirComPresets();
         var menu = Assert.IsType<ContextMenuStrip>(painel.BackgroundMenu);
+        // Sem fechamento automático: o motivo do fechamento vem só do teste, não de uma troca de foco do SO.
+        menu.AutoClose = false;
         painel.ActiveControl = Botao(painel, "Frio");
 
         Segundo(painel).PerformClick();
         Application.DoEvents();
-        menu.Close(ToolStripDropDownCloseReason.Keyboard);
+        painel.HandleBackgroundMenuClosed(ToolStripDropDownCloseReason.Keyboard, containsFocus: false, pointerInsidePanel: false);
+        menu.Close(ToolStripDropDownCloseReason.CloseCalled);
         Application.DoEvents();
 
         Assert.True(painel.Visible);
