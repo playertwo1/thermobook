@@ -313,110 +313,93 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
         switch (state.Kind)
         {
             case UpdateUiKind.Disabled:
-                UpdateStatus.Text = "Verificação automática desativada.";
-                UpdateStatus.ForeColor = Theme.Muted;
-                UpdateProgress.Visible = false;
-                UpdateProgress.Percent = 0;
-                CheckNow.Text = "Verificar agora";
-                CheckNow.Enabled = !installing;
-                UpdateNow.Text = "Atualizar agora";
-                UpdateNow.Visible = false;
-                UpdateNow.Enabled = false;
+                ApplyUpdateControls("Verificação automática desativada.", checkEnabled: !installing);
                 break;
 
             case UpdateUiKind.Idle:
-                UpdateStatus.Text = "Ainda não verificado.";
-                UpdateStatus.ForeColor = Theme.Muted;
-                UpdateProgress.Visible = false;
-                UpdateProgress.Percent = 0;
-                CheckNow.Text = "Verificar agora";
-                CheckNow.Enabled = !installing;
-                UpdateNow.Text = "Atualizar agora";
-                UpdateNow.Visible = false;
-                UpdateNow.Enabled = false;
+                ApplyUpdateControls("Ainda não verificado.", checkEnabled: !installing);
                 break;
 
             case UpdateUiKind.Checking:
-                UpdateStatus.Text = "Verificando atualizações...";
-                UpdateStatus.ForeColor = Theme.Muted;
-                UpdateProgress.Visible = false;
-                UpdateProgress.Percent = 0;
-                CheckNow.Text = "Verificar agora";
-                CheckNow.Enabled = false;
-                UpdateNow.Text = "Atualizar agora";
-                UpdateNow.Visible = false;
-                UpdateNow.Enabled = false;
+                ApplyUpdateControls("Verificando atualizações...", checkEnabled: false);
                 break;
 
             case UpdateUiKind.UpToDate:
-                UpdateStatus.Text = FormatUpToDate(state.CurrentVersion, state.CheckedAt);
-                UpdateStatus.ForeColor = Theme.Muted;
-                UpdateProgress.Visible = false;
-                UpdateProgress.Percent = 0;
-                CheckNow.Text = "Verificar agora";
-                CheckNow.Enabled = !installing;
-                UpdateNow.Text = "Atualizar agora";
-                UpdateNow.Visible = false;
-                UpdateNow.Enabled = false;
+                ApplyUpdateControls(FormatUpToDate(state.CurrentVersion, state.CheckedAt), checkEnabled: !installing);
                 break;
 
             case UpdateUiKind.Available:
-                UpdateStatus.Text = state.Info is { } available
-                    ? $"Versão {available.Version} disponível."
-                    : "Nova versão disponível.";
-                UpdateStatus.ForeColor = Theme.Accent;
-                UpdateProgress.Visible = false;
-                UpdateProgress.Percent = 0;
-                CheckNow.Text = "Verificar agora";
-                CheckNow.Enabled = !installing;
-                UpdateNow.Text = "Atualizar agora";
-                UpdateNow.Visible = true;
-                UpdateNow.Enabled = !installing;
+                ApplyUpdateControls(
+                    state.Info is { } available
+                        ? $"Versão {available.Version} disponível."
+                        : "Nova versão disponível.",
+                    checkEnabled: !installing,
+                    statusColor: Theme.Accent,
+                    updateVisible: true,
+                    updateEnabled: !installing);
                 break;
 
             case UpdateUiKind.CheckFailed:
-                UpdateStatus.Text = string.IsNullOrWhiteSpace(state.Error)
-                    ? "Não foi possível verificar atualizações."
-                    : state.Error;
-                UpdateStatus.ForeColor = Theme.TempHot;
-                UpdateProgress.Visible = false;
-                UpdateProgress.Percent = 0;
-                CheckNow.Text = "Tentar novamente";
-                CheckNow.Enabled = !installing;
-                UpdateNow.Text = "Atualizar agora";
-                UpdateNow.Visible = state.Info is not null;
-                UpdateNow.Enabled = state.Info is not null && !installing;
+                ApplyFailure("Não foi possível verificar atualizações.", checkText: "Tentar novamente");
                 break;
 
             case UpdateUiKind.Downloading:
                 int pct = Math.Clamp(state.ProgressPercent ?? 0, 0, 100);
-                UpdateStatus.Text = state.Info is { } downloading
-                    ? $"Versão {downloading.Version} disponível · Baixando atualização... {pct}%"
-                    : $"Baixando atualização... {pct}%";
-                UpdateStatus.ForeColor = Theme.Accent;
-                UpdateProgress.Percent = pct;
-                UpdateProgress.Visible = true;
-                CheckNow.Text = "Verificar agora";
-                CheckNow.Enabled = false;
-                UpdateNow.Text = $"Baixando {pct}%...";
-                UpdateNow.Visible = true;
-                UpdateNow.Enabled = false;
+                ApplyUpdateControls(
+                    state.Info is { } downloading
+                        ? $"Versão {downloading.Version} disponível · Baixando atualização... {pct}%"
+                        : $"Baixando atualização... {pct}%",
+                    checkEnabled: false,
+                    statusColor: Theme.Accent,
+                    progressVisible: true,
+                    progressPercent: pct,
+                    updateText: $"Baixando {pct}%...",
+                    updateVisible: true);
                 break;
 
             case UpdateUiKind.InstallFailed:
-                UpdateStatus.Text = string.IsNullOrWhiteSpace(state.Error)
-                    ? "Não foi possível instalar a atualização."
-                    : state.Error;
-                UpdateStatus.ForeColor = Theme.TempHot;
-                UpdateProgress.Visible = false;
-                UpdateProgress.Percent = 0;
-                CheckNow.Text = "Verificar agora";
-                CheckNow.Enabled = !installing;
-                UpdateNow.Text = "Atualizar agora";
-                UpdateNow.Visible = state.Info is not null;
-                UpdateNow.Enabled = state.Info is not null && !installing;
+                ApplyFailure("Não foi possível instalar a atualização.");
                 break;
         }
+
+        void ApplyFailure(string fallbackText, string checkText = "Verificar agora") =>
+            ApplyUpdateControls(
+                string.IsNullOrWhiteSpace(state.Error) ? fallbackText : state.Error,
+                checkEnabled: !installing,
+                statusColor: Theme.TempHot,
+                checkText: checkText,
+                updateVisible: state.Info is not null,
+                updateEnabled: state.Info is not null && !installing);
+    }
+
+    private void ApplyUpdateControls(
+        string statusText,
+        bool checkEnabled,
+        Color? statusColor = null,
+        bool progressVisible = false,
+        int progressPercent = 0,
+        string checkText = "Verificar agora",
+        string updateText = "Atualizar agora",
+        bool updateVisible = false,
+        bool updateEnabled = false)
+    {
+        UpdateStatus.Text = statusText;
+        UpdateStatus.ForeColor = statusColor ?? Theme.Muted;
+        if (progressVisible)
+        {
+            UpdateProgress.Percent = progressPercent;
+            UpdateProgress.Visible = true;
+        }
+        else
+        {
+            UpdateProgress.Visible = false;
+            UpdateProgress.Percent = progressPercent;
+        }
+        CheckNow.Text = checkText;
+        CheckNow.Enabled = checkEnabled;
+        UpdateNow.Text = updateText;
+        UpdateNow.Visible = updateVisible;
+        UpdateNow.Enabled = updateEnabled;
     }
 
     private static string FormatUpToDate(string? currentVersion, DateTime? checkedAt)
