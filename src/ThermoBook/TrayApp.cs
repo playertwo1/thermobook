@@ -1031,9 +1031,7 @@ internal sealed class TrayApp : ApplicationContext
         try
         {
             if (_settings.Auto is not { Enabled: true, Programs.Count: > 0 }) { _running = AutoMode.EmptyProcessSet; return; }
-            var processes = Process.GetProcesses();
-            try { _running = AutoMode.NormalizeSet(processes.Select(p => p.ProcessName)); }
-            finally { foreach (var p in processes) p.Dispose(); }
+            _running = AutoMode.NormalizeSet(ProcessSnapshotReader.Shared.ReadProcessNames());
         }
         catch (Exception ex) { Debug.WriteLine(ex); } // exceção no timer derrubaria o app
     }
