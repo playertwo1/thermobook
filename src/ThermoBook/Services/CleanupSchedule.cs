@@ -130,11 +130,8 @@ internal static class ScheduledCleanup
 
     internal static int RunScheduled() => RunScheduled(LogPath, () => Cleanup.Run(emptyRecycleBin: false), DateTime.Now);
 
-    internal static void WriteLog(string path, CleanupLog log)
-    {
-        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        File.WriteAllText(path, JsonSerializer.Serialize(log));
-    }
+    internal static void WriteLog(string path, CleanupLog log) =>
+        SettingsStore.WriteAtomic(path, JsonSerializer.Serialize(log));
 
     /// <summary>Último resultado, ou null se não houve limpeza agendada ou o arquivo está ilegível.</summary>
     internal static CleanupLog? ReadLog(string path)

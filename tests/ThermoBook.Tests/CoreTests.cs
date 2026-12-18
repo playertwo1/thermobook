@@ -148,6 +148,57 @@ public class SettingsStoreTests
         File.WriteAllText(path, """{ "Profile": "Frio" }""");
         Assert.Equal(new Settings("Frio", 90, 30, false), new SettingsStore(path).Load());
     }
+
+    [Fact]
+    public void Overwrite_is_atomic_and_leaves_no_temp_files()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "thermobook-tests", Guid.NewGuid().ToString("N"));
+        var path = Path.Combine(dir, "settings.json");
+        try
+        {
+            var store = new SettingsStore(path);
+            store.Save(new Settings(Profile: "Frio", AlertCelsius: 85));
+            store.Save(new Settings(Profile: "Alto", AlertCelsius: 95));
+
+            var loaded = store.Load();
+            Assert.Equal("Alto", loaded.Profile);
+            Assert.Equal(95, loaded.AlertCelsius);
+            Assert.Empty(Directory.GetFiles(dir, "*.tmp"));
+            Assert.Equal([path], Directory.GetFiles(dir));
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void Locked_file_gives_defaults()
+    {
+        var path = TempFile();
+        var store = new SettingsStore(path);
+        store.Save(new Settings(Profile: "Frio"));
+
+        using var lockStream = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+        Assert.Equal(new Settings(), store.Load());
+    }
+
+    [Fact]
+    public void WriteAtomic_cleans_up_temp_file_on_move_failure()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "thermobook-tests", Guid.NewGuid().ToString("N"));
+        var targetDir = Path.Combine(dir, "settings.json");
+        Directory.CreateDirectory(targetDir);
+        try
+        {
+            Assert.ThrowsAny<Exception>(() => SettingsStore.WriteAtomic(targetDir, "{}"));
+            Assert.Empty(Directory.GetFiles(dir, "*.tmp"));
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+    }
 }
 
 public class HotkeyTests
@@ -4266,6 +4317,28 @@ public class ScheduledCleanupTests
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         File.WriteAllText(path, "{ nao e json");
         Assert.Null(ScheduledCleanup.ReadLog(path));
+    }
+
+    [Fact]
+    public void WriteLog_substitui_limpeza_json_sem_deixar_temporarios()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "thermobook-tests", Guid.NewGuid().ToString("N"));
+        var path = Path.Combine(dir, "limpeza.json");
+        try
+        {
+            var t1 = new DateTime(2026, 11, 22, 12, 0, 5);
+            var t2 = new DateTime(2026, 11, 29, 12, 0, 10);
+            ScheduledCleanup.WriteLog(path, new(t1, TaskOutcome.Ok, "500 MB liberados"));
+            ScheduledCleanup.WriteLog(path, new(t2, TaskOutcome.Ok, "1,2 GB liberados"));
+
+            Assert.Equal(new CleanupLog(t2, TaskOutcome.Ok, "1,2 GB liberados"), ScheduledCleanup.ReadLog(path));
+            Assert.Empty(Directory.GetFiles(dir, "*.tmp"));
+            Assert.Equal([path], Directory.GetFiles(dir));
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
     }
 
     [Fact]
