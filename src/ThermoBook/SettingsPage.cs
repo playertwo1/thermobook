@@ -580,21 +580,8 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
         }
     }
 
-    private static string[] ReadRunningProcessNames()
-    {
-        var processes = System.Diagnostics.Process.GetProcesses();
-        try
-        {
-            var names = new List<string>(processes.Length);
-            foreach (var p in processes)
-            {
-                try { names.Add(p.ProcessName); }
-                catch (Exception ex) { System.Diagnostics.Debug.WriteLine(ex); }
-            }
-            return [.. names];
-        }
-        finally { foreach (var p in processes) p.Dispose(); }
-    }
+    private static List<string> ReadRunningProcessNames() =>
+        ProcessSnapshotReader.Shared.ReadProcessNames();
 
     private sealed class HotkeyBinding(
         TextBox input,

@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using System.Runtime.InteropServices;
 
 namespace ThermoBook.Services;
 
@@ -52,7 +51,7 @@ internal static class TopAppsCalc
 /// Amostra os processos em segundo plano, só enquanto alguém pede (o flyout aberto). Nunca roda na thread da interface;
 /// a UI lê <see cref="Latest"/>. Sem administrador: processos protegidos são ignorados.
 /// </summary>
-internal sealed partial class ProcessSampler : IDisposable
+internal sealed class ProcessSampler : IDisposable
 {
     private readonly object _gate = new();
     private readonly Func<List<ProcRaw>> _readProcesses;
@@ -124,34 +123,7 @@ internal sealed partial class ProcessSampler : IDisposable
         finally { Volatile.Write(ref _busy, 0); }
     }
 
-    private static List<ProcRaw> Read()
-    {
-        var list = new List<ProcRaw>(256);
-        foreach (var p in Process.GetProcesses())
-        {
-            try
-            {
-                if (p.Id <= 4) continue; // Idle e System
-                long mem = 0;
-                try { mem = p.WorkingSet64; } catch { /* processo acabou de sair */ }
-                IntPtr h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, p.Id);
-                long cpu = 0; ulong io = 0;
-                if (h != IntPtr.Zero)
-                {
-                    try
-                    {
-                        if (GetProcessTimes(h, out _, out _, out long kernel, out long user)) cpu = kernel + user;
-                        if (GetProcessIoCounters(h, out var c)) io = c.ReadTransferCount + c.WriteTransferCount;
-                    }
-                    finally { CloseHandle(h); }
-                }
-                list.Add(new ProcRaw(p.Id, p.ProcessName, cpu, mem, io));
-            }
-            catch (Exception ex) { Debug.WriteLine(ex); }
-            finally { p.Dispose(); }
-        }
-        return list;
-    }
+    private static List<ProcRaw> Read() => ProcessSnapshotReader.Shared.ReadMetrics();
 
     public void Dispose() => Dispose(_disposeDrainTimeoutMs);
 
@@ -186,27 +158,4 @@ internal sealed partial class ProcessSampler : IDisposable
         // Se o callback ainda roda após o limite, não descartamos o evento para evitar ObjectDisposedException na thread pool.
         return false;
     }
-
-    private const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct IO_COUNTERS
-    {
-        public ulong ReadOperationCount, WriteOperationCount, OtherOperationCount, ReadTransferCount, WriteTransferCount, OtherTransferCount;
-    }
-
-    [LibraryImport("kernel32.dll", SetLastError = true)]
-    private static partial IntPtr OpenProcess(uint access, [MarshalAs(UnmanagedType.Bool)] bool inherit, int pid);
-
-    [LibraryImport("kernel32.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool GetProcessTimes(IntPtr h, out long create, out long exit, out long kernel, out long user);
-
-    [LibraryImport("kernel32.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool GetProcessIoCounters(IntPtr h, out IO_COUNTERS counters);
-
-    [LibraryImport("kernel32.dll")]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool CloseHandle(IntPtr h);
 }
