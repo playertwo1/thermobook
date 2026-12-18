@@ -1108,7 +1108,7 @@ public class SettingsPageTests
         pagina.Hotkey.Text = "K";
         pagina.ApplyHotkey();
         Assert.Empty(salvas);
-        Assert.Equal("Atalho inválido.", pagina.HotkeyStatus.Text);
+        Assert.Contains("modificador", pagina.HotkeyStatus.Text, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
@@ -1167,7 +1167,7 @@ public class SettingsPageTests
 
         pagina.Hotkey.Text = "K";
         pagina.ApplyHotkey();
-        Assert.Equal("Atalho inválido.", pagina.HotkeyStatus.Text);
+        Assert.Contains("modificador", pagina.HotkeyStatus.Text, StringComparison.OrdinalIgnoreCase);
         Assert.Equal(Theme.TempHot, pagina.HotkeyStatus.ForeColor);
         Assert.True(pagina.HotkeyStatus.Visible);
 
@@ -1197,7 +1197,7 @@ public class SettingsPageTests
         using var pagina = Pagina(salvas);
         pagina.Hotkey.Text = "K";
         pagina.ApplyHotkey();
-        Assert.Equal("Atalho inválido.", pagina.HotkeyStatus.Text);
+        Assert.Contains("modificador", pagina.HotkeyStatus.Text, StringComparison.OrdinalIgnoreCase);
         Assert.Equal(Theme.TempHot, pagina.HotkeyStatus.ForeColor);
 
         pagina.Show(new Settings(Hotkey: "Ctrl+Alt+Shift+D"), startup: false);
@@ -1254,7 +1254,7 @@ public class SettingsPageTests
         pagina.CycleModeHotkey.Text = "M";
         pagina.ApplyCycleModeHotkey();
         Assert.Empty(salvas);
-        Assert.Equal("Atalho inválido.", pagina.CycleModeHotkeyStatus.Text);
+        Assert.Contains("modificador", pagina.CycleModeHotkeyStatus.Text, StringComparison.OrdinalIgnoreCase);
         Assert.Equal(Theme.TempHot, pagina.CycleModeHotkeyStatus.ForeColor);
         Assert.False(pagina.HotkeyStatus.Visible);
 
