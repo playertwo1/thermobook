@@ -23,7 +23,7 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
     internal const int ProgramsMaxWidth = 330;
     internal const int UpdateProgressMaxWidth = 420;
 
-    internal readonly CheckBox Pill, Startup, AutoCool, AutoOn, History, CheckUpdates, UpdateBeta;
+    internal readonly CheckBox Pill, ModeOsd, Startup, AutoCool, AutoOn, History, CheckUpdates, UpdateBeta;
     internal readonly Label UpdateStatus;
     internal readonly UpdateProgressBar UpdateProgress;
     internal readonly Button CheckNow, UpdateNow;
@@ -80,6 +80,10 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
         Pill.CheckedChanged += (_, _) => Change(s => s with { ShowPill = Pill.Checked });
         _list.Controls.Add(Pill);
         AddNote("Some sozinha quando um app está em tela cheia. Arraste para mudar de borda.");
+        ModeOsd = Theme.Check("Mostrar aviso na tela ao trocar de modo");
+        ModeOsd.CheckedChanged += (_, _) => Change(s => s with { ShowModeOsd = ModeOsd.Checked });
+        _list.Controls.Add(ModeOsd);
+        AddNote("Exibe brevemente o nome do modo ativo ao alternar por atalho ou no modo automático.");
 
         _list.Controls.Add(Theme.Header("Atalhos globais", _fonts));
 
@@ -280,6 +284,7 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
         {
             _shown = s;
             Pill.Checked = s.ShowPill;
+            ModeOsd.Checked = s.ShowModeOsd;
             AutoCool.Checked = s.AutoCool;
             History.Checked = s.History;
             CheckUpdates.Checked = s.CheckUpdates;
