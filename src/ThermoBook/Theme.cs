@@ -122,6 +122,13 @@ internal static partial class Theme
     internal const string DarkComboTheme = "DarkMode_CFD";
     internal const string DarkExplorerTheme = "DarkMode_Explorer";
 
+    /// <summary>Escala um valor lógico em pixels (base 96 DPI) para o DPI do monitor, com piso de 96 DPI.</summary>
+    internal static int Scale(int logicalPx, int deviceDpi)
+    {
+        int dpi = Math.Max(96, deviceDpi);
+        return (int)Math.Round(logicalPx * (dpi / 96.0), MidpointRounding.AwayFromZero);
+    }
+
     private static readonly DarkMenuRenderer MenuRenderer = new();
 
     /// <summary>Cor do anel de foco: <see cref="Accent"/> normalmente, ou <see cref="Fg"/> quando o botão já está destacado em <see cref="Accent"/>.</summary>
