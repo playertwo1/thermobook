@@ -14,6 +14,23 @@ internal enum PanelTab { Monitor, Modes, Tools, Settings }
 internal sealed partial class MainForm : Form
 {
     private const int HistoryLength = 60; // um ponto por segundo: o último minuto
+    private const int LimitLabelLogicalWidth = 48;
+    private const int LimitLabelLogicalHeight = 23;
+
+    internal readonly record struct BatteryReading(bool HasBattery, double Percent, bool Plugged, bool Charging, int SecondsLeft)
+    {
+        public static BatteryReading FromSystem()
+        {
+            var power = SystemInformation.PowerStatus;
+            bool hasBattery = !power.BatteryChargeStatus.HasFlag(BatteryChargeStatus.NoSystemBattery);
+            return new BatteryReading(
+                hasBattery,
+                hasBattery ? Math.Round(power.BatteryLifePercent * 100) : double.NaN,
+                power.PowerLineStatus == PowerLineStatus.Online,
+                power.BatteryChargeStatus.HasFlag(BatteryChargeStatus.Charging),
+                power.BatteryLifeRemaining);
+        }
+    }
 
     private static readonly Color Bg = Theme.Bg, CardBg = Theme.Raised, Fg = Theme.Fg, Dim = Theme.Muted;
     private static readonly uint[] TurboOrder = [0, 3, 1, 2, 4];
@@ -24,6 +41,8 @@ internal sealed partial class MainForm : Form
     private readonly Dictionary<PowerMode, Button> _profileButtons = [];
     private readonly ComboBox _turbo;
     private readonly TrackBar _limit;
+    private readonly Label _limitLabel;
+    private readonly Button _apply;
     private readonly Label _current, _status;
     private readonly Button[] _tabButtons = new Button[TabNames.Length];
     private readonly Control[] _pages;
@@ -35,12 +54,14 @@ internal sealed partial class MainForm : Form
     private readonly ToolTip _tip = new();
     private readonly Button _live, _day;
     private readonly Func<DateTime, IReadOnlyList<HistoryPoint>> _readHistory;
+    private readonly Func<BatteryReading> _readBattery;
     private DateTime _dayLoaded;
     private Snapshot? _latest;
     private DateTime _latestAt;
     private string? _sensorError;
     private string? _lastStatusToolTip;
     private bool _dirty;
+    private bool _lastBatteryAvailable;
     private FormWindowState _lastWindowState = FormWindowState.Normal;
     private bool _wasMonitorVisible;
 
@@ -52,10 +73,12 @@ internal sealed partial class MainForm : Form
     internal event Action? MonitorVisibilityChanged;
 
     internal int MinCardHistoryCount => Math.Min(Math.Min(_temp.HistoryCount, _cpu.HistoryCount),
-        Math.Min(Math.Min(_gpu.HistoryCount, _ram.HistoryCount), Math.Min(_disk.HistoryCount, _bat.HistoryCount)));
+        Math.Min(Math.Min(_gpu.HistoryCount, _ram.HistoryCount),
+            _lastBatteryAvailable ? Math.Min(_disk.HistoryCount, _bat.HistoryCount) : _disk.HistoryCount));
     internal int DiskHistoryCount => _disk.HistoryCount;
     internal int TempHistoryCount => _temp.HistoryCount;
     internal int RamHistoryCount => _ram.HistoryCount;
+    internal int BatteryHistoryCount => _bat.HistoryCount;
     internal string TempValueText => _temp.ValueText;
     internal string TempDetailText => _temp.DetailText;
     internal string CpuValueText => _cpu.ValueText;
@@ -64,10 +87,20 @@ internal sealed partial class MainForm : Form
     internal string DiskValueText => _disk.ValueText;
     internal string DiskDetailText => _disk.DetailText;
     internal string GpuDetailText => _gpu.DetailText;
+    internal string BatteryValueText => _bat.ValueText;
+    internal string BatteryDetailText => _bat.DetailText;
+    internal string TempLiveEmptyText => _temp.LiveEmptyDisplayText;
+    internal string BatteryLiveEmptyText => _bat.LiveEmptyDisplayText;
     internal string StatusText => _status.Text;
     internal Color StatusColor => _status.ForeColor;
     internal string? StatusToolTip => _tip.GetToolTip(_status);
     internal int StatusToolTipUpdateCount { get; private set; }
+    internal Size LimitLabelSize => _limitLabel.Size;
+    internal Font LimitLabelFont => _limitLabel.Font;
+    internal string CurrentPowerText => _current.Text;
+    internal Color CurrentPowerColor => _current.ForeColor;
+    internal Button ApplyButton => _apply;
+    internal ComboBox TurboCombo => _turbo;
     internal int TotalGraphSummaryFormats => _temp.SummaryFormatCount + _cpu.SummaryFormatCount +
         _gpu.SummaryFormatCount + _ram.SummaryFormatCount + _disk.SummaryFormatCount + _bat.SummaryFormatCount;
     internal int TotalGraphInvalidations => _temp.GraphInvalidationCount + _cpu.GraphInvalidationCount +
@@ -77,6 +110,7 @@ internal sealed partial class MainForm : Form
     internal Control TempGraph => _temp.GraphControl;
     internal Control CpuCard => _cpu;
     internal Control CpuGraph => _cpu.GraphControl;
+    internal Control BatteryGraph => _bat.GraphControl;
     internal (string Title, Color Color) TempCardMeta => (_temp.Title, _temp.CardColor);
     internal (string Title, Color Color) CpuCardMeta => (_cpu.Title, _cpu.CardColor);
     internal (string Title, Color Color) GpuCardMeta => (_gpu.Title, _gpu.CardColor);
@@ -138,9 +172,11 @@ internal sealed partial class MainForm : Form
 
     /// <param name="openFan">null quando o app Configurações Samsung não está instalado.</param>
     public MainForm(Action<PowerMode> applyMode, Action<uint, uint> applyPower, Action? openFan, Control tools, Control settings,
-        Func<DateTime, IReadOnlyList<HistoryPoint>>? readHistory = null, Action? openHistoryFolder = null)
+        Func<DateTime, IReadOnlyList<HistoryPoint>>? readHistory = null, Action? openHistoryFolder = null,
+        Func<BatteryReading>? readBattery = null)
     {
         _readHistory = readHistory ?? (now => HistoryReader.Last24h(HistoryWriter.DefaultDir, now));
+        _readBattery = readBattery ?? BatteryReading.FromSystem;
         SuspendLayout();
         // Tamanhos em pixels de 96 DPI; o WinForms escala para o DPI do monitor (PerMonitorV2 no csproj).
         AutoScaleDimensions = new SizeF(96, 96);
@@ -206,12 +242,14 @@ internal sealed partial class MainForm : Form
             AutoSize = false, Width = 200, Height = 34, BackColor = Bg, Margin = new Padding(4, 6, 0, 0),
             AccessibleName = "Limite da CPU em porcentagem",
         };
-        var limitLabel = Lbl("100%", Fg);
-        limitLabel.AutoSize = false;
-        limitLabel.Width = 48;
-        _limit.ValueChanged += (_, _) => limitLabel.Text = $"{_limit.Value}%";
-        var apply = Theme.Button("Aplicar", 90);
-        apply.Click += (_, _) =>
+        _limitLabel = Lbl("100%", Fg);
+        _limitLabel.AutoSize = false;
+        _limitLabel.Size = new Size(LimitLabelLogicalWidth, LimitLabelLogicalHeight);
+        _limit.ValueChanged += (_, _) => _limitLabel.Text = $"{_limit.Value}%";
+        _apply = Theme.Button("Aplicar", 90);
+        _apply.Enabled = _turbo.SelectedIndex >= 0;
+        _turbo.SelectedIndexChanged += (_, _) => _apply.Enabled = _turbo.SelectedIndex >= 0;
+        _apply.Click += (_, _) =>
         {
             if (_turbo.SelectedIndex >= 0) applyPower(TurboOrder[_turbo.SelectedIndex], (uint)_limit.Value);
         };
@@ -222,7 +260,7 @@ internal sealed partial class MainForm : Form
             WrapContents = true,
             Margin = new Padding(8, 0, 0, 0),
         };
-        advanced.Controls.AddRange([Lbl("Turbo Boost:"), _turbo, Lbl("Limite da CPU:"), _limit, limitLabel, apply]);
+        advanced.Controls.AddRange([Lbl("Turbo Boost:"), _turbo, Lbl("Limite da CPU:"), _limit, _limitLabel, _apply]);
         modes.Controls.Add(advanced);
         if (openFan is not null)
         {
@@ -301,6 +339,7 @@ internal sealed partial class MainForm : Form
 
         // Fill primeiro: o docking processa do último para o primeiro.
         Controls.AddRange([host, nav, _status]);
+        UpdateLimitLabelSize(96);
         ShowTab(PanelTab.Monitor);
         ResumeLayout(true);
         UpdateModesWrap();
@@ -409,7 +448,17 @@ internal sealed partial class MainForm : Form
             if (page is IDpiScalable scalable)
                 scalable.RescaleDpi(oldDpi, newDpi);
 
+        UpdateLimitLabelSize(newDpi);
         _updateModesWrap(true);
+    }
+
+    private void UpdateLimitLabelSize(int dpi)
+    {
+        float scale = dpi > 0 ? dpi / 96f : 1f;
+        var measured = TextRenderer.MeasureText("100%", _limitLabel.Font);
+        int width = Math.Max((int)Math.Ceiling(LimitLabelLogicalWidth * scale), measured.Width + 4);
+        int height = Math.Max((int)Math.Ceiling(LimitLabelLogicalHeight * scale), measured.Height + 2);
+        _limitLabel.Size = new Size(width, height);
     }
 
     protected override void Dispose(bool disposing)
@@ -454,11 +503,10 @@ internal sealed partial class MainForm : Form
         _disk.Record(s.DiskActive);
 
         PowerStatusReadCount++;
-        var power = SystemInformation.PowerStatus;
-        double bat = power.BatteryChargeStatus.HasFlag(BatteryChargeStatus.NoSystemBattery)
-            ? 0
-            : Math.Round(power.BatteryLifePercent * 100);
-        _bat.Record(bat);
+        var battery = _readBattery();
+        _lastBatteryAvailable = battery.HasBattery;
+        _bat.Record(battery.HasBattery ? battery.Percent : double.NaN);
+        _bat.SetLiveEmptyMessage(battery.HasBattery ? null : "Sem bateria");
 
         if (!IsMonitorVisible)
         {
@@ -466,14 +514,14 @@ internal sealed partial class MainForm : Form
             return;
         }
 
-        RenderSnapshot(s, power);
+        RenderSnapshot(s, battery);
     }
 
     /// <summary>Atualiza os cartões e redesenha os 6 gráficos imediatamente com a última leitura, se o Monitor estiver visível.</summary>
     public void RefreshMonitor()
     {
         if (!_dirty || _latest is not { } s || !IsMonitorVisible) return;
-        RenderSnapshot(s, SystemInformation.PowerStatus);
+        RenderSnapshot(s, _readBattery());
     }
 
     /// <summary>Atualiza o aviso de erro dos sensores na barra de status do painel (null limpa o aviso).</summary>
@@ -485,13 +533,13 @@ internal sealed partial class MainForm : Form
         UpdateStatusBar();
     }
 
-    private void RenderSnapshot(Snapshot s, PowerStatus power)
+    private void RenderSnapshot(Snapshot s, BatteryReading battery)
     {
         _dirty = false;
         if (s.TempMax is { } t)
             _temp.Render($"{t:0} °C", $"Sensores: {string.Join(" / ", s.Temps.Select(x => $"{x:0}°"))}  ({TempState(t)})", TrayIconRenderer.TempColor(t));
         else
-            _temp.Render("--", "Sensor indisponível", Theme.Muted);
+            _temp.Render("--", "Sensor indisponível", Theme.Muted, liveEmptyMessage: "Sensor indisponível");
 
         _cpu.Render($"{s.CpuUse:0}%", $"{s.CpuGHz:0.00} GHz  ({s.CpuPerf:0}% da base{(s.InTurbo ? ", em turbo" : "")})");
         _gpu.Render($"{s.Gpu:0}%", $"3D {s.Gpu3D:0}%   Vídeo {s.GpuVideo:0}%   Mem {Bytes(s.GpuMem)}" + (s.GpuTemp is { } g ? $"   {g:0} °C" : ""));
@@ -499,18 +547,16 @@ internal sealed partial class MainForm : Form
         if (s.RamPercent is { } ramPct)
             _ram.Render($"{ramPct:0}%", $"{Bytes(s.RamUsed)} de {Bytes(s.RamTotal)} em uso", Theme.Ram);
         else
-            _ram.Render("--", "Leitura indisponível", Theme.Muted);
+            _ram.Render("--", "Leitura indisponível", Theme.Muted, liveEmptyMessage: "Leitura indisponível");
 
-        _disk.Render(double.IsFinite(s.DiskActive) ? $"{s.DiskActive:0}%" : "--", $"Ler {Rate(s.DiskRead)}  Gravar {Rate(s.DiskWrite)}  C: {Bytes(s.CFree)} livre");
+        _disk.Render(double.IsFinite(s.DiskActive) ? $"{s.DiskActive:0}%" : "--",
+            $"Ler {Rate(s.DiskRead)}  Gravar {Rate(s.DiskWrite)}  C: {Bytes(s.CFree)} livre",
+            liveEmptyMessage: double.IsFinite(s.DiskActive) ? null : "Leitura indisponível");
 
-        if (power.BatteryChargeStatus.HasFlag(BatteryChargeStatus.NoSystemBattery))
-            _bat.Render("--", "Sem bateria");
+        if (!battery.HasBattery)
+            _bat.Render("--", "Sem bateria", liveEmptyMessage: "Sem bateria");
         else
-        {
-            double bat = Math.Round(power.BatteryLifePercent * 100);
-            _bat.Render($"{bat:0}%", BatteryText(power.PowerLineStatus == PowerLineStatus.Online,
-                power.BatteryChargeStatus.HasFlag(BatteryChargeStatus.Charging), power.BatteryLifeRemaining));
-        }
+            _bat.Render($"{battery.Percent:0}%", BatteryText(battery.Plugged, battery.Charging, battery.SecondsLeft));
 
         if (DayMode && DateTime.Now - _dayLoaded > TimeSpan.FromMinutes(1)) LoadDay(); // uma linha nova por minuto
         UpdateStatusBar();
@@ -550,15 +596,31 @@ internal sealed partial class MainForm : Form
         return true;
     }
 
+    /// <summary>Mostra um aviso na aba Modos quando a leitura do plano de energia falha.</summary>
+    public void ShowPowerError(string message)
+    {
+        string normalized = string.IsNullOrWhiteSpace(message)
+            ? "erro ao ler energia"
+            : message.Trim().Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)[0].Trim();
+        foreach (var (_, b) in _profileButtons) Theme.Highlight(b, false);
+        _current.ForeColor = Theme.TempWarm;
+        _current.Text = $"Aviso: erro ao ler plano de energia ({normalized}).";
+        _apply.Enabled = _turbo.SelectedIndex >= 0;
+    }
+
     /// <param name="syncControls">false durante a leitura periódica, para não desfazer o que o usuário está escolhendo.</param>
     public void ShowPower(uint turbo, uint limit, PowerMode? current, bool syncControls)
     {
         foreach (var (p, b) in _profileButtons) Theme.Highlight(b, p == current);
+        _current.ForeColor = Fg;
         _current.Text = $"Ativo agora: turbo {PowerService.TurboNames.GetValueOrDefault(turbo, turbo.ToString())}, limite {limit}%"
             + $" ({current?.Name ?? "Personalizado"})";
-        if (!syncControls) return;
-        _turbo.SelectedIndex = Array.IndexOf(TurboOrder, turbo);
-        _limit.Value = (int)Math.Clamp(limit, 50, 100);
+        if (syncControls || _turbo.SelectedIndex < 0)
+        {
+            _turbo.SelectedIndex = Array.IndexOf(TurboOrder, turbo);
+            _limit.Value = (int)Math.Clamp(limit, 50, 100);
+        }
+        _apply.Enabled = _turbo.SelectedIndex >= 0;
     }
 
     public static string Bytes(double b) => !double.IsFinite(b) ? "–" : b switch
@@ -596,7 +658,12 @@ internal sealed partial class MainForm : Form
         new() { Text = text, AutoSize = true, ForeColor = color ?? Dim, Margin = new Padding(4, 11, 4, 0) };
 
     /// <summary>Resumo em português para leitores de tela no gráfico ao vivo (1 min) ou 24 h.</summary>
-    internal static string FormatGraphSummary(string title, string unit, IReadOnlyList<double> live, IReadOnlyList<(DateTime Time, double Value)>? day)
+    internal static string FormatGraphSummary(
+        string title,
+        string unit,
+        IReadOnlyList<double> live,
+        IReadOnlyList<(DateTime Time, double Value)>? day,
+        string? emptyMessage = null)
     {
         if (day is not null)
         {
@@ -626,8 +693,9 @@ internal sealed partial class MainForm : Form
             last = v;
             liveCount++;
         }
+        string empty = string.IsNullOrWhiteSpace(emptyMessage) ? "aguardando leituras" : emptyMessage.Trim();
         return liveCount == 0
-            ? $"{title}, último minuto: aguardando leituras"
+            ? $"{title}, último minuto: {empty}"
             : $"{title}, último minuto: atual {last:0}{unit}, mínimo {liveMin:0}{unit}, máximo {liveMax:0}{unit} ({liveCount} leituras)";
     }
 
@@ -772,6 +840,7 @@ internal sealed partial class MainForm : Form
         private PointF[] _livePolyBuf = [];
         private DayBucket[] _dayBuckets = [];
         private readonly List<(PointF[] Line, PointF[] Poly)> _dayBufs = [];
+        private string? _liveEmptyMessage;
 
         public Card(string title, Color color, double min = 0, double max = 100)
         {
@@ -806,6 +875,10 @@ internal sealed partial class MainForm : Form
         public int GraphInvalidationCount => _graph.InvalidationCount;
         public int SummaryFormatCount { get; private set; }
         public Control GraphControl => _graph;
+        public string LiveEmptyDisplayText => string.IsNullOrWhiteSpace(_liveEmptyMessage) ? "Aguardando leituras..." : _liveEmptyMessage;
+
+        public void SetLiveEmptyMessage(string? message) =>
+            _liveEmptyMessage = string.IsNullOrWhiteSpace(message) ? null : message.Trim();
 
         public void RescaleDpi(int oldDpi, int newDpi)
         {
@@ -837,7 +910,7 @@ internal sealed partial class MainForm : Form
         private string FormatCurrentGraphSummary()
         {
             SummaryFormatCount++;
-            return FormatGraphSummary(_title, _unit, _history, _dayPoints);
+            return FormatGraphSummary(_title, _unit, _history, _dayPoints, _liveEmptyMessage);
         }
 
         public void Record(double v)
@@ -847,10 +920,11 @@ internal sealed partial class MainForm : Form
             if (_history.Count > HistoryLength) _history.RemoveAt(0);
         }
 
-        public void Render(string value, string detail, Color? color = null)
+        public void Render(string value, string detail, Color? color = null, string? liveEmptyMessage = null)
         {
             _value.Text = value;
             _detail.Text = detail;
+            SetLiveEmptyMessage(liveEmptyMessage);
             bool colorChanged = false;
             if (color is { } c)
             {
@@ -945,7 +1019,12 @@ internal sealed partial class MainForm : Form
             if (_dayPoints is not null) { DrawDay(g, w, h); return; }
 
             int n = _history.Count;
-            if (n < 2) return;
+            if (n < 2)
+            {
+                string empty = LiveEmptyDisplayText;
+                g.DrawString(empty, _dayFont, _dimBrush, (w - g.MeasureString(empty, _dayFont).Width) / 2, h / 2 - _dayFont.Height / 2);
+                return;
+            }
             if (_liveLineBuf.Length != n) _liveLineBuf = new PointF[n];
             if (_livePolyBuf.Length != n + 2) _livePolyBuf = new PointF[n + 2];
             FillLiveBuffers(_history, w, h, _min, _max, _liveLineBuf, _livePolyBuf);

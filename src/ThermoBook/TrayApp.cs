@@ -75,6 +75,7 @@ internal sealed class TrayApp : ApplicationContext
     private string? _shownTip;
     private string _profileLabel = "?";
     private uint? _turbo;
+    private bool _powerReadFailed;
     private readonly UiTickScheduler _tickScheduler = new(Environment.TickCount64);
     private bool _menuOpen;
     private bool _alertBalloonShown; // o clique no balão só troca de perfil se o balão for o do alerta
@@ -439,23 +440,46 @@ internal sealed class TrayApp : ApplicationContext
         catch (Exception ex) { ShowError($"Não consegui salvar as configurações: {ex.Message}"); }
     }
 
+    /// <summary>Executa a leitura do plano de energia e encaminha sucesso ou erro aos callbacks.</summary>
+    internal static bool RefreshPowerStateCore(
+        Func<PowerService.PowerState> readPower,
+        Action<PowerService.PowerState> onSuccess,
+        Action<string> onError)
+    {
+        try
+        {
+            onSuccess(readPower());
+            return true;
+        }
+        catch (Exception ex)
+        {
+            onError(ex.Message);
+            Debug.WriteLine(ex);
+            return false;
+        }
+    }
+
     /// <summary>Única leitura do sistema para a interface: lê o plano ativo e publica em <see cref="_modeState"/>.</summary>
     private void RefreshPowerState(bool syncControls = false)
     {
         _tickScheduler.MarkPowerRefreshed(Environment.TickCount64);
-        try
-        {
-            var power = PowerService.ReadCurrentState();
-            _modeState.Set(new ModeState(power.Mode, power.Turbo, power.Limit, BackgroundMode.IsOn(_settings), power.Mode is not null && power.Mode == _auto.Wanted));
-            // Sem mudança o evento não dispara; ao abrir o painel ou depois de aplicar, os controles precisam acompanhar mesmo assim.
-            if (syncControls) _panel.ShowPower(power.Turbo, power.Limit, power.Mode, true);
-        }
-        catch (Exception ex)
-        {
-            _profileLabel = "erro ao ler energia";
-            _turbo = null;
-            Debug.WriteLine(ex);
-        }
+        RefreshPowerStateCore(
+            PowerService.ReadCurrentState,
+            power =>
+            {
+                bool recovered = _powerReadFailed;
+                _powerReadFailed = false;
+                _modeState.Set(new ModeState(power.Mode, power.Turbo, power.Limit, BackgroundMode.IsOn(_settings), power.Mode is not null && power.Mode == _auto.Wanted));
+                // Sem mudança o evento não dispara; ao abrir o painel, depois de aplicar ou ao recuperar de erro, o painel precisa acompanhar mesmo assim.
+                if (syncControls || recovered) _panel.ShowPower(power.Turbo, power.Limit, power.Mode, syncControls);
+            },
+            error =>
+            {
+                _powerReadFailed = true;
+                _profileLabel = "erro ao ler energia";
+                _turbo = null;
+                _panel.ShowPowerError(error);
+            });
     }
 
     /// <summary>Todas as janelas que mostram o modo ou o segundo plano são atualizadas aqui, e só aqui.</summary>
