@@ -87,6 +87,8 @@ internal sealed class TrayApp : ApplicationContext
     private System.Threading.Timer _updateTimer = null!;
     private readonly object _updateCheckLock = new();
     private Task _updateCheckTask = Task.CompletedTask;
+    private long _updateCheckGeneration;
+    private CancellationTokenSource? _updateCheckCts;
     private Task _installTask = Task.CompletedTask;
     private bool _updateBalloonShown;
     private volatile bool _installing;
@@ -113,7 +115,7 @@ internal sealed class TrayApp : ApplicationContext
             : null;
         var tools = new ToolsPage(new(_settings.TweakBackup ?? []), b => SaveSettings(_settings with { TweakBackup = b }),
             getSchedule: () => _settings.CleanupAuto, setSchedule: s => SaveSettings(_settings with { CleanupAuto = s }));
-        _settingsPage = new SettingsPage(ChangeSettings, SetStartup, StartInstallUpdate, () => StartUpdateCheck(manual: true));
+        _settingsPage = new SettingsPage(ChangeSettings, SetStartup, StartInstallUpdate, () => StartUpdateCheck(manual: true, supersede: true));
         _updateState = InitialUpdateState(_settings, DateTime.Now, Application.ProductVersion);
         _panel = new MainForm(m => ApplyMode(m), (turbo, limit) => ApplyPower(turbo, limit), openFan, tools, _settingsPage);
         _panel.MonitorVisibilityChanged += SyncSensorPolling;
@@ -390,6 +392,8 @@ internal sealed class TrayApp : ApplicationContext
         }
         if (next.AlertCelsius != previous.AlertCelsius || next.AlertSeconds != previous.AlertSeconds)
             _alert = new TempAlert(next.AlertCelsius, TimeSpan.FromSeconds(next.AlertSeconds));
+        if (next.CheckUpdates != previous.CheckUpdates || next.UpdateBeta != previous.UpdateBeta)
+            InvalidateUpdateCheck();
         var updateChange = PrepareUpdateSettingsChange(previous, next, _installing, _update, _updateState);
         next = updateChange.AdjustedNext;
         _update = updateChange.NextUpdate;
@@ -399,7 +403,7 @@ internal sealed class TrayApp : ApplicationContext
         UpdatePillVisibility();
         SyncSensorPolling();
         SyncSettingsViews();
-        if (updateChange.TriggerCheck) StartUpdateCheck(manual: false);
+        if (updateChange.TriggerCheck) StartUpdateCheck(manual: false, supersede: true);
         return error;
     }
 
@@ -530,30 +534,106 @@ internal sealed class TrayApp : ApplicationContext
         }
     }
 
-    /// <summary>Inicia a procura de atualização (timer ou clique manual) e guarda a tarefa ativa para drenagem no encerramento.</summary>
-    private void StartUpdateCheck(bool manual = false)
+    private static void CancelSilently(CancellationTokenSource? cts)
     {
-        if (IsExiting || _installing) return;
-        lock (_updateCheckLock)
+        if (cts is null) return;
+        try { cts.Cancel(); }
+        catch (ObjectDisposedException) { }
+    }
+
+    /// <summary>Avança a geração e cancela a verificação em andamento sob o mesmo cadeado.</summary>
+    internal static long InvalidateUpdateCheck(object syncLock, ref long generation, ref CancellationTokenSource? activeCts)
+    {
+        CancellationTokenSource? previous;
+        long nextGeneration;
+        lock (syncLock)
         {
-            if (IsExiting || _installing) return;
-            if (!Volatile.Read(ref _updateCheckTask).IsCompleted) return;
-            Volatile.Write(ref _updateCheckTask, CheckForUpdateAsync(manual));
+            nextGeneration = Interlocked.Increment(ref generation);
+            previous = activeCts;
+            activeCts = null;
+        }
+        CancelSilently(previous);
+        return nextGeneration;
+    }
+
+    /// <summary>Tenta iniciar uma verificação de atualização; com <paramref name="supersede"/> ligado, cancela e substitui a anterior.</summary>
+    internal static bool TryStartUpdateCheck(
+        object syncLock,
+        ref Task activeTask,
+        ref long generation,
+        ref CancellationTokenSource? activeCts,
+        Func<bool> isBlocked,
+        bool supersede,
+        Func<long, CancellationTokenSource, Task> startCheck)
+    {
+        if (isBlocked()) return false;
+        CancellationTokenSource? previous;
+        lock (syncLock)
+        {
+            if (isBlocked()) return false;
+            if (!supersede && !Volatile.Read(ref activeTask).IsCompleted) return false;
+            long nextGeneration = Interlocked.Increment(ref generation);
+            previous = activeCts;
+            var checkCts = new CancellationTokenSource();
+            activeCts = checkCts;
+            Volatile.Write(ref activeTask, startCheck(nextGeneration, checkCts));
+        }
+        CancelSilently(previous);
+        return true;
+    }
+
+    /// <summary>Limpa a referência do <see cref="CancellationTokenSource"/> se ainda for o ativo e o descarta.</summary>
+    internal static void ReleaseUpdateCheckCts(object syncLock, ref CancellationTokenSource? activeCts, CancellationTokenSource checkCts)
+    {
+        lock (syncLock)
+        {
+            if (ReferenceEquals(activeCts, checkCts))
+                activeCts = null;
+        }
+        checkCts.Dispose();
+    }
+
+    /// <summary>Confere se o callback da interface ainda pertence à geração mais recente da verificação.</summary>
+    internal static bool IsCurrentUpdateCheckGeneration(long capturedGeneration, ref long currentGeneration) =>
+        capturedGeneration == Interlocked.Read(ref currentGeneration);
+
+    private void InvalidateUpdateCheck() =>
+        InvalidateUpdateCheck(_updateCheckLock, ref _updateCheckGeneration, ref _updateCheckCts);
+
+    /// <summary>Inicia a procura de atualização (timer, troca de configuração ou clique manual) e guarda a tarefa ativa para drenagem no encerramento.</summary>
+    private void StartUpdateCheck(bool manual = false, bool supersede = false) =>
+        TryStartUpdateCheck(
+            _updateCheckLock,
+            ref _updateCheckTask,
+            ref _updateCheckGeneration,
+            ref _updateCheckCts,
+            isBlocked: () => IsExiting || _installing,
+            supersede: supersede,
+            startCheck: (generation, checkCts) => CheckForUpdateAsync(manual, generation, checkCts));
+
+    /// <summary>Procura versão nova (respeitando intervalo diário se automático, ou imediatamente se manual); o resultado volta para a interface.</summary>
+    private async Task CheckForUpdateAsync(bool manual, long generation, CancellationTokenSource checkCts)
+    {
+        try
+        {
+            await RunUpdateCheckAsync(
+                () => IsExiting,
+                _shutdown,
+                () => _settings,
+                () => _installing,
+                (s, token) => UpdateService.CheckAsync(Application.ProductVersion, s.UpdateBeta, cancel: token),
+                result => PostToUi(() => OnUpdateChecked(result, manual, generation)),
+                manual: manual,
+                onChecking: () => PostToUi(() => OnUpdateChecking(generation)),
+                checkToken: checkCts.Token).ConfigureAwait(false);
+        }
+        finally
+        {
+            ReleaseUpdateCheckCts(_updateCheckLock, ref _updateCheckCts, checkCts);
         }
     }
 
-    /// <summary>Procura versão nova (respeitando intervalo diário se automático, ou imediatamente se manual); o resultado volta para a interface.</summary>
-    private Task CheckForUpdateAsync(bool manual) => RunUpdateCheckAsync(
-        () => IsExiting,
-        _shutdown,
-        () => _settings,
-        () => _installing,
-        (s, token) => UpdateService.CheckAsync(Application.ProductVersion, s.UpdateBeta, cancel: token),
-        result => PostToUi(() => OnUpdateChecked(result, manual)),
-        manual: manual,
-        onChecking: () => PostToUi(OnUpdateChecking));
-
-    /// <summary>Executa a procura de atualização respeitando o encerramento e tolerando descarte do <see cref="CancellationTokenSource"/>.</summary>
+    /// <summary>Executa a procura de atualização respeitando o encerramento e o cancelamento por verificação.</summary>
     internal static async Task RunUpdateCheckAsync(
         Func<bool> isExiting,
         CancellationTokenSource shutdown,
@@ -563,15 +643,26 @@ internal sealed class TrayApp : ApplicationContext
         Action<UpdateCheckResult> onChecked,
         DateTime? now = null,
         bool manual = false,
-        Action? onChecking = null)
+        Action? onChecking = null,
+        CancellationToken checkToken = default)
     {
-        if (isExiting()) return;
+        if (isExiting() || checkToken.IsCancellationRequested) return;
+        CancellationTokenSource? linked = null;
         CancellationToken token = default;
         try
         {
-            token = shutdown.Token;
+            var shutdownToken = shutdown.Token;
+            if (checkToken.CanBeCanceled)
+            {
+                linked = CancellationTokenSource.CreateLinkedTokenSource(shutdownToken, checkToken);
+                token = linked.Token;
+            }
+            else
+            {
+                token = shutdownToken;
+            }
             var s = getSettings();
-            if (isInstalling()) return;
+            if (isInstalling() || token.IsCancellationRequested) return;
             if (!manual && (!s.CheckUpdates || !UpdateService.Due(s.LastUpdateCheck, now ?? DateTime.Now))) return;
             onChecking?.Invoke();
             var result = await checkAsync(s, token).ConfigureAwait(false);
@@ -581,6 +672,10 @@ internal sealed class TrayApp : ApplicationContext
         catch (ObjectDisposedException) when (isExiting()) { }
         catch (OperationCanceledException) when (isExiting() || token.IsCancellationRequested) { }
         catch (Exception ex) { Debug.WriteLine(ex); } // nunca derruba o app
+        finally
+        {
+            linked?.Dispose();
+        }
     }
 
     /// <summary>Aguarda uma tarefa de fundo concluir dentro do orçamento limite do encerramento.</summary>
@@ -601,16 +696,18 @@ internal sealed class TrayApp : ApplicationContext
     internal static bool ShouldDisposeShutdown(bool timersDrained, bool updateCheckDrained, bool installDrained) =>
         timersDrained && updateCheckDrained && installDrained;
 
-    private void OnUpdateChecking()
+    private void OnUpdateChecking(long generation)
     {
         if (IsExiting || _panel.IsDisposed || _installing) return;
+        if (!IsCurrentUpdateCheckGeneration(generation, ref _updateCheckGeneration)) return;
         _updateState = UpdateUiState.Checking();
         ShowUpdate();
     }
 
-    private void OnUpdateChecked(UpdateCheckResult result, bool manual)
+    private void OnUpdateChecked(UpdateCheckResult result, bool manual, long generation)
     {
         if (IsExiting || _panel.IsDisposed || _installing) return;
+        if (!IsCurrentUpdateCheckGeneration(generation, ref _updateCheckGeneration)) return;
         var applied = ApplyUpdateCheckResult(_settings, result, DateTime.Now, Application.ProductVersion, manual, _update);
         _update = applied.NextUpdate;
         _updateState = applied.UiState;
@@ -1038,6 +1135,7 @@ internal sealed class TrayApp : ApplicationContext
         }
 
         _shutdown.Cancel();
+        InvalidateUpdateCheck();
         _timer.Stop();
         _timer.Dispose();
         _sensors.SnapshotUpdated -= OnSensorSnapshot;
