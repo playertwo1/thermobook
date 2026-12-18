@@ -3730,6 +3730,19 @@ public class QuickPanelTests
         return painel;
     }
 
+    private static QuickPanel AbrirComPresets(Action<TimeSpan?>? ativar = null, Action? desativar = null)
+    {
+        var painel = new QuickPanel(_ => { }, ativar ?? (_ => { }), desativar ?? (() => { }), () => { }, () => { }, () => { });
+        painel.Location = new Point(-3000, -3000); // mostra de verdade, mas fora da tela
+        painel.Show();
+        Application.DoEvents();
+        return painel;
+    }
+
+    private static void SimularDesativacao(QuickPanel painel) =>
+        typeof(Form).GetMethod("OnDeactivate", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
+            .Invoke(painel, [EventArgs.Empty]);
+
     private static IEnumerable<T> Descendants<T>(Control root) where T : Control
     {
         foreach (Control c in root.Controls)
@@ -3912,6 +3925,124 @@ public class QuickPanelTests
         var esperado = PowerService.Modes.Select(m => m.Name)
             .Concat(new[] { "Segundo plano", "Desligar tela", "Ferramentas", "Abrir painel completo" });
         Assert.Equal(esperado, botoes.OrderBy(b => b.TabIndex).Select(b => b.Text));
+    }
+
+    [Theory]
+    [InlineData(ToolStripDropDownCloseReason.AppFocusChange, false, false, nameof(QuickPanel.BackgroundMenuCloseAction.Hide))]
+    [InlineData(ToolStripDropDownCloseReason.AppFocusChange, true, true, nameof(QuickPanel.BackgroundMenuCloseAction.Hide))]
+    [InlineData(ToolStripDropDownCloseReason.AppClicked, false, false, nameof(QuickPanel.BackgroundMenuCloseAction.Hide))]
+    [InlineData(ToolStripDropDownCloseReason.AppClicked, true, false, nameof(QuickPanel.BackgroundMenuCloseAction.None))]
+    [InlineData(ToolStripDropDownCloseReason.AppClicked, false, true, nameof(QuickPanel.BackgroundMenuCloseAction.None))]
+    [InlineData(ToolStripDropDownCloseReason.AppClicked, true, true, nameof(QuickPanel.BackgroundMenuCloseAction.None))]
+    [InlineData(ToolStripDropDownCloseReason.Keyboard, false, false, nameof(QuickPanel.BackgroundMenuCloseAction.Reactivate))]
+    [InlineData(ToolStripDropDownCloseReason.ItemClicked, false, false, nameof(QuickPanel.BackgroundMenuCloseAction.Reactivate))]
+    [InlineData(ToolStripDropDownCloseReason.CloseCalled, false, false, nameof(QuickPanel.BackgroundMenuCloseAction.None))]
+    public void ClassifyBackgroundMenuClose_classifica_motivos_de_fechamento(
+        ToolStripDropDownCloseReason reason,
+        bool containsFocus,
+        bool pointerInsidePanel,
+        string expected) =>
+        Assert.Equal(
+            Enum.Parse<QuickPanel.BackgroundMenuCloseAction>(expected),
+            QuickPanel.ClassifyBackgroundMenuClose(reason, containsFocus, pointerInsidePanel));
+
+    [Fact]
+    public void Menu_segundo_plano_AppFocusChange_esconde_o_painel()
+    {
+        using var painel = AbrirComPresets();
+        var menu = Assert.IsType<ContextMenuStrip>(painel.BackgroundMenu);
+
+        Segundo(painel).PerformClick();
+        Application.DoEvents();
+        SimularDesativacao(painel);
+        Assert.True(painel.Visible);
+
+        menu.Close(ToolStripDropDownCloseReason.AppFocusChange);
+        Application.DoEvents();
+        Assert.False(painel.Visible);
+    }
+
+    [Fact]
+    public void Menu_segundo_plano_AppClicked_fora_do_painel_esconde_o_painel()
+    {
+        using var painel = AbrirComPresets();
+        var menu = Assert.IsType<ContextMenuStrip>(painel.BackgroundMenu);
+
+        Segundo(painel).PerformClick();
+        Application.DoEvents();
+        painel.HandleBackgroundMenuClosed(ToolStripDropDownCloseReason.AppClicked, containsFocus: false, pointerInsidePanel: false);
+        menu.Close(ToolStripDropDownCloseReason.CloseCalled);
+        Application.DoEvents();
+
+        Assert.False(painel.Visible);
+    }
+
+    [Fact]
+    public void Menu_segundo_plano_AppClicked_dentro_do_painel_mantem_visivel_sem_roubar_foco()
+    {
+        using var painel = AbrirComPresets();
+        var menu = Assert.IsType<ContextMenuStrip>(painel.BackgroundMenu);
+        // Sem fechamento automático: o motivo do fechamento vem só do teste, não de uma troca de foco do SO.
+        menu.AutoClose = false;
+        var frio = Botao(painel, "Frio");
+
+        Segundo(painel).PerformClick();
+        Application.DoEvents();
+        painel.ActiveControl = frio;
+        painel.HandleBackgroundMenuClosed(ToolStripDropDownCloseReason.AppClicked, containsFocus: false, pointerInsidePanel: true);
+        menu.Close(ToolStripDropDownCloseReason.CloseCalled);
+        Application.DoEvents();
+
+        Assert.True(painel.Visible);
+        Assert.Same(frio, painel.ActiveControl);
+
+        SimularDesativacao(painel);
+        Assert.False(painel.Visible);
+    }
+
+    [Fact]
+    public void Menu_segundo_plano_Keyboard_mantem_visivel_e_devolve_foco_ao_botao()
+    {
+        using var painel = AbrirComPresets();
+        var menu = Assert.IsType<ContextMenuStrip>(painel.BackgroundMenu);
+        // Sem fechamento automático: o motivo do fechamento vem só do teste, não de uma troca de foco do SO.
+        menu.AutoClose = false;
+        painel.ActiveControl = Botao(painel, "Frio");
+
+        Segundo(painel).PerformClick();
+        Application.DoEvents();
+        painel.HandleBackgroundMenuClosed(ToolStripDropDownCloseReason.Keyboard, containsFocus: false, pointerInsidePanel: false);
+        menu.Close(ToolStripDropDownCloseReason.CloseCalled);
+        Application.DoEvents();
+
+        Assert.True(painel.Visible);
+        Assert.Same(Segundo(painel), painel.ActiveControl);
+
+        SimularDesativacao(painel);
+        Assert.False(painel.Visible);
+    }
+
+    [Fact]
+    public void Menu_segundo_plano_ItemClicked_ativa_preset_mantem_visivel_e_permite_fechar_depois()
+    {
+        var duracoes = new List<TimeSpan?>();
+        using var painel = AbrirComPresets(ativar: duracoes.Add);
+        var menu = Assert.IsType<ContextMenuStrip>(painel.BackgroundMenu);
+        painel.ActiveControl = Botao(painel, "Frio");
+
+        Segundo(painel).PerformClick();
+        Application.DoEvents();
+        var primeiroItem = menu.Items.OfType<ToolStripMenuItem>().First();
+        menu.Close(ToolStripDropDownCloseReason.ItemClicked);
+        primeiroItem.PerformClick();
+        Application.DoEvents();
+
+        Assert.Equal([BackgroundMode.Presets[0].Duration], duracoes);
+        Assert.True(painel.Visible);
+        Assert.Same(Segundo(painel), painel.ActiveControl);
+
+        SimularDesativacao(painel);
+        Assert.False(painel.Visible);
     }
 }
 
