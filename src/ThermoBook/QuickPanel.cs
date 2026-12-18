@@ -124,7 +124,10 @@ internal sealed class QuickPanel : FloatingForm
         _background.AccessibleDescription = backgroundTip;
         _tip.SetToolTip(_background, backgroundTip);
 
+        const string screenTip = "Desliga o monitor sem suspender o PC. Mexer o mouse religa.";
         var screen = MakeButton("Desligar tela", actionMinSize, actionMargin, tabIndex++, _smallFont);
+        screen.AccessibleDescription = screenTip;
+        _tip.SetToolTip(screen, screenTip);
         screen.Click += (_, _) => { Hide(); turnOffDisplay(); };
 
         const string toolsTip = "Limpeza e otimização (abre o painel completo na aba Ferramentas)";
@@ -190,6 +193,8 @@ internal sealed class QuickPanel : FloatingForm
         return b;
     }
 
+    internal string? GetToolTip(Control control) => _tip.GetToolTip(control);
+
     /// <summary>Formata o texto do botão de segundo plano no painel rápido.</summary>
     internal static string FormatBackgroundButtonText(bool background, DateTime? backgroundUntilUtc, DateTime? nowUtc = null)
     {
@@ -205,7 +210,13 @@ internal sealed class QuickPanel : FloatingForm
         _currentMode = current;
         _backgroundActive = background;
         _backgroundUntilUtc = background ? backgroundUntilUtc : null;
-        _modeCaption.Text = auto ? "Modo de energia · automático" : "Modo de energia";
+        _modeCaption.Text = (current is null, auto) switch
+        {
+            (true, true) => "Modo de energia · Personalizado · automático",
+            (true, false) => "Modo de energia · Personalizado",
+            (false, true) => "Modo de energia · automático",
+            (false, false) => "Modo de energia",
+        };
         foreach (var (m, b) in _modeButtons) Theme.Highlight(b, m == current);
         _background.Text = FormatBackgroundButtonText(background, _backgroundUntilUtc, nowUtc);
         Theme.Highlight(_background, background);

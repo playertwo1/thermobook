@@ -392,6 +392,148 @@ public class HotkeyTests
     }
 
     [Fact]
+    public void ReconcileHotkeys_tenta_novamente_atalho_nao_registrado_e_ignora_em_edicoes_nao_relacionadas()
+    {
+        var prev = new Settings(Hotkey: "Ctrl+Alt+D", CycleModeHotkey: "Ctrl+Alt+M", QuickPanelHotkey: "Ctrl+Alt+P");
+        HashSet<TrayApp.HotkeyAction> live = [TrayApp.HotkeyAction.CycleMode, TrayApp.HotkeyAction.QuickPanel];
+
+        List<(TrayApp.HotkeyAction Action, string? Text)> unrelatedCalls = [];
+        var (unrelatedResolved, unrelatedError) = TrayApp.ReconcileHotkeys(
+            prev,
+            prev with { AlertCelsius = 85 },
+            (a, t) => { unrelatedCalls.Add((a, t)); return true; },
+            isRegistered: live.Contains,
+            retryAction: null);
+        Assert.Null(unrelatedError);
+        Assert.Empty(unrelatedCalls);
+        Assert.Equal("Ctrl+Alt+D", unrelatedResolved.Hotkey);
+
+        List<(TrayApp.HotkeyAction Action, string? Text)> failedRetryCalls = [];
+        var (failedResolved, failedError) = TrayApp.ReconcileHotkeys(
+            prev,
+            prev,
+            (a, t) => { failedRetryCalls.Add((a, t)); return false; },
+            isRegistered: live.Contains,
+            retryAction: TrayApp.HotkeyAction.DisplayOff);
+        Assert.NotNull(failedError);
+        Assert.Contains("desativado", failedError);
+        Assert.Equal("", failedResolved.Hotkey);
+        Assert.Equal([(TrayApp.HotkeyAction.DisplayOff, "Ctrl+Alt+D")], failedRetryCalls);
+
+        List<(TrayApp.HotkeyAction Action, string? Text)> okRetryCalls = [];
+        var (okResolved, okError) = TrayApp.ReconcileHotkeys(
+            prev,
+            prev,
+            (a, t) => { okRetryCalls.Add((a, t)); return true; },
+            isRegistered: live.Contains,
+            retryAction: TrayApp.HotkeyAction.DisplayOff);
+        Assert.Null(okError);
+        Assert.Equal("Ctrl+Alt+D", okResolved.Hotkey);
+        Assert.Equal([(TrayApp.HotkeyAction.DisplayOff, "Ctrl+Alt+D")], okRetryCalls);
+    }
+
+    [Fact]
+    public void ReconcileHotkeys_limpa_atalho_quando_rollback_falha()
+    {
+        List<(TrayApp.HotkeyAction Action, string? Text)> calls = [];
+        var prev = new Settings(Hotkey: "Ctrl+Alt+D", CycleModeHotkey: "Ctrl+Alt+M", QuickPanelHotkey: "Ctrl+Alt+P");
+        var next = prev with { Hotkey = "Ctrl+Alt+K" };
+
+        var (resolved, error) = TrayApp.ReconcileHotkeys(
+            prev,
+            next,
+            (a, t) =>
+            {
+                calls.Add((a, t));
+                return string.IsNullOrWhiteSpace(t);
+            },
+            isRegistered: _ => true);
+
+        Assert.NotNull(error);
+        Assert.Contains("Ctrl+Alt+K", error);
+        Assert.Contains("Ctrl+Alt+D", error);
+        Assert.Contains("desativado", error);
+        Assert.Equal("", resolved.Hotkey);
+        Assert.Contains((TrayApp.HotkeyAction.DisplayOff, ""), calls);
+        Assert.Contains((TrayApp.HotkeyAction.DisplayOff, "Ctrl+Alt+K"), calls);
+        Assert.Contains((TrayApp.HotkeyAction.DisplayOff, "Ctrl+Alt+D"), calls);
+    }
+
+    [Fact]
+    public void ReconcileHotkeys_permite_reatribuir_atalho_de_slot_nao_registrado_e_limpa_duplicado_obsoleto()
+    {
+        var prev = new Settings(Hotkey: "Ctrl+Alt+D", CycleModeHotkey: "Ctrl+Alt+M", QuickPanelHotkey: "Ctrl+Alt+P");
+        var next = prev with { CycleModeHotkey = "alt+ctrl+d" };
+        HashSet<TrayApp.HotkeyAction> live = [TrayApp.HotkeyAction.CycleMode, TrayApp.HotkeyAction.QuickPanel];
+
+        var (resolved, error) = TrayApp.ReconcileHotkeys(
+            prev,
+            next,
+            (_, _) => true,
+            isRegistered: live.Contains);
+
+        Assert.Null(error);
+        Assert.Equal("alt+ctrl+d", resolved.CycleModeHotkey);
+        Assert.Equal("", resolved.Hotkey);
+        Assert.Equal("Ctrl+Alt+P", resolved.QuickPanelHotkey);
+    }
+
+    [Fact]
+    public void ReconcileHotkeys_permite_trocar_dois_atalhos_ativos_e_trata_falha_parcial_na_troca()
+    {
+        var prev = new Settings(Hotkey: "Ctrl+Alt+D", CycleModeHotkey: "Ctrl+Alt+M", QuickPanelHotkey: "Ctrl+Alt+P");
+        var swapped = prev with { Hotkey = "Ctrl+Alt+M", CycleModeHotkey = "Ctrl+Alt+D" };
+
+        Dictionary<TrayApp.HotkeyAction, string> registry = new()
+        {
+            [TrayApp.HotkeyAction.DisplayOff] = "Ctrl+Alt+D",
+            [TrayApp.HotkeyAction.CycleMode] = "Ctrl+Alt+M",
+            [TrayApp.HotkeyAction.QuickPanel] = "Ctrl+Alt+P",
+        };
+
+        bool SimulateRegister(TrayApp.HotkeyAction action, string? text, Func<TrayApp.HotkeyAction, string, bool>? allow = null)
+        {
+            registry.Remove(action);
+            if (string.IsNullOrWhiteSpace(text)) return true;
+            if (allow is not null && !allow(action, text)) return false;
+            if (registry.Values.Any(existing => HotkeyService.SameBinding(existing, text))) return false;
+            registry[action] = text;
+            return true;
+        }
+
+        var (okResolved, okError) = TrayApp.ReconcileHotkeys(
+            prev,
+            swapped,
+            (a, t) => SimulateRegister(a, t),
+            isRegistered: registry.ContainsKey);
+
+        Assert.Null(okError);
+        Assert.Equal("Ctrl+Alt+M", okResolved.Hotkey);
+        Assert.Equal("Ctrl+Alt+D", okResolved.CycleModeHotkey);
+        Assert.Equal("Ctrl+Alt+M", registry[TrayApp.HotkeyAction.DisplayOff]);
+        Assert.Equal("Ctrl+Alt+D", registry[TrayApp.HotkeyAction.CycleMode]);
+
+        // Falha no segundo slot durante a troca: o primeiro já tomou o atalho antigo do segundo, então o rollback falha e limpa o segundo.
+        registry[TrayApp.HotkeyAction.DisplayOff] = "Ctrl+Alt+D";
+        registry[TrayApp.HotkeyAction.CycleMode] = "Ctrl+Alt+M";
+        registry[TrayApp.HotkeyAction.QuickPanel] = "Ctrl+Alt+P";
+
+        var (partialResolved, partialError) = TrayApp.ReconcileHotkeys(
+            prev,
+            swapped,
+            (a, t) => SimulateRegister(a, t, (act, txt) => !(act == TrayApp.HotkeyAction.CycleMode && txt == "Ctrl+Alt+D")),
+            isRegistered: registry.ContainsKey);
+
+        Assert.NotNull(partialError);
+        Assert.Contains("Ctrl+Alt+D", partialError);
+        Assert.Contains("desativado", partialError);
+        Assert.Equal("Ctrl+Alt+M", partialResolved.Hotkey);
+        Assert.Equal("", partialResolved.CycleModeHotkey);
+        Assert.Equal("Ctrl+Alt+M", registry[TrayApp.HotkeyAction.DisplayOff]);
+        Assert.False(registry.ContainsKey(TrayApp.HotkeyAction.CycleMode));
+    }
+
+    [Fact]
     public void PlaceCentered_centraliza_e_limita_na_area_util()
     {
         var area = new Rectangle(100, 50, 1920, 1040);
@@ -979,6 +1121,42 @@ public class SettingsPageTests
         Assert.Equal("em uso", pagina.HotkeyStatus.Text);
         Assert.Equal(Theme.TempHot, pagina.HotkeyStatus.ForeColor);
         Assert.Equal(HotkeyService.Default, pagina.Hotkey.Text);
+    }
+
+    [Fact]
+    public void ApplyHotkey_usa_callback_direcionado_com_a_acao_certa()
+    {
+        List<TrayApp.HotkeyAction> retried = [];
+        int genericChanges = 0;
+        var atual = new Settings();
+        SettingsPage? pagina = null;
+        pagina = new SettingsPage(
+            edit =>
+            {
+                genericChanges++;
+                atual = edit(atual);
+                pagina!.Show(atual, startup: false);
+                return null;
+            },
+            _ => { },
+            applyHotkey: (action, edit) =>
+            {
+                retried.Add(action);
+                atual = edit(atual);
+                pagina!.Show(atual, startup: false);
+                return null;
+            });
+        pagina.Show(atual, startup: false);
+
+        pagina.ApplyHotkey();
+        pagina.ApplyCycleModeHotkey();
+        pagina.ApplyQuickPanelHotkey();
+        pagina.AlertCelsius.Value = 85;
+
+        Assert.Equal(
+            [TrayApp.HotkeyAction.DisplayOff, TrayApp.HotkeyAction.CycleMode, TrayApp.HotkeyAction.QuickPanel],
+            retried);
+        Assert.Equal(1, genericChanges);
     }
 
     [Fact]
@@ -3672,6 +3850,34 @@ public class QuickPanelTests
         Assert.Equal("Modo de energia · automático", Titulo().Text);
         painel.SetState(frio, false);
         Assert.Equal("Modo de energia", Titulo().Text);
+    }
+
+    [Fact]
+    public void SetState_mostra_Personalizado_quando_nenhum_modo_casa()
+    {
+        using var painel = Abrir();
+        Label Titulo() => Descendants<Label>(painel).Single(l => l.Text.StartsWith("Modo de energia"));
+
+        painel.SetState(null, false);
+        Assert.Equal("Modo de energia · Personalizado", Titulo().Text);
+        foreach (var m in PowerService.Modes)
+            Assert.Equal(Neutro, Botao(painel, m.Name).BackColor);
+
+        painel.SetState(null, false, auto: true);
+        Assert.Equal("Modo de energia · Personalizado · automático", Titulo().Text);
+        foreach (var m in PowerService.Modes)
+            Assert.Equal(Neutro, Botao(painel, m.Name).BackColor);
+    }
+
+    [Fact]
+    public void Desligar_tela_expoe_tooltip_e_descricao_acessivel()
+    {
+        const string esperado = "Desliga o monitor sem suspender o PC. Mexer o mouse religa.";
+        using var painel = Abrir();
+        var botao = Botao(painel, "Desligar tela");
+
+        Assert.Equal(esperado, botao.AccessibleDescription);
+        Assert.Equal(esperado, painel.GetToolTip(botao));
     }
 
     [Fact]
@@ -10254,6 +10460,183 @@ public class ProcessSnapshotReaderTests
         // Apenas a lista de saída e as strings de nome (sem ".exe") são alocadas.
         Assert.True(metricsAlloc < 64 * 1024, $"Alocação inesperada em ReadMetrics: {metricsAlloc} bytes");
         Assert.True(namesAlloc < 64 * 1024, $"Alocação inesperada em ReadProcessNames: {namesAlloc} bytes");
+    }
+}
+
+public class QuickPanelModesMonitorUiStateTests
+{
+    private static void PaintToBitmap(Control control)
+    {
+        int w = Math.Max(160, control.ClientSize.Width);
+        int h = Math.Max(80, control.ClientSize.Height);
+        using var bmp = new Bitmap(w, h);
+        using var g = Graphics.FromImage(bmp);
+        var paint = typeof(Control).GetMethod("OnPaint", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+        paint.Invoke(control, [new PaintEventArgs(g, new Rectangle(0, 0, w, h))]);
+    }
+
+    private static IEnumerable<T> Descendants<T>(Control root) where T : Control
+    {
+        foreach (Control c in root.Controls)
+        {
+            if (c is T match) yield return match;
+            foreach (var inner in Descendants<T>(c)) yield return inner;
+        }
+    }
+
+    [Fact]
+    public void MainForm_RescaleDpi_escala_limitLabel_para_caber_100_por_cento_em_150_e_200_dpi()
+    {
+        using var form = new MainForm(_ => { }, (_, _) => { }, openFan: null, new Panel(), new Panel(), _ => []);
+        var baseSize = form.LimitLabelSize;
+
+        form.RescaleDpi(96, 144);
+        Assert.True(form.LimitLabelSize.Width >= 72, $"Largura em 144 DPI insuficiente: {form.LimitLabelSize.Width}");
+        Assert.True(form.LimitLabelSize.Height >= 35, $"Altura em 144 DPI insuficiente: {form.LimitLabelSize.Height}");
+
+        form.RescaleDpi(96, 192);
+        using var font200 = Theme.DpiFontSet.RescaleFont(form.LimitLabelFont, 2f);
+        var measured200 = TextRenderer.MeasureText("100%", font200);
+        Assert.True(form.LimitLabelSize.Width >= 96, $"Largura em 192 DPI insuficiente: {form.LimitLabelSize.Width}");
+        Assert.True(form.LimitLabelSize.Height >= 46, $"Altura em 192 DPI insuficiente: {form.LimitLabelSize.Height}");
+        Assert.True(form.LimitLabelSize.Width >= measured200.Width, $"100% cortado em 200% DPI: {form.LimitLabelSize.Width} < {measured200.Width}");
+        Assert.True(form.LimitLabelSize.Height >= measured200.Height, $"Altura cortada em 200% DPI: {form.LimitLabelSize.Height} < {measured200.Height}");
+        Assert.True(form.LimitLabelSize.Width > baseSize.Width);
+    }
+
+    [Fact]
+    public void MainForm_ShowPowerError_mostra_aviso_limpa_destaques_e_desabilita_Aplicar_ate_selecao_valida()
+    {
+        using var form = new MainForm(_ => { }, (_, _) => { }, openFan: null, new Panel(), new Panel(), _ => []);
+        var frio = PowerService.ModeByName("Frio")!;
+
+        // Antes de qualquer leitura, TurboCombo não tem seleção e Aplicar fica desabilitado.
+        Assert.Equal(-1, form.TurboCombo.SelectedIndex);
+        Assert.False(form.ApplyButton.Enabled);
+
+        // Em erro inicial: aviso em âmbar, nenhum modo destacado e Aplicar desabilitado.
+        form.ShowPowerError("Acesso negado ao plano ativo\ndetalhe interno");
+        Assert.Equal(Theme.TempWarm, form.CurrentPowerColor);
+        Assert.Contains("Aviso:", form.CurrentPowerText);
+        Assert.Contains("Acesso negado ao plano ativo", form.CurrentPowerText);
+        Assert.DoesNotContain("detalhe interno", form.CurrentPowerText);
+        Assert.False(form.ApplyButton.Enabled);
+        foreach (var m in PowerService.Modes)
+        {
+            var btn = Descendants<Button>(form).Single(b => b.Text == m.Name);
+            Assert.Equal(Theme.Raised, btn.BackColor);
+        }
+
+        // Selecionar manualmente um item válido no ComboBox reabilita Aplicar.
+        form.TurboCombo.SelectedIndex = 0;
+        Assert.True(form.ApplyButton.Enabled);
+
+        // ShowPower restaura cor normal, destaca o modo e mantém Aplicar habilitado.
+        form.ShowPower(frio.Turbo, frio.CpuMax, frio, syncControls: true);
+        Assert.Equal(Theme.Fg, form.CurrentPowerColor);
+        Assert.Contains("Ativo agora:", form.CurrentPowerText);
+        Assert.True(form.ApplyButton.Enabled);
+        Assert.Equal(Theme.Accent, Descendants<Button>(form).Single(b => b.Text == frio.Name).BackColor);
+
+        // Novo erro após modo destacado limpa destaques de presets e volta para âmbar.
+        form.ShowPowerError("Falha temporária");
+        Assert.Equal(Theme.TempWarm, form.CurrentPowerColor);
+        foreach (var m in PowerService.Modes)
+            Assert.Equal(Theme.Raised, Descendants<Button>(form).Single(b => b.Text == m.Name).BackColor);
+
+        // Recuperação via ShowPower com syncControls: false restaura cor normal.
+        form.ShowPower(frio.Turbo, frio.CpuMax, frio, syncControls: false);
+        Assert.Equal(Theme.Fg, form.CurrentPowerColor);
+        Assert.True(form.ApplyButton.Enabled);
+    }
+
+    [Fact]
+    public void TrayApp_RefreshPowerStateCore_propaga_excecao_para_onError_e_recupera_no_sucesso()
+    {
+        string? capturedError = null;
+        PowerService.PowerState? capturedState = null;
+
+        bool failed = TrayApp.RefreshPowerStateCore(
+            readPower: () => throw new InvalidOperationException("Falha no PowerReadACValueIndex"),
+            onSuccess: s => capturedState = s,
+            onError: err => capturedError = err);
+
+        Assert.False(failed);
+        Assert.Null(capturedState);
+        Assert.Equal("Falha no PowerReadACValueIndex", capturedError);
+
+        var expected = new PowerService.PowerState(PowerService.ModeByName("Frio"), 0, 100, 75, 5);
+        bool ok = TrayApp.RefreshPowerStateCore(
+            readPower: () => expected,
+            onSuccess: s => capturedState = s,
+            onError: _ => Assert.Fail("Não deveria chamar onError em leitura válida"));
+
+        Assert.True(ok);
+        Assert.Equal(expected, capturedState);
+    }
+
+    [Fact]
+    public void MainForm_NoSystemBattery_nao_grava_zero_exibe_Sem_bateria_e_nao_anuncia_zero_por_cento()
+    {
+        var semBateria = new MainForm.BatteryReading(HasBattery: false, Percent: double.NaN, Plugged: true, Charging: false, SecondsLeft: -1);
+        using var form = new MainForm(_ => { }, (_, _) => { }, openFan: null, new Panel(), new Panel(), _ => [], readBattery: () => semBateria);
+        form.Show();
+
+        var s1 = new Snapshot(25, 2.4, 95, 10, 8, 2, 1e9, 8e9, 16e9, 5, 1e6, 2e6, 400e9, [55]);
+        var s2 = s1 with { CpuUse = 30, Temps = [56] };
+        form.Push(s1);
+        form.Push(s2);
+
+        Assert.Equal(0, form.BatteryHistoryCount);
+        Assert.Equal(2, form.MinCardHistoryCount);
+        Assert.Equal("--", form.BatteryValueText);
+        Assert.Equal("Sem bateria", form.BatteryDetailText);
+        Assert.Equal("Sem bateria", form.BatteryLiveEmptyText);
+
+        string summary = form.BatteryGraph.AccessibilityObject.Name ?? "";
+        Assert.Contains("Sem bateria", summary);
+        Assert.DoesNotContain("0%", summary);
+
+        PaintToBitmap(form.BatteryGraph);
+    }
+
+    [Fact]
+    public void MainForm_FormatGraphSummary_anuncia_motivo_quando_nao_ha_leituras_ao_vivo()
+    {
+        Assert.Equal("Bateria, último minuto: Sem bateria",
+            MainForm.FormatGraphSummary("Bateria", "%", [], null, "Sem bateria"));
+        Assert.Equal("Temperatura, último minuto: Sensor indisponível",
+            MainForm.FormatGraphSummary("Temperatura", " °C", [], null, "Sensor indisponível"));
+        Assert.Equal("Temperatura, último minuto: aguardando leituras",
+            MainForm.FormatGraphSummary("Temperatura", " °C", [], null));
+        Assert.Contains("atual 58 °C",
+            MainForm.FormatGraphSummary("Temperatura", " °C", [50, 58], null, "Sensor indisponível"));
+    }
+
+    [Fact]
+    public void MainForm_grafico_ao_vivo_com_menos_de_duas_leituras_exibe_estado_vazio_e_repinta_sem_erro()
+    {
+        using var form = new MainForm(_ => { }, (_, _) => { }, openFan: null, new Panel(), new Panel(), _ => []);
+        form.Show();
+
+        // 0 leituras: texto padrão de espera.
+        Assert.Equal(0, form.TempHistoryCount);
+        Assert.Equal("Aguardando leituras...", form.TempLiveEmptyText);
+        PaintToBitmap(form.TempGraph);
+
+        // Sensor de temperatura ausente: texto específico do motivo.
+        var semTemp = new Snapshot(20, 2.4, 95, 5, 5, 0, 1e9, 8e9, 16e9, 3, 1e5, 2e5, 200e9, []);
+        form.Push(semTemp);
+        Assert.Equal(0, form.TempHistoryCount);
+        Assert.Equal("Sensor indisponível", form.TempLiveEmptyText);
+        Assert.Contains("Sensor indisponível", form.TempGraph.AccessibilityObject.Name);
+        PaintToBitmap(form.TempGraph);
+
+        // 1 leitura válida: ainda < 2 pontos, volta para texto de espera.
+        form.Push(semTemp with { Temps = [52] });
+        Assert.Equal(1, form.TempHistoryCount);
+        Assert.Equal("Aguardando leituras...", form.TempLiveEmptyText);
+        PaintToBitmap(form.TempGraph);
     }
 }
 

@@ -9,6 +9,7 @@ namespace ThermoBook;
 internal sealed class SettingsPage : UserControl, IDpiScalable
 {
     private readonly Func<Func<Settings, Settings>, string?> _change;
+    private readonly Func<TrayApp.HotkeyAction, Func<Settings, Settings>, string?>? _applyHotkey;
     private readonly Theme.DpiFontSet _fonts = new();
     private readonly FlowLayoutPanel _list;
     private readonly List<Label> _wrapLabels = [];
@@ -41,9 +42,16 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
     /// <param name="setStartup">Liga/desliga a Run key (não fica no settings.json).</param>
     /// <param name="installUpdate">Inicia o download e a instalação da atualização disponível.</param>
     /// <param name="checkUpdate">Dispara uma verificação manual de atualização ignorando o intervalo diário.</param>
-    public SettingsPage(Func<Func<Settings, Settings>, string?> change, Action<bool> setStartup, Action? installUpdate = null, Action? checkUpdate = null)
+    /// <param name="applyHotkey">Aplica uma mudança de atalho indicando qual ação foi acionada (permite tentar novamente um atalho não registrado).</param>
+    public SettingsPage(
+        Func<Func<Settings, Settings>, string?> change,
+        Action<bool> setStartup,
+        Action? installUpdate = null,
+        Action? checkUpdate = null,
+        Func<TrayApp.HotkeyAction, Func<Settings, Settings>, string?>? applyHotkey = null)
     {
         _change = change;
+        _applyHotkey = applyHotkey;
         SuspendLayout();
         BackColor = Theme.Bg;
         ForeColor = Theme.Fg;
@@ -76,6 +84,7 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
         _list.Controls.Add(Theme.Header("Atalhos globais", _fonts));
 
         HotkeyBinding AddHotkeyRow(
+            TrayApp.HotkeyAction action,
             string caption,
             string accessibleName,
             Func<Settings, string> get,
@@ -100,7 +109,7 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
                 Margin = new Padding(12, 2, 3, 2),
                 Visible = false,
             };
-            var binding = new HotkeyBinding(input, apply, status, get, set);
+            var binding = new HotkeyBinding(action, input, apply, status, get, set);
             apply.Click += (_, _) => ApplyHotkeyBinding(binding);
             input.KeyDown += (_, e) => { if (e.KeyCode == Keys.Enter) { ApplyHotkeyBinding(binding); e.SuppressKeyPress = true; } };
             _list.Controls.Add(Theme.Row(input, apply));
@@ -109,9 +118,9 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
             return binding;
         }
 
-        _displayHotkey = AddHotkeyRow("Desligar a tela", "Atalho para desligar a tela", s => s.Hotkey, (s, v) => s with { Hotkey = v });
-        _cycleModeHotkey = AddHotkeyRow("Alternar modo de energia", "Atalho para alternar modo de energia", s => s.CycleModeHotkey, (s, v) => s with { CycleModeHotkey = v });
-        _quickPanelHotkey = AddHotkeyRow("Abrir/fechar painel rápido", "Atalho para abrir ou fechar o painel rápido", s => s.QuickPanelHotkey, (s, v) => s with { QuickPanelHotkey = v });
+        _displayHotkey = AddHotkeyRow(TrayApp.HotkeyAction.DisplayOff, "Desligar a tela", "Atalho para desligar a tela", s => s.Hotkey, (s, v) => s with { Hotkey = v });
+        _cycleModeHotkey = AddHotkeyRow(TrayApp.HotkeyAction.CycleMode, "Alternar modo de energia", "Atalho para alternar modo de energia", s => s.CycleModeHotkey, (s, v) => s with { CycleModeHotkey = v });
+        _quickPanelHotkey = AddHotkeyRow(TrayApp.HotkeyAction.QuickPanel, "Abrir/fechar painel rápido", "Atalho para abrir ou fechar o painel rápido", s => s.QuickPanelHotkey, (s, v) => s with { QuickPanelHotkey = v });
         _hotkeyBindings = [_displayHotkey, _cycleModeHotkey, _quickPanelHotkey];
         (Hotkey, HotkeyApply, HotkeyStatus) = (_displayHotkey.Input, _displayHotkey.Apply, _displayHotkey.Status);
         (CycleModeHotkey, CycleModeHotkeyApply, CycleModeHotkeyStatus) = (_cycleModeHotkey.Input, _cycleModeHotkey.Apply, _cycleModeHotkey.Status);
@@ -584,12 +593,14 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
         ProcessSnapshotReader.Shared.ReadProcessNames();
 
     private sealed class HotkeyBinding(
+        TrayApp.HotkeyAction action,
         TextBox input,
         Button apply,
         Label status,
         Func<Settings, string> get,
         Func<Settings, string, Settings> set)
     {
+        public TrayApp.HotkeyAction Action { get; } = action;
         public TextBox Input { get; } = input;
         public Button Apply { get; } = apply;
         public Label Status { get; } = status;
@@ -614,7 +625,9 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
             SetHotkeyStatus(binding, "Atalho inválido.", isError: true);
             return;
         }
-        string? error = _change(s => binding.Set(s, text));
+        string? error = _applyHotkey is not null
+            ? _applyHotkey(binding.Action, s => binding.Set(s, text))
+            : _change(s => binding.Set(s, text));
         if (error is not null)
             SetHotkeyStatus(binding, error, isError: true);
         else
