@@ -87,6 +87,8 @@ internal sealed class TrayApp : ApplicationContext
     private System.Threading.Timer _updateTimer = null!;
     private readonly object _updateCheckLock = new();
     private Task _updateCheckTask = Task.CompletedTask;
+    private long _updateCheckGeneration;
+    private CancellationTokenSource? _updateCheckCts;
     private Task _installTask = Task.CompletedTask;
     private bool _updateBalloonShown;
     private volatile bool _installing;
@@ -113,7 +115,7 @@ internal sealed class TrayApp : ApplicationContext
             : null;
         var tools = new ToolsPage(new(_settings.TweakBackup ?? []), b => SaveSettings(_settings with { TweakBackup = b }),
             getSchedule: () => _settings.CleanupAuto, setSchedule: s => SaveSettings(_settings with { CleanupAuto = s }));
-        _settingsPage = new SettingsPage(ChangeSettings, SetStartup, StartInstallUpdate, () => StartUpdateCheck(manual: true));
+        _settingsPage = new SettingsPage(ChangeSettings, SetStartup, StartInstallUpdate, () => StartUpdateCheck(manual: true, supersede: true));
         _updateState = InitialUpdateState(_settings, DateTime.Now, Application.ProductVersion);
         _panel = new MainForm(m => ApplyMode(m), (turbo, limit) => ApplyPower(turbo, limit), openFan, tools, _settingsPage);
         _panel.MonitorVisibilityChanged += SyncSensorPolling;
@@ -205,9 +207,14 @@ internal sealed class TrayApp : ApplicationContext
         _modeState.Changed += OnModeStateChanged; // antes da primeira leitura: todas as janelas recebem o estado inicial
         ReapplySavedProfile();
         if (BackgroundMode.IsOn(_settings)) ApplyBackground(); // continua ligado depois de fechar o app ou reiniciar o PC
-        _hotkeyWindow = new HotkeyWindow(DisplayService.TurnOff);
-        if (!_hotkeyWindow.Register(_settings.Hotkey))
-            ShowError($"Não consegui registrar o atalho {_settings.Hotkey} (já em uso ou inválido). O ThermoBook segue sem ele.");
+        _hotkeyWindow = new HotkeyWindow(new Dictionary<HotkeyAction, Action>
+        {
+            [HotkeyAction.DisplayOff] = DisplayService.TurnOff,
+            [HotkeyAction.CycleMode] = CyclePowerMode,
+            [HotkeyAction.QuickPanel] = ToggleQuickPanel,
+        });
+        if (RegisterInitialHotkeys(_settings, _hotkeyWindow.Register) is { } hotkeyError)
+            ShowError(hotkeyError);
         RefreshPowerState(syncControls: true);
         _sensors.SnapshotUpdated += OnSensorSnapshot;
         UpdatePillVisibility();
@@ -353,6 +360,27 @@ internal sealed class TrayApp : ApplicationContext
         catch (Exception ex) { ShowError($"Não consegui reaplicar o perfil {saved.Name}: {ex.Message}"); }
     }
 
+    /// <summary>Retorna o próximo modo de energia no catálogo; envolve de Máximo para Economia e começa em Economia quando Personalizado.</summary>
+    internal static PowerMode NextPowerMode(PowerMode? current)
+    {
+        var modes = PowerService.Modes;
+        if (current is null) return modes[0];
+        int index = Array.IndexOf(modes, current);
+        if (index < 0)
+        {
+            for (int i = 0; i < modes.Length; i++)
+                if (modes[i].Name == current.Name) { index = i; break; }
+        }
+        return index < 0 ? modes[0] : modes[(index + 1) % modes.Length];
+    }
+
+    private void CyclePowerMode()
+    {
+        if (IsExiting || _panel.IsDisposed) return;
+        var current = _modeState.State is { } state ? state.Mode : PowerService.Current();
+        ApplyMode(NextPowerMode(current));
+    }
+
     private bool ApplyMode(PowerMode mode) => Apply(mode.Name, () => PowerService.Apply(mode), mode.Name);
 
     /// <summary>Combinação personalizada (painel): não é reaplicada ao iniciar.</summary>
@@ -381,15 +409,12 @@ internal sealed class TrayApp : ApplicationContext
     {
         var previous = _settings;
         var next = edit(previous);
-        string? error = null;
-        if (next.Hotkey != previous.Hotkey && !_hotkeyWindow.Register(next.Hotkey))
-        {
-            error = $"Não consegui registrar {next.Hotkey} (já em uso por outro programa). Ficou o atalho anterior.";
-            _hotkeyWindow.Register(previous.Hotkey);
-            next = next with { Hotkey = previous.Hotkey };
-        }
+        var (resolved, error) = ReconcileHotkeys(previous, next, _hotkeyWindow.Register);
+        next = resolved;
         if (next.AlertCelsius != previous.AlertCelsius || next.AlertSeconds != previous.AlertSeconds)
             _alert = new TempAlert(next.AlertCelsius, TimeSpan.FromSeconds(next.AlertSeconds));
+        if (next.CheckUpdates != previous.CheckUpdates || next.UpdateBeta != previous.UpdateBeta)
+            InvalidateUpdateCheck();
         var updateChange = PrepareUpdateSettingsChange(previous, next, _installing, _update, _updateState);
         next = updateChange.AdjustedNext;
         _update = updateChange.NextUpdate;
@@ -399,7 +424,7 @@ internal sealed class TrayApp : ApplicationContext
         UpdatePillVisibility();
         SyncSensorPolling();
         SyncSettingsViews();
-        if (updateChange.TriggerCheck) StartUpdateCheck(manual: false);
+        if (updateChange.TriggerCheck) StartUpdateCheck(manual: false, supersede: true);
         return error;
     }
 
@@ -530,30 +555,106 @@ internal sealed class TrayApp : ApplicationContext
         }
     }
 
-    /// <summary>Inicia a procura de atualização (timer ou clique manual) e guarda a tarefa ativa para drenagem no encerramento.</summary>
-    private void StartUpdateCheck(bool manual = false)
+    private static void CancelSilently(CancellationTokenSource? cts)
     {
-        if (IsExiting || _installing) return;
-        lock (_updateCheckLock)
+        if (cts is null) return;
+        try { cts.Cancel(); }
+        catch (ObjectDisposedException) { }
+    }
+
+    /// <summary>Avança a geração e cancela a verificação em andamento sob o mesmo cadeado.</summary>
+    internal static long InvalidateUpdateCheck(object syncLock, ref long generation, ref CancellationTokenSource? activeCts)
+    {
+        CancellationTokenSource? previous;
+        long nextGeneration;
+        lock (syncLock)
         {
-            if (IsExiting || _installing) return;
-            if (!Volatile.Read(ref _updateCheckTask).IsCompleted) return;
-            Volatile.Write(ref _updateCheckTask, CheckForUpdateAsync(manual));
+            nextGeneration = Interlocked.Increment(ref generation);
+            previous = activeCts;
+            activeCts = null;
+        }
+        CancelSilently(previous);
+        return nextGeneration;
+    }
+
+    /// <summary>Tenta iniciar uma verificação de atualização; com <paramref name="supersede"/> ligado, cancela e substitui a anterior.</summary>
+    internal static bool TryStartUpdateCheck(
+        object syncLock,
+        ref Task activeTask,
+        ref long generation,
+        ref CancellationTokenSource? activeCts,
+        Func<bool> isBlocked,
+        bool supersede,
+        Func<long, CancellationTokenSource, Task> startCheck)
+    {
+        if (isBlocked()) return false;
+        CancellationTokenSource? previous;
+        lock (syncLock)
+        {
+            if (isBlocked()) return false;
+            if (!supersede && !Volatile.Read(ref activeTask).IsCompleted) return false;
+            long nextGeneration = Interlocked.Increment(ref generation);
+            previous = activeCts;
+            var checkCts = new CancellationTokenSource();
+            activeCts = checkCts;
+            Volatile.Write(ref activeTask, startCheck(nextGeneration, checkCts));
+        }
+        CancelSilently(previous);
+        return true;
+    }
+
+    /// <summary>Limpa a referência do <see cref="CancellationTokenSource"/> se ainda for o ativo e o descarta.</summary>
+    internal static void ReleaseUpdateCheckCts(object syncLock, ref CancellationTokenSource? activeCts, CancellationTokenSource checkCts)
+    {
+        lock (syncLock)
+        {
+            if (ReferenceEquals(activeCts, checkCts))
+                activeCts = null;
+        }
+        checkCts.Dispose();
+    }
+
+    /// <summary>Confere se o callback da interface ainda pertence à geração mais recente da verificação.</summary>
+    internal static bool IsCurrentUpdateCheckGeneration(long capturedGeneration, ref long currentGeneration) =>
+        capturedGeneration == Interlocked.Read(ref currentGeneration);
+
+    private void InvalidateUpdateCheck() =>
+        InvalidateUpdateCheck(_updateCheckLock, ref _updateCheckGeneration, ref _updateCheckCts);
+
+    /// <summary>Inicia a procura de atualização (timer, troca de configuração ou clique manual) e guarda a tarefa ativa para drenagem no encerramento.</summary>
+    private void StartUpdateCheck(bool manual = false, bool supersede = false) =>
+        TryStartUpdateCheck(
+            _updateCheckLock,
+            ref _updateCheckTask,
+            ref _updateCheckGeneration,
+            ref _updateCheckCts,
+            isBlocked: () => IsExiting || _installing,
+            supersede: supersede,
+            startCheck: (generation, checkCts) => CheckForUpdateAsync(manual, generation, checkCts));
+
+    /// <summary>Procura versão nova (respeitando intervalo diário se automático, ou imediatamente se manual); o resultado volta para a interface.</summary>
+    private async Task CheckForUpdateAsync(bool manual, long generation, CancellationTokenSource checkCts)
+    {
+        try
+        {
+            await RunUpdateCheckAsync(
+                () => IsExiting,
+                _shutdown,
+                () => _settings,
+                () => _installing,
+                (s, token) => UpdateService.CheckAsync(Application.ProductVersion, s.UpdateBeta, cancel: token),
+                result => PostToUi(() => OnUpdateChecked(result, manual, generation)),
+                manual: manual,
+                onChecking: () => PostToUi(() => OnUpdateChecking(generation)),
+                checkToken: checkCts.Token).ConfigureAwait(false);
+        }
+        finally
+        {
+            ReleaseUpdateCheckCts(_updateCheckLock, ref _updateCheckCts, checkCts);
         }
     }
 
-    /// <summary>Procura versão nova (respeitando intervalo diário se automático, ou imediatamente se manual); o resultado volta para a interface.</summary>
-    private Task CheckForUpdateAsync(bool manual) => RunUpdateCheckAsync(
-        () => IsExiting,
-        _shutdown,
-        () => _settings,
-        () => _installing,
-        (s, token) => UpdateService.CheckAsync(Application.ProductVersion, s.UpdateBeta, cancel: token),
-        result => PostToUi(() => OnUpdateChecked(result, manual)),
-        manual: manual,
-        onChecking: () => PostToUi(OnUpdateChecking));
-
-    /// <summary>Executa a procura de atualização respeitando o encerramento e tolerando descarte do <see cref="CancellationTokenSource"/>.</summary>
+    /// <summary>Executa a procura de atualização respeitando o encerramento e o cancelamento por verificação.</summary>
     internal static async Task RunUpdateCheckAsync(
         Func<bool> isExiting,
         CancellationTokenSource shutdown,
@@ -563,15 +664,26 @@ internal sealed class TrayApp : ApplicationContext
         Action<UpdateCheckResult> onChecked,
         DateTime? now = null,
         bool manual = false,
-        Action? onChecking = null)
+        Action? onChecking = null,
+        CancellationToken checkToken = default)
     {
-        if (isExiting()) return;
+        if (isExiting() || checkToken.IsCancellationRequested) return;
+        CancellationTokenSource? linked = null;
         CancellationToken token = default;
         try
         {
-            token = shutdown.Token;
+            var shutdownToken = shutdown.Token;
+            if (checkToken.CanBeCanceled)
+            {
+                linked = CancellationTokenSource.CreateLinkedTokenSource(shutdownToken, checkToken);
+                token = linked.Token;
+            }
+            else
+            {
+                token = shutdownToken;
+            }
             var s = getSettings();
-            if (isInstalling()) return;
+            if (isInstalling() || token.IsCancellationRequested) return;
             if (!manual && (!s.CheckUpdates || !UpdateService.Due(s.LastUpdateCheck, now ?? DateTime.Now))) return;
             onChecking?.Invoke();
             var result = await checkAsync(s, token).ConfigureAwait(false);
@@ -581,6 +693,10 @@ internal sealed class TrayApp : ApplicationContext
         catch (ObjectDisposedException) when (isExiting()) { }
         catch (OperationCanceledException) when (isExiting() || token.IsCancellationRequested) { }
         catch (Exception ex) { Debug.WriteLine(ex); } // nunca derruba o app
+        finally
+        {
+            linked?.Dispose();
+        }
     }
 
     /// <summary>Aguarda uma tarefa de fundo concluir dentro do orçamento limite do encerramento.</summary>
@@ -601,16 +717,18 @@ internal sealed class TrayApp : ApplicationContext
     internal static bool ShouldDisposeShutdown(bool timersDrained, bool updateCheckDrained, bool installDrained) =>
         timersDrained && updateCheckDrained && installDrained;
 
-    private void OnUpdateChecking()
+    private void OnUpdateChecking(long generation)
     {
         if (IsExiting || _panel.IsDisposed || _installing) return;
+        if (!IsCurrentUpdateCheckGeneration(generation, ref _updateCheckGeneration)) return;
         _updateState = UpdateUiState.Checking();
         ShowUpdate();
     }
 
-    private void OnUpdateChecked(UpdateCheckResult result, bool manual)
+    private void OnUpdateChecked(UpdateCheckResult result, bool manual, long generation)
     {
         if (IsExiting || _panel.IsDisposed || _installing) return;
+        if (!IsCurrentUpdateCheckGeneration(generation, ref _updateCheckGeneration)) return;
         var applied = ApplyUpdateCheckResult(_settings, result, DateTime.Now, Application.ProductVersion, manual, _update);
         _update = applied.NextUpdate;
         _updateState = applied.UiState;
@@ -847,6 +965,7 @@ internal sealed class TrayApp : ApplicationContext
 
     private void ToggleQuickPanel()
     {
+        if (IsExiting || _panel.IsDisposed) return;
         if (_quick.Visible) { _quick.Hide(); return; }
         PositionQuickPanel();
         _quick.Show();
@@ -855,14 +974,20 @@ internal sealed class TrayApp : ApplicationContext
         _quick.FocusActiveMode();
     }
 
-    /// <summary>Posiciona o painel rápido no DPI do monitor da pílula, antes e depois de exibir ou mudar de DPI.</summary>
+    /// <summary>Posiciona o painel rápido ao lado da pílula ou centralizado no monitor ativo quando a pílula está oculta.</summary>
     private void PositionQuickPanel()
     {
         _quick.PerformLayout();
-        float k = _pill.DeviceDpi / 96f;
-        var area = Screen.FromControl(_pill).WorkingArea;
-        var size = FlyoutPlacement.ScaleSizeForDpi(_quick.Size, _quick.DeviceDpi, _pill.DeviceDpi);
-        _quick.Location = FlyoutPlacement.Place(_pill.Bounds, _pill.PillOrientation, size, area, (int)Math.Round(8 * k));
+        if (_pill.Visible)
+        {
+            float k = _pill.DeviceDpi / 96f;
+            var area = Screen.FromControl(_pill).WorkingArea;
+            var size = FlyoutPlacement.ScaleSizeForDpi(_quick.Size, _quick.DeviceDpi, _pill.DeviceDpi);
+            _quick.Location = FlyoutPlacement.Place(_pill.Bounds, _pill.PillOrientation, size, area, (int)Math.Round(8 * k));
+            return;
+        }
+        var activeArea = Screen.FromPoint(Cursor.Position).WorkingArea;
+        _quick.Location = FlyoutPlacement.PlaceCentered(_quick.Size, activeArea);
     }
 
     private void OnTick()
@@ -1036,6 +1161,7 @@ internal sealed class TrayApp : ApplicationContext
         }
 
         _shutdown.Cancel();
+        InvalidateUpdateCheck();
         _timer.Stop();
         _timer.Dispose();
         _sensors.SnapshotUpdated -= OnSensorSnapshot;
@@ -1068,36 +1194,136 @@ internal sealed class TrayApp : ApplicationContext
         base.ExitThreadCore();
     }
 
-    /// <summary>Janela invisível que recebe WM_HOTKEY do atalho de desligar a tela.</summary>
-    private sealed class HotkeyWindow : NativeWindow, IDisposable
+    internal enum HotkeyAction
     {
-        private const int WM_HOTKEY = 0x0312, Id = 1;
-        private readonly Action _onPressed;
-        private bool _registered;
+        DisplayOff = 1,
+        CycleMode = 2,
+        QuickPanel = 3,
+    }
 
-        public HotkeyWindow(Action onPressed)
+    private readonly record struct HotkeySlot(
+        HotkeyAction Action,
+        string Label,
+        Func<Settings, string> Get,
+        Func<Settings, string, Settings> Set);
+
+    private static readonly HotkeySlot[] HotkeySlots =
+    [
+        new(HotkeyAction.DisplayOff, "desligar a tela", s => s.Hotkey, (s, v) => s with { Hotkey = v }),
+        new(HotkeyAction.CycleMode, "alternar modo", s => s.CycleModeHotkey, (s, v) => s with { CycleModeHotkey = v }),
+        new(HotkeyAction.QuickPanel, "painel rápido", s => s.QuickPanelHotkey, (s, v) => s with { QuickPanelHotkey = v }),
+    ];
+
+    /// <summary>Registra todos os atalhos iniciais independentemente e junta eventuais falhas num único aviso.</summary>
+    internal static string? RegisterInitialHotkeys(Settings settings, Func<HotkeyAction, string?, bool> register)
+    {
+        List<string> registered = [];
+        List<string> failed = [];
+        foreach (var slot in HotkeySlots)
         {
-            _onPressed = onPressed;
+            string text = slot.Get(settings) ?? "";
+            if (string.IsNullOrWhiteSpace(text))
+            {
+                register(slot.Action, "");
+                continue;
+            }
+            if (registered.Any(prev => HotkeyService.SameBinding(prev, text)) || !register(slot.Action, text))
+            {
+                failed.Add($"{slot.Label} ({text})");
+                continue;
+            }
+            registered.Add(text);
+        }
+        return failed.Count switch
+        {
+            0 => null,
+            1 => $"Não consegui registrar o atalho {failed[0]} (já em uso ou inválido). O ThermoBook segue sem ele.",
+            _ => $"Não consegui registrar os atalhos {string.Join(", ", failed)} (já em uso ou inválidos). O ThermoBook segue sem eles.",
+        };
+    }
+
+    /// <summary>Valida colisões entre os três atalhos, registra apenas os alterados e reverte só o que falhar.</summary>
+    internal static (Settings Resolved, string? Error) ReconcileHotkeys(
+        Settings previous,
+        Settings next,
+        Func<HotkeyAction, string?, bool> register)
+    {
+        var resolved = next;
+        List<string> errors = [];
+
+        foreach (var slot in HotkeySlots)
+        {
+            string oldText = slot.Get(previous) ?? "";
+            string newText = slot.Get(next) ?? "";
+            if (newText == oldText) continue;
+
+            HotkeySlot? collision = null;
+            if (!string.IsNullOrWhiteSpace(newText))
+            {
+                foreach (var other in HotkeySlots)
+                {
+                    if (other.Action == slot.Action) continue;
+                    if (HotkeyService.SameBinding(newText, other.Get(resolved)))
+                    {
+                        collision = other;
+                        break;
+                    }
+                }
+            }
+
+            if (collision is { } otherSlot)
+            {
+                resolved = slot.Set(resolved, oldText);
+                errors.Add($"O atalho {newText} já está em uso em \"{otherSlot.Label}\". Ficou o atalho anterior.");
+                continue;
+            }
+
+            if (!register(slot.Action, newText))
+            {
+                resolved = slot.Set(resolved, oldText);
+                register(slot.Action, oldText);
+                errors.Add($"Não consegui registrar {newText} (já em uso por outro programa). Ficou o atalho anterior.");
+            }
+        }
+
+        return (resolved, errors.Count == 0 ? null : string.Join(" ", errors));
+    }
+
+    /// <summary>Janela invisível que recebe WM_HOTKEY dos atalhos globais registrados.</summary>
+    internal sealed class HotkeyWindow : NativeWindow, IDisposable
+    {
+        private const int WM_HOTKEY = 0x0312;
+        private readonly IReadOnlyDictionary<HotkeyAction, Action> _handlers;
+        private readonly HashSet<HotkeyAction> _registered = [];
+
+        public HotkeyWindow(IReadOnlyDictionary<HotkeyAction, Action> handlers)
+        {
+            _handlers = handlers;
             CreateHandle(new CreateParams());
         }
 
-        /// <summary>Troca o atalho (solta o anterior). Vazio só solta e conta como sucesso.</summary>
-        public bool Register(string text)
+        /// <summary>Troca o atalho de uma ação (solta o anterior). Vazio só solta e conta como sucesso.</summary>
+        public bool Register(HotkeyAction action, string? text)
         {
-            if (_registered) HotkeyService.Unregister(Handle, Id);
-            _registered = false;
-            return string.IsNullOrWhiteSpace(text) || (_registered = HotkeyService.Register(Handle, Id, text));
+            if (_registered.Remove(action)) HotkeyService.Unregister(Handle, (int)action);
+            if (string.IsNullOrWhiteSpace(text)) return true;
+            if (!HotkeyService.Register(Handle, (int)action, text)) return false;
+            _registered.Add(action);
+            return true;
         }
 
         protected override void WndProc(ref Message m)
         {
-            if (m.Msg == WM_HOTKEY && (int)m.WParam == Id) _onPressed();
+            if (m.Msg == WM_HOTKEY && _handlers.TryGetValue((HotkeyAction)(int)m.WParam, out var onPressed))
+                onPressed();
             base.WndProc(ref m);
         }
 
         public void Dispose()
         {
-            if (_registered) HotkeyService.Unregister(Handle, Id);
+            foreach (var action in _registered)
+                HotkeyService.Unregister(Handle, (int)action);
+            _registered.Clear();
             DestroyHandle();
         }
     }

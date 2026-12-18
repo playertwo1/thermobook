@@ -248,6 +248,19 @@ internal static partial class Theme
         return row;
     }
 
+    public static FlowLayoutPanel WrapRow(params Control[] controls)
+    {
+        var row = new FlowLayoutPanel
+        {
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            WrapContents = true,
+            Margin = new Padding(8, 0, 0, 0),
+        };
+        row.Controls.AddRange(controls);
+        return row;
+    }
+
     /// <summary>Cria fonte em Segoe UI Variable (Win11), descartando-a antes de cair para Segoe UI quando indisponível.</summary>
     public static Font UiFont(float size, FontStyle style = FontStyle.Regular, GraphicsUnit unit = GraphicsUnit.Point)
     {

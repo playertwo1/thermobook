@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.Json;
 
 namespace ThermoBook.Services;
@@ -19,16 +20,21 @@ namespace ThermoBook.Services;
 /// <param name="UpdateBeta">A procura também considera pré-lançamentos.</param>
 /// <param name="LastUpdateCheck">Quando a procura rodou pela última vez (uma por dia).</param>
 /// <param name="NotifiedVersion">Tag da versão já avisada por balão (avisa uma vez por versão).</param>
+/// <param name="CycleModeHotkey">Atalho global para alternar entre os modos de energia, ex.: "Ctrl+Alt+Shift+M". Vazio desliga o atalho.</param>
+/// <param name="QuickPanelHotkey">Atalho global para abrir ou fechar o painel rápido, ex.: "Ctrl+Alt+Shift+P". Vazio desliga o atalho.</param>
 internal sealed record Settings(string? Profile = null, double AlertCelsius = 90, int AlertSeconds = 30, bool AutoCool = false, string Hotkey = HotkeyService.Default,
     Dictionary<string, Dictionary<string, PairValue>>? BackgroundPlans = null,
     string? PillMonitor = null, Dictionary<string, PillPosition>? PillPositions = null,
     bool ShowPill = true, Dictionary<string, int?>? TweakBackup = null, AutoRules? Auto = null,
     CleanupSchedule? CleanupAuto = null, bool History = true,
-    bool CheckUpdates = true, bool UpdateBeta = false, DateTime? LastUpdateCheck = null, string? NotifiedVersion = null);
+    bool CheckUpdates = true, bool UpdateBeta = false, DateTime? LastUpdateCheck = null, string? NotifiedVersion = null,
+    string CycleModeHotkey = HotkeyService.DefaultCycleMode, string QuickPanelHotkey = HotkeyService.DefaultQuickPanel);
 
 /// <summary>Guarda as configurações em %AppData%\ThermoBook\settings.json.</summary>
 internal sealed class SettingsStore(string path)
 {
+    private static readonly JsonSerializerOptions IndentedJson = new() { WriteIndented = true };
+
     public static string DefaultPath =>
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "ThermoBook", "settings.json");
 
@@ -38,15 +44,36 @@ internal sealed class SettingsStore(string path)
         {
             return File.Exists(path) ? JsonSerializer.Deserialize<Settings>(File.ReadAllText(path)) ?? new() : new();
         }
-        catch (JsonException)
+        catch (Exception e) when (e is JsonException or IOException or UnauthorizedAccessException)
         {
-            return new(); // arquivo corrompido: volta ao padrão em vez de travar a inicialização
+            return new(); // arquivo corrompido ou ilegível: volta ao padrão em vez de travar a inicialização
         }
     }
 
-    public void Save(Settings settings)
+    public void Save(Settings settings) =>
+        WriteAtomic(path, JsonSerializer.Serialize(settings, IndentedJson));
+
+    /// <summary>Grava o texto em arquivo temporário na mesma pasta, descarrega em disco e substitui o destino de forma atômica.</summary>
+    internal static void WriteAtomic(string path, string content)
     {
-        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        File.WriteAllText(path, JsonSerializer.Serialize(settings, new JsonSerializerOptions { WriteIndented = true }));
+        var dir = Path.GetDirectoryName(path);
+        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+
+        var tempPath = $"{path}.{Guid.NewGuid():N}.tmp";
+        try
+        {
+            using (var fs = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                fs.Write(Encoding.UTF8.GetBytes(content));
+                fs.Flush(flushToDisk: true);
+            }
+            File.Move(tempPath, path, overwrite: true);
+        }
+        catch
+        {
+            try { if (File.Exists(tempPath)) File.Delete(tempPath); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+            throw;
+        }
     }
 }
