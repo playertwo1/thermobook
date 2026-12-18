@@ -14,8 +14,9 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
     private readonly List<Label> _wrapLabels = [];
     private Settings _shown = new();
     private bool _syncing;
-    private bool _hotkeyError;
     private int _lastViewportWidth = -1;
+    private readonly HotkeyBinding _displayHotkey, _cycleModeHotkey, _quickPanelHotkey;
+    private readonly HotkeyBinding[] _hotkeyBindings;
 
     internal readonly CheckBox Pill, Startup, AutoCool, AutoOn, History, CheckUpdates, UpdateBeta;
     internal readonly Label UpdateStatus;
@@ -25,9 +26,9 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
     internal readonly ListBox Programs;
     internal readonly Button ProgramAdd, ProgramRemove;
     internal readonly NumericUpDown AlertCelsius, AlertSeconds;
-    internal readonly TextBox Hotkey;
-    internal readonly Button HotkeyApply;
-    internal readonly Label HotkeyStatus;
+    internal readonly TextBox Hotkey, CycleModeHotkey, QuickPanelHotkey;
+    internal readonly Button HotkeyApply, CycleModeHotkeyApply, QuickPanelHotkeyApply;
+    internal readonly Label HotkeyStatus, CycleModeHotkeyStatus, QuickPanelHotkeyStatus;
     internal Font HeaderFont => _fonts.Get(Theme.FontRole.Header);
     internal FlowLayoutPanel ListPanel => _list;
 
@@ -59,17 +60,50 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
         _list.Controls.Add(Pill);
         AddNote("Some sozinha quando um app está em tela cheia. Arraste para mudar de borda.");
 
-        _list.Controls.Add(Theme.Header("Atalho para desligar a tela", _fonts));
-        Hotkey = new TextBox { Width = 200, BackColor = Theme.Raised, ForeColor = Theme.Fg, BorderStyle = BorderStyle.FixedSingle, Margin = new Padding(12, 6, 4, 3), AccessibleName = "Atalho para desligar a tela" };
-        HotkeyApply = Theme.Button("Usar este atalho");
-        HotkeyApply.Click += (_, _) => ApplyHotkey();
-        Hotkey.KeyDown += (_, e) => { if (e.KeyCode == Keys.Enter) { ApplyHotkey(); e.SuppressKeyPress = true; } };
-        var hotkeyRow = Theme.Row(Hotkey, HotkeyApply);
-        _list.Controls.Add(hotkeyRow);
-        HotkeyStatus = new Label { AutoSize = true, MaximumSize = new Size(640, 0), ForeColor = Theme.Muted, Margin = new Padding(12, 2, 3, 2), Visible = false };
-        _wrapLabels.Add(HotkeyStatus);
-        _list.Controls.Add(HotkeyStatus);
-        AddNote("Ctrl, Alt, Shift ou Win + uma letra, número ou F1–F24. Exemplo: Ctrl+Alt+Shift+D. Vazio desliga o atalho.");
+        _list.Controls.Add(Theme.Header("Atalhos globais", _fonts));
+
+        HotkeyBinding AddHotkeyRow(
+            string caption,
+            string accessibleName,
+            Func<Settings, string> get,
+            Func<Settings, string, Settings> set)
+        {
+            _list.Controls.Add(new Label { Text = caption, AutoSize = true, ForeColor = Theme.Fg, Margin = new Padding(12, 6, 3, 0) });
+            var input = new TextBox
+            {
+                Width = 200,
+                BackColor = Theme.Raised,
+                ForeColor = Theme.Fg,
+                BorderStyle = BorderStyle.FixedSingle,
+                Margin = new Padding(12, 4, 4, 3),
+                AccessibleName = accessibleName,
+            };
+            var apply = Theme.Button("Usar este atalho");
+            var status = new Label
+            {
+                AutoSize = true,
+                MaximumSize = new Size(640, 0),
+                ForeColor = Theme.Muted,
+                Margin = new Padding(12, 2, 3, 2),
+                Visible = false,
+            };
+            var binding = new HotkeyBinding(input, apply, status, get, set);
+            apply.Click += (_, _) => ApplyHotkeyBinding(binding);
+            input.KeyDown += (_, e) => { if (e.KeyCode == Keys.Enter) { ApplyHotkeyBinding(binding); e.SuppressKeyPress = true; } };
+            _list.Controls.Add(Theme.Row(input, apply));
+            _wrapLabels.Add(status);
+            _list.Controls.Add(status);
+            return binding;
+        }
+
+        _displayHotkey = AddHotkeyRow("Desligar a tela", "Atalho para desligar a tela", s => s.Hotkey, (s, v) => s with { Hotkey = v });
+        _cycleModeHotkey = AddHotkeyRow("Alternar modo de energia", "Atalho para alternar modo de energia", s => s.CycleModeHotkey, (s, v) => s with { CycleModeHotkey = v });
+        _quickPanelHotkey = AddHotkeyRow("Abrir/fechar painel rápido", "Atalho para abrir ou fechar o painel rápido", s => s.QuickPanelHotkey, (s, v) => s with { QuickPanelHotkey = v });
+        _hotkeyBindings = [_displayHotkey, _cycleModeHotkey, _quickPanelHotkey];
+        (Hotkey, HotkeyApply, HotkeyStatus) = (_displayHotkey.Input, _displayHotkey.Apply, _displayHotkey.Status);
+        (CycleModeHotkey, CycleModeHotkeyApply, CycleModeHotkeyStatus) = (_cycleModeHotkey.Input, _cycleModeHotkey.Apply, _cycleModeHotkey.Status);
+        (QuickPanelHotkey, QuickPanelHotkeyApply, QuickPanelHotkeyStatus) = (_quickPanelHotkey.Input, _quickPanelHotkey.Apply, _quickPanelHotkey.Status);
+        AddNote("Ctrl, Alt, Shift ou Win + uma letra, número ou F1–F24. Exemplos: Ctrl+Alt+Shift+D, M ou P. Vazio desliga o atalho.");
 
         _list.Controls.Add(Theme.Header("Alerta de temperatura", _fonts));
         AlertCelsius = Theme.Number(60, 105);
@@ -204,11 +238,14 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
             foreach (var p in rules.Programs ?? []) Programs.Items.Add($"{p.Process} → {p.Mode}");
             AlertCelsius.Value = Math.Clamp((decimal)s.AlertCelsius, AlertCelsius.Minimum, AlertCelsius.Maximum);
             AlertSeconds.Value = Math.Clamp(s.AlertSeconds, AlertSeconds.Minimum, AlertSeconds.Maximum);
-            if (!Hotkey.Focused)
+            foreach (var binding in _hotkeyBindings)
             {
-                Hotkey.Text = s.Hotkey;
-                if (_hotkeyError)
-                    SetHotkeyStatus("", isError: false);
+                if (!binding.Input.Focused)
+                {
+                    binding.Input.Text = binding.Get(s) ?? "";
+                    if (binding.HasError)
+                        SetHotkeyStatus(binding, "", isError: false);
+                }
             }
         }
         finally { _syncing = false; }
@@ -444,27 +481,48 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
         finally { foreach (var p in processes) p.Dispose(); }
     }
 
-    private void SetHotkeyStatus(string text, bool isError)
+    private sealed class HotkeyBinding(
+        TextBox input,
+        Button apply,
+        Label status,
+        Func<Settings, string> get,
+        Func<Settings, string, Settings> set)
     {
-        _hotkeyError = isError;
-        HotkeyStatus.Text = text;
-        HotkeyStatus.ForeColor = isError ? Theme.TempHot : Theme.Muted;
-        HotkeyStatus.Visible = text.Length > 0;
+        public TextBox Input { get; } = input;
+        public Button Apply { get; } = apply;
+        public Label Status { get; } = status;
+        public Func<Settings, string> Get { get; } = get;
+        public Func<Settings, string, Settings> Set { get; } = set;
+        public bool HasError { get; set; }
     }
 
-    internal void ApplyHotkey()
+    private static void SetHotkeyStatus(HotkeyBinding binding, string text, bool isError)
     {
-        string text = Hotkey.Text.Trim();
+        binding.HasError = isError;
+        binding.Status.Text = text;
+        binding.Status.ForeColor = isError ? Theme.TempHot : Theme.Muted;
+        binding.Status.Visible = text.Length > 0;
+    }
+
+    private void ApplyHotkeyBinding(HotkeyBinding binding)
+    {
+        string text = binding.Input.Text.Trim();
         if (text.Length > 0 && !HotkeyService.TryParse(text, out _, out _))
         {
-            SetHotkeyStatus("Atalho inválido.", isError: true);
+            SetHotkeyStatus(binding, "Atalho inválido.", isError: true);
             return;
         }
-        string? error = _change(s => s with { Hotkey = text });
+        string? error = _change(s => binding.Set(s, text));
         if (error is not null)
-            SetHotkeyStatus(error, isError: true);
+            SetHotkeyStatus(binding, error, isError: true);
         else
-            SetHotkeyStatus(text.Length == 0 ? "Atalho desligado." : "Atalho registrado.", isError: false);
-        Hotkey.Text = _shown.Hotkey; // o que ficou valendo (o anterior, se o novo falhou)
+            SetHotkeyStatus(binding, text.Length == 0 ? "Atalho desligado." : "Atalho registrado.", isError: false);
+        binding.Input.Text = binding.Get(_shown) ?? ""; // o que ficou valendo (o anterior, se o novo falhou)
     }
+
+    internal void ApplyHotkey() => ApplyHotkeyBinding(_displayHotkey);
+
+    internal void ApplyCycleModeHotkey() => ApplyHotkeyBinding(_cycleModeHotkey);
+
+    internal void ApplyQuickPanelHotkey() => ApplyHotkeyBinding(_quickPanelHotkey);
 }

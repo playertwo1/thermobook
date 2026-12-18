@@ -82,6 +82,12 @@ internal static class FlyoutPlacement
             Math.Clamp(x, area.Left, Math.Max(area.Left, area.Right - flyout.Width)),
             Math.Clamp(y, area.Top, Math.Max(area.Top, area.Bottom - flyout.Height)));
     }
+    /// <summary>Centraliza uma janela flutuante dentro da área útil do monitor (usado quando a pílula está oculta).</summary>
+    public static Point PlaceCentered(Size panel, Rectangle area) =>
+        new(
+            Math.Clamp(area.Left + (area.Width - panel.Width) / 2, area.Left, Math.Max(area.Left, area.Right - panel.Width)),
+            Math.Clamp(area.Top + (area.Height - panel.Height) / 2, area.Top, Math.Max(area.Top, area.Bottom - panel.Height)));
+
     /// <summary>Estima o tamanho de uma janela escalada por DPI ao trocar de monitor antes do Show().</summary>
     public static Size ScaleSizeForDpi(Size size, int fromDpi, int toDpi)
     {

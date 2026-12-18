@@ -228,9 +228,14 @@ internal sealed class TrayApp : ApplicationContext
         ReapplySavedProfile();
         if (BackgroundMode.IsExpired(_settings)) ExpireBackgroundIfDue();
         else if (BackgroundMode.IsOn(_settings)) ReapplyBackground(); // continua ligado depois de fechar o app ou reiniciar o PC
-        _hotkeyWindow = new HotkeyWindow(DisplayService.TurnOff);
-        if (!_hotkeyWindow.Register(_settings.Hotkey))
-            ShowError($"Não consegui registrar o atalho {_settings.Hotkey} (já em uso ou inválido). O ThermoBook segue sem ele.");
+        _hotkeyWindow = new HotkeyWindow(new Dictionary<HotkeyAction, Action>
+        {
+            [HotkeyAction.DisplayOff] = DisplayService.TurnOff,
+            [HotkeyAction.CycleMode] = CyclePowerMode,
+            [HotkeyAction.QuickPanel] = ToggleQuickPanel,
+        });
+        if (RegisterInitialHotkeys(_settings, _hotkeyWindow.Register) is { } hotkeyError)
+            ShowError(hotkeyError);
         RefreshPowerState(syncControls: true);
         _sensors.SnapshotUpdated += OnSensorSnapshot;
         UpdatePillVisibility();
@@ -451,6 +456,27 @@ internal sealed class TrayApp : ApplicationContext
         catch (Exception ex) { ShowError($"Não consegui reaplicar o perfil {saved.Name}: {ex.Message}"); }
     }
 
+    /// <summary>Retorna o próximo modo de energia no catálogo; envolve de Máximo para Economia e começa em Economia quando Personalizado.</summary>
+    internal static PowerMode NextPowerMode(PowerMode? current)
+    {
+        var modes = PowerService.Modes;
+        if (current is null) return modes[0];
+        int index = Array.IndexOf(modes, current);
+        if (index < 0)
+        {
+            for (int i = 0; i < modes.Length; i++)
+                if (modes[i].Name == current.Name) { index = i; break; }
+        }
+        return index < 0 ? modes[0] : modes[(index + 1) % modes.Length];
+    }
+
+    private void CyclePowerMode()
+    {
+        if (IsExiting || _panel.IsDisposed) return;
+        var current = _modeState.State is { } state ? state.Mode : PowerService.Current();
+        ApplyMode(NextPowerMode(current));
+    }
+
     private bool ApplyMode(PowerMode mode) => Apply(mode.Name, () => PowerService.Apply(mode), mode.Name);
 
     /// <summary>Combinação personalizada (painel): não é reaplicada ao iniciar.</summary>
@@ -479,13 +505,8 @@ internal sealed class TrayApp : ApplicationContext
     {
         var previous = _settings;
         var next = edit(previous);
-        string? error = null;
-        if (next.Hotkey != previous.Hotkey && !_hotkeyWindow.Register(next.Hotkey))
-        {
-            error = $"Não consegui registrar {next.Hotkey} (já em uso por outro programa). Ficou o atalho anterior.";
-            _hotkeyWindow.Register(previous.Hotkey);
-            next = next with { Hotkey = previous.Hotkey };
-        }
+        var (resolved, error) = ReconcileHotkeys(previous, next, _hotkeyWindow.Register);
+        next = resolved;
         if (next.AlertCelsius != previous.AlertCelsius || next.AlertSeconds != previous.AlertSeconds)
             _alert = new TempAlert(next.AlertCelsius, TimeSpan.FromSeconds(next.AlertSeconds));
         var updateChange = PrepareUpdateSettingsChange(previous, next, _installing, _update, _updateState);
@@ -949,6 +970,7 @@ internal sealed class TrayApp : ApplicationContext
 
     private void ToggleQuickPanel()
     {
+        if (IsExiting || _panel.IsDisposed) return;
         if (_quick.Visible) { _quick.Hide(); return; }
         ExpireBackgroundIfDue();
         _quick.RefreshBackgroundCountdown();
@@ -959,14 +981,20 @@ internal sealed class TrayApp : ApplicationContext
         _quick.FocusActiveMode();
     }
 
-    /// <summary>Posiciona o painel rápido no DPI do monitor da pílula, antes e depois de exibir ou mudar de DPI.</summary>
+    /// <summary>Posiciona o painel rápido ao lado da pílula ou centralizado no monitor ativo quando a pílula está oculta.</summary>
     private void PositionQuickPanel()
     {
         _quick.PerformLayout();
-        float k = _pill.DeviceDpi / 96f;
-        var area = Screen.FromControl(_pill).WorkingArea;
-        var size = FlyoutPlacement.ScaleSizeForDpi(_quick.Size, _quick.DeviceDpi, _pill.DeviceDpi);
-        _quick.Location = FlyoutPlacement.Place(_pill.Bounds, _pill.PillOrientation, size, area, (int)Math.Round(8 * k));
+        if (_pill.Visible)
+        {
+            float k = _pill.DeviceDpi / 96f;
+            var area = Screen.FromControl(_pill).WorkingArea;
+            var size = FlyoutPlacement.ScaleSizeForDpi(_quick.Size, _quick.DeviceDpi, _pill.DeviceDpi);
+            _quick.Location = FlyoutPlacement.Place(_pill.Bounds, _pill.PillOrientation, size, area, (int)Math.Round(8 * k));
+            return;
+        }
+        var activeArea = Screen.FromPoint(Cursor.Position).WorkingArea;
+        _quick.Location = FlyoutPlacement.PlaceCentered(_quick.Size, activeArea);
     }
 
     private void OnTick()
@@ -1179,36 +1207,136 @@ internal sealed class TrayApp : ApplicationContext
         base.ExitThreadCore();
     }
 
-    /// <summary>Janela invisível que recebe WM_HOTKEY do atalho de desligar a tela.</summary>
-    private sealed class HotkeyWindow : NativeWindow, IDisposable
+    internal enum HotkeyAction
     {
-        private const int WM_HOTKEY = 0x0312, Id = 1;
-        private readonly Action _onPressed;
-        private bool _registered;
+        DisplayOff = 1,
+        CycleMode = 2,
+        QuickPanel = 3,
+    }
 
-        public HotkeyWindow(Action onPressed)
+    private readonly record struct HotkeySlot(
+        HotkeyAction Action,
+        string Label,
+        Func<Settings, string> Get,
+        Func<Settings, string, Settings> Set);
+
+    private static readonly HotkeySlot[] HotkeySlots =
+    [
+        new(HotkeyAction.DisplayOff, "desligar a tela", s => s.Hotkey, (s, v) => s with { Hotkey = v }),
+        new(HotkeyAction.CycleMode, "alternar modo", s => s.CycleModeHotkey, (s, v) => s with { CycleModeHotkey = v }),
+        new(HotkeyAction.QuickPanel, "painel rápido", s => s.QuickPanelHotkey, (s, v) => s with { QuickPanelHotkey = v }),
+    ];
+
+    /// <summary>Registra todos os atalhos iniciais independentemente e junta eventuais falhas num único aviso.</summary>
+    internal static string? RegisterInitialHotkeys(Settings settings, Func<HotkeyAction, string?, bool> register)
+    {
+        List<string> registered = [];
+        List<string> failed = [];
+        foreach (var slot in HotkeySlots)
         {
-            _onPressed = onPressed;
+            string text = slot.Get(settings) ?? "";
+            if (string.IsNullOrWhiteSpace(text))
+            {
+                register(slot.Action, "");
+                continue;
+            }
+            if (registered.Any(prev => HotkeyService.SameBinding(prev, text)) || !register(slot.Action, text))
+            {
+                failed.Add($"{slot.Label} ({text})");
+                continue;
+            }
+            registered.Add(text);
+        }
+        return failed.Count switch
+        {
+            0 => null,
+            1 => $"Não consegui registrar o atalho {failed[0]} (já em uso ou inválido). O ThermoBook segue sem ele.",
+            _ => $"Não consegui registrar os atalhos {string.Join(", ", failed)} (já em uso ou inválidos). O ThermoBook segue sem eles.",
+        };
+    }
+
+    /// <summary>Valida colisões entre os três atalhos, registra apenas os alterados e reverte só o que falhar.</summary>
+    internal static (Settings Resolved, string? Error) ReconcileHotkeys(
+        Settings previous,
+        Settings next,
+        Func<HotkeyAction, string?, bool> register)
+    {
+        var resolved = next;
+        List<string> errors = [];
+
+        foreach (var slot in HotkeySlots)
+        {
+            string oldText = slot.Get(previous) ?? "";
+            string newText = slot.Get(next) ?? "";
+            if (newText == oldText) continue;
+
+            HotkeySlot? collision = null;
+            if (!string.IsNullOrWhiteSpace(newText))
+            {
+                foreach (var other in HotkeySlots)
+                {
+                    if (other.Action == slot.Action) continue;
+                    if (HotkeyService.SameBinding(newText, other.Get(resolved)))
+                    {
+                        collision = other;
+                        break;
+                    }
+                }
+            }
+
+            if (collision is { } otherSlot)
+            {
+                resolved = slot.Set(resolved, oldText);
+                errors.Add($"O atalho {newText} já está em uso em \"{otherSlot.Label}\". Ficou o atalho anterior.");
+                continue;
+            }
+
+            if (!register(slot.Action, newText))
+            {
+                resolved = slot.Set(resolved, oldText);
+                register(slot.Action, oldText);
+                errors.Add($"Não consegui registrar {newText} (já em uso por outro programa). Ficou o atalho anterior.");
+            }
+        }
+
+        return (resolved, errors.Count == 0 ? null : string.Join(" ", errors));
+    }
+
+    /// <summary>Janela invisível que recebe WM_HOTKEY dos atalhos globais registrados.</summary>
+    internal sealed class HotkeyWindow : NativeWindow, IDisposable
+    {
+        private const int WM_HOTKEY = 0x0312;
+        private readonly IReadOnlyDictionary<HotkeyAction, Action> _handlers;
+        private readonly HashSet<HotkeyAction> _registered = [];
+
+        public HotkeyWindow(IReadOnlyDictionary<HotkeyAction, Action> handlers)
+        {
+            _handlers = handlers;
             CreateHandle(new CreateParams());
         }
 
-        /// <summary>Troca o atalho (solta o anterior). Vazio só solta e conta como sucesso.</summary>
-        public bool Register(string text)
+        /// <summary>Troca o atalho de uma ação (solta o anterior). Vazio só solta e conta como sucesso.</summary>
+        public bool Register(HotkeyAction action, string? text)
         {
-            if (_registered) HotkeyService.Unregister(Handle, Id);
-            _registered = false;
-            return string.IsNullOrWhiteSpace(text) || (_registered = HotkeyService.Register(Handle, Id, text));
+            if (_registered.Remove(action)) HotkeyService.Unregister(Handle, (int)action);
+            if (string.IsNullOrWhiteSpace(text)) return true;
+            if (!HotkeyService.Register(Handle, (int)action, text)) return false;
+            _registered.Add(action);
+            return true;
         }
 
         protected override void WndProc(ref Message m)
         {
-            if (m.Msg == WM_HOTKEY && (int)m.WParam == Id) _onPressed();
+            if (m.Msg == WM_HOTKEY && _handlers.TryGetValue((HotkeyAction)(int)m.WParam, out var onPressed))
+                onPressed();
             base.WndProc(ref m);
         }
 
         public void Dispose()
         {
-            if (_registered) HotkeyService.Unregister(Handle, Id);
+            foreach (var action in _registered)
+                HotkeyService.Unregister(Handle, (int)action);
+            _registered.Clear();
             DestroyHandle();
         }
     }

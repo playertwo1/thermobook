@@ -148,6 +148,57 @@ public class SettingsStoreTests
         File.WriteAllText(path, """{ "Profile": "Frio" }""");
         Assert.Equal(new Settings("Frio", 90, 30, false), new SettingsStore(path).Load());
     }
+
+    [Fact]
+    public void Overwrite_is_atomic_and_leaves_no_temp_files()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "thermobook-tests", Guid.NewGuid().ToString("N"));
+        var path = Path.Combine(dir, "settings.json");
+        try
+        {
+            var store = new SettingsStore(path);
+            store.Save(new Settings(Profile: "Frio", AlertCelsius: 85));
+            store.Save(new Settings(Profile: "Alto", AlertCelsius: 95));
+
+            var loaded = store.Load();
+            Assert.Equal("Alto", loaded.Profile);
+            Assert.Equal(95, loaded.AlertCelsius);
+            Assert.Empty(Directory.GetFiles(dir, "*.tmp"));
+            Assert.Equal([path], Directory.GetFiles(dir));
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void Locked_file_gives_defaults()
+    {
+        var path = TempFile();
+        var store = new SettingsStore(path);
+        store.Save(new Settings(Profile: "Frio"));
+
+        using var lockStream = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+        Assert.Equal(new Settings(), store.Load());
+    }
+
+    [Fact]
+    public void WriteAtomic_cleans_up_temp_file_on_move_failure()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "thermobook-tests", Guid.NewGuid().ToString("N"));
+        var targetDir = Path.Combine(dir, "settings.json");
+        Directory.CreateDirectory(targetDir);
+        try
+        {
+            Assert.ThrowsAny<Exception>(() => SettingsStore.WriteAtomic(targetDir, "{}"));
+            Assert.Empty(Directory.GetFiles(dir, "*.tmp"));
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+    }
 }
 
 public class HotkeyTests
@@ -187,6 +238,167 @@ public class HotkeyTests
     {
         var s = System.Text.Json.JsonSerializer.Deserialize<Settings>("""{ "Profile": "Frio" }""")!;
         Assert.Equal("Ctrl+Alt+Shift+D", s.Hotkey);
+        Assert.Equal(HotkeyService.DefaultCycleMode, s.CycleModeHotkey);
+        Assert.Equal(HotkeyService.DefaultQuickPanel, s.QuickPanelHotkey);
+    }
+
+    [Fact]
+    public void Padroes_dos_tres_atalhos_sao_validos_e_nao_colidem()
+    {
+        var s = new Settings();
+        Assert.Equal("Ctrl+Alt+Shift+M", s.CycleModeHotkey);
+        Assert.Equal("Ctrl+Alt+Shift+P", s.QuickPanelHotkey);
+        Assert.True(HotkeyService.TryParse(s.Hotkey, out _, out _));
+        Assert.True(HotkeyService.TryParse(s.CycleModeHotkey, out _, out _));
+        Assert.True(HotkeyService.TryParse(s.QuickPanelHotkey, out _, out _));
+        Assert.False(HotkeyService.SameBinding(s.Hotkey, s.CycleModeHotkey));
+        Assert.False(HotkeyService.SameBinding(s.Hotkey, s.QuickPanelHotkey));
+        Assert.False(HotkeyService.SameBinding(s.CycleModeHotkey, s.QuickPanelHotkey));
+    }
+
+    [Theory]
+    [InlineData("Ctrl+Alt+Shift+M", "ctrl+alt+shift+m")]
+    [InlineData("Ctrl+Alt+Shift+M", "Shift+Alt+Control+m")]
+    [InlineData(" Win + F12 ", "win+f12")]
+    public void SameBinding_detecta_colisao_independente_de_caixa_espacos_e_ordem(string a, string b) =>
+        Assert.True(HotkeyService.SameBinding(a, b));
+
+    [Theory]
+    [InlineData("", "")]
+    [InlineData(null, null)]
+    [InlineData("Ctrl+Alt+Shift+D", "")]
+    [InlineData("invalido", "invalido")]
+    [InlineData("Ctrl+Alt+D", "Ctrl+Shift+D")]
+    [InlineData("Ctrl+Alt+D", "Ctrl+Alt+M")]
+    public void SameBinding_ignora_vazio_invalido_e_combinacoes_diferentes(string? a, string? b) =>
+        Assert.False(HotkeyService.SameBinding(a, b));
+
+    [Fact]
+    public void Novos_atalhos_fazem_round_trip_inclusive_desligados()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "ThermoBookTests", Guid.NewGuid().ToString("N"));
+        var store = new SettingsStore(Path.Combine(dir, "settings.json"));
+        try
+        {
+            var saved = new Settings(Hotkey: "Ctrl+Alt+D", CycleModeHotkey: "", QuickPanelHotkey: "Win+F11");
+            store.Save(saved);
+            var loaded = store.Load();
+            Assert.Equal("Ctrl+Alt+D", loaded.Hotkey);
+            Assert.Equal("", loaded.CycleModeHotkey);
+            Assert.Equal("Win+F11", loaded.QuickPanelHotkey);
+        }
+        finally { if (Directory.Exists(dir)) Directory.Delete(dir, true); }
+    }
+
+    [Fact]
+    public void NextPowerMode_percorre_catalogo_envolve_Maximo_para_Economia_e_cai_em_Economia_no_Personalizado()
+    {
+        var modes = PowerService.Modes;
+        Assert.Equal("Economia", TrayApp.NextPowerMode(null).Name);
+        for (int i = 0; i < modes.Length - 1; i++)
+            Assert.Equal(modes[i + 1], TrayApp.NextPowerMode(modes[i]));
+        Assert.Equal(modes[0], TrayApp.NextPowerMode(modes[^1]));
+        Assert.Equal("Economia", TrayApp.NextPowerMode(PowerService.ModeByName("Máximo")).Name);
+    }
+
+    [Fact]
+    public void RegisterInitialHotkeys_registra_restantes_e_junta_falhas_num_unico_aviso()
+    {
+        List<(TrayApp.HotkeyAction Action, string? Text)> calls = [];
+        var settings = new Settings(Hotkey: "Ctrl+Alt+D", CycleModeHotkey: "Ctrl+Alt+M", QuickPanelHotkey: "");
+        string? err = TrayApp.RegisterInitialHotkeys(settings, (action, text) =>
+        {
+            calls.Add((action, text));
+            return action != TrayApp.HotkeyAction.CycleMode;
+        });
+
+        Assert.Equal(3, calls.Count);
+        Assert.Contains((TrayApp.HotkeyAction.DisplayOff, "Ctrl+Alt+D"), calls);
+        Assert.Contains((TrayApp.HotkeyAction.CycleMode, "Ctrl+Alt+M"), calls);
+        Assert.Contains((TrayApp.HotkeyAction.QuickPanel, ""), calls);
+        Assert.NotNull(err);
+        Assert.Contains("alternar modo", err);
+        Assert.Contains("Ctrl+Alt+M", err);
+    }
+
+    [Fact]
+    public void RegisterInitialHotkeys_rejeita_duplicados_no_settings_e_combina_multiplas_falhas()
+    {
+        List<TrayApp.HotkeyAction> registered = [];
+        var settings = new Settings(Hotkey: "Ctrl+Alt+D", CycleModeHotkey: "alt+ctrl+d", QuickPanelHotkey: "Ctrl+Alt+P");
+        string? err = TrayApp.RegisterInitialHotkeys(settings, (action, text) =>
+        {
+            if (action == TrayApp.HotkeyAction.QuickPanel) return false;
+            registered.Add(action);
+            return true;
+        });
+
+        Assert.Equal([TrayApp.HotkeyAction.DisplayOff], registered);
+        Assert.NotNull(err);
+        Assert.Contains("alternar modo", err);
+        Assert.Contains("painel rápido", err);
+    }
+
+    [Fact]
+    public void ReconcileHotkeys_rejeita_colisao_normalizada_e_reverte_so_o_campo_falho()
+    {
+        List<(TrayApp.HotkeyAction Action, string? Text)> calls = [];
+        var prev = new Settings();
+        var next = prev with { CycleModeHotkey = "shift+alt+ctrl+d" };
+
+        var (resolved, error) = TrayApp.ReconcileHotkeys(prev, next, (a, t) => { calls.Add((a, t)); return true; });
+
+        Assert.NotNull(error);
+        Assert.Contains("desligar a tela", error);
+        Assert.Equal(prev.CycleModeHotkey, resolved.CycleModeHotkey);
+        Assert.Equal(prev.Hotkey, resolved.Hotkey);
+        Assert.Empty(calls);
+    }
+
+    [Fact]
+    public void ReconcileHotkeys_reverte_e_reregistra_so_o_atalho_que_falha_no_sistema()
+    {
+        List<(TrayApp.HotkeyAction Action, string? Text)> calls = [];
+        var prev = new Settings();
+        var next = prev with { CycleModeHotkey = "Ctrl+Alt+1", QuickPanelHotkey = "Ctrl+Alt+2" };
+
+        var (resolved, error) = TrayApp.ReconcileHotkeys(prev, next, (a, t) =>
+        {
+            calls.Add((a, t));
+            return !(a == TrayApp.HotkeyAction.QuickPanel && t == "Ctrl+Alt+2");
+        });
+
+        Assert.NotNull(error);
+        Assert.Contains("Ctrl+Alt+2", error);
+        Assert.Equal("Ctrl+Alt+1", resolved.CycleModeHotkey);
+        Assert.Equal(prev.QuickPanelHotkey, resolved.QuickPanelHotkey);
+        Assert.Contains((TrayApp.HotkeyAction.QuickPanel, prev.QuickPanelHotkey), calls);
+    }
+
+    [Fact]
+    public void ReconcileHotkeys_permite_desligar_multiplos_atalhos_e_mudar_caixa_do_mesmo()
+    {
+        var prev = new Settings();
+        var disabled = prev with { CycleModeHotkey = "", QuickPanelHotkey = "" };
+        var (r1, e1) = TrayApp.ReconcileHotkeys(prev, disabled, (_, _) => true);
+        Assert.Null(e1);
+        Assert.Equal("", r1.CycleModeHotkey);
+        Assert.Equal("", r1.QuickPanelHotkey);
+
+        var recased = prev with { Hotkey = "ctrl+alt+shift+d" };
+        var (r2, e2) = TrayApp.ReconcileHotkeys(prev, recased, (_, _) => true);
+        Assert.Null(e2);
+        Assert.Equal("ctrl+alt+shift+d", r2.Hotkey);
+    }
+
+    [Fact]
+    public void PlaceCentered_centraliza_e_limita_na_area_util()
+    {
+        var area = new Rectangle(100, 50, 1920, 1040);
+        Assert.Equal(new Point(910, 420), FlyoutPlacement.PlaceCentered(new Size(300, 300), area));
+
+        var smallArea = new Rectangle(10, 20, 200, 150);
+        Assert.Equal(new Point(10, 20), FlyoutPlacement.PlaceCentered(new Size(320, 280), smallArea));
     }
 }
 
@@ -848,6 +1060,58 @@ public class SettingsPageTests
         Assert.True(pagina.HotkeyStatus.MaximumSize.Width > 0);
         Assert.True(pagina.HotkeyStatus.MaximumSize.Width <= pagina.ListPanel.ClientSize.Width);
         Assert.False(pagina.ListPanel.HorizontalScroll.Visible);
+    }
+
+    [Fact]
+    public void Novos_atalhos_mostram_salvam_desligam_e_mostram_erros_independentemente()
+    {
+        List<Settings> salvas = [];
+        using var pagina = Pagina(salvas, next =>
+            next.CycleModeHotkey == "Ctrl+Alt+J" ? "em uso" :
+            next.QuickPanelHotkey == "Ctrl+Alt+Shift+D" ? "colisão" : null);
+
+        Assert.Equal(HotkeyService.DefaultCycleMode, pagina.CycleModeHotkey.Text);
+        Assert.Equal(HotkeyService.DefaultQuickPanel, pagina.QuickPanelHotkey.Text);
+
+        pagina.CycleModeHotkey.Text = "M";
+        pagina.ApplyCycleModeHotkey();
+        Assert.Empty(salvas);
+        Assert.Equal("Atalho inválido.", pagina.CycleModeHotkeyStatus.Text);
+        Assert.Equal(Theme.TempHot, pagina.CycleModeHotkeyStatus.ForeColor);
+        Assert.False(pagina.HotkeyStatus.Visible);
+
+        pagina.CycleModeHotkey.Text = "Ctrl+Alt+J";
+        pagina.ApplyCycleModeHotkey();
+        Assert.Equal("em uso", pagina.CycleModeHotkeyStatus.Text);
+        Assert.Equal(Theme.TempHot, pagina.CycleModeHotkeyStatus.ForeColor);
+        Assert.Equal(HotkeyService.DefaultCycleMode, pagina.CycleModeHotkey.Text);
+
+        pagina.CycleModeHotkey.Text = "Ctrl+Alt+1";
+        pagina.ApplyCycleModeHotkey();
+        Assert.Equal("Ctrl+Alt+1", salvas[^1].CycleModeHotkey);
+        Assert.Equal("Atalho registrado.", pagina.CycleModeHotkeyStatus.Text);
+        Assert.Equal(Theme.Muted, pagina.CycleModeHotkeyStatus.ForeColor);
+
+        pagina.QuickPanelHotkey.Text = "Ctrl+Alt+Shift+D";
+        pagina.ApplyQuickPanelHotkey();
+        Assert.Equal("colisão", pagina.QuickPanelHotkeyStatus.Text);
+        Assert.Equal(Theme.TempHot, pagina.QuickPanelHotkeyStatus.ForeColor);
+        Assert.Equal(HotkeyService.DefaultQuickPanel, pagina.QuickPanelHotkey.Text);
+
+        pagina.QuickPanelHotkey.Text = "";
+        pagina.ApplyQuickPanelHotkey();
+        Assert.Equal("", salvas[^1].QuickPanelHotkey);
+        Assert.Equal("Atalho desligado.", pagina.QuickPanelHotkeyStatus.Text);
+        Assert.Equal(Theme.Muted, pagina.QuickPanelHotkeyStatus.ForeColor);
+    }
+
+    [Fact]
+    public void Novos_atalhos_tem_AccessibleName_em_portugues()
+    {
+        using var pagina = new SettingsPage(_ => null, _ => { });
+        Assert.Equal("Atalho para desligar a tela", pagina.Hotkey.AccessibleName);
+        Assert.Equal("Atalho para alternar modo de energia", pagina.CycleModeHotkey.AccessibleName);
+        Assert.Equal("Atalho para abrir ou fechar o painel rápido", pagina.QuickPanelHotkey.AccessibleName);
     }
 
     [Fact]
@@ -4444,6 +4708,28 @@ public class ScheduledCleanupTests
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         File.WriteAllText(path, "{ nao e json");
         Assert.Null(ScheduledCleanup.ReadLog(path));
+    }
+
+    [Fact]
+    public void WriteLog_substitui_limpeza_json_sem_deixar_temporarios()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "thermobook-tests", Guid.NewGuid().ToString("N"));
+        var path = Path.Combine(dir, "limpeza.json");
+        try
+        {
+            var t1 = new DateTime(2026, 11, 22, 12, 0, 5);
+            var t2 = new DateTime(2026, 11, 29, 12, 0, 10);
+            ScheduledCleanup.WriteLog(path, new(t1, TaskOutcome.Ok, "500 MB liberados"));
+            ScheduledCleanup.WriteLog(path, new(t2, TaskOutcome.Ok, "1,2 GB liberados"));
+
+            Assert.Equal(new CleanupLog(t2, TaskOutcome.Ok, "1,2 GB liberados"), ScheduledCleanup.ReadLog(path));
+            Assert.Empty(Directory.GetFiles(dir, "*.tmp"));
+            Assert.Equal([path], Directory.GetFiles(dir));
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
     }
 
     [Fact]
