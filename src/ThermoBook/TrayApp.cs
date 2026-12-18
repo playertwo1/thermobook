@@ -53,7 +53,7 @@ internal sealed class TrayApp : ApplicationContext
     private TempAlert _alert;
     private readonly MainForm _panel;
     private readonly SettingsPage _settingsPage;
-    private readonly ToolStripMenuItem _pillItem, _startupItem, _autoCoolItem, _autoModeItem;
+    private readonly ToolStripMenuItem _pillItem, _startupItem, _autoCoolItem, _autoModeItem, _autoRefreshRateItem;
     private readonly RegisteredWaitHandle _openPanelWait;
     private readonly NotifyIcon _tray;
     private readonly ContextMenuStrip _menu = new();
@@ -153,7 +153,7 @@ internal sealed class TrayApp : ApplicationContext
         _flyout = new PillFlyout(_pill);
         _flyout.ActivityChanged += SyncSensorPolling;
         _quick = new QuickPanel(m => ApplyMode(m), duration => SetBackground(enable: true, duration), () => SetBackground(enable: false),
-            DisplayService.TurnOff, () => ShowPanel(), () => ShowPanel(PanelTab.Tools));
+            DisplayService.TurnOff, () => ShowPanel(), () => ShowPanel(PanelTab.Tools), ToggleRefreshRate);
         _quick.DpiChanged += (_, _) => { if (_quick.Visible) PositionQuickPanel(); };
         _pill.Clicked += ToggleQuickPanel;
         _pill.Restore(_settings.PillMonitor, _settings.PillPositions);
@@ -187,6 +187,13 @@ internal sealed class TrayApp : ApplicationContext
         _autoModeItem = new ToolStripMenuItem("Modo automático") { CheckOnClick = true, ToolTipText = "Troca o modo pela tomada/bateria e por programas abertos (regras em Configurações)." };
         _autoModeItem.Click += (_, _) => ChangeSettings(s => s with { Auto = (s.Auto ?? AutoRules.Default) with { Enabled = _autoModeItem.Checked } });
         _menu.Items.Add(_autoModeItem);
+        _autoRefreshRateItem = new ToolStripMenuItem("Taxa da tela automática (60 Hz / máx.)")
+        {
+            CheckOnClick = true,
+            ToolTipText = "Usa 60 Hz na bateria e a taxa máxima na tomada. Trocar à mão no painel rápido vale até a energia mudar.",
+        };
+        _autoRefreshRateItem.Click += (_, _) => ChangeSettings(s => s with { AutoRefreshRate = _autoRefreshRateItem.Checked });
+        _menu.Items.Add(_autoRefreshRateItem);
         _updateItem = new ToolStripMenuItem("Atualizar", null, (_, _) => StartInstallUpdate()) { Visible = false, Font = _menuBoldFont };
         _menu.Items.Add(_updateItem);
         if (openFan is not null)
@@ -245,6 +252,7 @@ internal sealed class TrayApp : ApplicationContext
         if (RegisterInitialHotkeys(_settings, _hotkeyWindow.Register) is { } hotkeyError)
             ShowError(hotkeyError);
         RefreshPowerState(syncControls: true);
+        RefreshDisplayState();
         _sensors.SnapshotUpdated += OnSensorSnapshot;
         UpdatePillVisibility();
         _processTimerActive = BackgroundTimers.ShouldPollProcesses(_settings);
@@ -302,6 +310,7 @@ internal sealed class TrayApp : ApplicationContext
         if (_panel.Tab == PanelTab.Monitor && ActivityMode == SystemActivityMode.Active)
             _sensors.SetDemand(SensorService.ComputeDemand(monitorVisible: true, _pill.Visible, _flyout.IsActive));
         RefreshPowerState(syncControls: true);
+        RefreshDisplayState();
         _panel.Show();
         if (_panel.WindowState == FormWindowState.Minimized) _panel.WindowState = FormWindowState.Normal;
         _panel.RefreshMonitor();
@@ -352,6 +361,8 @@ internal sealed class TrayApp : ApplicationContext
             ExpireBackgroundIfDue();
             SyncBackgroundExpiryTimer();
             RefreshPowerState(syncControls: true);
+            RunAutoRefreshRate();
+            RefreshDisplayState();
             _sensors.Wake();
         }
     }
@@ -528,6 +539,12 @@ internal sealed class TrayApp : ApplicationContext
         UpdatePillVisibility();
         SyncSensorPolling();
         SyncSettingsViews();
+        if (next.AutoRefreshRate != previous.AutoRefreshRate)
+        {
+            if (ActivityMode == SystemActivityMode.Active) RunAutoRefreshRate();
+            else if (!next.AutoRefreshRate) _auto.ResetRefreshRate();
+            RefreshDisplayState();
+        }
         if (updateChange.TriggerCheck) StartUpdateCheck(manual: false, supersede: true);
         return error;
     }
@@ -555,6 +572,7 @@ internal sealed class TrayApp : ApplicationContext
         _startupItem.Checked = startup;
         _autoCoolItem.Checked = _settings.AutoCool;
         _autoModeItem.Checked = _settings.Auto is { Enabled: true };
+        _autoRefreshRateItem.Checked = _settings.AutoRefreshRate;
         if (_updateItem is not null) ShowUpdate(); // ligar/desligar a procura esconde ou mostra o aviso na hora
         _autoCoolItem.Text = $"Trocar para Frio acima de {_settings.AlertCelsius:0} °C";
         _autoCoolItem.ToolTipText = $"Quando passar de {_settings.AlertCelsius:0} °C por {_settings.AlertSeconds} s, desliga o turbo sozinho.";
@@ -1047,15 +1065,86 @@ internal sealed class TrayApp : ApplicationContext
         if (_settings.Auto is not { Enabled: true })
         {
             if (_auto.Reset()) RefreshPowerState(); // limpa o selo "automático" uma única vez ao desligar
+        }
+        else
+        {
+            // Unknown (desktop sem bateria) conta como tomada.
+            bool onAc = SystemInformation.PowerStatus.PowerLineStatus != PowerLineStatus.Offline;
+            bool hot = _settings.AutoCool && _alert.Active;
+            var before = _auto.Wanted;
+            var mode = _auto.Decide(_settings.Auto, onAc, hot, _running);
+            if (mode is not null && _modeState.State?.Mode != mode) ApplyMode(mode);
+            else if (_auto.Wanted != before) RefreshPowerState(); // só o selo "automático" muda
+        }
+
+        RunAutoRefreshRate();
+    }
+
+    /// <summary>Indica se o selo "automático" da taxa da tela deve aparecer no painel rápido.</summary>
+    internal static bool ShouldShowRefreshRateAuto(bool autoEnabled, RefreshRateTarget? wanted, RefreshRateInfo? info)
+    {
+        if (!autoEnabled || info is not { CanToggle: true } rates) return false;
+        if (wanted is not { } target) return true;
+        int expectedHz = target == RefreshRateTarget.High ? rates.HighHz : rates.LowHz;
+        return rates.CurrentHz == expectedHz;
+    }
+
+    /// <summary>Aplica a troca automática de taxa de atualização (60 Hz na bateria, máxima na tomada) apenas com a tela ativa.</summary>
+    private void RunAutoRefreshRate()
+    {
+        if (ActivityMode != SystemActivityMode.Active) return;
+        if (!_settings.AutoRefreshRate)
+        {
+            if (_auto.ResetRefreshRate()) RefreshDisplayState();
             return;
         }
-        // Unknown (desktop sem bateria) conta como tomada.
+
         bool onAc = SystemInformation.PowerStatus.PowerLineStatus != PowerLineStatus.Offline;
-        bool hot = _settings.AutoCool && _alert.Active;
-        var before = _auto.Wanted;
-        var mode = _auto.Decide(_settings.Auto, onAc, hot, _running);
-        if (mode is not null && _modeState.State?.Mode != mode) ApplyMode(mode);
-        else if (_auto.Wanted != before) RefreshPowerState(); // só o selo "automático" muda
+        var before = _auto.WantedRefreshRate;
+        var target = _auto.DecideRefreshRate(enabled: true, onAc);
+        if (target is null)
+        {
+            if (_auto.WantedRefreshRate != before) RefreshDisplayState();
+            return;
+        }
+
+        var info = DisplayService.QueryPrimary();
+        if (AutoMode.ResolveRefreshRate(target.Value, info) is not { } targetHz)
+        {
+            UpdateDisplayViews(info);
+            return;
+        }
+
+        var result = DisplayService.SetRefreshRate(targetHz);
+        if (!result.Succeeded && result.Error is not null)
+            ShowError(result.Error);
+        RefreshDisplayState();
+    }
+
+    /// <summary>Alterna manualmente entre a taxa baixa (60 Hz) e a máxima no painel rápido; vale até a próxima troca tomada/bateria.</summary>
+    private void ToggleRefreshRate()
+    {
+        if (IsExiting || _panel.IsDisposed) return;
+        var info = DisplayService.QueryPrimary();
+        if (info is not { CanToggle: true } rates)
+        {
+            UpdateDisplayViews(info);
+            return;
+        }
+
+        var result = DisplayService.SetRefreshRate(rates.ToggleTarget);
+        if (!result.Succeeded && result.Error is not null)
+            ShowError(result.Error);
+        RefreshDisplayState();
+    }
+
+    private void RefreshDisplayState() => UpdateDisplayViews(DisplayService.QueryPrimary());
+
+    private void UpdateDisplayViews(RefreshRateInfo? info)
+    {
+        bool autoActive = ShouldShowRefreshRateAuto(_settings.AutoRefreshRate, _auto.WantedRefreshRate, info);
+        _quick.SetRefreshRate(info, autoActive);
+        _settingsPage.ShowRefreshRate(info);
     }
 
     /// <summary>Pílula visível se o usuário quer e nenhum app em tela cheia (jogo, vídeo, apresentação) está na frente.</summary>
@@ -1098,6 +1187,7 @@ internal sealed class TrayApp : ApplicationContext
         if (_quick.Visible) { _quick.Hide(); return; }
         ExpireBackgroundIfDue();
         _quick.RefreshBackgroundCountdown();
+        RefreshDisplayState();
         PositionQuickPanel();
         _quick.Show();
         PositionQuickPanel();
