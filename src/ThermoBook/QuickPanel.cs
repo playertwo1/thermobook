@@ -15,15 +15,25 @@ internal sealed class QuickPanel : FloatingForm
     private readonly Button _background;
     private readonly Label _modeCaption;
     private readonly ToolTip _tip = new();
+    private readonly ContextMenuStrip? _backgroundMenu;
     private readonly Font _baseFont;
     private Font _smallFont, _captionFont;
     private PowerMode? _currentMode;
+    private bool _backgroundActive;
+    private DateTime? _backgroundUntilUtc;
+    private bool _backgroundMenuOpen;
 
     protected override bool CanActivate => true;
     protected override int RegionRadius => (int)Math.Round(14 * DeviceDpi / 96f);
     protected override Color? BorderColor => Theme.Border;
 
     public QuickPanel(Action<PowerMode> applyMode, Action toggleBackground, Action turnOffDisplay, Action openFull, Action openTools)
+        : this(applyMode, toggleBackground, enableBackground: null, disableBackground: null, turnOffDisplay, openFull, openTools) { }
+
+    public QuickPanel(Action<PowerMode> applyMode, Action<TimeSpan?> enableBackground, Action disableBackground, Action turnOffDisplay, Action openFull, Action openTools)
+        : this(applyMode, toggleBackground: null, enableBackground, disableBackground, turnOffDisplay, openFull, openTools) { }
+
+    private QuickPanel(Action<PowerMode> applyMode, Action? toggleBackground, Action<TimeSpan?>? enableBackground, Action? disableBackground, Action turnOffDisplay, Action openFull, Action openTools)
     {
         SuspendLayout();
         Text = "Painel rápido do ThermoBook";
@@ -84,7 +94,31 @@ internal sealed class QuickPanel : FloatingForm
         var actionMargin = new Padding(2);
         const string backgroundTip = "Tampa fechada e inatividade não suspendem o PC.";
         _background = MakeButton("Segundo plano", actionMinSize, actionMargin, tabIndex++, _smallFont);
-        _background.Click += (_, _) => toggleBackground();
+        if (enableBackground is not null && disableBackground is not null)
+        {
+            _backgroundMenu = new ContextMenuStrip();
+            Theme.StyleMenu(_backgroundMenu);
+            foreach (var (label, duration) in BackgroundMode.Presets)
+            {
+                var captured = duration;
+                _backgroundMenu.Items.Add(new ToolStripMenuItem(label, null, (_, _) => enableBackground(captured)));
+            }
+            _backgroundMenu.Closed += (_, _) => _backgroundMenuOpen = false;
+            _background.Click += (_, _) =>
+            {
+                if (_backgroundActive)
+                {
+                    disableBackground();
+                    return;
+                }
+                _backgroundMenuOpen = true;
+                _backgroundMenu.Show(_background, new Point(0, _background.Height));
+            };
+        }
+        else if (toggleBackground is not null)
+        {
+            _background.Click += (_, _) => toggleBackground();
+        }
         _background.AccessibleDescription = backgroundTip;
         _tip.SetToolTip(_background, backgroundTip);
 
@@ -159,10 +193,21 @@ internal sealed class QuickPanel : FloatingForm
 
     internal string? GetToolTip(Control control) => _tip.GetToolTip(control);
 
+    /// <summary>Formata o texto do botão de segundo plano no painel rápido.</summary>
+    internal static string FormatBackgroundButtonText(bool background, DateTime? backgroundUntilUtc, DateTime? nowUtc = null)
+    {
+        if (!background) return "Segundo\nplano desligado";
+        if (backgroundUntilUtc is not { } until) return "Segundo\nplano ligado";
+        var rem = BackgroundMode.Remaining(until, nowUtc) ?? TimeSpan.Zero;
+        return $"Segundo plano\n{BackgroundMode.FormatRemaining(rem)}";
+    }
+
     /// <summary>Marca o modo atual (null = Personalizado), o estado do segundo plano e se o modo veio do modo automático.</summary>
-    public void SetState(PowerMode? current, bool background, bool auto = false)
+    public void SetState(PowerMode? current, bool background, bool auto = false, DateTime? backgroundUntilUtc = null, DateTime? nowUtc = null)
     {
         _currentMode = current;
+        _backgroundActive = background;
+        _backgroundUntilUtc = background ? backgroundUntilUtc : null;
         _modeCaption.Text = (current is null, auto) switch
         {
             (true, true) => "Modo de energia · Personalizado · automático",
@@ -171,8 +216,18 @@ internal sealed class QuickPanel : FloatingForm
             (false, false) => "Modo de energia",
         };
         foreach (var (m, b) in _modeButtons) Theme.Highlight(b, m == current);
-        _background.Text = background ? "Segundo\nplano ligado" : "Segundo\nplano desligado";
+        _background.Text = FormatBackgroundButtonText(background, _backgroundUntilUtc, nowUtc);
         Theme.Highlight(_background, background);
+    }
+
+    /// <summary>Atualiza a contagem regressiva exibida no botão do segundo plano sem mexer nos outros botões.</summary>
+    public void RefreshBackgroundCountdown(DateTime? nowUtc = null)
+    {
+        if (!_backgroundActive || _backgroundUntilUtc is null) return;
+        string next = FormatBackgroundButtonText(true, _backgroundUntilUtc, nowUtc);
+        if (string.Equals(_background.Text, next, StringComparison.Ordinal)) return;
+        _background.Text = next;
+        Theme.Highlight(_background, true);
     }
 
     /// <summary>Coloca o foco inicial no botão do modo ativo (ou no primeiro modo quando Personalizado).</summary>
@@ -198,6 +253,7 @@ internal sealed class QuickPanel : FloatingForm
     protected override void OnDeactivate(EventArgs e)
     {
         base.OnDeactivate(e);
+        if (_backgroundMenuOpen) return;
         Hide(); // clicar fora fecha
     }
 
@@ -228,6 +284,7 @@ internal sealed class QuickPanel : FloatingForm
     {
         base.Dispose(disposing);
         if (!disposing) return;
+        _backgroundMenu?.Dispose();
         _tip.Dispose();
         _smallFont.Dispose();
         _captionFont.Dispose();

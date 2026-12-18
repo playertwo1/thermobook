@@ -148,6 +148,57 @@ public class SettingsStoreTests
         File.WriteAllText(path, """{ "Profile": "Frio" }""");
         Assert.Equal(new Settings("Frio", 90, 30, false), new SettingsStore(path).Load());
     }
+
+    [Fact]
+    public void Overwrite_is_atomic_and_leaves_no_temp_files()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "thermobook-tests", Guid.NewGuid().ToString("N"));
+        var path = Path.Combine(dir, "settings.json");
+        try
+        {
+            var store = new SettingsStore(path);
+            store.Save(new Settings(Profile: "Frio", AlertCelsius: 85));
+            store.Save(new Settings(Profile: "Alto", AlertCelsius: 95));
+
+            var loaded = store.Load();
+            Assert.Equal("Alto", loaded.Profile);
+            Assert.Equal(95, loaded.AlertCelsius);
+            Assert.Empty(Directory.GetFiles(dir, "*.tmp"));
+            Assert.Equal([path], Directory.GetFiles(dir));
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void Locked_file_gives_defaults()
+    {
+        var path = TempFile();
+        var store = new SettingsStore(path);
+        store.Save(new Settings(Profile: "Frio"));
+
+        using var lockStream = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+        Assert.Equal(new Settings(), store.Load());
+    }
+
+    [Fact]
+    public void WriteAtomic_cleans_up_temp_file_on_move_failure()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "thermobook-tests", Guid.NewGuid().ToString("N"));
+        var targetDir = Path.Combine(dir, "settings.json");
+        Directory.CreateDirectory(targetDir);
+        try
+        {
+            Assert.ThrowsAny<Exception>(() => SettingsStore.WriteAtomic(targetDir, "{}"));
+            Assert.Empty(Directory.GetFiles(dir, "*.tmp"));
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+    }
 }
 
 public class HotkeyTests
@@ -187,6 +238,167 @@ public class HotkeyTests
     {
         var s = System.Text.Json.JsonSerializer.Deserialize<Settings>("""{ "Profile": "Frio" }""")!;
         Assert.Equal("Ctrl+Alt+Shift+D", s.Hotkey);
+        Assert.Equal(HotkeyService.DefaultCycleMode, s.CycleModeHotkey);
+        Assert.Equal(HotkeyService.DefaultQuickPanel, s.QuickPanelHotkey);
+    }
+
+    [Fact]
+    public void Padroes_dos_tres_atalhos_sao_validos_e_nao_colidem()
+    {
+        var s = new Settings();
+        Assert.Equal("Ctrl+Alt+Shift+M", s.CycleModeHotkey);
+        Assert.Equal("Ctrl+Alt+Shift+P", s.QuickPanelHotkey);
+        Assert.True(HotkeyService.TryParse(s.Hotkey, out _, out _));
+        Assert.True(HotkeyService.TryParse(s.CycleModeHotkey, out _, out _));
+        Assert.True(HotkeyService.TryParse(s.QuickPanelHotkey, out _, out _));
+        Assert.False(HotkeyService.SameBinding(s.Hotkey, s.CycleModeHotkey));
+        Assert.False(HotkeyService.SameBinding(s.Hotkey, s.QuickPanelHotkey));
+        Assert.False(HotkeyService.SameBinding(s.CycleModeHotkey, s.QuickPanelHotkey));
+    }
+
+    [Theory]
+    [InlineData("Ctrl+Alt+Shift+M", "ctrl+alt+shift+m")]
+    [InlineData("Ctrl+Alt+Shift+M", "Shift+Alt+Control+m")]
+    [InlineData(" Win + F12 ", "win+f12")]
+    public void SameBinding_detecta_colisao_independente_de_caixa_espacos_e_ordem(string a, string b) =>
+        Assert.True(HotkeyService.SameBinding(a, b));
+
+    [Theory]
+    [InlineData("", "")]
+    [InlineData(null, null)]
+    [InlineData("Ctrl+Alt+Shift+D", "")]
+    [InlineData("invalido", "invalido")]
+    [InlineData("Ctrl+Alt+D", "Ctrl+Shift+D")]
+    [InlineData("Ctrl+Alt+D", "Ctrl+Alt+M")]
+    public void SameBinding_ignora_vazio_invalido_e_combinacoes_diferentes(string? a, string? b) =>
+        Assert.False(HotkeyService.SameBinding(a, b));
+
+    [Fact]
+    public void Novos_atalhos_fazem_round_trip_inclusive_desligados()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "ThermoBookTests", Guid.NewGuid().ToString("N"));
+        var store = new SettingsStore(Path.Combine(dir, "settings.json"));
+        try
+        {
+            var saved = new Settings(Hotkey: "Ctrl+Alt+D", CycleModeHotkey: "", QuickPanelHotkey: "Win+F11");
+            store.Save(saved);
+            var loaded = store.Load();
+            Assert.Equal("Ctrl+Alt+D", loaded.Hotkey);
+            Assert.Equal("", loaded.CycleModeHotkey);
+            Assert.Equal("Win+F11", loaded.QuickPanelHotkey);
+        }
+        finally { if (Directory.Exists(dir)) Directory.Delete(dir, true); }
+    }
+
+    [Fact]
+    public void NextPowerMode_percorre_catalogo_envolve_Maximo_para_Economia_e_cai_em_Economia_no_Personalizado()
+    {
+        var modes = PowerService.Modes;
+        Assert.Equal("Economia", TrayApp.NextPowerMode(null).Name);
+        for (int i = 0; i < modes.Length - 1; i++)
+            Assert.Equal(modes[i + 1], TrayApp.NextPowerMode(modes[i]));
+        Assert.Equal(modes[0], TrayApp.NextPowerMode(modes[^1]));
+        Assert.Equal("Economia", TrayApp.NextPowerMode(PowerService.ModeByName("Máximo")).Name);
+    }
+
+    [Fact]
+    public void RegisterInitialHotkeys_registra_restantes_e_junta_falhas_num_unico_aviso()
+    {
+        List<(TrayApp.HotkeyAction Action, string? Text)> calls = [];
+        var settings = new Settings(Hotkey: "Ctrl+Alt+D", CycleModeHotkey: "Ctrl+Alt+M", QuickPanelHotkey: "");
+        string? err = TrayApp.RegisterInitialHotkeys(settings, (action, text) =>
+        {
+            calls.Add((action, text));
+            return action != TrayApp.HotkeyAction.CycleMode;
+        });
+
+        Assert.Equal(3, calls.Count);
+        Assert.Contains((TrayApp.HotkeyAction.DisplayOff, "Ctrl+Alt+D"), calls);
+        Assert.Contains((TrayApp.HotkeyAction.CycleMode, "Ctrl+Alt+M"), calls);
+        Assert.Contains((TrayApp.HotkeyAction.QuickPanel, ""), calls);
+        Assert.NotNull(err);
+        Assert.Contains("alternar modo", err);
+        Assert.Contains("Ctrl+Alt+M", err);
+    }
+
+    [Fact]
+    public void RegisterInitialHotkeys_rejeita_duplicados_no_settings_e_combina_multiplas_falhas()
+    {
+        List<TrayApp.HotkeyAction> registered = [];
+        var settings = new Settings(Hotkey: "Ctrl+Alt+D", CycleModeHotkey: "alt+ctrl+d", QuickPanelHotkey: "Ctrl+Alt+P");
+        string? err = TrayApp.RegisterInitialHotkeys(settings, (action, text) =>
+        {
+            if (action == TrayApp.HotkeyAction.QuickPanel) return false;
+            registered.Add(action);
+            return true;
+        });
+
+        Assert.Equal([TrayApp.HotkeyAction.DisplayOff], registered);
+        Assert.NotNull(err);
+        Assert.Contains("alternar modo", err);
+        Assert.Contains("painel rápido", err);
+    }
+
+    [Fact]
+    public void ReconcileHotkeys_rejeita_colisao_normalizada_e_reverte_so_o_campo_falho()
+    {
+        List<(TrayApp.HotkeyAction Action, string? Text)> calls = [];
+        var prev = new Settings();
+        var next = prev with { CycleModeHotkey = "shift+alt+ctrl+d" };
+
+        var (resolved, error) = TrayApp.ReconcileHotkeys(prev, next, (a, t) => { calls.Add((a, t)); return true; });
+
+        Assert.NotNull(error);
+        Assert.Contains("desligar a tela", error);
+        Assert.Equal(prev.CycleModeHotkey, resolved.CycleModeHotkey);
+        Assert.Equal(prev.Hotkey, resolved.Hotkey);
+        Assert.Empty(calls);
+    }
+
+    [Fact]
+    public void ReconcileHotkeys_reverte_e_reregistra_so_o_atalho_que_falha_no_sistema()
+    {
+        List<(TrayApp.HotkeyAction Action, string? Text)> calls = [];
+        var prev = new Settings();
+        var next = prev with { CycleModeHotkey = "Ctrl+Alt+1", QuickPanelHotkey = "Ctrl+Alt+2" };
+
+        var (resolved, error) = TrayApp.ReconcileHotkeys(prev, next, (a, t) =>
+        {
+            calls.Add((a, t));
+            return !(a == TrayApp.HotkeyAction.QuickPanel && t == "Ctrl+Alt+2");
+        });
+
+        Assert.NotNull(error);
+        Assert.Contains("Ctrl+Alt+2", error);
+        Assert.Equal("Ctrl+Alt+1", resolved.CycleModeHotkey);
+        Assert.Equal(prev.QuickPanelHotkey, resolved.QuickPanelHotkey);
+        Assert.Contains((TrayApp.HotkeyAction.QuickPanel, prev.QuickPanelHotkey), calls);
+    }
+
+    [Fact]
+    public void ReconcileHotkeys_permite_desligar_multiplos_atalhos_e_mudar_caixa_do_mesmo()
+    {
+        var prev = new Settings();
+        var disabled = prev with { CycleModeHotkey = "", QuickPanelHotkey = "" };
+        var (r1, e1) = TrayApp.ReconcileHotkeys(prev, disabled, (_, _) => true);
+        Assert.Null(e1);
+        Assert.Equal("", r1.CycleModeHotkey);
+        Assert.Equal("", r1.QuickPanelHotkey);
+
+        var recased = prev with { Hotkey = "ctrl+alt+shift+d" };
+        var (r2, e2) = TrayApp.ReconcileHotkeys(prev, recased, (_, _) => true);
+        Assert.Null(e2);
+        Assert.Equal("ctrl+alt+shift+d", r2.Hotkey);
+    }
+
+    [Fact]
+    public void PlaceCentered_centraliza_e_limita_na_area_util()
+    {
+        var area = new Rectangle(100, 50, 1920, 1040);
+        Assert.Equal(new Point(910, 420), FlyoutPlacement.PlaceCentered(new Size(300, 300), area));
+
+        var smallArea = new Rectangle(10, 20, 200, 150);
+        Assert.Equal(new Point(10, 20), FlyoutPlacement.PlaceCentered(new Size(320, 280), smallArea));
     }
 }
 
@@ -851,6 +1063,58 @@ public class SettingsPageTests
     }
 
     [Fact]
+    public void Novos_atalhos_mostram_salvam_desligam_e_mostram_erros_independentemente()
+    {
+        List<Settings> salvas = [];
+        using var pagina = Pagina(salvas, next =>
+            next.CycleModeHotkey == "Ctrl+Alt+J" ? "em uso" :
+            next.QuickPanelHotkey == "Ctrl+Alt+Shift+D" ? "colisão" : null);
+
+        Assert.Equal(HotkeyService.DefaultCycleMode, pagina.CycleModeHotkey.Text);
+        Assert.Equal(HotkeyService.DefaultQuickPanel, pagina.QuickPanelHotkey.Text);
+
+        pagina.CycleModeHotkey.Text = "M";
+        pagina.ApplyCycleModeHotkey();
+        Assert.Empty(salvas);
+        Assert.Equal("Atalho inválido.", pagina.CycleModeHotkeyStatus.Text);
+        Assert.Equal(Theme.TempHot, pagina.CycleModeHotkeyStatus.ForeColor);
+        Assert.False(pagina.HotkeyStatus.Visible);
+
+        pagina.CycleModeHotkey.Text = "Ctrl+Alt+J";
+        pagina.ApplyCycleModeHotkey();
+        Assert.Equal("em uso", pagina.CycleModeHotkeyStatus.Text);
+        Assert.Equal(Theme.TempHot, pagina.CycleModeHotkeyStatus.ForeColor);
+        Assert.Equal(HotkeyService.DefaultCycleMode, pagina.CycleModeHotkey.Text);
+
+        pagina.CycleModeHotkey.Text = "Ctrl+Alt+1";
+        pagina.ApplyCycleModeHotkey();
+        Assert.Equal("Ctrl+Alt+1", salvas[^1].CycleModeHotkey);
+        Assert.Equal("Atalho registrado.", pagina.CycleModeHotkeyStatus.Text);
+        Assert.Equal(Theme.Muted, pagina.CycleModeHotkeyStatus.ForeColor);
+
+        pagina.QuickPanelHotkey.Text = "Ctrl+Alt+Shift+D";
+        pagina.ApplyQuickPanelHotkey();
+        Assert.Equal("colisão", pagina.QuickPanelHotkeyStatus.Text);
+        Assert.Equal(Theme.TempHot, pagina.QuickPanelHotkeyStatus.ForeColor);
+        Assert.Equal(HotkeyService.DefaultQuickPanel, pagina.QuickPanelHotkey.Text);
+
+        pagina.QuickPanelHotkey.Text = "";
+        pagina.ApplyQuickPanelHotkey();
+        Assert.Equal("", salvas[^1].QuickPanelHotkey);
+        Assert.Equal("Atalho desligado.", pagina.QuickPanelHotkeyStatus.Text);
+        Assert.Equal(Theme.Muted, pagina.QuickPanelHotkeyStatus.ForeColor);
+    }
+
+    [Fact]
+    public void Novos_atalhos_tem_AccessibleName_em_portugues()
+    {
+        using var pagina = new SettingsPage(_ => null, _ => { });
+        Assert.Equal("Atalho para desligar a tela", pagina.Hotkey.AccessibleName);
+        Assert.Equal("Atalho para alternar modo de energia", pagina.CycleModeHotkey.AccessibleName);
+        Assert.Equal("Atalho para abrir ou fechar o painel rápido", pagina.QuickPanelHotkey.AccessibleName);
+    }
+
+    [Fact]
     public void Modo_automatico_mostra_o_padrao_sem_salvar()
     {
         List<Settings> salvas = [];
@@ -915,6 +1179,253 @@ public class SettingsPageTests
         pagina.AddProgram();
         pagina.RemoveProgram();
         Assert.Empty(salvas);
+    }
+
+    private static KeyEventArgs EnviarKeyDown(Control control, Keys keyData)
+    {
+        var args = new KeyEventArgs(keyData);
+        typeof(Control)
+            .GetMethod("OnKeyDown", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+            .Invoke(control, [args]);
+        return args;
+    }
+
+    [Fact]
+    public void Enter_em_ProgramName_salva_regra_limpa_campo_e_suprime_beep()
+    {
+        List<Settings> salvas = [];
+        using var pagina = Pagina(salvas);
+        pagina.ProgramName.Text = "  obs64.exe ";
+        pagina.ProgramMode.SelectedItem = "Alto";
+
+        var ok = EnviarKeyDown(pagina.ProgramName, Keys.Enter);
+
+        Assert.True(ok.SuppressKeyPress);
+        Assert.Equal("", pagina.ProgramName.Text);
+        Assert.False(pagina.ProgramAdd.Enabled);
+        Assert.Equal(["ffmpeg → Frio", "obs64.exe → Alto"], pagina.Programs.Items.Cast<string>());
+        Assert.Equal([new ProgramRule("ffmpeg", "Frio"), new ProgramRule("obs64.exe", "Alto")], salvas[^1].Auto!.Programs!);
+
+        int totalAntes = salvas.Count;
+        pagina.ProgramName.Text = "   ";
+        var vazio = EnviarKeyDown(pagina.ProgramName, Keys.Enter);
+        Assert.True(vazio.SuppressKeyPress);
+        Assert.Equal(totalAntes, salvas.Count);
+    }
+
+    [Fact]
+    public void Botoes_de_regras_refletem_estados_habilitados_e_desabilitados()
+    {
+        List<Settings> salvas = [];
+        using var pagina = Pagina(salvas);
+
+        Assert.False(pagina.ProgramAdd.Enabled);
+        Assert.False(pagina.ProgramRemove.Enabled);
+        Assert.False(pagina.ProgramMoveUp.Enabled);
+        Assert.False(pagina.ProgramMoveDown.Enabled);
+
+        pagina.ProgramName.Text = "   ";
+        Assert.False(pagina.ProgramAdd.Enabled);
+
+        pagina.ProgramName.Text = "obs";
+        Assert.True(pagina.ProgramAdd.Enabled);
+
+        pagina.ProgramMode.SelectedIndex = -1;
+        Assert.False(pagina.ProgramAdd.Enabled);
+
+        pagina.ProgramMode.SelectedItem = "Alto";
+        Assert.True(pagina.ProgramAdd.Enabled);
+
+        pagina.AddProgram();
+        Assert.False(pagina.ProgramAdd.Enabled);
+        Assert.False(pagina.ProgramRemove.Enabled);
+
+        pagina.ProgramName.Text = "vlc";
+        pagina.ProgramMode.SelectedItem = "Economia";
+        pagina.AddProgram();
+
+        pagina.Programs.SelectedIndex = 0;
+        Assert.True(pagina.ProgramRemove.Enabled);
+        Assert.False(pagina.ProgramMoveUp.Enabled);
+        Assert.True(pagina.ProgramMoveDown.Enabled);
+
+        pagina.Programs.SelectedIndex = 1;
+        Assert.True(pagina.ProgramRemove.Enabled);
+        Assert.True(pagina.ProgramMoveUp.Enabled);
+        Assert.True(pagina.ProgramMoveDown.Enabled);
+
+        pagina.Programs.SelectedIndex = 2;
+        Assert.True(pagina.ProgramRemove.Enabled);
+        Assert.True(pagina.ProgramMoveUp.Enabled);
+        Assert.False(pagina.ProgramMoveDown.Enabled);
+
+        pagina.Show(salvas[^1], startup: false);
+        Assert.False(pagina.ProgramRemove.Enabled);
+        Assert.False(pagina.ProgramMoveUp.Enabled);
+        Assert.False(pagina.ProgramMoveDown.Enabled);
+    }
+
+    [Fact]
+    public void Atualizar_regra_existente_preserva_posicao_na_lista_com_ou_sem_exe()
+    {
+        List<Settings> salvas = [];
+        using var pagina = Pagina(salvas);
+
+        pagina.ProgramName.Text = "obs.exe";
+        pagina.ProgramMode.SelectedItem = "Alto";
+        pagina.AddProgram();
+
+        pagina.ProgramName.Text = "vlc";
+        pagina.ProgramMode.SelectedItem = "Economia";
+        pagina.AddProgram();
+
+        // Atualiza a primeira regra (com .exe) mantendo índice 0.
+        pagina.ProgramName.Text = "ffmpeg.exe";
+        pagina.ProgramMode.SelectedItem = "Máximo";
+        pagina.AddProgram();
+
+        Assert.Equal(
+            [new ProgramRule("ffmpeg.exe", "Máximo"), new ProgramRule("obs.exe", "Alto"), new ProgramRule("vlc", "Economia")],
+            salvas[^1].Auto!.Programs!);
+
+        // Atualiza a segunda regra (sem .exe) mantendo índice 1.
+        pagina.ProgramName.Text = "OBS";
+        pagina.ProgramMode.SelectedItem = "Frio";
+        pagina.AddProgram();
+
+        Assert.Equal(
+            [new ProgramRule("ffmpeg.exe", "Máximo"), new ProgramRule("OBS", "Frio"), new ProgramRule("vlc", "Economia")],
+            salvas[^1].Auto!.Programs!);
+    }
+
+    [Fact]
+    public void Reordenar_regras_com_Subir_Descer_e_Alt_mantem_selecao_e_persiste_ordem()
+    {
+        List<Settings> salvas = [];
+        using var pagina = Pagina(salvas);
+
+        pagina.ProgramName.Text = "obs";
+        pagina.ProgramMode.SelectedItem = "Alto";
+        pagina.AddProgram();
+
+        pagina.ProgramName.Text = "vlc";
+        pagina.ProgramMode.SelectedItem = "Economia";
+        pagina.AddProgram();
+
+        // Seleciona o último item e sobe via MoveProgram(-1).
+        pagina.Programs.SelectedIndex = 2;
+        pagina.MoveProgram(-1);
+        Assert.Equal(1, pagina.Programs.SelectedIndex);
+        Assert.Equal(["ffmpeg", "vlc", "obs"], salvas[^1].Auto!.Programs!.Select(p => p.Process));
+        Assert.True(pagina.ProgramMoveUp.Enabled);
+        Assert.True(pagina.ProgramMoveDown.Enabled);
+
+        // Sobe até o topo com Alt+Up.
+        var altUp = EnviarKeyDown(pagina.Programs, Keys.Alt | Keys.Up);
+        Assert.True(altUp.Handled);
+        Assert.True(altUp.SuppressKeyPress);
+        Assert.Equal(0, pagina.Programs.SelectedIndex);
+        Assert.Equal(["vlc", "ffmpeg", "obs"], salvas[^1].Auto!.Programs!.Select(p => p.Process));
+        Assert.False(pagina.ProgramMoveUp.Enabled);
+        Assert.True(pagina.ProgramMoveDown.Enabled);
+
+        // Tentar subir além do topo não salva novamente.
+        int salvosNoTopo = salvas.Count;
+        pagina.MoveProgram(-1);
+        Assert.Equal(salvosNoTopo, salvas.Count);
+
+        // Desce com Alt+Down.
+        var altDown = EnviarKeyDown(pagina.Programs, Keys.Alt | Keys.Down);
+        Assert.True(altDown.Handled);
+        Assert.True(altDown.SuppressKeyPress);
+        Assert.Equal(1, pagina.Programs.SelectedIndex);
+        Assert.Equal(["ffmpeg", "vlc", "obs"], salvas[^1].Auto!.Programs!.Select(p => p.Process));
+
+        // Desce até o fim e valida limite inferior.
+        pagina.MoveProgram(1);
+        Assert.Equal(2, pagina.Programs.SelectedIndex);
+        Assert.False(pagina.ProgramMoveDown.Enabled);
+        int salvosNoFim = salvas.Count;
+        pagina.MoveProgram(1);
+        Assert.Equal(salvosNoFim, salvas.Count);
+    }
+
+    [Fact]
+    public void FillRunning_ordena_sem_duplicar_e_ignora_falha_sem_quebrar_ProgramName()
+    {
+        List<Settings> salvas = [];
+        using var pagina = Pagina(salvas);
+
+        pagina.FillRunning(() => ["obs", "OBS", "ffmpeg", "  ", "blender"]);
+        Assert.Equal(["blender", "ffmpeg", "obs"], pagina.ProgramName.Items.Cast<string>());
+
+        var ex = Record.Exception(() => pagina.FillRunning(() => throw new InvalidOperationException("falha ao listar processos")));
+        Assert.Null(ex);
+        Assert.Equal(["blender", "ffmpeg", "obs"], pagina.ProgramName.Items.Cast<string>());
+
+        pagina.ProgramName.Text = "obs";
+        Assert.True(pagina.ProgramAdd.Enabled);
+    }
+
+    [Fact]
+    public void Theme_WrapRow_e_UpdateWrap_respeitam_viewport_em_820x600_estreito_e_RescaleDpi()
+    {
+        var label = Theme.Caption("Teste");
+        using var wrapRow = Theme.WrapRow(label);
+        Assert.True(wrapRow.AutoSize);
+        Assert.Equal(AutoSizeMode.GrowAndShrink, wrapRow.AutoSizeMode);
+        Assert.True(wrapRow.WrapContents);
+        Assert.Equal(new Padding(8, 0, 0, 0), wrapRow.Margin);
+
+        List<Settings> salvas = [];
+        using var pagina = Pagina(salvas);
+        using var form = new MainForm(_ => { }, (_, _) => { }, openFan: null, new Panel(), pagina);
+        form.Size = new Size(820, 600);
+        form.Show();
+        form.ShowTab(PanelTab.Settings);
+
+        pagina.UpdateWrap(force: true);
+        pagina.PerformLayout();
+        pagina.ListPanel.PerformLayout();
+
+        Assert.Equal(3, pagina.WrapRows.Count);
+        int viewportW = pagina.ListPanel.ClientSize.Width;
+        foreach (var row in pagina.WrapRows)
+        {
+            Assert.True(row.WrapContents);
+            Assert.True(row.AutoSize);
+            Assert.Equal(AutoSizeMode.GrowAndShrink, row.AutoSizeMode);
+            Assert.InRange(row.MaximumSize.Width, 120, viewportW);
+        }
+        Assert.InRange(pagina.Programs.Width, 120, Math.Min(SettingsPage.ProgramsMaxWidth, viewportW));
+        Assert.InRange(pagina.UpdateProgress.Width, 120, Math.Min(SettingsPage.UpdateProgressMaxWidth, viewportW));
+        Assert.False(pagina.ListPanel.HorizontalScroll.Visible);
+
+        pagina.RescaleDpi(96, 144);
+        pagina.PerformLayout();
+        pagina.ListPanel.PerformLayout();
+        int viewportAfterDpi = pagina.ListPanel.ClientSize.Width;
+        foreach (var row in pagina.WrapRows)
+            Assert.InRange(row.MaximumSize.Width, 120, viewportAfterDpi);
+        Assert.True(pagina.Programs.Width <= Math.Min(SettingsPage.ProgramsMaxWidth, viewportAfterDpi));
+        Assert.True(pagina.UpdateProgress.Width <= Math.Min(SettingsPage.UpdateProgressMaxWidth, viewportAfterDpi));
+        Assert.False(pagina.ListPanel.HorizontalScroll.Visible);
+
+        // Em viewport estreito, Programs e UpdateProgress encolhem abaixo dos limites fixos (330 e 420).
+        using var paginaEstreita = Pagina(salvas);
+        paginaEstreita.Size = new Size(280, 600);
+        paginaEstreita.ListPanel.Size = new Size(280, 600);
+        paginaEstreita.UpdateWrap(force: true);
+        int limiteEsperado = SettingsPage.ComputeWrapWidth(
+            paginaEstreita.ListPanel.ClientSize.Width,
+            paginaEstreita.ListPanel.Padding.Horizontal,
+            paginaEstreita.Programs.Margin.Horizontal);
+        Assert.Equal(limiteEsperado, paginaEstreita.Programs.Width);
+        Assert.True(paginaEstreita.Programs.Width < SettingsPage.ProgramsMaxWidth);
+        Assert.Equal(limiteEsperado, paginaEstreita.UpdateProgress.Width);
+        Assert.True(paginaEstreita.UpdateProgress.Width < SettingsPage.UpdateProgressMaxWidth);
+        foreach (var row in paginaEstreita.WrapRows)
+            Assert.True(row.MaximumSize.Width <= paginaEstreita.ListPanel.ClientSize.Width);
     }
 }
 
@@ -2478,6 +2989,184 @@ public class BackgroundModeTests
 
         var antigo = System.Text.Json.JsonSerializer.Deserialize<Settings>("""{ "Profile": "Frio" }""")!;
         Assert.False(BackgroundMode.IsOn(antigo));
+        Assert.Null(antigo.BackgroundUntilUtc);
+    }
+
+    [Fact]
+    public void Ligar_temporizado_salva_prazo_utc_antes_de_gravar_e_desligar_limpa_tudo()
+    {
+        var sys = Sistema(ValoresP1);
+        var agora = new DateTime(2026, 12, 18, 12, 0, 0, DateTimeKind.Utc);
+
+        var s = BackgroundMode.Enable(new Settings(), P1, sys.Read, sys.Write, sys.Save, TimeSpan.FromMinutes(30), agora);
+
+        Assert.True(BackgroundMode.IsOn(s));
+        Assert.Equal(agora.AddMinutes(30), s.BackgroundUntilUtc);
+        Assert.Single(sys.Saves);
+        var (salvo, estadoAntes) = sys.Saves[0];
+        Assert.Equal(agora.AddMinutes(30), salvo.BackgroundUntilUtc);
+        Assert.Equal((1u, 2u), estadoAntes[(P1, Lid)]);
+        AssertPlano(sys, P1, (0, 0), (0, 0), (0, 0));
+
+        var desligado = BackgroundMode.Disable(s, sys.Write, sys.Save);
+        Assert.False(BackgroundMode.IsOn(desligado));
+        Assert.Null(desligado.BackgroundPlans);
+        Assert.Null(desligado.BackgroundUntilUtc);
+        AssertPlano(sys, P1, (1, 2), (900, 300), (3600, 1800));
+    }
+
+    [Fact]
+    public void Trocar_duracao_ou_mudar_para_indefinido_preserva_snapshot_original()
+    {
+        var sys = Sistema(ValoresP1);
+        var t0 = new DateTime(2026, 12, 18, 12, 0, 0, DateTimeKind.Utc);
+        var t1 = t0.AddMinutes(10);
+
+        var s1 = BackgroundMode.Enable(new Settings(), P1, sys.Read, sys.Write, sys.Save, TimeSpan.FromMinutes(30), t0);
+        var s2 = BackgroundMode.Enable(s1, P1, sys.Read, sys.Write, sys.Save, TimeSpan.FromHours(2), t1);
+        Assert.Equal(t1.AddHours(2), s2.BackgroundUntilUtc);
+        Assert.Equal(new PairValue(1, 2), s2.BackgroundPlans![P1.ToString()]["lid"]);
+
+        var s3 = BackgroundMode.Enable(s2, P1, sys.Read, sys.Write, sys.Save, duration: null, nowUtc: t1.AddMinutes(5));
+        Assert.Null(s3.BackgroundUntilUtc);
+        Assert.Equal(new PairValue(1, 2), s3.BackgroundPlans![P1.ToString()]["lid"]);
+
+        BackgroundMode.Disable(s3, sys.Write, sys.Save);
+        AssertPlano(sys, P1, (1, 2), (900, 300), (3600, 1800));
+    }
+
+    [Fact]
+    public void EnableUntil_em_novo_plano_captura_snapshot_e_mantem_prazo()
+    {
+        var sys = Sistema([.. ValoresP1, .. ValoresP2]);
+        var t0 = new DateTime(2026, 12, 18, 12, 0, 0, DateTimeKind.Utc);
+        var prazo = t0.AddHours(1);
+
+        var s1 = BackgroundMode.Enable(new Settings(), P1, sys.Read, sys.Write, sys.Save, TimeSpan.FromHours(1), t0);
+        var s2 = BackgroundMode.EnableUntil(s1, P2, sys.Read, sys.Write, sys.Save, s1.BackgroundUntilUtc);
+
+        Assert.Equal(prazo, s2.BackgroundUntilUtc);
+        Assert.Equal(2, s2.BackgroundPlans!.Count);
+        AssertPlano(sys, P2, (0, 0), (0, 0), (0, 0));
+
+        BackgroundMode.Disable(s2, sys.Write, sys.Save);
+        AssertPlano(sys, P1, (1, 2), (900, 300), (3600, 1800));
+        AssertPlano(sys, P2, (4, 4), (120, 60), (1800, 900));
+    }
+
+    [Fact]
+    public void IsExpired_e_Remaining_cobrem_desligado_indefinido_ativo_e_expirado()
+    {
+        var sys = Sistema(ValoresP1);
+        var t0 = new DateTime(2026, 12, 18, 12, 0, 0, DateTimeKind.Utc);
+
+        var off = new Settings();
+        Assert.False(BackgroundMode.IsExpired(off, t0));
+        Assert.Null(BackgroundMode.Remaining(off, t0));
+
+        var indefinido = BackgroundMode.Enable(new Settings(), P1, sys.Read, sys.Write, sys.Save);
+        Assert.False(BackgroundMode.IsExpired(indefinido, t0.AddDays(5)));
+        Assert.Null(BackgroundMode.Remaining(indefinido, t0.AddDays(5)));
+
+        var timed = BackgroundMode.Enable(new Settings(), P1, sys.Read, sys.Write, sys.Save, TimeSpan.FromMinutes(30), t0);
+        Assert.False(BackgroundMode.IsExpired(timed, t0.AddMinutes(29)));
+        Assert.Equal(TimeSpan.FromMinutes(1), BackgroundMode.Remaining(timed, t0.AddMinutes(29)));
+
+        Assert.True(BackgroundMode.IsExpired(timed, t0.AddMinutes(30)));
+        Assert.Equal(TimeSpan.Zero, BackgroundMode.Remaining(timed, t0.AddMinutes(30)));
+
+        Assert.True(BackgroundMode.IsExpired(timed, t0.AddMinutes(45)));
+        Assert.Equal(TimeSpan.Zero, BackgroundMode.Remaining(timed, t0.AddMinutes(45)));
+    }
+
+    [Theory]
+    [InlineData(-5, "0 min")]
+    [InlineData(0, "0 min")]
+    [InlineData(1, "< 1 min")]
+    [InlineData(59, "< 1 min")]
+    [InlineData(60, "1 min")]
+    [InlineData(1800, "30 min")]
+    [InlineData(3570, "1h")]
+    [InlineData(3600, "1h")]
+    [InlineData(3900, "1h 05m")]
+    [InlineData(5400, "1h 30m")]
+    [InlineData(7200, "2h")]
+    public void FormatRemaining_formata_contagem_compacta(int segundos, string esperado)
+    {
+        Assert.Equal(esperado, BackgroundMode.FormatRemaining(TimeSpan.FromSeconds(segundos)));
+    }
+
+    [Fact]
+    public void SettingsStore_carrega_legado_sem_BackgroundUntilUtc_e_persiste_com_prazo()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "tb-bg-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            Directory.CreateDirectory(dir);
+            var path = Path.Combine(dir, "settings.json");
+            var store = new SettingsStore(path);
+
+            File.WriteAllText(path, $$"""
+            {
+              "Profile": "Frio",
+              "BackgroundPlans": {
+                "{{P1}}": { "lid": { "Ac": 1, "Dc": 2 } }
+              }
+            }
+            """);
+            var legado = store.Load();
+            Assert.True(BackgroundMode.IsOn(legado));
+            Assert.Null(legado.BackgroundUntilUtc);
+
+            var prazo = new DateTime(2026, 12, 18, 15, 30, 0, DateTimeKind.Utc);
+            store.Save(legado with { BackgroundUntilUtc = prazo });
+            var recarregado = store.Load();
+            Assert.True(BackgroundMode.IsOn(recarregado));
+            Assert.Equal(prazo, recarregado.BackgroundUntilUtc);
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void ExpiryDueTimeMs_calcula_atraso_para_timer_unico()
+    {
+        var now = new DateTime(2026, 12, 18, 12, 0, 0, DateTimeKind.Utc);
+        Assert.Equal(Timeout.Infinite, BackgroundTimers.ExpiryDueTimeMs(null, now));
+        Assert.Equal(0, BackgroundTimers.ExpiryDueTimeMs(now, now));
+        Assert.Equal(0, BackgroundTimers.ExpiryDueTimeMs(now.AddMinutes(-5), now));
+        Assert.Equal(30_000, BackgroundTimers.ExpiryDueTimeMs(now.AddSeconds(30), now));
+        Assert.Equal(int.MaxValue, BackgroundTimers.ExpiryDueTimeMs(now.AddDays(60), now));
+    }
+
+    [Fact]
+    public void Flyout_Pill_e_QuickPanel_mostram_contagem_regressiva_do_segundo_plano()
+    {
+        var now = new DateTime(2026, 12, 18, 12, 0, 0, DateTimeKind.Utc);
+        var until = now.AddMinutes(45);
+        var snap = new Snapshot(20, 2.4, 100, 10, 10, 0, 0, 8e9, 32e9, 5, 0, 0, 200e9, [54]);
+        var frio = PowerService.ModeByName("Frio");
+
+        var flyoutTimed = FlyoutText.Lines(snap, frio, background: true, backgroundUntilUtc: until, nowUtc: now);
+        Assert.Contains(flyoutTimed, l => l.Text == "Segundo plano: ligado (45 min restantes)");
+
+        var flyoutIndef = FlyoutText.Lines(snap, frio, background: true, backgroundUntilUtc: null, nowUtc: now);
+        Assert.Contains(flyoutIndef, l => l.Text == "Segundo plano: ligado");
+
+        Assert.True(PillFlyout.NeedsRefresh(true, snap, snap, null, null, TopApps.Empty, TopApps.Empty, frio, frio, true, true, false, false, "44 min", "45 min"));
+        Assert.False(PillFlyout.NeedsRefresh(true, snap, snap, null, null, TopApps.Empty, TopApps.Empty, frio, frio, true, true, false, false, "45 min", "45 min"));
+
+        var pillState = new PillState(54, 13, 2, 61, 8);
+        Assert.Equal("Modo de energia: Frio, segundo plano ligado (45 min restantes)",
+            PillForm.RowName(PillLayout.Mode, pillState, frio, background: true, backgroundUntilUtc: until, nowUtc: now));
+        Assert.Equal("Modo de energia: Frio, segundo plano ligado",
+            PillForm.RowName(PillLayout.Mode, pillState, frio, background: true, backgroundUntilUtc: null, nowUtc: now));
+
+        Assert.Equal("Segundo\nplano desligado", QuickPanel.FormatBackgroundButtonText(false, until, now));
+        Assert.Equal("Segundo\nplano ligado", QuickPanel.FormatBackgroundButtonText(true, null, now));
+        Assert.Equal("Segundo plano\n45 min", QuickPanel.FormatBackgroundButtonText(true, until, now));
     }
 }
 
@@ -4294,6 +4983,28 @@ public class ScheduledCleanupTests
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         File.WriteAllText(path, "{ nao e json");
         Assert.Null(ScheduledCleanup.ReadLog(path));
+    }
+
+    [Fact]
+    public void WriteLog_substitui_limpeza_json_sem_deixar_temporarios()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "thermobook-tests", Guid.NewGuid().ToString("N"));
+        var path = Path.Combine(dir, "limpeza.json");
+        try
+        {
+            var t1 = new DateTime(2026, 11, 22, 12, 0, 5);
+            var t2 = new DateTime(2026, 11, 29, 12, 0, 10);
+            ScheduledCleanup.WriteLog(path, new(t1, TaskOutcome.Ok, "500 MB liberados"));
+            ScheduledCleanup.WriteLog(path, new(t2, TaskOutcome.Ok, "1,2 GB liberados"));
+
+            Assert.Equal(new CleanupLog(t2, TaskOutcome.Ok, "1,2 GB liberados"), ScheduledCleanup.ReadLog(path));
+            Assert.Empty(Directory.GetFiles(dir, "*.tmp"));
+            Assert.Equal([path], Directory.GetFiles(dir));
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
     }
 
     [Fact]
@@ -7598,6 +8309,338 @@ public class BackgroundTimersTests
         Assert.Null(betaDesligado.AdjustedNext.LastUpdateCheck);
         Assert.Equal(UpdateUiKind.Disabled, betaDesligado.NextUiState.Kind);
         Assert.False(betaDesligado.TriggerCheck);
+    }
+
+    private sealed class UpdateCheckTestState
+    {
+        public readonly object Lock = new();
+        public Task ActiveTask = Task.CompletedTask;
+        public long Generation;
+        public CancellationTokenSource? ActiveCts;
+    }
+
+    [Fact]
+    public async Task UpdateCheck_desligar_CheckUpdates_no_meio_cancela_verificacao_e_preserva_estado_Disabled()
+    {
+        using var shutdown = new CancellationTokenSource();
+        var state = new UpdateCheckTestState();
+
+        var settings = new Settings(CheckUpdates: true, UpdateBeta: false, LastUpdateCheck: null);
+        UpdateInfo? currentUpdate = null;
+        var uiState = UpdateUiState.Idle();
+        int onCheckedCalls = 0;
+
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var canceled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        bool startedFirst = TrayApp.TryStartUpdateCheck(
+            state.Lock,
+            ref state.ActiveTask,
+            ref state.Generation,
+            ref state.ActiveCts,
+            isBlocked: () => false,
+            supersede: false,
+            startCheck: (gen, checkCts) => RunTrackedAsync(
+                state,
+                checkCts,
+                () => TrayApp.RunUpdateCheckAsync(
+                    isExiting: () => false,
+                    shutdown: shutdown,
+                    getSettings: () => settings,
+                    isInstalling: () => false,
+                    checkAsync: async (_, token) =>
+                    {
+                        started.TrySetResult();
+                        try
+                        {
+                            await Task.Delay(Timeout.InfiniteTimeSpan, token);
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            canceled.TrySetResult();
+                            throw;
+                        }
+                        return UpdateCheckResult.UpToDate();
+                    },
+                    onChecked: _ => Interlocked.Increment(ref onCheckedCalls),
+                    manual: false,
+                    checkToken: checkCts.Token)));
+
+        Assert.True(startedFirst);
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        // Usuário desliga CheckUpdates enquanto a requisição está em andamento.
+        long invalidatedGen = TrayApp.InvalidateUpdateCheck(state.Lock, ref state.Generation, ref state.ActiveCts);
+        var change = TrayApp.PrepareUpdateSettingsChange(settings, settings with { CheckUpdates = false }, installing: false, currentUpdate, uiState);
+        settings = change.AdjustedNext;
+        currentUpdate = change.NextUpdate;
+        uiState = change.NextUiState;
+
+        await canceled.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await state.ActiveTask.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal(2, invalidatedGen);
+        Assert.Null(state.ActiveCts);
+        Assert.Equal(0, Volatile.Read(ref onCheckedCalls));
+        Assert.False(change.TriggerCheck);
+        Assert.Equal(UpdateUiKind.Disabled, uiState.Kind);
+        Assert.Null(currentUpdate);
+        Assert.Null(settings.LastUpdateCheck);
+    }
+
+    [Fact]
+    public async Task UpdateCheck_alternar_UpdateBeta_no_meio_cancela_anterior_e_executa_nova_verificacao()
+    {
+        using var shutdown = new CancellationTokenSource();
+        var state = new UpdateCheckTestState();
+
+        var settings = new Settings(CheckUpdates: true, UpdateBeta: false, LastUpdateCheck: null);
+        UpdateInfo? currentUpdate = null;
+        var uiState = UpdateUiState.Idle();
+        var betaInfo = new UpdateInfo(AppVersion.Parse("0.4.0-beta.1")!, "v0.4.0-beta.1",
+            "https://github.com/playertwo1/thermobook/releases/download/v0.4.0-beta.1/ThermoBook-Setup-0.4.0-beta.1.exe",
+            "ThermoBook-Setup-0.4.0-beta.1.exe", 10, null, "https://github.com/playertwo1/thermobook/releases/tag/v0.4.0-beta.1");
+
+        var firstStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var firstCanceled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var checkedBetaFlags = new List<bool>();
+
+        Task StartCheck(bool manual, long gen, CancellationTokenSource checkCts) => RunTrackedAsync(
+            state,
+            checkCts,
+            () => TrayApp.RunUpdateCheckAsync(
+                isExiting: () => false,
+                shutdown: shutdown,
+                getSettings: () => settings,
+                isInstalling: () => false,
+                checkAsync: async (s, token) =>
+                {
+                    lock (checkedBetaFlags) checkedBetaFlags.Add(s.UpdateBeta);
+                    if (!s.UpdateBeta)
+                    {
+                        firstStarted.TrySetResult();
+                        try
+                        {
+                            await Task.Delay(Timeout.InfiniteTimeSpan, token);
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            firstCanceled.TrySetResult();
+                            throw;
+                        }
+                    }
+                    return UpdateCheckResult.Available(betaInfo);
+                },
+                onChecked: result =>
+                {
+                    if (!TrayApp.IsCurrentUpdateCheckGeneration(gen, ref state.Generation)) return;
+                    var applied = TrayApp.ApplyUpdateCheckResult(settings, result, new DateTime(2026, 11, 18, 12, 0, 0), "0.3.0", manual, currentUpdate);
+                    currentUpdate = applied.NextUpdate;
+                    uiState = applied.UiState;
+                    if (applied.SettingsChanged) settings = applied.NextSettings;
+                },
+                manual: manual,
+                checkToken: checkCts.Token));
+
+        Assert.True(TrayApp.TryStartUpdateCheck(state.Lock, ref state.ActiveTask, ref state.Generation, ref state.ActiveCts, () => false, supersede: false, (g, c) => StartCheck(false, g, c)));
+        var firstTask = state.ActiveTask;
+        await firstStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        // Usuário liga UpdateBeta no meio da busca estável: invalida a anterior e dispara nova com supersede.
+        TrayApp.InvalidateUpdateCheck(state.Lock, ref state.Generation, ref state.ActiveCts);
+        var change = TrayApp.PrepareUpdateSettingsChange(settings, settings with { UpdateBeta = true }, installing: false, currentUpdate, uiState);
+        settings = change.AdjustedNext;
+        currentUpdate = change.NextUpdate;
+        uiState = change.NextUiState;
+        Assert.True(change.TriggerCheck);
+
+        Assert.True(TrayApp.TryStartUpdateCheck(state.Lock, ref state.ActiveTask, ref state.Generation, ref state.ActiveCts, () => false, supersede: true, (g, c) => StartCheck(false, g, c)));
+        var secondTask = state.ActiveTask;
+
+        await firstCanceled.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await Task.WhenAll(firstTask, secondTask).WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal([false, true], checkedBetaFlags);
+        Assert.Equal(UpdateUiKind.Available, uiState.Kind);
+        Assert.Equal(betaInfo, currentUpdate);
+        Assert.NotNull(settings.LastUpdateCheck);
+        Assert.Null(state.ActiveCts);
+    }
+
+    [Fact]
+    public async Task UpdateCheck_manual_substitui_automatica_em_andamento_enquanto_timer_nao_sobrepoe()
+    {
+        using var shutdown = new CancellationTokenSource();
+        var state = new UpdateCheckTestState();
+
+        var settings = new Settings(CheckUpdates: true, UpdateBeta: false, LastUpdateCheck: null);
+        var autoStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var autoCanceled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var appliedResults = new List<(bool Manual, UpdateCheckStatus Status)>();
+
+        Task StartCheck(bool manual, long gen, CancellationTokenSource checkCts) => RunTrackedAsync(
+            state,
+            checkCts,
+            () => TrayApp.RunUpdateCheckAsync(
+                isExiting: () => false,
+                shutdown: shutdown,
+                getSettings: () => settings,
+                isInstalling: () => false,
+                checkAsync: async (_, token) =>
+                {
+                    if (!manual)
+                    {
+                        autoStarted.TrySetResult();
+                        try
+                        {
+                            await Task.Delay(Timeout.InfiniteTimeSpan, token);
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            autoCanceled.TrySetResult();
+                            throw;
+                        }
+                    }
+                    return UpdateCheckResult.UpToDate();
+                },
+                onChecked: result =>
+                {
+                    if (!TrayApp.IsCurrentUpdateCheckGeneration(gen, ref state.Generation)) return;
+                    appliedResults.Add((manual, result.Status));
+                },
+                manual: manual,
+                checkToken: checkCts.Token));
+
+        Assert.True(TrayApp.TryStartUpdateCheck(state.Lock, ref state.ActiveTask, ref state.Generation, ref state.ActiveCts, () => false, supersede: false, (g, c) => StartCheck(false, g, c)));
+        var autoTask = state.ActiveTask;
+        long genAfterAuto = Interlocked.Read(ref state.Generation);
+        await autoStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        // Timer horário (supersede: false) não interrompe nem avança geração enquanto uma busca está rodando.
+        Assert.False(TrayApp.TryStartUpdateCheck(state.Lock, ref state.ActiveTask, ref state.Generation, ref state.ActiveCts, () => false, supersede: false, (g, c) => StartCheck(false, g, c)));
+        Assert.Equal(genAfterAuto, Interlocked.Read(ref state.Generation));
+
+        // Clique manual (supersede: true) cancela a busca automática e conclui imediatamente.
+        Assert.True(TrayApp.TryStartUpdateCheck(state.Lock, ref state.ActiveTask, ref state.Generation, ref state.ActiveCts, () => false, supersede: true, (g, c) => StartCheck(true, g, c)));
+        var manualTask = state.ActiveTask;
+
+        await autoCanceled.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await Task.WhenAll(autoTask, manualTask).WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Single(appliedResults);
+        Assert.Equal((true, UpdateCheckStatus.UpToDate), appliedResults[0]);
+        Assert.Null(state.ActiveCts);
+    }
+
+    [Fact]
+    public async Task UpdateCheck_ignora_callbacks_enfileirados_antes_do_cancelamento()
+    {
+        using var shutdown = new CancellationTokenSource();
+        var state = new UpdateCheckTestState();
+
+        var settings = new Settings(CheckUpdates: true, UpdateBeta: false, LastUpdateCheck: null);
+        UpdateInfo? currentUpdate = null;
+        var uiState = UpdateUiState.Idle();
+        bool balloonShown = false;
+        var uiQueue = new List<Action>();
+
+        var info = new UpdateInfo(AppVersion.Parse("0.4.0")!, "v0.4.0",
+            "https://github.com/playertwo1/thermobook/releases/download/v0.4.0/ThermoBook-Setup-0.4.0.exe",
+            "ThermoBook-Setup-0.4.0.exe", 10, null, "https://github.com/playertwo1/thermobook/releases/tag/v0.4.0");
+
+        // Simula uma verificação que enfileira OnUpdateChecking e OnUpdateChecked na UI antes de ser invalidada.
+        Assert.True(TrayApp.TryStartUpdateCheck(
+            state.Lock,
+            ref state.ActiveTask,
+            ref state.Generation,
+            ref state.ActiveCts,
+            isBlocked: () => false,
+            supersede: false,
+            startCheck: (gen, checkCts) => RunTrackedAsync(
+                state,
+                checkCts,
+                () => TrayApp.RunUpdateCheckAsync(
+                    isExiting: () => false,
+                    shutdown: shutdown,
+                    getSettings: () => settings,
+                    isInstalling: () => false,
+                    checkAsync: (_, _) => Task.FromResult(UpdateCheckResult.Available(info)),
+                    onChecking: () => uiQueue.Add(() =>
+                    {
+                        if (!TrayApp.IsCurrentUpdateCheckGeneration(gen, ref state.Generation)) return;
+                        uiState = UpdateUiState.Checking();
+                    }),
+                    onChecked: result => uiQueue.Add(() =>
+                    {
+                        if (!TrayApp.IsCurrentUpdateCheckGeneration(gen, ref state.Generation)) return;
+                        var applied = TrayApp.ApplyUpdateCheckResult(settings, result, new DateTime(2026, 11, 18, 12, 0, 0), "0.3.0", manual: false, currentUpdate);
+                        currentUpdate = applied.NextUpdate;
+                        uiState = applied.UiState;
+                        if (applied.SettingsChanged) settings = applied.NextSettings;
+                        if (applied.NotifyBalloon) balloonShown = true;
+                    }),
+                    manual: false,
+                    checkToken: checkCts.Token))));
+
+        await state.ActiveTask.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(2, uiQueue.Count);
+
+        // Antes dos callbacks rodarem na thread da UI, o usuário desliga CheckUpdates.
+        TrayApp.InvalidateUpdateCheck(state.Lock, ref state.Generation, ref state.ActiveCts);
+        var change = TrayApp.PrepareUpdateSettingsChange(settings, settings with { CheckUpdates = false }, installing: false, currentUpdate, uiState);
+        settings = change.AdjustedNext;
+        currentUpdate = change.NextUpdate;
+        uiState = change.NextUiState;
+
+        // Agora a fila da UI drena os callbacks obsoletos: ambos devem ser descartados pela geração.
+        foreach (var callback in uiQueue) callback();
+
+        Assert.Equal(UpdateUiKind.Disabled, uiState.Kind);
+        Assert.Null(currentUpdate);
+        Assert.Null(settings.LastUpdateCheck);
+        Assert.False(balloonShown);
+    }
+
+    [Fact]
+    public async Task RunUpdateCheckAsync_tolera_shutdown_descartado_com_checkToken_ativo()
+    {
+        var shutdown = new CancellationTokenSource();
+        shutdown.Cancel();
+        shutdown.Dispose();
+        using var checkCts = new CancellationTokenSource();
+
+        int checks = 0;
+        int calledCheck = 0;
+
+        await TrayApp.RunUpdateCheckAsync(
+            isExiting: () => Interlocked.Increment(ref checks) > 1,
+            shutdown: shutdown,
+            getSettings: () => new Settings(CheckUpdates: true, LastUpdateCheck: null),
+            isInstalling: () => false,
+            checkAsync: (_, _) =>
+            {
+                Interlocked.Increment(ref calledCheck);
+                return Task.FromResult(UpdateCheckResult.UpToDate());
+            },
+            onChecked: _ => { },
+            checkToken: checkCts.Token);
+
+        Assert.Equal(0, calledCheck);
+    }
+
+    private static async Task RunTrackedAsync(
+        UpdateCheckTestState state,
+        CancellationTokenSource checkCts,
+        Func<Task> body)
+    {
+        try
+        {
+            await body().ConfigureAwait(false);
+        }
+        finally
+        {
+            TrayApp.ReleaseUpdateCheckCts(state.Lock, ref state.ActiveCts, checkCts);
+        }
     }
 
     [Fact]

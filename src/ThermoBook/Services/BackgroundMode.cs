@@ -19,27 +19,83 @@ internal static class BackgroundMode
         ("hibernate", PowerService.SubSleep, PowerService.HibernateIdle),
     ];
 
+    public static readonly (string Label, TimeSpan? Duration)[] Presets =
+    [
+        ("30 min", TimeSpan.FromMinutes(30)),
+        ("1 hora", TimeSpan.FromHours(1)),
+        ("2 horas", TimeSpan.FromHours(2)),
+        ("Indefinido", null),
+    ];
+
     public static bool IsOn(Settings s) => s.BackgroundPlans is { Count: > 0 };
 
-    /// <summary>Liga no plano. O snapshot é salvo ANTES de gravar e nunca é sobrescrito se o plano já tem um.</summary>
-    public static Settings Enable(Settings s, Guid plan, ReadFn read, WriteFn write, Action<Settings> save)
+    public static bool IsExpired(Settings s, DateTime? nowUtc = null) =>
+        IsOn(s) && s.BackgroundUntilUtc is { } until && ToUtc(nowUtc ?? DateTime.UtcNow) >= ToUtc(until);
+
+    public static TimeSpan? Remaining(Settings s, DateTime? nowUtc = null) =>
+        IsOn(s) ? Remaining(s.BackgroundUntilUtc, nowUtc) : null;
+
+    public static TimeSpan? Remaining(DateTime? untilUtc, DateTime? nowUtc = null)
     {
+        if (untilUtc is not { } until) return null;
+        var diff = ToUtc(until) - ToUtc(nowUtc ?? DateTime.UtcNow);
+        return diff <= TimeSpan.Zero ? TimeSpan.Zero : diff;
+    }
+
+    /// <summary>Formata o tempo restante de forma compacta (ex.: "1h 30m", "2h", "30 min", "&lt; 1 min").</summary>
+    public static string FormatRemaining(TimeSpan remaining)
+    {
+        if (remaining <= TimeSpan.Zero) return "0 min";
+        if (remaining < TimeSpan.FromMinutes(1)) return "< 1 min";
+        int totalMinutes = (int)Math.Ceiling(remaining.TotalMinutes);
+        int hours = totalMinutes / 60;
+        int minutes = totalMinutes % 60;
+        if (hours == 0) return $"{minutes} min";
+        return minutes == 0 ? $"{hours}h" : $"{hours}h {minutes:00}m";
+    }
+
+    private static DateTime ToUtc(DateTime dt) => dt.Kind switch
+    {
+        DateTimeKind.Utc => dt,
+        DateTimeKind.Unspecified => DateTime.SpecifyKind(dt, DateTimeKind.Utc),
+        _ => dt.ToUniversalTime(),
+    };
+
+    /// <summary>Liga no plano (por tempo determinado ou indefinido). O snapshot é salvo ANTES de gravar e nunca é sobrescrito se o plano já tem um.</summary>
+    public static Settings Enable(Settings s, Guid plan, ReadFn read, WriteFn write, Action<Settings> save,
+        TimeSpan? duration = null, DateTime? nowUtc = null)
+    {
+        DateTime? untilUtc = duration is { } d ? ToUtc(nowUtc ?? DateTime.UtcNow) + d : null;
+        return EnableUntil(s, plan, read, write, save, untilUtc);
+    }
+
+    /// <summary>Liga ou reaplica no plano mantendo ou atualizando o prazo UTC informado sem sobrescrever snapshots existentes.</summary>
+    public static Settings EnableUntil(Settings s, Guid plan, ReadFn read, WriteFn write, Action<Settings> save, DateTime? untilUtc)
+    {
+        DateTime? normalizedUntil = untilUtc is { } u ? ToUtc(u) : null;
         var plans = new Dictionary<string, Dictionary<string, PairValue>>(s.BackgroundPlans ?? []);
         string key = plan.ToString();
+        bool changed = false;
         if (!plans.ContainsKey(key))
         {
             var snap = new Dictionary<string, PairValue>();
             foreach (var (k, sub, setting) in Items)
                 if (read(plan, sub, setting) is { } v) snap[k] = new PairValue(v.Ac, v.Dc);
             plans[key] = snap;
-            s = s with { BackgroundPlans = plans };
-            save(s);
+            s = s with { BackgroundPlans = plans, BackgroundUntilUtc = normalizedUntil };
+            changed = true;
         }
+        else if (s.BackgroundUntilUtc != normalizedUntil)
+        {
+            s = s with { BackgroundUntilUtc = normalizedUntil };
+            changed = true;
+        }
+        if (changed) save(s);
         foreach (var (_, sub, setting) in Items) write(plan, sub, setting, 0, 0); // 0 = não fazer nada / nunca
         return s;
     }
 
-    /// <summary>Desliga: restaura os valores guardados de todos os planos e só então apaga o snapshot (se a gravação falhar, ele continua salvo).</summary>
+    /// <summary>Desliga: restaura os valores guardados de todos os planos e só então apaga o snapshot e o prazo (se a gravação falhar, continuam salvos).</summary>
     public static Settings Disable(Settings s, WriteFn write, Action<Settings> save)
     {
         foreach (var (key, snap) in s.BackgroundPlans ?? [])
@@ -48,7 +104,7 @@ internal static class BackgroundMode
             foreach (var (k, sub, setting) in Items)
                 if (snap.TryGetValue(k, out var v)) write(plan, sub, setting, v.Ac, v.Dc);
         }
-        s = s with { BackgroundPlans = null };
+        s = s with { BackgroundPlans = null, BackgroundUntilUtc = null };
         save(s);
         return s;
     }
