@@ -42,7 +42,9 @@ internal sealed class PillForm : FloatingForm
     private PowerMode? _mode;
     internal PowerMode? Mode => _mode;
     internal bool Background => _background;
+    internal DateTime? BackgroundUntilUtc => _backgroundUntilUtc;
     private bool _background;
+    private DateTime? _backgroundUntilUtc;
     private Orientation _orientation = Orientation.Vertical;
     private PillItem[] _items = [];
     private float _scale = 1f;
@@ -186,9 +188,10 @@ internal sealed class PillForm : FloatingForm
     }
 
     /// <summary>Modo atual (null = Personalizado), se o segundo plano está ligado e se o modo veio do modo automático.</summary>
-    public void SetMode(PowerMode? mode, bool background, bool auto = false)
+    public void SetMode(PowerMode? mode, bool background, bool auto = false, DateTime? backgroundUntilUtc = null)
     {
         Auto = auto; // só texto (flyout e leitor de tela): não muda o desenho
+        _backgroundUntilUtc = background ? backgroundUntilUtc : null;
         if (_mode == mode && _background == background) return;
         _mode = mode;
         _background = background;
@@ -281,14 +284,22 @@ internal sealed class PillForm : FloatingForm
     };
 
     /// <summary>Texto lido pelo leitor de tela para cada linha.</summary>
-    internal static string RowName(int index, PillState? st, PowerMode? mode, bool background, bool auto = false)
+    internal static string RowName(int index, PillState? st, PowerMode? mode, bool background, bool auto = false,
+        DateTime? backgroundUntilUtc = null, DateTime? nowUtc = null)
     {
         if (index < 0 || index >= RowNames.Length) return string.Empty;
         int? v = index switch { PillLayout.Temp => st?.Temp, PillLayout.Cpu => st?.Cpu, PillLayout.Gpu => st?.Gpu, PillLayout.Ram => st?.Ram, PillLayout.Disk => st?.Disk, _ => null };
+        string backgroundSuffix = "";
+        if (background)
+        {
+            backgroundSuffix = backgroundUntilUtc is { } until
+                ? $", segundo plano ligado ({BackgroundMode.FormatRemaining(BackgroundMode.Remaining(until, nowUtc) ?? TimeSpan.Zero)} restantes)"
+                : ", segundo plano ligado";
+        }
         return index switch
         {
             PillLayout.Temp => $"Temperatura: {(v is { } t ? $"{t} graus" : "indisponível")}",
-            PillLayout.Mode => $"Modo de energia: {mode?.Name ?? "Personalizado"}{(auto ? ", automático" : "")}{(background ? ", segundo plano ligado" : "")}",
+            PillLayout.Mode => $"Modo de energia: {mode?.Name ?? "Personalizado"}{(auto ? ", automático" : "")}{backgroundSuffix}",
             _ => $"{RowNames[index]}: {(v is { } p ? $"{p} por cento" : "indisponível")}",
         };
     }
@@ -306,7 +317,7 @@ internal sealed class PillForm : FloatingForm
                 var parts = new string[PillLayout.ItemCount + 1];
                 parts[0] = title;
                 for (int i = 0; i < PillLayout.ItemCount; i++)
-                    parts[i + 1] = RowName(i, form._state, form._mode, form._background, form.Auto);
+                    parts[i + 1] = RowName(i, form._state, form._mode, form._background, form.Auto, form._backgroundUntilUtc);
                 return string.Join(". ", parts);
             }
             set { }
@@ -318,7 +329,7 @@ internal sealed class PillForm : FloatingForm
 
     private sealed class RowAccessible(AccessibleObject parent, PillForm form, int index) : AccessibleObject
     {
-        public override string? Name { get => RowName(index, form._state, form._mode, form._background, form.Auto); set { } }
+        public override string? Name { get => RowName(index, form._state, form._mode, form._background, form.Auto, form._backgroundUntilUtc); set { } }
         public override AccessibleRole Role => AccessibleRole.StaticText;
         public override AccessibleObject Parent => parent;
         public override Rectangle Bounds => !form.IsDisposed && index >= 0 && index < form._items.Length

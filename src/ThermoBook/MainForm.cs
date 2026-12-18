@@ -56,6 +56,7 @@ internal sealed partial class MainForm : Form
     private readonly ToolTip _tip = new();
     private readonly Button _live, _day;
     private readonly Func<DateTime, HistoryReadResult> _readHistory;
+    private readonly IncrementalHistoryReader? _incrementalReader;
     private readonly Action _openHistoryFolder;
     private readonly BannerPanel _monitorBanner;
     private readonly Label _bannerText;
@@ -233,11 +234,10 @@ internal sealed partial class MainForm : Form
         DayState = result.HasErrors ? DayViewState.PartialError : DayViewState.Loaded;
         _dayReadError = result.HasErrors ? FormatReadErrors(result.Errors) : null;
 
-        List<(DateTime, double)> Of(Func<HistoryPoint, double> f) => [.. result.Points.Select(p => (p.Time, f(p)))];
-        _temp.ShowDay(Of(p => p.Temp), now);
-        _cpu.ShowDay(Of(p => p.Cpu), now);
-        _gpu.ShowDay(Of(p => p.Gpu), now);
-        _ram.ShowDay(Of(p => p.Ram), now);
+        _temp.ShowDay(result.Points, HistoryMetric.Temp, now);
+        _cpu.ShowDay(result.Points, HistoryMetric.Cpu, now);
+        _gpu.ShowDay(result.Points, HistoryMetric.Gpu, now);
+        _ram.ShowDay(result.Points, HistoryMetric.Ram, now);
         UpdateMonitorBanner();
     }
 
@@ -282,10 +282,19 @@ internal sealed partial class MainForm : Form
         Func<DateTime, IReadOnlyList<HistoryPoint>>? readHistory = null, Action? openHistoryFolder = null,
         Func<DateTime, HistoryReadResult>? readHistoryResult = null)
     {
-        _readHistory = readHistoryResult
-            ?? (readHistory is not null
-                ? now => new HistoryReadResult(readHistory(now), [])
-                : now => HistoryReader.ReadLast24h(HistoryWriter.DefaultDir, now));
+        if (readHistoryResult is not null)
+        {
+            _readHistory = readHistoryResult;
+        }
+        else if (readHistory is not null)
+        {
+            _readHistory = now => new HistoryReadResult(readHistory(now), []);
+        }
+        else
+        {
+            _incrementalReader = new IncrementalHistoryReader(HistoryWriter.DefaultDir);
+            _readHistory = _incrementalReader.ReadLast24hResult;
+        }
         _openHistoryFolder = openHistoryFolder ?? OpenDefaultFolder;
         SuspendLayout();
         // Tamanhos em pixels de 96 DPI; o WinForms escala para o DPI do monitor (PerMonitorV2 no csproj).
@@ -947,6 +956,48 @@ internal sealed partial class MainForm : Form
     private static Label Lbl(string text, Color? color = null) =>
         new() { Text = text, AutoSize = true, ForeColor = color ?? Dim, Margin = new Padding(4, 11, 4, 0) };
 
+    /// <summary>Resumo em português para leitores de tela no gráfico ao vivo (1 min) ou 24 h (a partir dos segmentos em cache).</summary>
+    internal static string FormatGraphSummary(
+        string title,
+        string unit,
+        IReadOnlyList<double> live,
+        IReadOnlyList<List<(DateTime Time, double Value)>>? daySegments,
+        bool dayActive,
+        CardDayState dayState = CardDayState.Live,
+        bool liveOnlyInDayMode = false)
+    {
+        if (dayState == CardDayState.Loading)
+            return $"{title}, últimas 24 horas: carregando histórico";
+        if (dayState == CardDayState.Error)
+            return $"{title}, últimas 24 horas: erro ao ler histórico";
+
+        if (dayActive || dayState == CardDayState.Loaded)
+        {
+            double min = double.PositiveInfinity, max = double.NegativeInfinity;
+            int count = 0;
+            if (daySegments is not null)
+            {
+                for (int s = 0; s < daySegments.Count; s++)
+                {
+                    var seg = daySegments[s];
+                    for (int i = 0; i < seg.Count; i++)
+                    {
+                        double v = seg[i].Value;
+                        if (!double.IsFinite(v)) continue;
+                        if (v < min) min = v;
+                        if (v > max) max = v;
+                        count++;
+                    }
+                }
+            }
+            return count == 0
+                ? $"{title}, últimas 24 horas: sem histórico disponível"
+                : $"{title}, últimas 24 horas: mínimo {min:0}{unit}, máximo {max:0}{unit} ({count} leituras)";
+        }
+
+        return FormatGraphSummary(title, unit, live, day: null, CardDayState.Live, liveOnlyInDayMode);
+    }
+
     /// <summary>Resumo em português para leitores de tela no gráfico ao vivo (1 min) ou 24 h.</summary>
     internal static string FormatGraphSummary(
         string title,
@@ -1218,7 +1269,7 @@ internal sealed partial class MainForm : Form
         {
             CardDayState.Loading => "Carregando histórico de 24 h...",
             CardDayState.Error => "Não foi possível ler o histórico de 24 h",
-            CardDayState.Loaded when _daySegments is null || _daySegments.Count == 0 => "Sem histórico nas últimas 24 h",
+            CardDayState.Loaded when _daySeries.Segments.Count == 0 => "Sem histórico nas últimas 24 h",
             _ => null,
         };
 
@@ -1260,7 +1311,7 @@ internal sealed partial class MainForm : Form
         private string FormatCurrentGraphSummary()
         {
             SummaryFormatCount++;
-            return FormatGraphSummary(_title, _unit, _history, _dayPoints, _dayState, _liveBadge.Visible);
+            return FormatGraphSummary(_title, _unit, _history, _daySeries.Segments, _dayState == CardDayState.Loaded, _dayState, _liveBadge.Visible);
         }
 
         public void Record(double v)
@@ -1292,17 +1343,15 @@ internal sealed partial class MainForm : Form
         }
 
         private CardDayState _dayState = CardDayState.Live;
-        private List<(DateTime Time, double Value)>? _dayPoints;
-        private List<List<(DateTime Time, double Value)>>? _daySegments;
+        private readonly DaySeriesState _daySeries = new();
         private DateTime _dayNow;
 
         /// <summary>Volta o cartão ao gráfico ao vivo (1 minuto).</summary>
         public void ShowLive()
         {
-            bool changed = _dayState != CardDayState.Live || _dayPoints is not null;
+            bool changed = _dayState != CardDayState.Live || _daySeries.IsActive;
             _dayState = CardDayState.Live;
-            _dayPoints = null;
-            _daySegments = null;
+            _daySeries.Update(null, default);
             _dayNow = default;
             _dayBufs.Clear();
             if (changed) _graph.InvalidateGraph();
@@ -1312,8 +1361,7 @@ internal sealed partial class MainForm : Form
         public void ShowDayLoading()
         {
             _dayState = CardDayState.Loading;
-            _dayPoints = null;
-            _daySegments = null;
+            _daySeries.Update(null, default);
             _dayNow = default;
             _dayBufs.Clear();
             _graph.InvalidateGraph();
@@ -1323,21 +1371,24 @@ internal sealed partial class MainForm : Form
         public void ShowDayError()
         {
             _dayState = CardDayState.Error;
-            _dayPoints = null;
-            _daySegments = null;
+            _daySeries.Update(null, default);
             _dayNow = default;
             _dayBufs.Clear();
             _graph.InvalidateGraph();
         }
 
-        /// <summary>Série das últimas 24 h até <paramref name="now"/>.</summary>
-        public void ShowDay(List<(DateTime, double)> points, DateTime now)
+        /// <summary>Série das últimas 24 h até <paramref name="now"/>; null volta ao gráfico ao vivo.</summary>
+        public void ShowDay(IReadOnlyList<HistoryPoint>? points, HistoryMetric metric, DateTime now)
         {
+            if (points is null)
+            {
+                ShowLive();
+                return;
+            }
             _dayState = CardDayState.Loaded;
-            _dayPoints = points;
-            _daySegments = points.Count > 0 ? HistoryReader.Segments(points) : null;
+            _daySeries.Update(points, metric);
             _dayNow = now;
-            int segCount = _daySegments?.Count ?? 0;
+            int segCount = _daySeries.Segments.Count;
             if (_dayBufs.Count > segCount)
                 _dayBufs.RemoveRange(segCount, _dayBufs.Count - segCount);
             _graph.InvalidateGraph();
@@ -1376,8 +1427,8 @@ internal sealed partial class MainForm : Form
             g.DrawString("24 h atrás", _dayFont, _dimBrush, 2, h - _dayFont.Height - 1);
             const string now = "agora";
             g.DrawString(now, _dayFont, _dimBrush, w - g.MeasureString(now, _dayFont).Width - 2, h - _dayFont.Height - 1);
-            var segments = _daySegments;
-            if (segments is null || segments.Count == 0)
+            var segments = _daySeries.Segments;
+            if (segments.Count == 0)
             {
                 const string none = "Sem histórico nas últimas 24 h";
                 g.DrawString(none, _dayFont, _dimBrush, new RectangleF(4, 0, Math.Max(1, w - 8), Math.Max(1, h - _dayFont.Height - 2)), _centerFormat);

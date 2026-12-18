@@ -16,6 +16,16 @@ internal static class BackgroundTimers
     public static (int DueTime, int Period) Schedule(bool enabled, int dueTimeWhenEnabled, int periodWhenEnabled) =>
         enabled ? (dueTimeWhenEnabled, periodWhenEnabled) : (Timeout.Infinite, Timeout.Infinite);
 
+    /// <summary>Calcula o atraso em ms para um timer de disparo único até <paramref name="untilUtc"/>; null retorna <see cref="Timeout.Infinite"/>.</summary>
+    public static int ExpiryDueTimeMs(DateTime? untilUtc, DateTime nowUtc)
+    {
+        var remaining = BackgroundMode.Remaining(untilUtc, nowUtc);
+        if (remaining is not { } rem) return Timeout.Infinite;
+        if (rem <= TimeSpan.Zero) return 0;
+        double ms = Math.Ceiling(rem.TotalMilliseconds);
+        return ms >= int.MaxValue ? int.MaxValue : (int)ms;
+    }
+
     /// <summary>Aplica pausa ou retomada no timer somente quando o estado muda.</summary>
     public static bool Apply(System.Threading.Timer timer, ref bool active, bool enabled, int dueTimeWhenEnabled, int periodWhenEnabled)
     {

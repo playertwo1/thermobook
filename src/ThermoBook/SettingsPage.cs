@@ -12,10 +12,15 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
     private readonly Theme.DpiFontSet _fonts = new();
     private readonly FlowLayoutPanel _list;
     private readonly List<Label> _wrapLabels = [];
+    private readonly List<FlowLayoutPanel> _wrapRows = [];
     private Settings _shown = new();
     private bool _syncing;
-    private bool _hotkeyError;
     private int _lastViewportWidth = -1;
+    private readonly HotkeyBinding _displayHotkey, _cycleModeHotkey, _quickPanelHotkey;
+    private readonly HotkeyBinding[] _hotkeyBindings;
+
+    internal const int ProgramsMaxWidth = 330;
+    internal const int UpdateProgressMaxWidth = 420;
 
     internal readonly CheckBox Pill, Startup, AutoCool, AutoOn, History, CheckUpdates, UpdateBeta;
     internal readonly Label UpdateStatus;
@@ -23,13 +28,14 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
     internal readonly Button CheckNow, UpdateNow;
     internal readonly ComboBox OnBattery, OnAc, ProgramName, ProgramMode;
     internal readonly ListBox Programs;
-    internal readonly Button ProgramAdd, ProgramRemove;
+    internal readonly Button ProgramAdd, ProgramRemove, ProgramMoveUp, ProgramMoveDown;
     internal readonly NumericUpDown AlertCelsius, AlertSeconds;
-    internal readonly TextBox Hotkey;
-    internal readonly Button HotkeyApply;
-    internal readonly Label HotkeyStatus;
+    internal readonly TextBox Hotkey, CycleModeHotkey, QuickPanelHotkey;
+    internal readonly Button HotkeyApply, CycleModeHotkeyApply, QuickPanelHotkeyApply;
+    internal readonly Label HotkeyStatus, CycleModeHotkeyStatus, QuickPanelHotkeyStatus;
     internal Font HeaderFont => _fonts.Get(Theme.FontRole.Header);
     internal FlowLayoutPanel ListPanel => _list;
+    internal IReadOnlyList<FlowLayoutPanel> WrapRows => _wrapRows;
 
     /// <param name="change">Aplica uma mudança nas configurações; devolve a mensagem de erro, ou null.</param>
     /// <param name="setStartup">Liga/desliga a Run key (não fica no settings.json).</param>
@@ -53,23 +59,64 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
             return note;
         }
 
+        FlowLayoutPanel AddWrapRow(params Control[] controls)
+        {
+            var row = Theme.WrapRow(controls);
+            _wrapRows.Add(row);
+            _list.Controls.Add(row);
+            return row;
+        }
+
         _list.Controls.Add(Theme.Header("Pílula", _fonts));
         Pill = Theme.Check("Mostrar a pílula flutuante");
         Pill.CheckedChanged += (_, _) => Change(s => s with { ShowPill = Pill.Checked });
         _list.Controls.Add(Pill);
         AddNote("Some sozinha quando um app está em tela cheia. Arraste para mudar de borda.");
 
-        _list.Controls.Add(Theme.Header("Atalho para desligar a tela", _fonts));
-        Hotkey = new TextBox { Width = 200, BackColor = Theme.Raised, ForeColor = Theme.Fg, BorderStyle = BorderStyle.FixedSingle, Margin = new Padding(12, 6, 4, 3), AccessibleName = "Atalho para desligar a tela" };
-        HotkeyApply = Theme.Button("Usar este atalho");
-        HotkeyApply.Click += (_, _) => ApplyHotkey();
-        Hotkey.KeyDown += (_, e) => { if (e.KeyCode == Keys.Enter) { ApplyHotkey(); e.SuppressKeyPress = true; } };
-        var hotkeyRow = Theme.Row(Hotkey, HotkeyApply);
-        _list.Controls.Add(hotkeyRow);
-        HotkeyStatus = new Label { AutoSize = true, MaximumSize = new Size(640, 0), ForeColor = Theme.Muted, Margin = new Padding(12, 2, 3, 2), Visible = false };
-        _wrapLabels.Add(HotkeyStatus);
-        _list.Controls.Add(HotkeyStatus);
-        AddNote("Ctrl, Alt, Shift ou Win + uma letra, número ou F1–F24. Exemplo: Ctrl+Alt+Shift+D. Vazio desliga o atalho.");
+        _list.Controls.Add(Theme.Header("Atalhos globais", _fonts));
+
+        HotkeyBinding AddHotkeyRow(
+            string caption,
+            string accessibleName,
+            Func<Settings, string> get,
+            Func<Settings, string, Settings> set)
+        {
+            _list.Controls.Add(new Label { Text = caption, AutoSize = true, ForeColor = Theme.Fg, Margin = new Padding(12, 6, 3, 0) });
+            var input = new TextBox
+            {
+                Width = 200,
+                BackColor = Theme.Raised,
+                ForeColor = Theme.Fg,
+                BorderStyle = BorderStyle.FixedSingle,
+                Margin = new Padding(12, 4, 4, 3),
+                AccessibleName = accessibleName,
+            };
+            var apply = Theme.Button("Usar este atalho");
+            var status = new Label
+            {
+                AutoSize = true,
+                MaximumSize = new Size(640, 0),
+                ForeColor = Theme.Muted,
+                Margin = new Padding(12, 2, 3, 2),
+                Visible = false,
+            };
+            var binding = new HotkeyBinding(input, apply, status, get, set);
+            apply.Click += (_, _) => ApplyHotkeyBinding(binding);
+            input.KeyDown += (_, e) => { if (e.KeyCode == Keys.Enter) { ApplyHotkeyBinding(binding); e.SuppressKeyPress = true; } };
+            _list.Controls.Add(Theme.Row(input, apply));
+            _wrapLabels.Add(status);
+            _list.Controls.Add(status);
+            return binding;
+        }
+
+        _displayHotkey = AddHotkeyRow("Desligar a tela", "Atalho para desligar a tela", s => s.Hotkey, (s, v) => s with { Hotkey = v });
+        _cycleModeHotkey = AddHotkeyRow("Alternar modo de energia", "Atalho para alternar modo de energia", s => s.CycleModeHotkey, (s, v) => s with { CycleModeHotkey = v });
+        _quickPanelHotkey = AddHotkeyRow("Abrir/fechar painel rápido", "Atalho para abrir ou fechar o painel rápido", s => s.QuickPanelHotkey, (s, v) => s with { QuickPanelHotkey = v });
+        _hotkeyBindings = [_displayHotkey, _cycleModeHotkey, _quickPanelHotkey];
+        (Hotkey, HotkeyApply, HotkeyStatus) = (_displayHotkey.Input, _displayHotkey.Apply, _displayHotkey.Status);
+        (CycleModeHotkey, CycleModeHotkeyApply, CycleModeHotkeyStatus) = (_cycleModeHotkey.Input, _cycleModeHotkey.Apply, _cycleModeHotkey.Status);
+        (QuickPanelHotkey, QuickPanelHotkeyApply, QuickPanelHotkeyStatus) = (_quickPanelHotkey.Input, _quickPanelHotkey.Apply, _quickPanelHotkey.Status);
+        AddNote("Ctrl, Alt, Shift ou Win + uma letra, número ou F1–F24. Exemplos: Ctrl+Alt+Shift+D, M ou P. Vazio desliga o atalho.");
 
         _list.Controls.Add(Theme.Header("Alerta de temperatura", _fonts));
         AlertCelsius = Theme.Number(60, 105);
@@ -78,7 +125,7 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
         AlertSeconds.AccessibleName = "Duração do alerta em segundos";
         AlertCelsius.ValueChanged += (_, _) => Change(s => s with { AlertCelsius = (double)AlertCelsius.Value });
         AlertSeconds.ValueChanged += (_, _) => Change(s => s with { AlertSeconds = (int)AlertSeconds.Value });
-        _list.Controls.Add(Theme.Row(Theme.Caption("Avisar acima de"), AlertCelsius, Theme.Caption("°C por"), AlertSeconds, Theme.Caption("segundos seguidos")));
+        AddWrapRow(Theme.Caption("Avisar acima de"), AlertCelsius, Theme.Caption("°C por"), AlertSeconds, Theme.Caption("segundos seguidos"));
         AutoCool = Theme.Check("No aviso, trocar sozinho para o modo Frio");
         AutoCool.CheckedChanged += (_, _) => Change(s => s with { AutoCool = AutoCool.Checked });
         _list.Controls.Add(AutoCool);
@@ -93,22 +140,50 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
         OnAc.AccessibleName = "Modo na tomada";
         OnBattery.SelectedIndexChanged += (_, _) => ChangeRules(r => r with { OnBattery = ModeOf(OnBattery) });
         OnAc.SelectedIndexChanged += (_, _) => ChangeRules(r => r with { OnAc = ModeOf(OnAc) });
-        _list.Controls.Add(Theme.Row(Theme.Caption("Na bateria:"), OnBattery, Theme.Caption("Na tomada:"), OnAc));
-        Programs = new ListBox { Width = 330, Height = 84, BackColor = Theme.Raised, ForeColor = Theme.Fg, BorderStyle = BorderStyle.FixedSingle, Margin = new Padding(12, 6, 3, 3), AccessibleName = "Regras por programa" };
+        AddWrapRow(Theme.Caption("Na bateria:"), OnBattery, Theme.Caption("Na tomada:"), OnAc);
+        Programs = new ListBox { Width = ProgramsMaxWidth, Height = 84, BackColor = Theme.Raised, ForeColor = Theme.Fg, BorderStyle = BorderStyle.FixedSingle, Margin = new Padding(12, 6, 3, 3), AccessibleName = "Regras por programa" };
         Theme.ApplyDarkExplorer(Programs);
-        Programs.KeyDown += (_, e) => { if (e.KeyCode == Keys.Delete) RemoveProgram(); };
+        Programs.SelectedIndexChanged += (_, _) => SyncProgramButtons();
+        Programs.KeyDown += (_, e) =>
+        {
+            if (e.KeyCode == Keys.Delete)
+            {
+                RemoveProgram();
+            }
+            else if (e.Alt && e.KeyCode == Keys.Up)
+            {
+                MoveProgram(-1);
+                e.Handled = true;
+                e.SuppressKeyPress = true;
+            }
+            else if (e.Alt && e.KeyCode == Keys.Down)
+            {
+                MoveProgram(1);
+                e.Handled = true;
+                e.SuppressKeyPress = true;
+            }
+        };
         _list.Controls.Add(Programs);
         ProgramName = new ComboBox { Width = 150, BackColor = Theme.Raised, ForeColor = Theme.Fg, FlatStyle = FlatStyle.Flat, Margin = new Padding(12, 6, 4, 3), AccessibleName = "Nome do programa" };
         Theme.ApplyDarkComboBox(ProgramName);
         ProgramName.DropDown += (_, _) => FillRunning();
+        ProgramName.TextChanged += (_, _) => SyncProgramButtons();
+        ProgramName.KeyDown += (_, e) => { if (e.KeyCode == Keys.Enter) { AddProgram(); e.SuppressKeyPress = true; } };
         ProgramMode = ModeBox(false);
         ProgramMode.AccessibleName = "Modo para o programa";
         ProgramMode.SelectedIndex = 1; // Frio
+        ProgramMode.SelectedIndexChanged += (_, _) => SyncProgramButtons();
         ProgramAdd = Theme.Button("Adicionar");
         ProgramAdd.Click += (_, _) => AddProgram();
         ProgramRemove = Theme.Button("Remover");
         ProgramRemove.Click += (_, _) => RemoveProgram();
-        _list.Controls.Add(Theme.Row(ProgramName, Theme.Caption("→"), ProgramMode, ProgramAdd, ProgramRemove));
+        ProgramMoveUp = Theme.Button("Subir");
+        ProgramMoveUp.AccessibleName = "Subir prioridade do programa";
+        ProgramMoveUp.Click += (_, _) => MoveProgram(-1);
+        ProgramMoveDown = Theme.Button("Descer");
+        ProgramMoveDown.AccessibleName = "Descer prioridade do programa";
+        ProgramMoveDown.Click += (_, _) => MoveProgram(1);
+        AddWrapRow(ProgramName, Theme.Caption("→"), ProgramMode, ProgramAdd, ProgramRemove, ProgramMoveUp, ProgramMoveDown);
         AddNote("Programa aberto vence tomada/bateria; o primeiro da lista vale. Escreva o nome do .exe ou abra a lista para escolher um processo aberto. Trocar o modo à mão vale até as regras pedirem outro.");
 
         _list.Controls.Add(Theme.Header("Histórico", _fonts));
@@ -127,7 +202,7 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
         _wrapLabels.Add(UpdateStatus);
         UpdateProgress = new UpdateProgressBar
         {
-            Width = 420,
+            Width = UpdateProgressMaxWidth,
             Height = 3,
             Margin = new Padding(12, 2, 3, 4),
             Visible = false,
@@ -150,6 +225,7 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
         VisibleChanged += (_, _) => { if (Visible) UpdateWrap(); };
 
         Controls.Add(_list);
+        SyncProgramButtons();
         ResumeLayout();
         UpdateWrap();
     }
@@ -167,6 +243,10 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
         _list.SuspendLayout();
         foreach (var label in _wrapLabels)
             label.MaximumSize = new Size(ComputeWrapWidth(viewportW, _list.Padding.Horizontal, label.Margin.Horizontal), 0);
+        foreach (var row in _wrapRows)
+            row.MaximumSize = new Size(ComputeWrapWidth(viewportW, _list.Padding.Horizontal, row.Margin.Horizontal), 0);
+        Programs.Width = Math.Min(ProgramsMaxWidth, ComputeWrapWidth(viewportW, _list.Padding.Horizontal, Programs.Margin.Horizontal));
+        UpdateProgress.Width = Math.Min(UpdateProgressMaxWidth, ComputeWrapWidth(viewportW, _list.Padding.Horizontal, UpdateProgress.Margin.Horizontal));
         _list.ResumeLayout(true);
     }
 
@@ -204,12 +284,16 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
             foreach (var p in rules.Programs ?? []) Programs.Items.Add($"{p.Process} → {p.Mode}");
             AlertCelsius.Value = Math.Clamp((decimal)s.AlertCelsius, AlertCelsius.Minimum, AlertCelsius.Maximum);
             AlertSeconds.Value = Math.Clamp(s.AlertSeconds, AlertSeconds.Minimum, AlertSeconds.Maximum);
-            if (!Hotkey.Focused)
+            foreach (var binding in _hotkeyBindings)
             {
-                Hotkey.Text = s.Hotkey;
-                if (_hotkeyError)
-                    SetHotkeyStatus("", isError: false);
+                if (!binding.Input.Focused)
+                {
+                    binding.Input.Text = binding.Get(s) ?? "";
+                    if (binding.HasError)
+                        SetHotkeyStatus(binding, "", isError: false);
+                }
             }
+            SyncProgramButtons();
         }
         finally { _syncing = false; }
     }
@@ -407,17 +491,40 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
     private static void Select(ComboBox box, string? mode) =>
         box.SelectedIndex = mode is null ? 0 : Math.Max(0, box.Items.IndexOf(mode));
 
+    internal void SyncProgramButtons()
+    {
+        int index = Programs.SelectedIndex;
+        int count = Programs.Items.Count;
+        ProgramAdd.Enabled = ProgramName.Text.Trim().Length > 0 && ProgramMode.SelectedItem is string;
+        ProgramRemove.Enabled = index >= 0 && index < count;
+        ProgramMoveUp.Enabled = index > 0 && index < count;
+        ProgramMoveDown.Enabled = index >= 0 && index < count - 1;
+    }
+
     internal void AddProgram()
     {
         string name = ProgramName.Text.Trim();
         if (name.Length == 0 || ProgramMode.SelectedItem is not string mode) return;
         ChangeRules(r =>
         {
-            var list = (r.Programs ?? []).Where(p => !SameProcess(p.Process, name)).ToList();
-            list.Add(new(name, mode));
+            var list = new List<ProgramRule>(r.Programs ?? []);
+            int existing = list.FindIndex(p => SameProcess(p.Process, name));
+            var updated = new ProgramRule(name, mode);
+            if (existing >= 0)
+            {
+                list[existing] = updated;
+                for (int i = list.Count - 1; i > existing; i--)
+                    if (SameProcess(list[i].Process, name))
+                        list.RemoveAt(i);
+            }
+            else
+            {
+                list.Add(updated);
+            }
             return r with { Programs = list };
         });
         ProgramName.Text = "";
+        SyncProgramButtons();
     }
 
     internal void RemoveProgram()
@@ -426,45 +533,98 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
         if (i < 0) return;
         ChangeRules(r => r with { Programs = (r.Programs ?? []).Where((_, k) => k != i).ToList() });
         if (Programs.Items.Count > 0) Programs.SelectedIndex = Math.Min(i, Programs.Items.Count - 1);
+        SyncProgramButtons();
+    }
+
+    internal void MoveProgram(int delta)
+    {
+        if (delta == 0) return;
+        int from = Programs.SelectedIndex;
+        int to = from + delta;
+        if (from < 0 || to < 0 || to >= Programs.Items.Count) return;
+
+        ChangeRules(r =>
+        {
+            var list = new List<ProgramRule>(r.Programs ?? []);
+            if (from < 0 || from >= list.Count || to < 0 || to >= list.Count) return r;
+            (list[from], list[to]) = (list[to], list[from]);
+            return r with { Programs = list };
+        });
+
+        if (to >= 0 && to < Programs.Items.Count)
+            Programs.SelectedIndex = to;
+        SyncProgramButtons();
     }
 
     private static bool SameProcess(string a, string b) =>
         string.Equals(a.Replace(".exe", "", StringComparison.OrdinalIgnoreCase), b.Replace(".exe", "", StringComparison.OrdinalIgnoreCase), StringComparison.OrdinalIgnoreCase);
 
     /// <summary>Preenche a lista com os processos abertos (uma vez, ao abrir a lista; não é consulta de sensor).</summary>
-    private void FillRunning()
+    internal void FillRunning() => FillRunning(ReadRunningProcessNames);
+
+    internal void FillRunning(Func<IEnumerable<string>> enumerateProcesses)
     {
-        var processes = System.Diagnostics.Process.GetProcesses();
         try
         {
-            var names = processes.Select(p => p.ProcessName).Distinct(StringComparer.OrdinalIgnoreCase).Order(StringComparer.OrdinalIgnoreCase).ToArray();
+            var names = enumerateProcesses()
+                .Where(n => !string.IsNullOrWhiteSpace(n))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .Order(StringComparer.OrdinalIgnoreCase)
+                .ToArray();
             ProgramName.Items.Clear();
             ProgramName.Items.AddRange(names);
         }
-        finally { foreach (var p in processes) p.Dispose(); }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine(ex);
+        }
     }
 
-    private void SetHotkeyStatus(string text, bool isError)
+    private static List<string> ReadRunningProcessNames() =>
+        ProcessSnapshotReader.Shared.ReadProcessNames();
+
+    private sealed class HotkeyBinding(
+        TextBox input,
+        Button apply,
+        Label status,
+        Func<Settings, string> get,
+        Func<Settings, string, Settings> set)
     {
-        _hotkeyError = isError;
-        HotkeyStatus.Text = text;
-        HotkeyStatus.ForeColor = isError ? Theme.TempHot : Theme.Muted;
-        HotkeyStatus.Visible = text.Length > 0;
+        public TextBox Input { get; } = input;
+        public Button Apply { get; } = apply;
+        public Label Status { get; } = status;
+        public Func<Settings, string> Get { get; } = get;
+        public Func<Settings, string, Settings> Set { get; } = set;
+        public bool HasError { get; set; }
     }
 
-    internal void ApplyHotkey()
+    private static void SetHotkeyStatus(HotkeyBinding binding, string text, bool isError)
     {
-        string text = Hotkey.Text.Trim();
+        binding.HasError = isError;
+        binding.Status.Text = text;
+        binding.Status.ForeColor = isError ? Theme.TempHot : Theme.Muted;
+        binding.Status.Visible = text.Length > 0;
+    }
+
+    private void ApplyHotkeyBinding(HotkeyBinding binding)
+    {
+        string text = binding.Input.Text.Trim();
         if (text.Length > 0 && !HotkeyService.TryParse(text, out _, out _))
         {
-            SetHotkeyStatus("Atalho inválido.", isError: true);
+            SetHotkeyStatus(binding, "Atalho inválido.", isError: true);
             return;
         }
-        string? error = _change(s => s with { Hotkey = text });
+        string? error = _change(s => binding.Set(s, text));
         if (error is not null)
-            SetHotkeyStatus(error, isError: true);
+            SetHotkeyStatus(binding, error, isError: true);
         else
-            SetHotkeyStatus(text.Length == 0 ? "Atalho desligado." : "Atalho registrado.", isError: false);
-        Hotkey.Text = _shown.Hotkey; // o que ficou valendo (o anterior, se o novo falhou)
+            SetHotkeyStatus(binding, text.Length == 0 ? "Atalho desligado." : "Atalho registrado.", isError: false);
+        binding.Input.Text = binding.Get(_shown) ?? ""; // o que ficou valendo (o anterior, se o novo falhou)
     }
+
+    internal void ApplyHotkey() => ApplyHotkeyBinding(_displayHotkey);
+
+    internal void ApplyCycleModeHotkey() => ApplyHotkeyBinding(_cycleModeHotkey);
+
+    internal void ApplyQuickPanelHotkey() => ApplyHotkeyBinding(_quickPanelHotkey);
 }
