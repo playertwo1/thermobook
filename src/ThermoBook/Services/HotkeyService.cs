@@ -2,10 +2,12 @@ using System.Runtime.InteropServices;
 
 namespace ThermoBook.Services;
 
-/// <summary>Atalho global ("Ctrl+Alt+Shift+D"): lê o texto do settings.json e registra com RegisterHotKey.</summary>
+/// <summary>Atalhos globais ("Ctrl+Alt+Shift+D"): lê o texto do settings.json e registra com RegisterHotKey.</summary>
 internal static partial class HotkeyService
 {
     public const string Default = "Ctrl+Alt+Shift+D";
+    public const string DefaultCycleMode = "Ctrl+Alt+Shift+M";
+    public const string DefaultQuickPanel = "Ctrl+Alt+Shift+P";
     private const uint MOD_ALT = 1, MOD_CONTROL = 2, MOD_SHIFT = 4, MOD_WIN = 8, MOD_NOREPEAT = 0x4000;
 
     /// <summary>Aceita Ctrl/Alt/Shift/Win + uma letra, dígito ou F1–F24. Exige ao menos um modificador.</summary>
@@ -30,6 +32,13 @@ internal static partial class HotkeyService
         else return false;
         return true;
     }
+
+    /// <summary>true quando os dois textos são atalhos válidos e representam a mesma combinação (independente de maiúsculas ou ordem dos modificadores).</summary>
+    public static bool SameBinding(string? a, string? b)
+        => TryParse(a, out uint modsA, out uint vkA)
+        && TryParse(b, out uint modsB, out uint vkB)
+        && modsA == modsB
+        && vkA == vkB;
 
     /// <summary>false se o texto for inválido ou o atalho já estiver em uso por outro programa.</summary>
     public static bool Register(IntPtr hwnd, int id, string? text)
