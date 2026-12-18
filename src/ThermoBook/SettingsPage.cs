@@ -17,6 +17,7 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
     private Settings _shown = new();
     private bool _syncing;
     private int _lastViewportWidth = -1;
+    private int _currentDpi;
     private readonly HotkeyBinding _displayHotkey, _cycleModeHotkey, _quickPanelHotkey;
     private readonly HotkeyBinding[] _hotkeyBindings;
 
@@ -37,6 +38,7 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
     internal Font HeaderFont => _fonts.Get(Theme.FontRole.Header);
     internal FlowLayoutPanel ListPanel => _list;
     internal IReadOnlyList<FlowLayoutPanel> WrapRows => _wrapRows;
+    internal int CurrentDpi => _currentDpi;
 
     /// <param name="change">Aplica uma mudança nas configurações; devolve a mensagem de erro, ou null.</param>
     /// <param name="setStartup">Liga/desliga a Run key (não fica no settings.json).</param>
@@ -52,6 +54,7 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
     {
         _change = change;
         _applyHotkey = applyHotkey;
+        _currentDpi = Math.Max(96, DeviceDpi);
         SuspendLayout();
         BackColor = Theme.Bg;
         ForeColor = Theme.Fg;
@@ -262,14 +265,17 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
             label.MaximumSize = new Size(ComputeWrapWidth(viewportW, _list.Padding.Horizontal, label.Margin.Horizontal), 0);
         foreach (var row in _wrapRows)
             row.MaximumSize = new Size(ComputeWrapWidth(viewportW, _list.Padding.Horizontal, row.Margin.Horizontal), 0);
-        Programs.Width = Math.Min(ProgramsMaxWidth, ComputeWrapWidth(viewportW, _list.Padding.Horizontal, Programs.Margin.Horizontal));
-        UpdateProgress.Width = Math.Min(UpdateProgressMaxWidth, ComputeWrapWidth(viewportW, _list.Padding.Horizontal, UpdateProgress.Margin.Horizontal));
+        int programsMax = Theme.Scale(ProgramsMaxWidth, _currentDpi);
+        int progressMax = Theme.Scale(UpdateProgressMaxWidth, _currentDpi);
+        Programs.Width = Math.Min(programsMax, ComputeWrapWidth(viewportW, _list.Padding.Horizontal, Programs.Margin.Horizontal));
+        UpdateProgress.Width = Math.Min(progressMax, ComputeWrapWidth(viewportW, _list.Padding.Horizontal, UpdateProgress.Margin.Horizontal));
         _list.ResumeLayout(true);
     }
 
     public void RescaleDpi(int oldDpi, int newDpi)
     {
         if (!_fonts.Rescale(oldDpi, newDpi)) return;
+        _currentDpi = Math.Max(96, newDpi);
         UpdateWrap(force: true);
     }
 
