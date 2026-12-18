@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using System.Net.Http.Headers;
 using System.Security.Cryptography;
 
 namespace ThermoBook.Services;
@@ -16,25 +15,15 @@ internal sealed record DownloadResult(string? Path, string? Error);
 internal static class UpdateInstaller
 {
     internal const long MaxBytes = 400L << 20; // o instalador tem ~40 MB; muito acima disso não é ele
-    internal static readonly HttpClient SharedHttp = CreateHttpClient();
+    internal static readonly HttpClient SharedHttp = UpdateService.CreateHttpClient(TimeSpan.FromMinutes(10));
 
     internal static string DefaultDir => Path.Combine(Path.GetTempPath(), "ThermoBook-Update");
-
-    private static HttpClient CreateHttpClient(HttpMessageHandler? handler = null)
-    {
-        var http = handler is null
-            ? new HttpClient(new SocketsHttpHandler { PooledConnectionLifetime = TimeSpan.FromMinutes(5) })
-            : new HttpClient(handler, disposeHandler: false);
-        http.Timeout = TimeSpan.FromMinutes(10);
-        http.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("ThermoBook", "1"));
-        return http;
-    }
 
     internal static async Task<DownloadResult> DownloadAsync(UpdateInfo info, string dir, IProgress<int>? progress = null,
         HttpMessageHandler? handler = null, CancellationToken cancel = default, long maxBytes = MaxBytes)
     {
         if (info.Sha256 is null) return new(null, "A Release não informa a impressão digital (SHA-256) do instalador; por segurança não instalo sem conferir.");
-        if (!info.DownloadUrl.StartsWith($"https://github.com/{UpdateService.Repo}/releases/download/", StringComparison.Ordinal))
+        if (!UpdateService.IsTrustedDownloadUrl(info.DownloadUrl))
             return new(null, "Endereço de download inesperado.");
         string name = Path.GetFileName(info.FileName);
         if (name.Length == 0 || name != info.FileName) return new(null, "Nome de instalador inesperado.");
@@ -43,8 +32,8 @@ internal static class UpdateInstaller
         try
         {
             Directory.CreateDirectory(dir);
-            using var ownedHttp = handler is null ? null : CreateHttpClient(handler);
-            var http = ownedHttp ?? SharedHttp;
+            var (http, ownedHttp) = UpdateService.ResolveHttpClient(SharedHttp, handler);
+            using var _ = ownedHttp;
             using var response = await http.GetAsync(info.DownloadUrl, HttpCompletionOption.ResponseHeadersRead, cancel);
             if (!response.IsSuccessStatusCode) return new(null, $"O download falhou (HTTP {(int)response.StatusCode}).");
             long? length = response.Content.Headers.ContentLength;
@@ -53,7 +42,7 @@ internal static class UpdateInstaller
             string hash = "";
             long total = 0;
             bool exceededLimit = false;
-            using (var sha = SHA256.Create())
+            using (var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256))
             {
                 await using var source = await response.Content.ReadAsStreamAsync(cancel);
                 await using var file = new FileStream(part, FileMode.Create, FileAccess.Write, FileShare.None);
@@ -67,15 +56,14 @@ internal static class UpdateInstaller
                         exceededLimit = true;
                         break;
                     }
-                    sha.TransformBlock(buffer, 0, read, null, 0);
+                    sha.AppendData(buffer.AsSpan(0, read));
                     await file.WriteAsync(buffer.AsMemory(0, read), cancel);
                     int percent = info.Size > 0 ? (int)Math.Min(100, total * 100 / info.Size) : 0;
                     if (percent != lastPercent) { lastPercent = percent; progress?.Report(percent); }
                 }
                 if (!exceededLimit)
                 {
-                    sha.TransformFinalBlock([], 0, 0);
-                    hash = Convert.ToHexStringLower(sha.Hash!);
+                    hash = Convert.ToHexStringLower(sha.GetHashAndReset());
                 }
             }
             if (exceededLimit) return Fail(part, "O instalador é maior do que o esperado.");

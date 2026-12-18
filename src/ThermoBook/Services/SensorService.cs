@@ -85,6 +85,7 @@ internal sealed partial class SensorService : IDisposable
     private readonly Func<SensorDemand, CancellationToken, Snapshot> _readSnapshot;
     private readonly int _joinTimeoutMs;
     private int _demand;
+    private int _paused;
     private volatile Snapshot? _latest;
     private volatile string? _lastError;
     private readonly NvidiaSensor _nvidia;
@@ -95,6 +96,7 @@ internal sealed partial class SensorService : IDisposable
     public string? LastError => _lastError;
     internal bool IsWakeDisposed => _wake.SafeWaitHandle.IsClosed;
     internal SensorDemand Demand => (SensorDemand)Volatile.Read(ref _demand);
+    internal bool IsPaused => Volatile.Read(ref _paused) != 0;
 
     /// <summary>Disparado na thread de sensores logo após <see cref="Latest"/> receber uma nova leitura.</summary>
     public event Action<Snapshot>? SnapshotUpdated;
@@ -107,9 +109,11 @@ internal sealed partial class SensorService : IDisposable
         NvidiaSensor? nvidia = null,
         int joinTimeoutMs = DefaultJoinTimeoutMs,
         SensorDemand initialDemand = SensorDemand.None,
-        Action<Snapshot>? onSnapshot = null)
+        Action<Snapshot>? onSnapshot = null,
+        bool initialPaused = false)
     {
         _demand = (int)initialDemand;
+        _paused = initialPaused ? 1 : 0;
         _readSnapshot = readSnapshot ?? ((demand, ct) => Read(_wmi, demand, ct));
         _nvidia = nvidia ?? new NvidiaSensor();
         _joinTimeoutMs = joinTimeoutMs;
@@ -151,7 +155,27 @@ internal sealed partial class SensorService : IDisposable
     public void SetDemand(SensorDemand demand)
     {
         var previous = (SensorDemand)Interlocked.Exchange(ref _demand, (int)demand);
-        if (ShouldWake(previous, demand) && Volatile.Read(ref _disposed) == 0)
+        if (ShouldWake(previous, demand) && Volatile.Read(ref _paused) == 0 && Volatile.Read(ref _disposed) == 0)
+        {
+            try { _wake.Set(); } catch (ObjectDisposedException) { }
+        }
+    }
+
+    /// <summary>Pausa ou retoma o loop de coleta sem encerrar a thread de sensores.</summary>
+    public void SetPaused(bool paused)
+    {
+        int next = paused ? 1 : 0;
+        int previous = Interlocked.Exchange(ref _paused, next);
+        if (previous != next && !paused && Volatile.Read(ref _disposed) == 0)
+        {
+            try { _wake.Set(); } catch (ObjectDisposedException) { }
+        }
+    }
+
+    /// <summary>Acorda a thread de coleta imediatamente para produzir uma nova leitura quando não está pausada.</summary>
+    public void Wake()
+    {
+        if (Volatile.Read(ref _paused) == 0 && Volatile.Read(ref _disposed) == 0)
         {
             try { _wake.Set(); } catch (ObjectDisposedException) { }
         }
@@ -166,6 +190,20 @@ internal sealed partial class SensorService : IDisposable
         {
             while (!token.IsCancellationRequested)
             {
+                if (Volatile.Read(ref _paused) != 0)
+                {
+                    try
+                    {
+                        if (WaitHandle.WaitAny(waitHandles) == 0)
+                            break;
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                        break;
+                    }
+                    continue;
+                }
+
                 sw.Restart();
                 Snapshot? published = null;
                 try
@@ -173,6 +211,7 @@ internal sealed partial class SensorService : IDisposable
                     var demand = (SensorDemand)Volatile.Read(ref _demand);
                     var snapshot = _readSnapshot(demand, token);
                     if (token.IsCancellationRequested) break;
+                    if (Volatile.Read(ref _paused) != 0) continue;
                     double? gpuTemp = demand.HasFlag(SensorDemand.NvidiaTemp) ? _nvidia.Read() : null; // NVML só nesta thread e só sob demanda
                     published = snapshot with { GpuTemp = gpuTemp };
                     _latest = published;
@@ -200,6 +239,7 @@ internal sealed partial class SensorService : IDisposable
                     }
                 }
                 if (token.IsCancellationRequested) break;
+                if (Volatile.Read(ref _paused) != 0) continue;
                 try
                 {
                     var waitDemand = (SensorDemand)Volatile.Read(ref _demand);
