@@ -392,6 +392,148 @@ public class HotkeyTests
     }
 
     [Fact]
+    public void ReconcileHotkeys_tenta_novamente_atalho_nao_registrado_e_ignora_em_edicoes_nao_relacionadas()
+    {
+        var prev = new Settings(Hotkey: "Ctrl+Alt+D", CycleModeHotkey: "Ctrl+Alt+M", QuickPanelHotkey: "Ctrl+Alt+P");
+        HashSet<TrayApp.HotkeyAction> live = [TrayApp.HotkeyAction.CycleMode, TrayApp.HotkeyAction.QuickPanel];
+
+        List<(TrayApp.HotkeyAction Action, string? Text)> unrelatedCalls = [];
+        var (unrelatedResolved, unrelatedError) = TrayApp.ReconcileHotkeys(
+            prev,
+            prev with { AlertCelsius = 85 },
+            (a, t) => { unrelatedCalls.Add((a, t)); return true; },
+            isRegistered: live.Contains,
+            retryAction: null);
+        Assert.Null(unrelatedError);
+        Assert.Empty(unrelatedCalls);
+        Assert.Equal("Ctrl+Alt+D", unrelatedResolved.Hotkey);
+
+        List<(TrayApp.HotkeyAction Action, string? Text)> failedRetryCalls = [];
+        var (failedResolved, failedError) = TrayApp.ReconcileHotkeys(
+            prev,
+            prev,
+            (a, t) => { failedRetryCalls.Add((a, t)); return false; },
+            isRegistered: live.Contains,
+            retryAction: TrayApp.HotkeyAction.DisplayOff);
+        Assert.NotNull(failedError);
+        Assert.Contains("desativado", failedError);
+        Assert.Equal("", failedResolved.Hotkey);
+        Assert.Equal([(TrayApp.HotkeyAction.DisplayOff, "Ctrl+Alt+D")], failedRetryCalls);
+
+        List<(TrayApp.HotkeyAction Action, string? Text)> okRetryCalls = [];
+        var (okResolved, okError) = TrayApp.ReconcileHotkeys(
+            prev,
+            prev,
+            (a, t) => { okRetryCalls.Add((a, t)); return true; },
+            isRegistered: live.Contains,
+            retryAction: TrayApp.HotkeyAction.DisplayOff);
+        Assert.Null(okError);
+        Assert.Equal("Ctrl+Alt+D", okResolved.Hotkey);
+        Assert.Equal([(TrayApp.HotkeyAction.DisplayOff, "Ctrl+Alt+D")], okRetryCalls);
+    }
+
+    [Fact]
+    public void ReconcileHotkeys_limpa_atalho_quando_rollback_falha()
+    {
+        List<(TrayApp.HotkeyAction Action, string? Text)> calls = [];
+        var prev = new Settings(Hotkey: "Ctrl+Alt+D", CycleModeHotkey: "Ctrl+Alt+M", QuickPanelHotkey: "Ctrl+Alt+P");
+        var next = prev with { Hotkey = "Ctrl+Alt+K" };
+
+        var (resolved, error) = TrayApp.ReconcileHotkeys(
+            prev,
+            next,
+            (a, t) =>
+            {
+                calls.Add((a, t));
+                return string.IsNullOrWhiteSpace(t);
+            },
+            isRegistered: _ => true);
+
+        Assert.NotNull(error);
+        Assert.Contains("Ctrl+Alt+K", error);
+        Assert.Contains("Ctrl+Alt+D", error);
+        Assert.Contains("desativado", error);
+        Assert.Equal("", resolved.Hotkey);
+        Assert.Contains((TrayApp.HotkeyAction.DisplayOff, ""), calls);
+        Assert.Contains((TrayApp.HotkeyAction.DisplayOff, "Ctrl+Alt+K"), calls);
+        Assert.Contains((TrayApp.HotkeyAction.DisplayOff, "Ctrl+Alt+D"), calls);
+    }
+
+    [Fact]
+    public void ReconcileHotkeys_permite_reatribuir_atalho_de_slot_nao_registrado_e_limpa_duplicado_obsoleto()
+    {
+        var prev = new Settings(Hotkey: "Ctrl+Alt+D", CycleModeHotkey: "Ctrl+Alt+M", QuickPanelHotkey: "Ctrl+Alt+P");
+        var next = prev with { CycleModeHotkey = "alt+ctrl+d" };
+        HashSet<TrayApp.HotkeyAction> live = [TrayApp.HotkeyAction.CycleMode, TrayApp.HotkeyAction.QuickPanel];
+
+        var (resolved, error) = TrayApp.ReconcileHotkeys(
+            prev,
+            next,
+            (_, _) => true,
+            isRegistered: live.Contains);
+
+        Assert.Null(error);
+        Assert.Equal("alt+ctrl+d", resolved.CycleModeHotkey);
+        Assert.Equal("", resolved.Hotkey);
+        Assert.Equal("Ctrl+Alt+P", resolved.QuickPanelHotkey);
+    }
+
+    [Fact]
+    public void ReconcileHotkeys_permite_trocar_dois_atalhos_ativos_e_trata_falha_parcial_na_troca()
+    {
+        var prev = new Settings(Hotkey: "Ctrl+Alt+D", CycleModeHotkey: "Ctrl+Alt+M", QuickPanelHotkey: "Ctrl+Alt+P");
+        var swapped = prev with { Hotkey = "Ctrl+Alt+M", CycleModeHotkey = "Ctrl+Alt+D" };
+
+        Dictionary<TrayApp.HotkeyAction, string> registry = new()
+        {
+            [TrayApp.HotkeyAction.DisplayOff] = "Ctrl+Alt+D",
+            [TrayApp.HotkeyAction.CycleMode] = "Ctrl+Alt+M",
+            [TrayApp.HotkeyAction.QuickPanel] = "Ctrl+Alt+P",
+        };
+
+        bool SimulateRegister(TrayApp.HotkeyAction action, string? text, Func<TrayApp.HotkeyAction, string, bool>? allow = null)
+        {
+            registry.Remove(action);
+            if (string.IsNullOrWhiteSpace(text)) return true;
+            if (allow is not null && !allow(action, text)) return false;
+            if (registry.Values.Any(existing => HotkeyService.SameBinding(existing, text))) return false;
+            registry[action] = text;
+            return true;
+        }
+
+        var (okResolved, okError) = TrayApp.ReconcileHotkeys(
+            prev,
+            swapped,
+            (a, t) => SimulateRegister(a, t),
+            isRegistered: registry.ContainsKey);
+
+        Assert.Null(okError);
+        Assert.Equal("Ctrl+Alt+M", okResolved.Hotkey);
+        Assert.Equal("Ctrl+Alt+D", okResolved.CycleModeHotkey);
+        Assert.Equal("Ctrl+Alt+M", registry[TrayApp.HotkeyAction.DisplayOff]);
+        Assert.Equal("Ctrl+Alt+D", registry[TrayApp.HotkeyAction.CycleMode]);
+
+        // Falha no segundo slot durante a troca: o primeiro já tomou o atalho antigo do segundo, então o rollback falha e limpa o segundo.
+        registry[TrayApp.HotkeyAction.DisplayOff] = "Ctrl+Alt+D";
+        registry[TrayApp.HotkeyAction.CycleMode] = "Ctrl+Alt+M";
+        registry[TrayApp.HotkeyAction.QuickPanel] = "Ctrl+Alt+P";
+
+        var (partialResolved, partialError) = TrayApp.ReconcileHotkeys(
+            prev,
+            swapped,
+            (a, t) => SimulateRegister(a, t, (act, txt) => !(act == TrayApp.HotkeyAction.CycleMode && txt == "Ctrl+Alt+D")),
+            isRegistered: registry.ContainsKey);
+
+        Assert.NotNull(partialError);
+        Assert.Contains("Ctrl+Alt+D", partialError);
+        Assert.Contains("desativado", partialError);
+        Assert.Equal("Ctrl+Alt+M", partialResolved.Hotkey);
+        Assert.Equal("", partialResolved.CycleModeHotkey);
+        Assert.Equal("Ctrl+Alt+M", registry[TrayApp.HotkeyAction.DisplayOff]);
+        Assert.False(registry.ContainsKey(TrayApp.HotkeyAction.CycleMode));
+    }
+
+    [Fact]
     public void PlaceCentered_centraliza_e_limita_na_area_util()
     {
         var area = new Rectangle(100, 50, 1920, 1040);
@@ -979,6 +1121,42 @@ public class SettingsPageTests
         Assert.Equal("em uso", pagina.HotkeyStatus.Text);
         Assert.Equal(Theme.TempHot, pagina.HotkeyStatus.ForeColor);
         Assert.Equal(HotkeyService.Default, pagina.Hotkey.Text);
+    }
+
+    [Fact]
+    public void ApplyHotkey_usa_callback_direcionado_com_a_acao_certa()
+    {
+        List<TrayApp.HotkeyAction> retried = [];
+        int genericChanges = 0;
+        var atual = new Settings();
+        SettingsPage? pagina = null;
+        pagina = new SettingsPage(
+            edit =>
+            {
+                genericChanges++;
+                atual = edit(atual);
+                pagina!.Show(atual, startup: false);
+                return null;
+            },
+            _ => { },
+            applyHotkey: (action, edit) =>
+            {
+                retried.Add(action);
+                atual = edit(atual);
+                pagina!.Show(atual, startup: false);
+                return null;
+            });
+        pagina.Show(atual, startup: false);
+
+        pagina.ApplyHotkey();
+        pagina.ApplyCycleModeHotkey();
+        pagina.ApplyQuickPanelHotkey();
+        pagina.AlertCelsius.Value = 85;
+
+        Assert.Equal(
+            [TrayApp.HotkeyAction.DisplayOff, TrayApp.HotkeyAction.CycleMode, TrayApp.HotkeyAction.QuickPanel],
+            retried);
+        Assert.Equal(1, genericChanges);
     }
 
     [Fact]
