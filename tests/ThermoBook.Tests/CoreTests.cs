@@ -916,6 +916,253 @@ public class SettingsPageTests
         pagina.RemoveProgram();
         Assert.Empty(salvas);
     }
+
+    private static KeyEventArgs EnviarKeyDown(Control control, Keys keyData)
+    {
+        var args = new KeyEventArgs(keyData);
+        typeof(Control)
+            .GetMethod("OnKeyDown", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+            .Invoke(control, [args]);
+        return args;
+    }
+
+    [Fact]
+    public void Enter_em_ProgramName_salva_regra_limpa_campo_e_suprime_beep()
+    {
+        List<Settings> salvas = [];
+        using var pagina = Pagina(salvas);
+        pagina.ProgramName.Text = "  obs64.exe ";
+        pagina.ProgramMode.SelectedItem = "Alto";
+
+        var ok = EnviarKeyDown(pagina.ProgramName, Keys.Enter);
+
+        Assert.True(ok.SuppressKeyPress);
+        Assert.Equal("", pagina.ProgramName.Text);
+        Assert.False(pagina.ProgramAdd.Enabled);
+        Assert.Equal(["ffmpeg → Frio", "obs64.exe → Alto"], pagina.Programs.Items.Cast<string>());
+        Assert.Equal([new ProgramRule("ffmpeg", "Frio"), new ProgramRule("obs64.exe", "Alto")], salvas[^1].Auto!.Programs!);
+
+        int totalAntes = salvas.Count;
+        pagina.ProgramName.Text = "   ";
+        var vazio = EnviarKeyDown(pagina.ProgramName, Keys.Enter);
+        Assert.True(vazio.SuppressKeyPress);
+        Assert.Equal(totalAntes, salvas.Count);
+    }
+
+    [Fact]
+    public void Botoes_de_regras_refletem_estados_habilitados_e_desabilitados()
+    {
+        List<Settings> salvas = [];
+        using var pagina = Pagina(salvas);
+
+        Assert.False(pagina.ProgramAdd.Enabled);
+        Assert.False(pagina.ProgramRemove.Enabled);
+        Assert.False(pagina.ProgramMoveUp.Enabled);
+        Assert.False(pagina.ProgramMoveDown.Enabled);
+
+        pagina.ProgramName.Text = "   ";
+        Assert.False(pagina.ProgramAdd.Enabled);
+
+        pagina.ProgramName.Text = "obs";
+        Assert.True(pagina.ProgramAdd.Enabled);
+
+        pagina.ProgramMode.SelectedIndex = -1;
+        Assert.False(pagina.ProgramAdd.Enabled);
+
+        pagina.ProgramMode.SelectedItem = "Alto";
+        Assert.True(pagina.ProgramAdd.Enabled);
+
+        pagina.AddProgram();
+        Assert.False(pagina.ProgramAdd.Enabled);
+        Assert.False(pagina.ProgramRemove.Enabled);
+
+        pagina.ProgramName.Text = "vlc";
+        pagina.ProgramMode.SelectedItem = "Economia";
+        pagina.AddProgram();
+
+        pagina.Programs.SelectedIndex = 0;
+        Assert.True(pagina.ProgramRemove.Enabled);
+        Assert.False(pagina.ProgramMoveUp.Enabled);
+        Assert.True(pagina.ProgramMoveDown.Enabled);
+
+        pagina.Programs.SelectedIndex = 1;
+        Assert.True(pagina.ProgramRemove.Enabled);
+        Assert.True(pagina.ProgramMoveUp.Enabled);
+        Assert.True(pagina.ProgramMoveDown.Enabled);
+
+        pagina.Programs.SelectedIndex = 2;
+        Assert.True(pagina.ProgramRemove.Enabled);
+        Assert.True(pagina.ProgramMoveUp.Enabled);
+        Assert.False(pagina.ProgramMoveDown.Enabled);
+
+        pagina.Show(salvas[^1], startup: false);
+        Assert.False(pagina.ProgramRemove.Enabled);
+        Assert.False(pagina.ProgramMoveUp.Enabled);
+        Assert.False(pagina.ProgramMoveDown.Enabled);
+    }
+
+    [Fact]
+    public void Atualizar_regra_existente_preserva_posicao_na_lista_com_ou_sem_exe()
+    {
+        List<Settings> salvas = [];
+        using var pagina = Pagina(salvas);
+
+        pagina.ProgramName.Text = "obs.exe";
+        pagina.ProgramMode.SelectedItem = "Alto";
+        pagina.AddProgram();
+
+        pagina.ProgramName.Text = "vlc";
+        pagina.ProgramMode.SelectedItem = "Economia";
+        pagina.AddProgram();
+
+        // Atualiza a primeira regra (com .exe) mantendo índice 0.
+        pagina.ProgramName.Text = "ffmpeg.exe";
+        pagina.ProgramMode.SelectedItem = "Máximo";
+        pagina.AddProgram();
+
+        Assert.Equal(
+            [new ProgramRule("ffmpeg.exe", "Máximo"), new ProgramRule("obs.exe", "Alto"), new ProgramRule("vlc", "Economia")],
+            salvas[^1].Auto!.Programs!);
+
+        // Atualiza a segunda regra (sem .exe) mantendo índice 1.
+        pagina.ProgramName.Text = "OBS";
+        pagina.ProgramMode.SelectedItem = "Frio";
+        pagina.AddProgram();
+
+        Assert.Equal(
+            [new ProgramRule("ffmpeg.exe", "Máximo"), new ProgramRule("OBS", "Frio"), new ProgramRule("vlc", "Economia")],
+            salvas[^1].Auto!.Programs!);
+    }
+
+    [Fact]
+    public void Reordenar_regras_com_Subir_Descer_e_Alt_mantem_selecao_e_persiste_ordem()
+    {
+        List<Settings> salvas = [];
+        using var pagina = Pagina(salvas);
+
+        pagina.ProgramName.Text = "obs";
+        pagina.ProgramMode.SelectedItem = "Alto";
+        pagina.AddProgram();
+
+        pagina.ProgramName.Text = "vlc";
+        pagina.ProgramMode.SelectedItem = "Economia";
+        pagina.AddProgram();
+
+        // Seleciona o último item e sobe via MoveProgram(-1).
+        pagina.Programs.SelectedIndex = 2;
+        pagina.MoveProgram(-1);
+        Assert.Equal(1, pagina.Programs.SelectedIndex);
+        Assert.Equal(["ffmpeg", "vlc", "obs"], salvas[^1].Auto!.Programs!.Select(p => p.Process));
+        Assert.True(pagina.ProgramMoveUp.Enabled);
+        Assert.True(pagina.ProgramMoveDown.Enabled);
+
+        // Sobe até o topo com Alt+Up.
+        var altUp = EnviarKeyDown(pagina.Programs, Keys.Alt | Keys.Up);
+        Assert.True(altUp.Handled);
+        Assert.True(altUp.SuppressKeyPress);
+        Assert.Equal(0, pagina.Programs.SelectedIndex);
+        Assert.Equal(["vlc", "ffmpeg", "obs"], salvas[^1].Auto!.Programs!.Select(p => p.Process));
+        Assert.False(pagina.ProgramMoveUp.Enabled);
+        Assert.True(pagina.ProgramMoveDown.Enabled);
+
+        // Tentar subir além do topo não salva novamente.
+        int salvosNoTopo = salvas.Count;
+        pagina.MoveProgram(-1);
+        Assert.Equal(salvosNoTopo, salvas.Count);
+
+        // Desce com Alt+Down.
+        var altDown = EnviarKeyDown(pagina.Programs, Keys.Alt | Keys.Down);
+        Assert.True(altDown.Handled);
+        Assert.True(altDown.SuppressKeyPress);
+        Assert.Equal(1, pagina.Programs.SelectedIndex);
+        Assert.Equal(["ffmpeg", "vlc", "obs"], salvas[^1].Auto!.Programs!.Select(p => p.Process));
+
+        // Desce até o fim e valida limite inferior.
+        pagina.MoveProgram(1);
+        Assert.Equal(2, pagina.Programs.SelectedIndex);
+        Assert.False(pagina.ProgramMoveDown.Enabled);
+        int salvosNoFim = salvas.Count;
+        pagina.MoveProgram(1);
+        Assert.Equal(salvosNoFim, salvas.Count);
+    }
+
+    [Fact]
+    public void FillRunning_ordena_sem_duplicar_e_ignora_falha_sem_quebrar_ProgramName()
+    {
+        List<Settings> salvas = [];
+        using var pagina = Pagina(salvas);
+
+        pagina.FillRunning(() => ["obs", "OBS", "ffmpeg", "  ", "blender"]);
+        Assert.Equal(["blender", "ffmpeg", "obs"], pagina.ProgramName.Items.Cast<string>());
+
+        var ex = Record.Exception(() => pagina.FillRunning(() => throw new InvalidOperationException("falha ao listar processos")));
+        Assert.Null(ex);
+        Assert.Equal(["blender", "ffmpeg", "obs"], pagina.ProgramName.Items.Cast<string>());
+
+        pagina.ProgramName.Text = "obs";
+        Assert.True(pagina.ProgramAdd.Enabled);
+    }
+
+    [Fact]
+    public void Theme_WrapRow_e_UpdateWrap_respeitam_viewport_em_820x600_estreito_e_RescaleDpi()
+    {
+        var label = Theme.Caption("Teste");
+        using var wrapRow = Theme.WrapRow(label);
+        Assert.True(wrapRow.AutoSize);
+        Assert.Equal(AutoSizeMode.GrowAndShrink, wrapRow.AutoSizeMode);
+        Assert.True(wrapRow.WrapContents);
+        Assert.Equal(new Padding(8, 0, 0, 0), wrapRow.Margin);
+
+        List<Settings> salvas = [];
+        using var pagina = Pagina(salvas);
+        using var form = new MainForm(_ => { }, (_, _) => { }, openFan: null, new Panel(), pagina);
+        form.Size = new Size(820, 600);
+        form.Show();
+        form.ShowTab(PanelTab.Settings);
+
+        pagina.UpdateWrap(force: true);
+        pagina.PerformLayout();
+        pagina.ListPanel.PerformLayout();
+
+        Assert.Equal(3, pagina.WrapRows.Count);
+        int viewportW = pagina.ListPanel.ClientSize.Width;
+        foreach (var row in pagina.WrapRows)
+        {
+            Assert.True(row.WrapContents);
+            Assert.True(row.AutoSize);
+            Assert.Equal(AutoSizeMode.GrowAndShrink, row.AutoSizeMode);
+            Assert.InRange(row.MaximumSize.Width, 120, viewportW);
+        }
+        Assert.InRange(pagina.Programs.Width, 120, Math.Min(SettingsPage.ProgramsMaxWidth, viewportW));
+        Assert.InRange(pagina.UpdateProgress.Width, 120, Math.Min(SettingsPage.UpdateProgressMaxWidth, viewportW));
+        Assert.False(pagina.ListPanel.HorizontalScroll.Visible);
+
+        pagina.RescaleDpi(96, 144);
+        pagina.PerformLayout();
+        pagina.ListPanel.PerformLayout();
+        int viewportAfterDpi = pagina.ListPanel.ClientSize.Width;
+        foreach (var row in pagina.WrapRows)
+            Assert.InRange(row.MaximumSize.Width, 120, viewportAfterDpi);
+        Assert.True(pagina.Programs.Width <= Math.Min(SettingsPage.ProgramsMaxWidth, viewportAfterDpi));
+        Assert.True(pagina.UpdateProgress.Width <= Math.Min(SettingsPage.UpdateProgressMaxWidth, viewportAfterDpi));
+        Assert.False(pagina.ListPanel.HorizontalScroll.Visible);
+
+        // Em viewport estreito, Programs e UpdateProgress encolhem abaixo dos limites fixos (330 e 420).
+        using var paginaEstreita = Pagina(salvas);
+        paginaEstreita.Size = new Size(280, 600);
+        paginaEstreita.ListPanel.Size = new Size(280, 600);
+        paginaEstreita.UpdateWrap(force: true);
+        int limiteEsperado = SettingsPage.ComputeWrapWidth(
+            paginaEstreita.ListPanel.ClientSize.Width,
+            paginaEstreita.ListPanel.Padding.Horizontal,
+            paginaEstreita.Programs.Margin.Horizontal);
+        Assert.Equal(limiteEsperado, paginaEstreita.Programs.Width);
+        Assert.True(paginaEstreita.Programs.Width < SettingsPage.ProgramsMaxWidth);
+        Assert.Equal(limiteEsperado, paginaEstreita.UpdateProgress.Width);
+        Assert.True(paginaEstreita.UpdateProgress.Width < SettingsPage.UpdateProgressMaxWidth);
+        foreach (var row in paginaEstreita.WrapRows)
+            Assert.True(row.MaximumSize.Width <= paginaEstreita.ListPanel.ClientSize.Width);
+    }
 }
 
 public class PillTests

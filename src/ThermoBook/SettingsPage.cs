@@ -12,10 +12,14 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
     private readonly Theme.DpiFontSet _fonts = new();
     private readonly FlowLayoutPanel _list;
     private readonly List<Label> _wrapLabels = [];
+    private readonly List<FlowLayoutPanel> _wrapRows = [];
     private Settings _shown = new();
     private bool _syncing;
     private bool _hotkeyError;
     private int _lastViewportWidth = -1;
+
+    internal const int ProgramsMaxWidth = 330;
+    internal const int UpdateProgressMaxWidth = 420;
 
     internal readonly CheckBox Pill, Startup, AutoCool, AutoOn, History, CheckUpdates, UpdateBeta;
     internal readonly Label UpdateStatus;
@@ -23,13 +27,14 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
     internal readonly Button CheckNow, UpdateNow;
     internal readonly ComboBox OnBattery, OnAc, ProgramName, ProgramMode;
     internal readonly ListBox Programs;
-    internal readonly Button ProgramAdd, ProgramRemove;
+    internal readonly Button ProgramAdd, ProgramRemove, ProgramMoveUp, ProgramMoveDown;
     internal readonly NumericUpDown AlertCelsius, AlertSeconds;
     internal readonly TextBox Hotkey;
     internal readonly Button HotkeyApply;
     internal readonly Label HotkeyStatus;
     internal Font HeaderFont => _fonts.Get(Theme.FontRole.Header);
     internal FlowLayoutPanel ListPanel => _list;
+    internal IReadOnlyList<FlowLayoutPanel> WrapRows => _wrapRows;
 
     /// <param name="change">Aplica uma mudança nas configurações; devolve a mensagem de erro, ou null.</param>
     /// <param name="setStartup">Liga/desliga a Run key (não fica no settings.json).</param>
@@ -51,6 +56,14 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
             _wrapLabels.Add(note);
             _list.Controls.Add(note);
             return note;
+        }
+
+        FlowLayoutPanel AddWrapRow(params Control[] controls)
+        {
+            var row = Theme.WrapRow(controls);
+            _wrapRows.Add(row);
+            _list.Controls.Add(row);
+            return row;
         }
 
         _list.Controls.Add(Theme.Header("Pílula", _fonts));
@@ -78,7 +91,7 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
         AlertSeconds.AccessibleName = "Duração do alerta em segundos";
         AlertCelsius.ValueChanged += (_, _) => Change(s => s with { AlertCelsius = (double)AlertCelsius.Value });
         AlertSeconds.ValueChanged += (_, _) => Change(s => s with { AlertSeconds = (int)AlertSeconds.Value });
-        _list.Controls.Add(Theme.Row(Theme.Caption("Avisar acima de"), AlertCelsius, Theme.Caption("°C por"), AlertSeconds, Theme.Caption("segundos seguidos")));
+        AddWrapRow(Theme.Caption("Avisar acima de"), AlertCelsius, Theme.Caption("°C por"), AlertSeconds, Theme.Caption("segundos seguidos"));
         AutoCool = Theme.Check("No aviso, trocar sozinho para o modo Frio");
         AutoCool.CheckedChanged += (_, _) => Change(s => s with { AutoCool = AutoCool.Checked });
         _list.Controls.Add(AutoCool);
@@ -93,22 +106,50 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
         OnAc.AccessibleName = "Modo na tomada";
         OnBattery.SelectedIndexChanged += (_, _) => ChangeRules(r => r with { OnBattery = ModeOf(OnBattery) });
         OnAc.SelectedIndexChanged += (_, _) => ChangeRules(r => r with { OnAc = ModeOf(OnAc) });
-        _list.Controls.Add(Theme.Row(Theme.Caption("Na bateria:"), OnBattery, Theme.Caption("Na tomada:"), OnAc));
-        Programs = new ListBox { Width = 330, Height = 84, BackColor = Theme.Raised, ForeColor = Theme.Fg, BorderStyle = BorderStyle.FixedSingle, Margin = new Padding(12, 6, 3, 3), AccessibleName = "Regras por programa" };
+        AddWrapRow(Theme.Caption("Na bateria:"), OnBattery, Theme.Caption("Na tomada:"), OnAc);
+        Programs = new ListBox { Width = ProgramsMaxWidth, Height = 84, BackColor = Theme.Raised, ForeColor = Theme.Fg, BorderStyle = BorderStyle.FixedSingle, Margin = new Padding(12, 6, 3, 3), AccessibleName = "Regras por programa" };
         Theme.ApplyDarkExplorer(Programs);
-        Programs.KeyDown += (_, e) => { if (e.KeyCode == Keys.Delete) RemoveProgram(); };
+        Programs.SelectedIndexChanged += (_, _) => SyncProgramButtons();
+        Programs.KeyDown += (_, e) =>
+        {
+            if (e.KeyCode == Keys.Delete)
+            {
+                RemoveProgram();
+            }
+            else if (e.Alt && e.KeyCode == Keys.Up)
+            {
+                MoveProgram(-1);
+                e.Handled = true;
+                e.SuppressKeyPress = true;
+            }
+            else if (e.Alt && e.KeyCode == Keys.Down)
+            {
+                MoveProgram(1);
+                e.Handled = true;
+                e.SuppressKeyPress = true;
+            }
+        };
         _list.Controls.Add(Programs);
         ProgramName = new ComboBox { Width = 150, BackColor = Theme.Raised, ForeColor = Theme.Fg, FlatStyle = FlatStyle.Flat, Margin = new Padding(12, 6, 4, 3), AccessibleName = "Nome do programa" };
         Theme.ApplyDarkComboBox(ProgramName);
         ProgramName.DropDown += (_, _) => FillRunning();
+        ProgramName.TextChanged += (_, _) => SyncProgramButtons();
+        ProgramName.KeyDown += (_, e) => { if (e.KeyCode == Keys.Enter) { AddProgram(); e.SuppressKeyPress = true; } };
         ProgramMode = ModeBox(false);
         ProgramMode.AccessibleName = "Modo para o programa";
         ProgramMode.SelectedIndex = 1; // Frio
+        ProgramMode.SelectedIndexChanged += (_, _) => SyncProgramButtons();
         ProgramAdd = Theme.Button("Adicionar");
         ProgramAdd.Click += (_, _) => AddProgram();
         ProgramRemove = Theme.Button("Remover");
         ProgramRemove.Click += (_, _) => RemoveProgram();
-        _list.Controls.Add(Theme.Row(ProgramName, Theme.Caption("→"), ProgramMode, ProgramAdd, ProgramRemove));
+        ProgramMoveUp = Theme.Button("Subir");
+        ProgramMoveUp.AccessibleName = "Subir prioridade do programa";
+        ProgramMoveUp.Click += (_, _) => MoveProgram(-1);
+        ProgramMoveDown = Theme.Button("Descer");
+        ProgramMoveDown.AccessibleName = "Descer prioridade do programa";
+        ProgramMoveDown.Click += (_, _) => MoveProgram(1);
+        AddWrapRow(ProgramName, Theme.Caption("→"), ProgramMode, ProgramAdd, ProgramRemove, ProgramMoveUp, ProgramMoveDown);
         AddNote("Programa aberto vence tomada/bateria; o primeiro da lista vale. Escreva o nome do .exe ou abra a lista para escolher um processo aberto. Trocar o modo à mão vale até as regras pedirem outro.");
 
         _list.Controls.Add(Theme.Header("Histórico", _fonts));
@@ -127,7 +168,7 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
         _wrapLabels.Add(UpdateStatus);
         UpdateProgress = new UpdateProgressBar
         {
-            Width = 420,
+            Width = UpdateProgressMaxWidth,
             Height = 3,
             Margin = new Padding(12, 2, 3, 4),
             Visible = false,
@@ -150,6 +191,7 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
         VisibleChanged += (_, _) => { if (Visible) UpdateWrap(); };
 
         Controls.Add(_list);
+        SyncProgramButtons();
         ResumeLayout();
         UpdateWrap();
     }
@@ -167,6 +209,10 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
         _list.SuspendLayout();
         foreach (var label in _wrapLabels)
             label.MaximumSize = new Size(ComputeWrapWidth(viewportW, _list.Padding.Horizontal, label.Margin.Horizontal), 0);
+        foreach (var row in _wrapRows)
+            row.MaximumSize = new Size(ComputeWrapWidth(viewportW, _list.Padding.Horizontal, row.Margin.Horizontal), 0);
+        Programs.Width = Math.Min(ProgramsMaxWidth, ComputeWrapWidth(viewportW, _list.Padding.Horizontal, Programs.Margin.Horizontal));
+        UpdateProgress.Width = Math.Min(UpdateProgressMaxWidth, ComputeWrapWidth(viewportW, _list.Padding.Horizontal, UpdateProgress.Margin.Horizontal));
         _list.ResumeLayout(true);
     }
 
@@ -210,6 +256,7 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
                 if (_hotkeyError)
                     SetHotkeyStatus("", isError: false);
             }
+            SyncProgramButtons();
         }
         finally { _syncing = false; }
     }
@@ -407,17 +454,40 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
     private static void Select(ComboBox box, string? mode) =>
         box.SelectedIndex = mode is null ? 0 : Math.Max(0, box.Items.IndexOf(mode));
 
+    internal void SyncProgramButtons()
+    {
+        int index = Programs.SelectedIndex;
+        int count = Programs.Items.Count;
+        ProgramAdd.Enabled = ProgramName.Text.Trim().Length > 0 && ProgramMode.SelectedItem is string;
+        ProgramRemove.Enabled = index >= 0 && index < count;
+        ProgramMoveUp.Enabled = index > 0 && index < count;
+        ProgramMoveDown.Enabled = index >= 0 && index < count - 1;
+    }
+
     internal void AddProgram()
     {
         string name = ProgramName.Text.Trim();
         if (name.Length == 0 || ProgramMode.SelectedItem is not string mode) return;
         ChangeRules(r =>
         {
-            var list = (r.Programs ?? []).Where(p => !SameProcess(p.Process, name)).ToList();
-            list.Add(new(name, mode));
+            var list = new List<ProgramRule>(r.Programs ?? []);
+            int existing = list.FindIndex(p => SameProcess(p.Process, name));
+            var updated = new ProgramRule(name, mode);
+            if (existing >= 0)
+            {
+                list[existing] = updated;
+                for (int i = list.Count - 1; i > existing; i--)
+                    if (SameProcess(list[i].Process, name))
+                        list.RemoveAt(i);
+            }
+            else
+            {
+                list.Add(updated);
+            }
             return r with { Programs = list };
         });
         ProgramName.Text = "";
+        SyncProgramButtons();
     }
 
     internal void RemoveProgram()
@@ -426,20 +496,65 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
         if (i < 0) return;
         ChangeRules(r => r with { Programs = (r.Programs ?? []).Where((_, k) => k != i).ToList() });
         if (Programs.Items.Count > 0) Programs.SelectedIndex = Math.Min(i, Programs.Items.Count - 1);
+        SyncProgramButtons();
+    }
+
+    internal void MoveProgram(int delta)
+    {
+        if (delta == 0) return;
+        int from = Programs.SelectedIndex;
+        int to = from + delta;
+        if (from < 0 || to < 0 || to >= Programs.Items.Count) return;
+
+        ChangeRules(r =>
+        {
+            var list = new List<ProgramRule>(r.Programs ?? []);
+            if (from < 0 || from >= list.Count || to < 0 || to >= list.Count) return r;
+            (list[from], list[to]) = (list[to], list[from]);
+            return r with { Programs = list };
+        });
+
+        if (to >= 0 && to < Programs.Items.Count)
+            Programs.SelectedIndex = to;
+        SyncProgramButtons();
     }
 
     private static bool SameProcess(string a, string b) =>
         string.Equals(a.Replace(".exe", "", StringComparison.OrdinalIgnoreCase), b.Replace(".exe", "", StringComparison.OrdinalIgnoreCase), StringComparison.OrdinalIgnoreCase);
 
     /// <summary>Preenche a lista com os processos abertos (uma vez, ao abrir a lista; não é consulta de sensor).</summary>
-    private void FillRunning()
+    internal void FillRunning() => FillRunning(ReadRunningProcessNames);
+
+    internal void FillRunning(Func<IEnumerable<string>> enumerateProcesses)
+    {
+        try
+        {
+            var names = enumerateProcesses()
+                .Where(n => !string.IsNullOrWhiteSpace(n))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .Order(StringComparer.OrdinalIgnoreCase)
+                .ToArray();
+            ProgramName.Items.Clear();
+            ProgramName.Items.AddRange(names);
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine(ex);
+        }
+    }
+
+    private static string[] ReadRunningProcessNames()
     {
         var processes = System.Diagnostics.Process.GetProcesses();
         try
         {
-            var names = processes.Select(p => p.ProcessName).Distinct(StringComparer.OrdinalIgnoreCase).Order(StringComparer.OrdinalIgnoreCase).ToArray();
-            ProgramName.Items.Clear();
-            ProgramName.Items.AddRange(names);
+            var names = new List<string>(processes.Length);
+            foreach (var p in processes)
+            {
+                try { names.Add(p.ProcessName); }
+                catch (Exception ex) { System.Diagnostics.Debug.WriteLine(ex); }
+            }
+            return [.. names];
         }
         finally { foreach (var p in processes) p.Dispose(); }
     }
