@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.Json;
 
 namespace ThermoBook.Services;
@@ -29,6 +30,8 @@ internal sealed record Settings(string? Profile = null, double AlertCelsius = 90
 /// <summary>Guarda as configurações em %AppData%\ThermoBook\settings.json.</summary>
 internal sealed class SettingsStore(string path)
 {
+    private static readonly JsonSerializerOptions IndentedJson = new() { WriteIndented = true };
+
     public static string DefaultPath =>
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "ThermoBook", "settings.json");
 
@@ -38,15 +41,36 @@ internal sealed class SettingsStore(string path)
         {
             return File.Exists(path) ? JsonSerializer.Deserialize<Settings>(File.ReadAllText(path)) ?? new() : new();
         }
-        catch (JsonException)
+        catch (Exception e) when (e is JsonException or IOException or UnauthorizedAccessException)
         {
-            return new(); // arquivo corrompido: volta ao padrão em vez de travar a inicialização
+            return new(); // arquivo corrompido ou ilegível: volta ao padrão em vez de travar a inicialização
         }
     }
 
-    public void Save(Settings settings)
+    public void Save(Settings settings) =>
+        WriteAtomic(path, JsonSerializer.Serialize(settings, IndentedJson));
+
+    /// <summary>Grava o texto em arquivo temporário na mesma pasta, descarrega em disco e substitui o destino de forma atômica.</summary>
+    internal static void WriteAtomic(string path, string content)
     {
-        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        File.WriteAllText(path, JsonSerializer.Serialize(settings, new JsonSerializerOptions { WriteIndented = true }));
+        var dir = Path.GetDirectoryName(path);
+        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+
+        var tempPath = $"{path}.{Guid.NewGuid():N}.tmp";
+        try
+        {
+            using (var fs = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                fs.Write(Encoding.UTF8.GetBytes(content));
+                fs.Flush(flushToDisk: true);
+            }
+            File.Move(tempPath, path, overwrite: true);
+        }
+        catch
+        {
+            try { if (File.Exists(tempPath)) File.Delete(tempPath); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+            throw;
+        }
     }
 }
