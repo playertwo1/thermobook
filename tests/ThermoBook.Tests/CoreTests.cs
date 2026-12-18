@@ -1575,8 +1575,10 @@ public class SettingsPageTests
             Assert.Equal(AutoSizeMode.GrowAndShrink, row.AutoSizeMode);
             Assert.InRange(row.MaximumSize.Width, 120, viewportW);
         }
-        Assert.InRange(pagina.Programs.Width, 120, Math.Min(SettingsPage.ProgramsMaxWidth, viewportW));
-        Assert.InRange(pagina.UpdateProgress.Width, 120, Math.Min(SettingsPage.UpdateProgressMaxWidth, viewportW));
+        int programsCapInicial = Theme.Scale(SettingsPage.ProgramsMaxWidth, pagina.CurrentDpi);
+        int progressCapInicial = Theme.Scale(SettingsPage.UpdateProgressMaxWidth, pagina.CurrentDpi);
+        Assert.InRange(pagina.Programs.Width, 120, Math.Min(programsCapInicial, viewportW));
+        Assert.InRange(pagina.UpdateProgress.Width, 120, Math.Min(progressCapInicial, viewportW));
         Assert.False(pagina.ListPanel.HorizontalScroll.Visible);
 
         pagina.RescaleDpi(96, 144);
@@ -1585,11 +1587,17 @@ public class SettingsPageTests
         int viewportAfterDpi = pagina.ListPanel.ClientSize.Width;
         foreach (var row in pagina.WrapRows)
             Assert.InRange(row.MaximumSize.Width, 120, viewportAfterDpi);
-        Assert.True(pagina.Programs.Width <= Math.Min(SettingsPage.ProgramsMaxWidth, viewportAfterDpi));
-        Assert.True(pagina.UpdateProgress.Width <= Math.Min(SettingsPage.UpdateProgressMaxWidth, viewportAfterDpi));
+        int programsCap144 = Theme.Scale(SettingsPage.ProgramsMaxWidth, 144);
+        int progressCap144 = Theme.Scale(SettingsPage.UpdateProgressMaxWidth, 144);
+        Assert.Equal(
+            Math.Min(programsCap144, SettingsPage.ComputeWrapWidth(viewportAfterDpi, pagina.ListPanel.Padding.Horizontal, pagina.Programs.Margin.Horizontal)),
+            pagina.Programs.Width);
+        Assert.Equal(
+            Math.Min(progressCap144, SettingsPage.ComputeWrapWidth(viewportAfterDpi, pagina.ListPanel.Padding.Horizontal, pagina.UpdateProgress.Margin.Horizontal)),
+            pagina.UpdateProgress.Width);
         Assert.False(pagina.ListPanel.HorizontalScroll.Visible);
 
-        // Em viewport estreito, Programs e UpdateProgress encolhem abaixo dos limites fixos (330 e 420).
+        // Em viewport estreito, Programs e UpdateProgress encolhem abaixo dos limites escalados pelo DPI.
         using var paginaEstreita = Pagina(salvas);
         paginaEstreita.Size = new Size(280, 600);
         paginaEstreita.ListPanel.Size = new Size(280, 600);
@@ -1598,12 +1606,44 @@ public class SettingsPageTests
             paginaEstreita.ListPanel.ClientSize.Width,
             paginaEstreita.ListPanel.Padding.Horizontal,
             paginaEstreita.Programs.Margin.Horizontal);
+        int programsCapEstreito = Theme.Scale(SettingsPage.ProgramsMaxWidth, paginaEstreita.CurrentDpi);
+        int progressCapEstreito = Theme.Scale(SettingsPage.UpdateProgressMaxWidth, paginaEstreita.CurrentDpi);
         Assert.Equal(limiteEsperado, paginaEstreita.Programs.Width);
-        Assert.True(paginaEstreita.Programs.Width < SettingsPage.ProgramsMaxWidth);
+        Assert.True(paginaEstreita.Programs.Width < programsCapEstreito);
         Assert.Equal(limiteEsperado, paginaEstreita.UpdateProgress.Width);
-        Assert.True(paginaEstreita.UpdateProgress.Width < SettingsPage.UpdateProgressMaxWidth);
+        Assert.True(paginaEstreita.UpdateProgress.Width < progressCapEstreito);
         foreach (var row in paginaEstreita.WrapRows)
             Assert.True(row.MaximumSize.Width <= paginaEstreita.ListPanel.ClientSize.Width);
+    }
+
+    [Fact]
+    public void UpdateWrap_escala_limites_de_Programs_e_UpdateProgress_em_150_e_200_por_cento_e_limita_ao_viewport()
+    {
+        List<Settings> salvas = [];
+        using var pagina = Pagina(salvas);
+        pagina.Size = new Size(1000, 600);
+        pagina.ListPanel.Size = new Size(1000, 600);
+
+        pagina.RescaleDpi(96, 144);
+        Assert.Equal(144, pagina.CurrentDpi);
+        Assert.Equal(495, pagina.Programs.Width);
+        Assert.Equal(630, pagina.UpdateProgress.Width);
+
+        pagina.RescaleDpi(144, 192);
+        Assert.Equal(192, pagina.CurrentDpi);
+        Assert.Equal(660, pagina.Programs.Width);
+        Assert.Equal(840, pagina.UpdateProgress.Width);
+
+        // Quando o viewport fica menor que os tetos escalados, ambos encolhem para não criar rolagem horizontal.
+        pagina.Size = new Size(500, 600);
+        pagina.ListPanel.Size = new Size(500, 600);
+        pagina.UpdateWrap(force: true);
+        int limiteViewport = SettingsPage.ComputeWrapWidth(
+            pagina.ListPanel.ClientSize.Width,
+            pagina.ListPanel.Padding.Horizontal,
+            pagina.Programs.Margin.Horizontal);
+        Assert.Equal(limiteViewport, pagina.Programs.Width);
+        Assert.Equal(limiteViewport, pagina.UpdateProgress.Width);
     }
 }
 
@@ -7809,6 +7849,23 @@ public class ThemeTests
     }
 
     [Fact]
+    public void Theme_Scale_escala_pixels_logicos_com_piso_de_96_DPI()
+    {
+        Assert.Equal(330, Theme.Scale(330, 0));
+        Assert.Equal(330, Theme.Scale(330, 72));
+        Assert.Equal(330, Theme.Scale(330, 96));
+        Assert.Equal(413, Theme.Scale(330, 120));
+        Assert.Equal(495, Theme.Scale(330, 144));
+        Assert.Equal(660, Theme.Scale(330, 192));
+
+        Assert.Equal(420, Theme.Scale(420, 96));
+        Assert.Equal(525, Theme.Scale(420, 120));
+        Assert.Equal(630, Theme.Scale(420, 144));
+        Assert.Equal(840, Theme.Scale(420, 192));
+        Assert.Equal(0, Theme.Scale(0, 192));
+    }
+
+    [Fact]
     public void Theme_StyleMenu_aplica_renderizador_e_cores_AMOLED()
     {
         using var menu = new ContextMenuStrip();
@@ -10642,6 +10699,92 @@ public class QuickPanelModesMonitorUiStateTests
         Assert.Equal(1, form.TempHistoryCount);
         Assert.Equal("Aguardando leituras...", form.TempLiveEmptyText);
         PaintToBitmap(form.TempGraph);
+    }
+}
+
+public class TrayAppBalloonAndVisibilityTests
+{
+    [Fact]
+    public void ComputeAnyUiVisible_conta_QuickPanel_ativo_mesmo_com_pilula_e_painel_ocultos()
+    {
+        Assert.True(TrayApp.ComputeAnyUiVisible(
+            SystemActivityMode.Active,
+            panelVisible: false,
+            FormWindowState.Normal,
+            pillVisible: false,
+            flyoutActive: false,
+            menuOpen: false,
+            quickVisible: true));
+
+        Assert.False(TrayApp.ComputeAnyUiVisible(
+            SystemActivityMode.Active,
+            panelVisible: true,
+            FormWindowState.Minimized,
+            pillVisible: false,
+            flyoutActive: false,
+            menuOpen: false,
+            quickVisible: false));
+
+        Assert.False(TrayApp.ComputeAnyUiVisible(
+            SystemActivityMode.Idle,
+            panelVisible: false,
+            FormWindowState.Normal,
+            pillVisible: false,
+            flyoutActive: false,
+            menuOpen: false,
+            quickVisible: true));
+
+        Assert.False(TrayApp.ComputeAnyUiVisible(
+            SystemActivityMode.Suspended,
+            panelVisible: true,
+            FormWindowState.Normal,
+            pillVisible: true,
+            flyoutActive: true,
+            menuOpen: true,
+            quickVisible: true));
+    }
+
+    [Fact]
+    public void Balao_de_temperatura_apos_atualizacao_limpa_estado_e_nao_dispara_instalador()
+    {
+        TrayBalloonKind active = TrayBalloonKind.UpdateAvailable;
+
+        // Com AutoCool ligado, o balão de alerta é apenas informativo e sobrescreve o balão de atualização.
+        var (autoCoolKind, autoCoolText) = TrayApp.PrepareOverheatBalloon(92, 15, turboOn: true, autoCooled: true);
+        active = autoCoolKind;
+        Assert.Equal(TrayBalloonKind.None, active);
+        Assert.Contains("Troquei para o perfil Frio.", autoCoolText);
+        Assert.Equal(TrayBalloonKind.None, TrayApp.ConsumeBalloonClick(ref active));
+
+        // Com turbo já desligado, também limpa para None.
+        active = TrayBalloonKind.UpdateAvailable;
+        var (noTurboKind, noTurboText) = TrayApp.PrepareOverheatBalloon(90, 15, turboOn: false, autoCooled: false);
+        active = noTurboKind;
+        Assert.Equal(TrayBalloonKind.None, active);
+        Assert.DoesNotContain("Clique aqui", noTurboText);
+        Assert.Equal(TrayBalloonKind.None, TrayApp.ConsumeBalloonClick(ref active));
+    }
+
+    [Fact]
+    public void Balao_de_temperatura_com_turbo_ligado_e_consumido_no_clique_e_limpo_ao_fechar()
+    {
+        var (kind, text) = TrayApp.PrepareOverheatBalloon(94, 20, turboOn: true, autoCooled: false);
+        Assert.Equal(TrayBalloonKind.OverheatAlert, kind);
+        Assert.Contains("Clique aqui para trocar para o perfil Frio.", text);
+
+        TrayBalloonKind active = kind;
+        Assert.Equal(TrayBalloonKind.OverheatAlert, TrayApp.ConsumeBalloonClick(ref active));
+        Assert.Equal(TrayBalloonKind.None, active);
+        Assert.Equal(TrayBalloonKind.None, TrayApp.ConsumeBalloonClick(ref active));
+
+        // Fechar qualquer balão (BalloonTipClosed) zera o estado ativo.
+        active = TrayBalloonKind.UpdateAvailable;
+        TrayApp.ClearBalloon(ref active);
+        Assert.Equal(TrayBalloonKind.None, active);
+
+        active = TrayBalloonKind.OverheatAlert;
+        TrayApp.ClearBalloon(ref active);
+        Assert.Equal(TrayBalloonKind.None, active);
     }
 }
 
