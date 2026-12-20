@@ -6692,12 +6692,13 @@ public class HistoryWriterTests : IDisposable
             await lockedWriter.WaitForIdleAsync().WaitAsync(TimeSpan.FromSeconds(5));
             Assert.Equal(1, Volatile.Read(ref attempts));
 
-            // Flush fura o backoff ativo, tenta imediatamente e retorna sem travar.
+            // Flush fura o backoff ativo, tenta imediatamente e retorna false sem travar.
             var sw = System.Diagnostics.Stopwatch.StartNew();
-            lockedWriter.Flush();
+            bool flushed = lockedWriter.Flush();
             lockedWriter.Dispose();
             sw.Stop();
 
+            Assert.False(flushed);
             Assert.Equal(2, Volatile.Read(ref attempts));
             Assert.True(sw.Elapsed < TimeSpan.FromSeconds(2), $"Flush/Dispose levou {sw.ElapsedMilliseconds} ms");
         }
@@ -6900,6 +6901,126 @@ public class HistoryWriterTests : IDisposable
         writer.Dispose();
         Assert.False(writer.HasWorkerThread);
         Assert.True(writer.IsSignalDisposed);
+    }
+
+    [Fact]
+    public async Task Excecao_inesperada_no_writeDay_retorna_false_no_Flush_mantem_fila_e_permite_recuperacao()
+    {
+        var fakeTime = new FakeTimeProvider(new DateTimeOffset(2026, 11, 18, 12, 0, 0, TimeSpan.Zero));
+        bool shouldFail = true;
+        int attempts = 0;
+        var written = new List<string>();
+
+        using var writer = new HistoryWriter(
+            _dir,
+            timeProvider: fakeTime,
+            writeDay: (_, lines) =>
+            {
+                Interlocked.Increment(ref attempts);
+                if (Volatile.Read(ref shouldFail))
+                    throw new InvalidOperationException("falha inesperada ao gravar");
+                lock (written) written.AddRange(lines);
+            });
+
+        writer.Add(T, S(50, 10));
+        bool firstFlush = writer.Flush();
+
+        Assert.False(firstFlush);
+        Assert.Equal(1, Volatile.Read(ref attempts));
+        Assert.True(writer.HasWorkerThread);
+
+        await writer.WaitForIdleAsync().WaitAsync(TimeSpan.FromSeconds(5));
+
+        Volatile.Write(ref shouldFail, false);
+        writer.Add(T.AddMinutes(1), S(55, 20));
+        bool secondFlush = writer.Flush();
+
+        Assert.True(secondFlush);
+        Assert.Equal(2, Volatile.Read(ref attempts));
+        lock (written)
+        {
+            Assert.Equal(2, written.Count);
+            Assert.StartsWith("2026-11-18 12:00;50,0;", written[0]);
+            Assert.StartsWith("2026-11-18 12:01;55,0;", written[1]);
+        }
+    }
+
+    [Fact]
+    public async Task Excecao_inesperada_no_pruneDay_nao_encerra_worker_e_gravacoes_seguem_funcionando()
+    {
+        int pruneCalls = 0;
+        var written = new List<string>();
+
+        using var writer = new HistoryWriter(
+            _dir,
+            writeDay: (_, lines) =>
+            {
+                lock (written) written.AddRange(lines);
+            },
+            pruneDay: _ =>
+            {
+                Interlocked.Increment(ref pruneCalls);
+                throw new InvalidOperationException("falha inesperada na poda");
+            });
+
+        writer.SchedulePrune(T);
+        await writer.WaitForIdleAsync().WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal(1, Volatile.Read(ref pruneCalls));
+        Assert.True(writer.HasWorkerThread);
+
+        writer.Add(T, S(61.5, 30));
+        bool flushed = writer.Flush();
+
+        Assert.True(flushed);
+        lock (written)
+        {
+            Assert.Single(written);
+            Assert.StartsWith("2026-11-18 12:00;61,5;", written[0]);
+        }
+    }
+
+    [Fact]
+    public async Task Segundo_Flush_durante_lote_com_falha_tenta_nova_gravacao_para_o_segundo_chamador()
+    {
+        var fakeTime = new FakeTimeProvider(new DateTimeOffset(2026, 11, 18, 12, 0, 0, TimeSpan.Zero));
+        using var firstAttemptStarted = new ManualResetEventSlim(false);
+        using var releaseFirstAttempt = new ManualResetEventSlim(false);
+        int attempts = 0;
+        var written = new List<string>();
+
+        using var writer = new HistoryWriter(
+            _dir,
+            timeProvider: fakeTime,
+            writeDay: (_, lines) =>
+            {
+                int attempt = Interlocked.Increment(ref attempts);
+                if (attempt == 1)
+                {
+                    firstAttemptStarted.Set();
+                    releaseFirstAttempt.Wait(TimeSpan.FromSeconds(5));
+                    throw new IOException("arquivo bloqueado na primeira tentativa");
+                }
+                lock (written) written.AddRange(lines);
+            });
+
+        writer.Add(T, S(52, 15));
+        var firstFlushTask = Task.Run(() => writer.Flush());
+        Assert.True(firstAttemptStarted.Wait(TimeSpan.FromSeconds(5)));
+
+        var secondFlushTask = Task.Run(() => writer.Flush());
+        // Garante que o segundo Flush entrou na fila antes de liberar a primeira tentativa.
+        await Task.Delay(50);
+        releaseFirstAttempt.Set();
+
+        Assert.False(await firstFlushTask.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.True(await secondFlushTask.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Equal(2, Volatile.Read(ref attempts));
+        lock (written)
+        {
+            Assert.Single(written);
+            Assert.StartsWith("2026-11-18 12:00;52,0;", written[0]);
+        }
     }
 
     private sealed class FakeTimeProvider(DateTimeOffset start) : TimeProvider
