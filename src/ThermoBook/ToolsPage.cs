@@ -24,7 +24,7 @@ internal sealed class ToolsPage : UserControl, IDpiScalable
     private readonly Func<CleanupSchedule?> _getSchedule;
     private readonly Action<CleanupSchedule?> _setSchedule;
     private readonly Func<CleanupLog?> _readLog;
-    private bool _syncing, _busy, _appsLoading, _appsLoadFailed, _defenderLoading;
+    private bool _syncing, _busy, _appsLoading, _appsLoadFailed, _defenderLoading, _initialLoadStarted;
     private Task _appsLoadTask = Task.CompletedTask, _defenderLoadTask = Task.CompletedTask;
 
     internal readonly ComboBox ScheduleKind, ScheduleDay;
@@ -312,15 +312,19 @@ internal sealed class ToolsPage : UserControl, IDpiScalable
     }
 
     // Roda só quando a aba aparece pela primeira vez: abrir o painel não lista apps nem consulta o Defender.
+    // Criar o handle no meio de uma carga (botão de retry) também dispara OnLoad; não recomeça a carga.
     protected override async void OnLoad(EventArgs e)
     {
         base.OnLoad(e);
+        if (_initialLoadStarted) return;
+        _initialLoadStarted = true;
         await LoadInitialDataAsync();
     }
 
     internal Task LoadInitialDataAsync()
     {
         if (IsDisposed || Disposing) return Task.CompletedTask;
+        _initialLoadStarted = true;
         return Task.WhenAll(LoadAppsAsync(), LoadDefenderAsync());
     }
 
@@ -387,10 +391,12 @@ internal sealed class ToolsPage : UserControl, IDpiScalable
             if (IsDisposed || Disposing) return;
             _defenderLoading = false;
             SetStatus(_defender, "Defender: não foi possível verificar o status.", StatusTone.Error);
+            // Invisível na hora de entrar na árvore: Add de um botão visível cria o HWND no thread do pool.
+            _retryDefender.Visible = false;
             if (!_bottom.Controls.Contains(_retryDefender))
                 _bottom.Controls.Add(_retryDefender);
-            _retryDefender.Visible = true;
             _retryDefender.Enabled = true;
+            _retryDefender.Visible = true;
         }
     }
 
