@@ -23,6 +23,7 @@ namespace ThermoBook.Services;
 /// <param name="CycleModeHotkey">Atalho global para alternar entre os modos de energia, ex.: "Ctrl+Alt+Shift+M". Vazio desliga o atalho.</param>
 /// <param name="QuickPanelHotkey">Atalho global para abrir ou fechar o painel rápido, ex.: "Ctrl+Alt+Shift+P". Vazio desliga o atalho.</param>
 /// <param name="BackgroundUntilUtc">Horário limite (UTC) do modo segundo plano; null = indefinido (sem prazo).</param>
+/// <param name="ShowModeOsd">Mostra o aviso temporário na tela ao trocar de modo por atalho ou modo automático (ligado por padrão).</param>
 /// <param name="AutoRefreshRate">Alterna automaticamente a taxa de atualização da tela (60 Hz na bateria, máxima na tomada).</param>
 internal sealed record Settings(string? Profile = null, double AlertCelsius = 90, int AlertSeconds = 30, bool AutoCool = false, string Hotkey = HotkeyService.Default,
     Dictionary<string, Dictionary<string, PairValue>>? BackgroundPlans = null,
@@ -31,7 +32,7 @@ internal sealed record Settings(string? Profile = null, double AlertCelsius = 90
     CleanupSchedule? CleanupAuto = null, bool History = true,
     bool CheckUpdates = true, bool UpdateBeta = false, DateTime? LastUpdateCheck = null, string? NotifiedVersion = null,
     string CycleModeHotkey = HotkeyService.DefaultCycleMode, string QuickPanelHotkey = HotkeyService.DefaultQuickPanel,
-    DateTime? BackgroundUntilUtc = null, bool AutoRefreshRate = false);
+    DateTime? BackgroundUntilUtc = null, bool ShowModeOsd = true, bool AutoRefreshRate = false);
 
 /// <summary>Guarda as configurações em %AppData%\ThermoBook\settings.json.</summary>
 internal sealed class SettingsStore(string path)

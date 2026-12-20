@@ -24,7 +24,8 @@ internal sealed class ToolsPage : UserControl, IDpiScalable
     private readonly Func<CleanupSchedule?> _getSchedule;
     private readonly Action<CleanupSchedule?> _setSchedule;
     private readonly Func<CleanupLog?> _readLog;
-    private bool _syncing;
+    private bool _syncing, _busy, _appsLoading, _appsLoadFailed, _defenderLoading, _initialLoadStarted;
+    private Task _appsLoadTask = Task.CompletedTask, _defenderLoadTask = Task.CompletedTask;
 
     internal readonly ComboBox ScheduleKind, ScheduleDay;
     internal readonly NumericUpDown ScheduleHour, ScheduleMinute;
@@ -39,12 +40,13 @@ internal sealed class ToolsPage : UserControl, IDpiScalable
     private readonly Theme.DpiFontSet _fonts = new();
     private readonly Label _scheduleAt, _scheduleColon, _appsNote, _defender;
     private readonly Label _cleanStatus, _scheduleStatus, _tweaksStatus, _appsStatus;
-    private readonly Button _clean, _applyTweaks, _undoTweaks, _selectUnapplied, _removeApps;
+    private readonly Button _clean, _applyTweaks, _undoTweaks, _selectUnapplied, _removeApps, _retryApps, _retryDefender;
 
     internal Label CleanStatus => _cleanStatus;
     internal Label ScheduleStatus => _scheduleStatus;
     internal Label TweaksStatus => _tweaksStatus;
     internal Label AppsStatus => _appsStatus;
+    internal Label AppsNote => _appsNote;
     internal Label DefenderLabel => _defender;
     internal Control BottomBar => _bottom;
     internal Button CleanButton => _clean;
@@ -52,6 +54,10 @@ internal sealed class ToolsPage : UserControl, IDpiScalable
     internal Button UndoTweaksButton => _undoTweaks;
     internal Button SelectUnappliedButton => _selectUnapplied;
     internal Button RemoveAppsButton => _removeApps;
+    internal Button RetryAppsButton => _retryApps;
+    internal Button RetryDefenderButton => _retryDefender;
+    internal Task AppsLoadTask => _appsLoadTask;
+    internal Task DefenderLoadTask => _defenderLoadTask;
     internal Font HeaderFont => _fonts.Get(Theme.FontRole.Header);
     internal Font SubHeaderFont => _fonts.Get(Theme.FontRole.SubHeader);
 
@@ -145,7 +151,14 @@ internal sealed class ToolsPage : UserControl, IDpiScalable
         // Seção 4: Apps pré-instalados
         _list.Controls.Add(Theme.Header("Apps pré-instalados", _fonts));
         _appsNote = Theme.Note("Procurando apps...");
-        _list.Controls.Add(_appsNote);
+        _retryApps = Theme.Button("Tentar novamente");
+        _retryApps.Visible = false;
+        _retryApps.Enabled = false;
+        _retryApps.Click += (_, _) => _ = LoadAppsAsync();
+        var appsNoteRow = new FlowLayoutPanel { AutoSize = true, WrapContents = true, MaximumSize = new Size(640, 0), Margin = Padding.Empty };
+        appsNoteRow.Controls.Add(_appsNote);
+        appsNoteRow.Controls.Add(_retryApps);
+        _list.Controls.Add(appsNoteRow);
         _appsList = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.TopDown, WrapContents = false, Margin = Padding.Empty };
         _list.Controls.Add(_appsList);
         _removeApps = Theme.Button("Remover apps selecionados");
@@ -153,14 +166,19 @@ internal sealed class ToolsPage : UserControl, IDpiScalable
         _appsStatus = InlineStatus();
         _list.Controls.Add(ActionRow(_removeApps, _appsStatus));
 
-        // Rodapé fixo: apenas status somente leitura do Defender
+        // Rodapé fixo: apenas status somente leitura do Defender (com botão de nova tentativa só quando falhar)
         _defender = new Label { AutoSize = true, MaximumSize = new Size(640, 0), ForeColor = Theme.Muted, Margin = new Padding(3, 6, 3, 0) };
+        _retryDefender = Theme.Button("Tentar novamente");
+        _retryDefender.Visible = false;
+        _retryDefender.Enabled = false;
+        _retryDefender.Click += (_, _) => _ = LoadDefenderAsync();
         _bottom = new FlowLayoutPanel { Dock = DockStyle.Bottom, AutoSize = true, FlowDirection = FlowDirection.LeftToRight, Padding = new Padding(12, 6, 12, 12) };
         _bottom.Controls.Add(_defender);
 
         Controls.Add(_list);
         Controls.Add(_bottom);
         RefreshApplied();
+        UpdateActionStates();
         ResumeLayout();
     }
 
@@ -168,10 +186,34 @@ internal sealed class ToolsPage : UserControl, IDpiScalable
 
     protected override void Dispose(bool disposing)
     {
+        if (disposing && _retryDefender.Parent is null && !_retryDefender.IsDisposed)
+            _retryDefender.Dispose();
         base.Dispose(disposing);
         if (!disposing) return;
         _fonts.Dispose();
     }
+
+    private enum StatusTone { Neutral, Active, Ok, Warm, Error }
+
+    private static void SetStatus(Label label, string text, StatusTone tone)
+    {
+        label.Text = text;
+        label.ForeColor = tone switch
+        {
+            StatusTone.Active => Theme.Accent,
+            StatusTone.Ok => Theme.TempOk,
+            StatusTone.Warm => Theme.TempWarm,
+            StatusTone.Error => Theme.TempHot,
+            _ => Theme.Muted,
+        };
+    }
+
+    private static StatusTone ToneFor(TaskOutcome outcome) => outcome switch
+    {
+        TaskOutcome.Ok => StatusTone.Ok,
+        TaskOutcome.Cancelled => StatusTone.Warm,
+        _ => StatusTone.Error,
+    };
 
     private Label SubHeader(string text) =>
         _fonts.Bind(new Label { Text = text, AutoSize = true, ForeColor = Theme.Fg, Margin = new Padding(8, 8, 0, 2) }, Theme.FontRole.SubHeader);
@@ -255,14 +297,14 @@ internal sealed class ToolsPage : UserControl, IDpiScalable
     {
         var chosen = ChosenSchedule();
         var current = _getSchedule();
-        if (chosen is null && current is null) { _scheduleStatus.Text = "A limpeza automática já está desligada."; return; }
+        if (chosen is null && current is null) { SetStatus(_scheduleStatus, "A limpeza automática já está desligada.", StatusTone.Neutral); return; }
         SetBusy(true, _scheduleStatus);
         try
         {
             var report = await _elevated(chosen is null ? "limpeza-desagendar" : ElevatedTask.SchedulePrefix + chosen.Format());
             if (report.Outcome == TaskOutcome.Ok) _setSchedule(chosen);
             if (IsDisposed || Disposing) return;
-            _scheduleStatus.Text = report.Message;
+            SetStatus(_scheduleStatus, report.Message, ToneFor(report.Outcome));
         }
         finally { SetBusy(false); }
         if (IsDisposed || Disposing) return;
@@ -270,33 +312,100 @@ internal sealed class ToolsPage : UserControl, IDpiScalable
     }
 
     // Roda só quando a aba aparece pela primeira vez: abrir o painel não lista apps nem consulta o Defender.
+    // Criar o handle no meio de uma carga (botão de retry) também dispara OnLoad; não recomeça a carga.
     protected override async void OnLoad(EventArgs e)
     {
         base.OnLoad(e);
+        if (_initialLoadStarted) return;
+        _initialLoadStarted = true;
         await LoadInitialDataAsync();
     }
 
-    internal async Task LoadInitialDataAsync()
+    internal Task LoadInitialDataAsync()
     {
-        if (IsDisposed || Disposing) return;
-        _defender.Text = "Defender: lendo...";
-        var defender = Task.Run(_defenderStatus); // WMI e PackageManager nunca na thread da interface
-        IReadOnlyList<BloatApp>? apps = null;
-        string? error = null;
-        try { apps = await Task.Run(_listApps); }
-        catch (Exception ex) { error = ex.Message; }
-        string status;
-        try { status = await defender; }
-        catch (Exception ex) { status = $"Defender: não consegui ler o status ({ex.Message})."; }
-        if (IsDisposed || Disposing) return; // fechou antes de terminar
-        if (apps is not null) ShowApps(apps);
-        else _appsNote.Text = $"Não consegui listar os apps: {error}";
-        _defender.Text = status;
+        if (IsDisposed || Disposing) return Task.CompletedTask;
+        _initialLoadStarted = true;
+        return Task.WhenAll(LoadAppsAsync(), LoadDefenderAsync());
+    }
+
+    /// <summary>Descobre os apps pré-instalados fora da thread da interface, com nova tentativa inline em caso de falha.</summary>
+    internal Task LoadAppsAsync()
+    {
+        if (IsDisposed || Disposing || _appsLoading) return _appsLoadTask;
+        _appsLoadTask = LoadAppsCoreAsync();
+        return _appsLoadTask;
+    }
+
+    private async Task LoadAppsCoreAsync()
+    {
+        _appsLoading = true;
+        _appsLoadFailed = false;
+        _retryApps.Enabled = false;
+        UpdateActionStates();
+        SetStatus(_appsNote, "Procurando apps...", StatusTone.Active);
+        try
+        {
+            var apps = await Task.Run(_listApps); // PackageManager nunca na thread da interface
+            if (IsDisposed || Disposing) return;
+            _appsLoading = false;
+            ShowApps(apps);
+        }
+        catch
+        {
+            if (IsDisposed || Disposing) return;
+            _appsLoading = false;
+            _appsLoadFailed = true;
+            SetStatus(_appsNote, "Não foi possível listar os apps pré-instalados.", StatusTone.Error);
+            _retryApps.Visible = true;
+            _retryApps.Enabled = true;
+            UpdateActionStates();
+        }
+    }
+
+    /// <summary>Consulta o status do Defender fora da thread da interface, com nova tentativa inline em caso de falha.</summary>
+    internal Task LoadDefenderAsync()
+    {
+        if (IsDisposed || Disposing || _defenderLoading) return _defenderLoadTask;
+        _defenderLoadTask = LoadDefenderCoreAsync();
+        return _defenderLoadTask;
+    }
+
+    private async Task LoadDefenderCoreAsync()
+    {
+        _defenderLoading = true;
+        _retryDefender.Enabled = false;
+        SetStatus(_defender, "Defender: lendo...", StatusTone.Active);
+        try
+        {
+            string status = await Task.Run(_defenderStatus); // WMI nunca na thread da interface
+            if (IsDisposed || Disposing) return;
+            _defenderLoading = false;
+            _retryDefender.Visible = false;
+            _retryDefender.Enabled = false;
+            if (_bottom.Controls.Contains(_retryDefender))
+                _bottom.Controls.Remove(_retryDefender);
+            SetStatus(_defender, status, StatusTone.Neutral);
+        }
+        catch
+        {
+            if (IsDisposed || Disposing) return;
+            _defenderLoading = false;
+            SetStatus(_defender, "Defender: não foi possível verificar o status.", StatusTone.Error);
+            // Invisível na hora de entrar na árvore: Add de um botão visível cria o HWND no thread do pool.
+            _retryDefender.Visible = false;
+            if (!_bottom.Controls.Contains(_retryDefender))
+                _bottom.Controls.Add(_retryDefender);
+            _retryDefender.Enabled = true;
+            _retryDefender.Visible = true;
+        }
     }
 
     /// <summary>Mostra os apps encontrados, todos desmarcados.</summary>
     internal void ShowApps(IReadOnlyList<BloatApp> apps)
     {
+        _appsLoadFailed = false;
+        _retryApps.Visible = false;
+        _retryApps.Enabled = false;
         _appsList.SuspendLayout();
         foreach (var (_, box) in AppBoxes) { _appsList.Controls.Remove(box); box.Dispose(); }
         AppBoxes.Clear();
@@ -306,8 +415,9 @@ internal sealed class ToolsPage : UserControl, IDpiScalable
             AppBoxes.Add((app, box));
             _appsList.Controls.Add(box);
         }
-        _appsNote.Text = apps.Count == 0 ? "Nenhum dos apps da lista está instalado." : $"Marque só o que quiser remover. {RemoveWarning}";
+        SetStatus(_appsNote, apps.Count == 0 ? "Nenhum dos apps da lista está instalado." : $"Marque só o que quiser remover. {RemoveWarning}", StatusTone.Neutral);
         _appsList.ResumeLayout();
+        UpdateActionStates();
     }
 
     /// <summary>Marca com "(aplicado)" os ajustes que estão no backup.</summary>
@@ -330,9 +440,9 @@ internal sealed class ToolsPage : UserControl, IDpiScalable
             box.Checked = true;
             selected++;
         }
-        _tweaksStatus.Text = selected > 0
+        SetStatus(_tweaksStatus, selected > 0
             ? $"{selected} ajuste(s) da conta marcado(s) (sem administrador)."
-            : "Todos os ajustes da conta já estão aplicados.";
+            : "Todos os ajustes da conta já estão aplicados.", StatusTone.Neutral);
     }
 
     /// <summary>Limpeza no processo elevado; a Lixeira só com a caixa marcada e depois de confirmar.</summary>
@@ -345,7 +455,7 @@ internal sealed class ToolsPage : UserControl, IDpiScalable
         {
             var report = await _elevated(recycle ? "limpeza-lixeira" : "limpeza");
             if (IsDisposed || Disposing) return;
-            _cleanStatus.Text = report.Message;
+            SetStatus(_cleanStatus, report.Message, ToneFor(report.Outcome));
         }
         finally { SetBusy(false); }
     }
@@ -358,7 +468,7 @@ internal sealed class ToolsPage : UserControl, IDpiScalable
         bool trim = Trim.Checked;
         if (!hasUser && !delivery && !trim)
         {
-            _tweaksStatus.Text = "Nada marcado.";
+            SetStatus(_tweaksStatus, "Nada marcado.", StatusTone.Neutral);
             return;
         }
 
@@ -366,7 +476,7 @@ internal sealed class ToolsPage : UserControl, IDpiScalable
         try
         {
             var lines = new List<string>();
-            int applied = 0;
+            int applied = 0, failedUser = 0;
             foreach (var (t, box) in TweakBoxes)
             {
                 if (t.Machine || !box.Checked) continue;
@@ -375,14 +485,20 @@ internal sealed class ToolsPage : UserControl, IDpiScalable
                     applied++;
                     box.Checked = false;
                 }
-                else lines.Add($"Não aplicado: {t.Label}.");
+                else
+                {
+                    failedUser++;
+                    lines.Add($"Não aplicado: {t.Label}.");
+                }
             }
             if (applied > 0) lines.Insert(0, $"{applied} ajuste(s) aplicado(s). Alguns só aparecem depois de sair e entrar na conta.");
 
+            TaskOutcome? elevatedOutcome = null;
             if (delivery || trim)
             {
                 var report = await _elevated("otimizacao" + (delivery ? "-entrega" : "") + (trim ? "-trim" : ""));
                 if (IsDisposed || Disposing) return;
+                elevatedOutcome = report.Outcome;
                 lines.Add(report.Message);
                 if (report.Outcome == TaskOutcome.Ok)
                 {
@@ -393,7 +509,24 @@ internal sealed class ToolsPage : UserControl, IDpiScalable
                 }
             }
 
-            _tweaksStatus.Text = lines.Count == 0 ? "Nada marcado." : string.Join(Environment.NewLine, lines);
+            StatusTone tone;
+            if (elevatedOutcome is { } outcome)
+            {
+                tone = outcome switch
+                {
+                    TaskOutcome.Failed => StatusTone.Error,
+                    TaskOutcome.Cancelled => StatusTone.Warm,
+                    _ => failedUser > 0 ? StatusTone.Warm : StatusTone.Ok,
+                };
+            }
+            else
+            {
+                tone = failedUser == 0
+                    ? (applied > 0 ? StatusTone.Ok : StatusTone.Neutral)
+                    : (applied > 0 ? StatusTone.Warm : StatusTone.Error);
+            }
+
+            SetStatus(_tweaksStatus, lines.Count == 0 ? "Nada marcado." : string.Join(Environment.NewLine, lines), tone);
             RefreshApplied();
         }
         finally { SetBusy(false); }
@@ -403,6 +536,7 @@ internal sealed class ToolsPage : UserControl, IDpiScalable
     internal async Task UndoAsync()
     {
         var machineBackup = Tweaks.LoadMachineBackup(_machineRoot);
+        bool anyChecked = TweakBoxes.Values.Any(b => b.Checked);
         var checkedApplied = TweakBoxes
             .Where(x => x.Value.Checked && (x.Key.Machine ? machineBackup : _backup).ContainsKey(x.Key.Key))
             .Select(x => x.Key)
@@ -420,6 +554,11 @@ internal sealed class ToolsPage : UserControl, IDpiScalable
             if (!_confirm($"Desfazer {checkedApplied.Count} ajuste(s) marcado(s)?{uacNote}"))
                 return;
         }
+        else if (anyChecked)
+        {
+            SetStatus(_tweaksStatus, "Nenhum dos ajustes marcados está aplicado.", StatusTone.Warm);
+            return;
+        }
         else
         {
             userToUndo = Tweaks.All.Where(t => !t.Machine && _backup.ContainsKey(t.Key)).ToList();
@@ -427,7 +566,7 @@ internal sealed class ToolsPage : UserControl, IDpiScalable
             int total = userToUndo.Count + (undoMachine ? Tweaks.All.Count(t => t.Machine && machineBackup.ContainsKey(t.Key)) : 0);
             if (total == 0)
             {
-                _tweaksStatus.Text = "Nenhum ajuste aplicado para desfazer.";
+                SetStatus(_tweaksStatus, "Nenhum ajuste aplicado para desfazer.", StatusTone.Neutral);
                 return;
             }
             string uacNote = undoMachine
@@ -441,25 +580,31 @@ internal sealed class ToolsPage : UserControl, IDpiScalable
         try
         {
             var lines = new List<string>();
+            int undone = 0;
             if (userToUndo.Count > 0)
             {
-                int undone = Tweaks.Undo(_userRoot, userToUndo, _backup, Persist);
+                undone = Tweaks.Undo(_userRoot, userToUndo, _backup, Persist);
                 lines.Add(undone > 0 ? $"{undone} ajuste(s) desfeito(s)." : "Nenhum ajuste da conta para desfazer.");
                 foreach (var t in userToUndo)
                     if (!_backup.ContainsKey(t.Key) && TweakBoxes.TryGetValue(t, out var box))
                         box.Checked = false;
             }
+            TaskOutcome? elevatedOutcome = null;
             if (undoMachine)
             {
                 var report = await _elevated("otimizacao-desfazer");
                 if (IsDisposed || Disposing) return;
+                elevatedOutcome = report.Outcome;
                 lines.Add(report.Message);
                 if (report.Outcome == TaskOutcome.Ok)
                     foreach (var (t, box) in TweakBoxes)
                         if (t.Machine) box.Checked = false;
             }
 
-            _tweaksStatus.Text = string.Join(Environment.NewLine, lines);
+            var tone = elevatedOutcome is { } outcome
+                ? ToneFor(outcome)
+                : undone > 0 ? StatusTone.Ok : StatusTone.Neutral;
+            SetStatus(_tweaksStatus, string.Join(Environment.NewLine, lines), tone);
             RefreshApplied();
         }
         finally { SetBusy(false); }
@@ -471,7 +616,7 @@ internal sealed class ToolsPage : UserControl, IDpiScalable
         var apps = AppBoxes.Where(a => a.Box.Checked).Select(a => a.App).ToList();
         if (apps.Count == 0)
         {
-            _appsStatus.Text = "Nenhum app marcado.";
+            SetStatus(_appsStatus, "Nenhum app marcado.", StatusTone.Neutral);
             return;
         }
         if (!_confirm($"Remover {apps.Count} app(s): {string.Join(", ", apps.Select(a => a.DisplayName))}?\n\n{RemoveWarning}"))
@@ -481,37 +626,51 @@ internal sealed class ToolsPage : UserControl, IDpiScalable
         try
         {
             var lines = new List<string>();
-            foreach (var app in apps)
+            int removed = 0, failed = 0;
+            for (int i = 0; i < apps.Count; i++)
             {
+                var app = apps[i];
                 if (IsDisposed || Disposing) return;
+                SetStatus(_appsStatus, $"Removendo {i + 1} de {apps.Count}: {app.DisplayName}...", StatusTone.Active);
                 try
                 {
                     await _removeApp(app.FullName);
                     if (IsDisposed || Disposing) return;
+                    removed++;
                     lines.Add($"Removido: {app.DisplayName}.");
                     var entry = AppBoxes.First(a => a.App == app);
                     AppBoxes.Remove(entry);
                     _appsList.Controls.Remove(entry.Box);
                     entry.Box.Dispose();
                 }
-                catch (Exception ex)
+                catch
                 {
                     if (IsDisposed || Disposing) return;
-                    lines.Add($"Não removido: {app.DisplayName} ({ex.Message}).");
+                    failed++;
+                    lines.Add($"Não foi possível remover: {app.DisplayName}.");
                 }
             }
 
             if (IsDisposed || Disposing) return;
-            _appsStatus.Text = string.Join(Environment.NewLine, lines);
-            if (AppBoxes.Count == 0) _appsNote.Text = "Nenhum dos apps da lista está instalado.";
+            var tone = failed == 0 ? StatusTone.Ok : removed > 0 ? StatusTone.Warm : StatusTone.Error;
+            SetStatus(_appsStatus, string.Join(Environment.NewLine, lines), tone);
+            if (AppBoxes.Count == 0) SetStatus(_appsNote, "Nenhum dos apps da lista está instalado.", StatusTone.Neutral);
         }
         finally { SetBusy(false); }
+    }
+
+    private void UpdateActionStates()
+    {
+        if (IsDisposed || Disposing) return;
+        _clean.Enabled = ScheduleApply.Enabled = _applyTweaks.Enabled = _undoTweaks.Enabled = _selectUnapplied.Enabled = !_busy; // um UAC por vez
+        _removeApps.Enabled = !_busy && !_appsLoading && !_appsLoadFailed && AppBoxes.Count > 0;
     }
 
     private void SetBusy(bool busy, Label? activeStatus = null)
     {
         if (IsDisposed || Disposing) return;
-        _clean.Enabled = ScheduleApply.Enabled = _applyTweaks.Enabled = _undoTweaks.Enabled = _selectUnapplied.Enabled = _removeApps.Enabled = !busy; // um UAC por vez
-        if (busy && activeStatus is not null) activeStatus.Text = "Trabalhando...";
+        _busy = busy;
+        UpdateActionStates();
+        if (busy && activeStatus is not null) SetStatus(activeStatus, "Trabalhando...", StatusTone.Active);
     }
 }
