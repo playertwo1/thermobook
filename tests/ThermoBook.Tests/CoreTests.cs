@@ -3352,6 +3352,221 @@ public class BackgroundModeTests
     }
 
     [Fact]
+    public void Falha_ao_salvar_no_Enable_aborta_antes_de_gravar_ou_comitar()
+    {
+        var sys = Sistema(ValoresP1);
+        var committed = new Settings();
+        int writeCalls = 0, commitCalls = 0;
+
+        bool WriteSpy(Guid plan, Guid sub, Guid setting, uint ac, uint dc)
+        {
+            writeCalls++;
+            return sys.Write(plan, sub, setting, ac, dc);
+        }
+
+        void FailingSave(Settings candidate) =>
+            TrayApp.PersistSettingsCore(candidate, _ => throw new IOException("disco cheio"), s => committed = s);
+
+        Assert.Throws<IOException>(() =>
+            BackgroundMode.Enable(committed, P1, sys.Read, WriteSpy, FailingSave, TimeSpan.FromMinutes(30), commit: () => commitCalls++));
+
+        Assert.Equal(0, writeCalls);
+        Assert.Equal(0, commitCalls);
+        AssertPlano(sys, P1, (1, 2), (900, 300), (3600, 1800));
+        Assert.False(BackgroundMode.IsOn(committed));
+        Assert.Null(committed.BackgroundPlans);
+        Assert.Null(committed.BackgroundUntilUtc);
+    }
+
+    [Fact]
+    public void Falha_parcial_em_Write_no_Enable_restaura_itens_e_reverte_settings()
+    {
+        var sys = Sistema(ValoresP1);
+        var committed = new Settings();
+        var disk = new Settings();
+        int commitCalls = 0;
+
+        bool FailingWrite(Guid plan, Guid sub, Guid setting, uint ac, uint dc)
+        {
+            if (setting == Standby && ac == 0 && dc == 0)
+                throw new InvalidOperationException("erro powrprof");
+            return sys.Write(plan, sub, setting, ac, dc);
+        }
+
+        void Save(Settings candidate) =>
+            TrayApp.PersistSettingsCore(candidate, s => { sys.Save(s); disk = s; }, s => committed = s);
+
+        Assert.Throws<InvalidOperationException>(() =>
+            BackgroundMode.Enable(committed, P1, sys.Read, FailingWrite, Save, TimeSpan.FromMinutes(30), commit: () => commitCalls++));
+
+        Assert.Equal(0, commitCalls);
+        AssertPlano(sys, P1, (1, 2), (900, 300), (3600, 1800));
+        Assert.Equal(2, sys.Saves.Count);
+        Assert.True(BackgroundMode.IsOn(sys.Saves[0].Settings));
+        Assert.False(BackgroundMode.IsOn(sys.Saves[1].Settings));
+        Assert.False(BackgroundMode.IsOn(disk));
+        Assert.False(BackgroundMode.IsOn(committed));
+        Assert.Null(committed.BackgroundUntilUtc);
+    }
+
+    [Fact]
+    public void Falha_em_Commit_no_Enable_restaura_todos_os_itens_e_reverte_settings()
+    {
+        var sys = Sistema(ValoresP1);
+        var committed = new Settings();
+        var disk = new Settings();
+
+        void Save(Settings candidate) =>
+            TrayApp.PersistSettingsCore(candidate, s => { sys.Save(s); disk = s; }, s => committed = s);
+
+        Assert.Throws<InvalidOperationException>(() =>
+            BackgroundMode.Enable(committed, P1, sys.Read, sys.Write, Save, TimeSpan.FromHours(1),
+                commit: () => throw new InvalidOperationException("commit falhou")));
+
+        AssertPlano(sys, P1, (1, 2), (900, 300), (3600, 1800));
+        Assert.Equal(2, sys.Saves.Count);
+        Assert.False(BackgroundMode.IsOn(disk));
+        Assert.False(BackgroundMode.IsOn(committed));
+        Assert.Null(committed.BackgroundUntilUtc);
+    }
+
+    [Fact]
+    public void Falha_na_restauracao_durante_rollback_mantem_snapshot_salvo()
+    {
+        var sys = Sistema(ValoresP1);
+        var committed = new Settings();
+        var disk = new Settings();
+        bool lidWrittenZero = false;
+
+        bool FailingRollbackWrite(Guid plan, Guid sub, Guid setting, uint ac, uint dc)
+        {
+            if (setting == Lid && ac == 0 && dc == 0)
+            {
+                lidWrittenZero = true;
+                return sys.Write(plan, sub, setting, ac, dc);
+            }
+            if (setting == Standby && ac == 0 && dc == 0)
+                throw new InvalidOperationException("falha no standby");
+            if (setting == Lid && lidWrittenZero)
+                throw new InvalidOperationException("falha ao restaurar lid");
+            return sys.Write(plan, sub, setting, ac, dc);
+        }
+
+        void Save(Settings candidate) =>
+            TrayApp.PersistSettingsCore(candidate, s => { sys.Save(s); disk = s; }, s => committed = s);
+
+        var ex = Assert.Throws<InvalidOperationException>(() =>
+            BackgroundMode.Enable(committed, P1, sys.Read, FailingRollbackWrite, Save));
+
+        Assert.Equal("falha no standby", ex.Message);
+        Assert.Single(sys.Saves);
+        Assert.True(BackgroundMode.IsOn(disk));
+        Assert.True(BackgroundMode.IsOn(committed));
+        Assert.Equal(new PairValue(1, 2), disk.BackgroundPlans![P1.ToString()]["lid"]);
+
+        // Usuário consegue tentar Desligar depois e restaurar o valor original.
+        committed = BackgroundMode.Disable(committed, sys.Write, Save);
+        Assert.False(BackgroundMode.IsOn(committed));
+        AssertPlano(sys, P1, (1, 2), (900, 300), (3600, 1800));
+    }
+
+    [Fact]
+    public void Reaplicar_em_plano_ativo_com_falha_reverte_apenas_prazo_sem_desligar_plano()
+    {
+        var sys = Sistema(ValoresP1);
+        var t0 = new DateTime(2026, 12, 18, 12, 0, 0, DateTimeKind.Utc);
+        var committed = new Settings();
+        var disk = new Settings();
+
+        void Save(Settings candidate) =>
+            TrayApp.PersistSettingsCore(candidate, s => { sys.Save(s); disk = s; }, s => committed = s);
+
+        committed = BackgroundMode.Enable(committed, P1, sys.Read, sys.Write, Save, TimeSpan.FromMinutes(30), t0);
+        var prazoOriginal = committed.BackgroundUntilUtc;
+
+        Assert.Throws<InvalidOperationException>(() =>
+            BackgroundMode.Enable(committed, P1, sys.Read, sys.Write, Save, TimeSpan.FromHours(2), t0.AddMinutes(5),
+                commit: () => throw new InvalidOperationException("commit falhou")));
+
+        AssertPlano(sys, P1, (0, 0), (0, 0), (0, 0));
+        Assert.True(BackgroundMode.IsOn(disk));
+        Assert.True(BackgroundMode.IsOn(committed));
+        Assert.Equal(prazoOriginal, disk.BackgroundUntilUtc);
+        Assert.Equal(prazoOriginal, committed.BackgroundUntilUtc);
+    }
+
+    [Fact]
+    public void Falha_ao_salvar_no_Disable_mantem_settings_sincronizado_com_disco()
+    {
+        var sys = Sistema(ValoresP1);
+        var committed = new Settings();
+        var disk = new Settings();
+
+        void SaveOk(Settings candidate) =>
+            TrayApp.PersistSettingsCore(candidate, s => { sys.Save(s); disk = s; }, s => committed = s);
+
+        committed = BackgroundMode.Enable(committed, P1, sys.Read, sys.Write, SaveOk, TimeSpan.FromMinutes(30));
+
+        void SaveFail(Settings candidate) =>
+            TrayApp.PersistSettingsCore(candidate, _ => throw new IOException("permissão negada"), s => committed = s);
+
+        Assert.Throws<IOException>(() =>
+            BackgroundMode.Disable(committed, sys.Write, SaveFail));
+
+        Assert.True(BackgroundMode.IsOn(committed));
+        Assert.Equal(disk, committed);
+    }
+
+    [Fact]
+    public void Falha_em_Commit_no_Disable_nao_apaga_snapshot()
+    {
+        var sys = Sistema(ValoresP1);
+        var committed = new Settings();
+        var disk = new Settings();
+
+        void Save(Settings candidate) =>
+            TrayApp.PersistSettingsCore(candidate, s => { sys.Save(s); disk = s; }, s => committed = s);
+
+        committed = BackgroundMode.Enable(committed, P1, sys.Read, sys.Write, Save);
+        int savesAntes = sys.Saves.Count;
+
+        Assert.Throws<InvalidOperationException>(() =>
+            BackgroundMode.Disable(committed, sys.Write, Save, commit: () => throw new InvalidOperationException("commit falhou")));
+
+        Assert.Equal(savesAntes, sys.Saves.Count);
+        Assert.True(BackgroundMode.IsOn(disk));
+        Assert.True(BackgroundMode.IsOn(committed));
+    }
+
+    [Fact]
+    public void PersistSettingsCore_e_TryPersistSettings_so_confirmam_em_memoria_apos_salvar_em_disco()
+    {
+        var initial = new Settings(Profile: "Frio");
+        var updated = initial with { Profile = "Alto" };
+        var current = initial;
+        var order = new List<string>();
+
+        TrayApp.PersistSettingsCore(
+            updated,
+            save: s => { order.Add("save"); Assert.Equal(initial, current); },
+            commit: s => { order.Add("commit"); current = s; });
+
+        Assert.Equal(["save", "commit"], order);
+        Assert.Equal(updated, current);
+
+        string? error = null;
+        bool ok = TrayApp.TryPersistSettings(
+            updated with { ShowPill = false },
+            save: _ => throw new IOException("falha no disco"),
+            commit: s => current = s,
+            onError: msg => error = msg);
+
+        Assert.False(ok);
+        Assert.Equal("falha no disco", error);
+        Assert.Equal(updated, current);
+    }
+
+    [Fact]
     public void Flyout_Pill_e_QuickPanel_mostram_contagem_regressiva_do_segundo_plano()
     {
         var now = new DateTime(2026, 12, 18, 12, 0, 0, DateTimeKind.Utc);
@@ -4581,6 +4796,37 @@ public class TweaksTests
     }
 
     [Fact]
+    public void Falha_ao_salvar_no_Apply_limpa_backup_e_nao_grava_no_registro()
+    {
+        var t = Tweaks.All[0];
+        using var raiz = new Raiz();
+        raiz.Gravar(t, 5);
+        var backup = new Dictionary<string, int?>();
+
+        bool ok = Tweaks.Apply(raiz.Key, t, backup, () => throw new IOException("disco cheio"));
+
+        Assert.False(ok);
+        Assert.Equal(5, raiz.Valor(t));
+        Assert.DoesNotContain(t.Key, backup.Keys);
+    }
+
+    [Fact]
+    public void Falha_ao_salvar_no_Undo_mantem_backup_alinhado_com_disco()
+    {
+        var t = Tweaks.All[0];
+        using var raiz = new Raiz();
+        raiz.Gravar(t, 5);
+        var backup = new Dictionary<string, int?>();
+        Assert.True(Tweaks.Apply(raiz.Key, t, backup, () => { }));
+
+        int undone = Tweaks.Undo(raiz.Key, [t], backup, () => throw new IOException("erro de escrita"));
+
+        Assert.Equal(0, undone);
+        Assert.True(backup.ContainsKey(t.Key));
+        Assert.Equal(5, backup[t.Key]);
+    }
+
+    [Fact]
     public void Ajustes_de_maquina_guardam_o_backup_na_raiz_e_desfazem()
     {
         var t = Tweaks.All.Single(x => x.Machine);
@@ -4863,6 +5109,27 @@ public class TweaksTests
         Assert.Empty(elevadas); // nada de máquina no backup: não pede UAC
         Assert.All(Tweaks.All, t => Assert.Null(raiz.Valor(t)));
         Assert.All(Tweaks.All.Where(t => !t.Machine), t => Assert.DoesNotContain("(aplicado)", tela.TweakBoxes[t].Text));
+    }
+
+    [Fact]
+    public async Task Tela_nao_marca_ajuste_como_aplicado_quando_persistencia_falha()
+    {
+        using var raiz = new Raiz();
+        var t = Tweaks.All.First(x => !x.Machine);
+        raiz.Gravar(t, 9);
+        var backup = new Dictionary<string, int?>();
+        using var tela = new ToolsPage(backup, _ => throw new IOException("disco protegido"), raiz.Key,
+            elevated: _ => Task.FromResult(new TaskReport(TaskOutcome.Ok, "ok")),
+            listApps: () => [], removeApp: _ => Task.CompletedTask, defenderStatus: () => "", confirm: _ => true);
+
+        tela.TweakBoxes[t].Checked = true;
+        await tela.ApplyTweaksAsync();
+
+        Assert.Equal(9, raiz.Valor(t));
+        Assert.DoesNotContain(t.Key, backup.Keys);
+        Assert.DoesNotContain("(aplicado)", tela.TweakBoxes[t].Text);
+        Assert.True(tela.TweakBoxes[t].Checked);
+        Assert.Contains($"Não aplicado: {t.Label}.", tela.TweaksStatus.Text);
     }
 
     [Fact]

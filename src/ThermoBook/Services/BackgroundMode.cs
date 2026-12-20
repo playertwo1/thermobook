@@ -63,40 +63,87 @@ internal static class BackgroundMode
 
     /// <summary>Liga no plano (por tempo determinado ou indefinido). O snapshot é salvo ANTES de gravar e nunca é sobrescrito se o plano já tem um.</summary>
     public static Settings Enable(Settings s, Guid plan, ReadFn read, WriteFn write, Action<Settings> save,
-        TimeSpan? duration = null, DateTime? nowUtc = null)
+        TimeSpan? duration = null, DateTime? nowUtc = null, Action? commit = null)
     {
         DateTime? untilUtc = duration is { } d ? ToUtc(nowUtc ?? DateTime.UtcNow) + d : null;
-        return EnableUntil(s, plan, read, write, save, untilUtc);
+        return EnableUntil(s, plan, read, write, save, untilUtc, commit);
     }
 
     /// <summary>Liga ou reaplica no plano mantendo ou atualizando o prazo UTC informado sem sobrescrever snapshots existentes.</summary>
-    public static Settings EnableUntil(Settings s, Guid plan, ReadFn read, WriteFn write, Action<Settings> save, DateTime? untilUtc)
+    public static Settings EnableUntil(Settings s, Guid plan, ReadFn read, WriteFn write, Action<Settings> save, DateTime? untilUtc, Action? commit = null)
     {
+        var previous = s;
         DateTime? normalizedUntil = untilUtc is { } u ? ToUtc(u) : null;
         var plans = new Dictionary<string, Dictionary<string, PairValue>>(s.BackgroundPlans ?? []);
         string key = plan.ToString();
+        bool capturedNewPlan = !plans.ContainsKey(key);
         bool changed = false;
-        if (!plans.ContainsKey(key))
+        Dictionary<string, PairValue>? planSnapshot;
+        if (capturedNewPlan)
         {
             var snap = new Dictionary<string, PairValue>();
             foreach (var (k, sub, setting) in Items)
                 if (read(plan, sub, setting) is { } v) snap[k] = new PairValue(v.Ac, v.Dc);
             plans[key] = snap;
+            planSnapshot = snap;
             s = s with { BackgroundPlans = plans, BackgroundUntilUtc = normalizedUntil };
             changed = true;
         }
-        else if (s.BackgroundUntilUtc != normalizedUntil)
+        else
         {
-            s = s with { BackgroundUntilUtc = normalizedUntil };
-            changed = true;
+            planSnapshot = plans[key];
+            if (s.BackgroundUntilUtc != normalizedUntil)
+            {
+                s = s with { BackgroundUntilUtc = normalizedUntil };
+                changed = true;
+            }
         }
         if (changed) save(s);
-        foreach (var (_, sub, setting) in Items) write(plan, sub, setting, 0, 0); // 0 = não fazer nada / nunca
+
+        var written = new List<(string Key, Guid Sub, Guid Setting)>();
+        try
+        {
+            foreach (var item in Items)
+            {
+                if (write(plan, item.Sub, item.Setting, 0, 0)) // 0 = não fazer nada / nunca
+                    written.Add(item);
+            }
+            commit?.Invoke();
+        }
+        catch
+        {
+            bool restored = true;
+            if (capturedNewPlan)
+            {
+                for (int i = written.Count - 1; i >= 0; i--)
+                {
+                    var item = written[i];
+                    if (!planSnapshot.TryGetValue(item.Key, out var original)) continue;
+                    try
+                    {
+                        if (!write(plan, item.Sub, item.Setting, original.Ac, original.Dc))
+                            restored = false;
+                    }
+                    catch
+                    {
+                        restored = false;
+                    }
+                }
+            }
+
+            // Se a restauração falhar, mantém o snapshot salvo para o usuário poder tentar Desligar depois.
+            if (restored && changed)
+            {
+                try { save(previous); }
+                catch { }
+            }
+            throw;
+        }
         return s;
     }
 
-    /// <summary>Desliga: restaura os valores guardados de todos os planos e só então apaga o snapshot e o prazo (se a gravação falhar, continuam salvos).</summary>
-    public static Settings Disable(Settings s, WriteFn write, Action<Settings> save)
+    /// <summary>Desliga: restaura os valores guardados de todos os planos, aplica o plano e só então apaga o snapshot e o prazo (se falhar, continuam salvos).</summary>
+    public static Settings Disable(Settings s, WriteFn write, Action<Settings> save, Action? commit = null)
     {
         foreach (var (key, snap) in s.BackgroundPlans ?? [])
         {
@@ -104,6 +151,7 @@ internal static class BackgroundMode
             foreach (var (k, sub, setting) in Items)
                 if (snap.TryGetValue(k, out var v)) write(plan, sub, setting, v.Ac, v.Dc);
         }
+        commit?.Invoke();
         s = s with { BackgroundPlans = null, BackgroundUntilUtc = null };
         save(s);
         return s;
