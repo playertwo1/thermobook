@@ -9468,6 +9468,69 @@ public class BackgroundTimersTests
         Assert.True(pagina.UpdateNow.Enabled);
         Assert.True(pagina.CheckNow.Enabled);
     }
+
+    [Fact]
+    public void SettingsPage_ShowUpdate_usa_fallbacks_e_mantem_progresso_visivel_em_downloading()
+    {
+        var info = new UpdateInfo(AppVersion.Parse("0.4.0")!, "v0.4.0",
+            "https://github.com/playertwo1/thermobook/releases/download/v0.4.0/ThermoBook-Setup-0.4.0.exe",
+            "ThermoBook-Setup-0.4.0.exe", 1024, new string('a', 64),
+            "https://github.com/playertwo1/thermobook/releases/tag/v0.4.0");
+        using var pagina = new SettingsPage(_ => null, _ => { });
+
+        pagina.ShowUpdate(new UpdateUiState(UpdateUiKind.Available));
+        Assert.Equal("Nova versão disponível.", pagina.UpdateStatus.Text);
+        Assert.Equal(Theme.Accent, pagina.UpdateStatus.ForeColor);
+        Assert.False(pagina.UpdateProgress.Visible);
+        Assert.Equal(0, pagina.UpdateProgress.Percent);
+        Assert.True(pagina.CheckNow.Enabled);
+        Assert.Equal("Verificar agora", pagina.CheckNow.Text);
+        Assert.True(pagina.UpdateNow.Visible);
+        Assert.True(pagina.UpdateNow.Enabled);
+        Assert.Equal("Atualizar agora", pagina.UpdateNow.Text);
+
+        pagina.ShowUpdate(new UpdateUiState(UpdateUiKind.CheckFailed, Error: "   "));
+        Assert.Equal("Não foi possível verificar atualizações.", pagina.UpdateStatus.Text);
+        Assert.Equal(Theme.TempHot, pagina.UpdateStatus.ForeColor);
+        Assert.Equal("Tentar novamente", pagina.CheckNow.Text);
+        Assert.True(pagina.CheckNow.Enabled);
+        Assert.False(pagina.UpdateNow.Visible);
+        Assert.False(pagina.UpdateNow.Enabled);
+
+        pagina.ShowUpdate(new UpdateUiState(UpdateUiKind.InstallFailed, Error: "\t "));
+        Assert.Equal("Não foi possível instalar a atualização.", pagina.UpdateStatus.Text);
+        Assert.Equal(Theme.TempHot, pagina.UpdateStatus.ForeColor);
+        Assert.Equal("Verificar agora", pagina.CheckNow.Text);
+        Assert.True(pagina.CheckNow.Enabled);
+        Assert.False(pagina.UpdateNow.Visible);
+        Assert.False(pagina.UpdateNow.Enabled);
+
+        pagina.ShowUpdate(new UpdateUiState(UpdateUiKind.Downloading, ProgressPercent: 25));
+        Assert.Equal("Baixando atualização... 25%", pagina.UpdateStatus.Text);
+        Assert.Equal(Theme.Accent, pagina.UpdateStatus.ForeColor);
+        Assert.True(pagina.UpdateProgress.Visible);
+        Assert.Equal(25, pagina.UpdateProgress.Percent);
+        Assert.Equal("Baixando 25%...", pagina.UpdateNow.Text);
+        Assert.False(pagina.CheckNow.Enabled);
+        Assert.True(pagina.UpdateNow.Visible);
+        Assert.False(pagina.UpdateNow.Enabled);
+
+        int visibleChanges = 0;
+        pagina.UpdateProgress.VisibleChanged += (_, _) => visibleChanges++;
+        pagina.ShowUpdate(UpdateUiState.Downloading(info, 80));
+        Assert.Equal(0, visibleChanges);
+        Assert.Equal("Versão 0.4.0 disponível · Baixando atualização... 80%", pagina.UpdateStatus.Text);
+        Assert.True(pagina.UpdateProgress.Visible);
+        Assert.Equal(80, pagina.UpdateProgress.Percent);
+        Assert.Equal("Baixando 80%...", pagina.UpdateNow.Text);
+
+        // Valor desconhecido não lança exceção nem altera os controles atuais.
+        pagina.ShowUpdate(new UpdateUiState((UpdateUiKind)999));
+        Assert.Equal("Versão 0.4.0 disponível · Baixando atualização... 80%", pagina.UpdateStatus.Text);
+        Assert.True(pagina.UpdateProgress.Visible);
+        Assert.Equal(80, pagina.UpdateProgress.Percent);
+        Assert.Equal("Baixando 80%...", pagina.UpdateNow.Text);
+    }
 }
 
 public class ConsolidatedIntegrationTests
