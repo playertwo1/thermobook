@@ -149,6 +149,18 @@ internal static partial class Theme
         internal static readonly Color DisabledForeColor = Muted;
         internal static readonly Color DisabledBackColor = Raised;
 
+        /// <summary>
+        /// Não cria o HWND só porque o botão ficou visível antes da janela existir.
+        /// No teste o await volta num thread do pool; CreateControl aí prende o handle
+        /// nesse thread e o Text lido depois vem vazio. O pai cria os filhos quando o próprio handle nasce.
+        /// </summary>
+        protected override void OnVisibleChanged(EventArgs e)
+        {
+            if (Visible && !IsHandleCreated && Parent is not { IsHandleCreated: true })
+                return;
+            base.OnVisibleChanged(e);
+        }
+
         protected override void OnPaint(PaintEventArgs e)
         {
             if (Enabled)
