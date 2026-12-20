@@ -3955,7 +3955,7 @@ public class QuickPanelTests
         Assert.Equal(botoes.Count, botoes.Select(b => b.TabIndex).Distinct().Count()); // TabIndex definido, não empatado
 
         var esperado = PowerService.Modes.Select(m => m.Name)
-            .Concat(new[] { "Segundo plano", "Desligar tela", "Ferramentas", "Abrir painel completo" });
+            .Concat(new[] { "Segundo plano", "Desligar tela", "Ferramentas", "Tela: -- Hz", "Abrir painel completo" });
         Assert.Equal(esperado, botoes.OrderBy(b => b.TabIndex).Select(b => b.Text));
     }
 
@@ -11105,6 +11105,273 @@ public class QuickPanelModesMonitorUiStateTests
     }
 }
 
+public class RefreshRateTests
+{
+    private static string TempFile() => Path.Combine(Path.GetTempPath(), "thermobook-tests", Guid.NewGuid() + ".json");
+
+    private static void SendCmdKey(Form form, Keys keys)
+    {
+        var msg = new Message { HWnd = form.Handle, Msg = 0x0100 /* WM_KEYDOWN */ };
+        typeof(Form).GetMethod("ProcessCmdKey", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
+            .Invoke(form, [msg, keys]);
+    }
+
+    [Fact]
+    public void DevModeW_tem_tamanho_exato_da_Win32()
+    {
+        Assert.Equal(220, System.Runtime.InteropServices.Marshal.SizeOf<DisplayService.DevModeW>());
+    }
+
+    [Fact]
+    public void SelectRates_calcula_baixa_60_Hz_e_alta_maxima()
+    {
+        var info = DisplayService.SelectRates(120, [48, 60, 120, 60]);
+        Assert.NotNull(info);
+        Assert.Equal(120, info.Value.CurrentHz);
+        Assert.Equal(60, info.Value.LowHz);
+        Assert.Equal(120, info.Value.HighHz);
+        Assert.True(info.Value.CanToggle);
+        Assert.Equal(60, info.Value.ToggleTarget);
+        Assert.Equal([48, 60, 120], info.Value.SupportedRates);
+
+        var em60 = info.Value with { CurrentHz = 60 };
+        Assert.Equal(120, em60.ToggleTarget);
+
+        var em90 = DisplayService.SelectRates(90, [60, 90, 144])!.Value;
+        Assert.Equal(60, em90.LowHz);
+        Assert.Equal(144, em90.HighHz);
+        Assert.Equal(60, em90.ToggleTarget);
+    }
+
+    [Fact]
+    public void SelectRates_escolhe_menor_taxa_acima_de_60_quando_60_nao_existe()
+    {
+        var info = DisplayService.SelectRates(144, [50, 75, 144]);
+        Assert.NotNull(info);
+        Assert.Equal(75, info.Value.LowHz);
+        Assert.Equal(144, info.Value.HighHz);
+        Assert.True(info.Value.CanToggle);
+    }
+
+    [Fact]
+    public void SelectRates_detecta_monitor_de_taxa_unica_e_ignora_valores_invalidos()
+    {
+        var unico = DisplayService.SelectRates(60, [60]);
+        Assert.NotNull(unico);
+        Assert.Equal(60, unico.Value.LowHz);
+        Assert.Equal(60, unico.Value.HighHz);
+        Assert.False(unico.Value.CanToggle);
+
+        var semAlta = DisplayService.SelectRates(60, [48, 60]);
+        Assert.NotNull(semAlta);
+        Assert.Equal(60, semAlta.Value.LowHz);
+        Assert.Equal(60, semAlta.Value.HighHz);
+        Assert.False(semAlta.Value.CanToggle);
+
+        Assert.Null(DisplayService.SelectRates(0, [0, 1]));
+    }
+
+    [Fact]
+    public void ApplyRefreshRateCore_evita_troca_redundante_e_valida_com_CDS_TEST()
+    {
+        int testCalls = 0, applyCalls = 0;
+
+        // Já está na taxa alvo: não chama CDS_TEST nem ChangeDisplaySettings.
+        var noOp = DisplayService.ApplyRefreshRateCore(
+            60,
+            readCurrentHz: () => 60,
+            testMode: _ => { testCalls++; return DisplayService.DISP_CHANGE_SUCCESSFUL; },
+            applyMode: _ => { applyCalls++; return DisplayService.DISP_CHANGE_SUCCESSFUL; });
+        Assert.True(noOp.Succeeded);
+        Assert.False(noOp.Changed);
+        Assert.Equal(60, noOp.AppliedHz);
+        Assert.Equal(0, testCalls);
+        Assert.Equal(0, applyCalls);
+
+        // Falha no CDS_TEST: não chama applyMode e devolve erro não bloqueante.
+        var badTest = DisplayService.ApplyRefreshRateCore(
+            120,
+            readCurrentHz: () => 60,
+            testMode: _ => { testCalls++; return DisplayService.DISP_CHANGE_BADMODE; },
+            applyMode: _ => { applyCalls++; return DisplayService.DISP_CHANGE_SUCCESSFUL; });
+        Assert.False(badTest.Succeeded);
+        Assert.False(badTest.Changed);
+        Assert.Equal(60, badTest.AppliedHz);
+        Assert.Contains("modo não suportado", badTest.Error);
+        Assert.Equal(1, testCalls);
+        Assert.Equal(0, applyCalls);
+
+        // Falha na aplicação após CDS_TEST passar.
+        var badApply = DisplayService.ApplyRefreshRateCore(
+            120,
+            readCurrentHz: () => 60,
+            testMode: _ => { testCalls++; return DisplayService.DISP_CHANGE_SUCCESSFUL; },
+            applyMode: _ => { applyCalls++; return DisplayService.DISP_CHANGE_FAILED; });
+        Assert.False(badApply.Succeeded);
+        Assert.False(badApply.Changed);
+        Assert.Contains("recusou", badApply.Error);
+        Assert.Equal(2, testCalls);
+        Assert.Equal(1, applyCalls);
+
+        // Sucesso completo.
+        var ok = DisplayService.ApplyRefreshRateCore(
+            120,
+            readCurrentHz: () => 60,
+            testMode: _ => { testCalls++; return DisplayService.DISP_CHANGE_SUCCESSFUL; },
+            applyMode: _ => { applyCalls++; return DisplayService.DISP_CHANGE_SUCCESSFUL; });
+        Assert.True(ok.Succeeded);
+        Assert.True(ok.Changed);
+        Assert.Equal(120, ok.AppliedHz);
+        Assert.Null(ok.Error);
+        Assert.Equal(3, testCalls);
+        Assert.Equal(2, applyCalls);
+    }
+
+    [Fact]
+    public void AutoMode_DecideRefreshRate_deduplica_e_preserva_troca_manual_ate_mudar_energia()
+    {
+        var auto = new AutoMode();
+
+        // Desligado não pede nada.
+        Assert.Null(auto.DecideRefreshRate(enabled: false, onAc: true));
+        Assert.Null(auto.WantedRefreshRate);
+
+        // Ligou na tomada: pede High uma vez.
+        Assert.Equal(RefreshRateTarget.High, auto.DecideRefreshRate(enabled: true, onAc: true));
+        Assert.Equal(RefreshRateTarget.High, auto.WantedRefreshRate);
+
+        // Ticks seguintes na tomada não revertem eventual troca manual para 60 Hz.
+        Assert.Null(auto.DecideRefreshRate(enabled: true, onAc: true));
+        Assert.Null(auto.DecideRefreshRate(enabled: true, onAc: true));
+
+        // Tirou da tomada (bateria): pede Low uma vez.
+        Assert.Equal(RefreshRateTarget.Low, auto.DecideRefreshRate(enabled: true, onAc: false));
+        Assert.Equal(RefreshRateTarget.Low, auto.WantedRefreshRate);
+        Assert.Null(auto.DecideRefreshRate(enabled: true, onAc: false));
+
+        // Voltou para a tomada: pede High novamente.
+        Assert.Equal(RefreshRateTarget.High, auto.DecideRefreshRate(enabled: true, onAc: true));
+
+        // Desligar e religar na mesma fonte reaplica o alvo.
+        Assert.Null(auto.DecideRefreshRate(enabled: false, onAc: true));
+        Assert.Null(auto.WantedRefreshRate);
+        Assert.Equal(RefreshRateTarget.High, auto.DecideRefreshRate(enabled: true, onAc: true));
+
+        // ResetRefreshRate limpa uma única vez.
+        Assert.True(auto.ResetRefreshRate());
+        Assert.Null(auto.WantedRefreshRate);
+        Assert.False(auto.ResetRefreshRate());
+    }
+
+    [Fact]
+    public void AutoMode_ResolveRefreshRate_ignora_painel_de_taxa_unica()
+    {
+        var multi = DisplayService.SelectRates(60, [60, 144]);
+        var unico = DisplayService.SelectRates(60, [60]);
+
+        Assert.Equal(60, AutoMode.ResolveRefreshRate(RefreshRateTarget.Low, multi));
+        Assert.Equal(144, AutoMode.ResolveRefreshRate(RefreshRateTarget.High, multi));
+        Assert.Null(AutoMode.ResolveRefreshRate(RefreshRateTarget.High, unico));
+        Assert.Null(AutoMode.ResolveRefreshRate(RefreshRateTarget.Low, null));
+    }
+
+    [Fact]
+    public void ShouldShowRefreshRateAuto_reflete_override_manual_e_monitor_unico()
+    {
+        var em120 = DisplayService.SelectRates(120, [60, 120]);
+        var em60 = DisplayService.SelectRates(60, [60, 120]);
+        var unico = DisplayService.SelectRates(60, [60]);
+
+        Assert.True(TrayApp.ShouldShowRefreshRateAuto(true, RefreshRateTarget.High, em120));
+        Assert.False(TrayApp.ShouldShowRefreshRateAuto(true, RefreshRateTarget.High, em60)); // override manual na tomada
+        Assert.True(TrayApp.ShouldShowRefreshRateAuto(true, RefreshRateTarget.Low, em60));
+        Assert.False(TrayApp.ShouldShowRefreshRateAuto(false, RefreshRateTarget.High, em120));
+        Assert.False(TrayApp.ShouldShowRefreshRateAuto(true, RefreshRateTarget.Low, unico));
+    }
+
+    [Fact]
+    public void SettingsStore_salva_e_carrega_AutoRefreshRate_com_retrocompatibilidade()
+    {
+        var path = TempFile();
+        var store = new SettingsStore(path);
+        store.Save(new Settings(AutoRefreshRate: true));
+        Assert.True(store.Load().AutoRefreshRate);
+
+        var legacyPath = TempFile();
+        Directory.CreateDirectory(Path.GetDirectoryName(legacyPath)!);
+        File.WriteAllText(legacyPath, """{ "Profile": "Frio" }""");
+        Assert.False(new SettingsStore(legacyPath).Load().AutoRefreshRate);
+    }
+
+    [Fact]
+    public void QuickPanel_botao_de_taxa_mostra_estado_navega_com_setas_e_desabilita_em_60_Hz_unico()
+    {
+        int cliques = 0;
+        using var panel = new QuickPanel(_ => { }, () => { }, () => { }, () => { }, () => { }, toggleRefreshRate: () => cliques++);
+        panel.Location = new Point(-3000, -3000);
+        panel.Show();
+        Application.DoEvents();
+
+        // Painel de taxa única: botão desabilitado com rótulo claro e setas pulam sem prender foco.
+        var unico = DisplayService.SelectRates(60, [60]);
+        panel.SetRefreshRate(unico, autoActive: false);
+        Assert.False(panel.RefreshRateButton.Enabled);
+        Assert.Equal("Tela: 60 Hz (única)", panel.RefreshRateButton.Text);
+        Assert.Contains("só suporta 60 Hz", panel.GetToolTip(panel.RefreshRateButton));
+
+        // Painel multi-taxa: botão habilitado, mostra automático, dispara callback e recebe foco via setas.
+        var multi = DisplayService.SelectRates(120, [60, 120]);
+        panel.SetRefreshRate(multi, autoActive: true);
+        Assert.True(panel.RefreshRateButton.Enabled);
+        Assert.Equal("Tela: 120 Hz · automático", panel.RefreshRateButton.Text);
+        panel.RefreshRateButton.PerformClick();
+        Assert.Equal(1, cliques);
+
+        var frio = PowerService.ModeByName("Frio")!;
+        panel.SetState(frio, false);
+        panel.FocusActiveMode();
+        SendCmdKey(panel, Keys.Right); // Eficiência
+        SendCmdKey(panel, Keys.Down);  // Máximo
+        SendCmdKey(panel, Keys.Down);  // Ferramentas
+        SendCmdKey(panel, Keys.Down);  // Tela: 120 Hz · automático
+        Assert.Same(panel.RefreshRateButton, panel.ActiveControl);
+        SendCmdKey(panel, Keys.Down);  // Abrir painel completo
+        Assert.Equal("Abrir painel completo", panel.ActiveControl?.Text);
+        SendCmdKey(panel, Keys.Up);    // Tela: 120 Hz · automático
+        Assert.Same(panel.RefreshRateButton, panel.ActiveControl);
+    }
+
+    [Fact]
+    public void SettingsPage_AutoRefreshRate_sincroniza_e_mostra_status_do_monitor()
+    {
+        List<Settings> salvas = [];
+        var atual = new Settings();
+        SettingsPage? page = null;
+        page = new SettingsPage(edit =>
+        {
+            atual = edit(atual);
+            salvas.Add(atual);
+            page!.Show(atual, startup: false);
+            return null;
+        }, _ => { });
+        using var _ = page;
+        page.Show(atual, startup: false);
+
+        Assert.False(page.AutoRefreshRate.Checked);
+        Assert.Empty(salvas);
+
+        page.AutoRefreshRate.Checked = true;
+        Assert.True(Assert.Single(salvas).AutoRefreshRate);
+
+        page.ShowRefreshRate(DisplayService.SelectRates(60, [60]));
+        Assert.Contains("só suporta 60 Hz", page.RefreshRateStatus.Text);
+
+        page.ShowRefreshRate(DisplayService.SelectRates(120, [60, 120]));
+        Assert.Contains("60 Hz na bateria", page.RefreshRateStatus.Text);
+        Assert.Contains("120 Hz na tomada", page.RefreshRateStatus.Text);
+    }
+}
+
 public class ModeToastFormTests
 {
     private static void PaintToast(ModeToastForm toast)
@@ -11177,7 +11444,5 @@ public class ModeToastFormTests
         toast.TriggerDismissTick();
     }
 }
-
-
 
 

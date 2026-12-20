@@ -25,8 +25,8 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
     internal const int ProgramsMaxWidth = 330;
     internal const int UpdateProgressMaxWidth = 420;
 
-    internal readonly CheckBox Pill, ModeOsd, Startup, AutoCool, AutoOn, History, CheckUpdates, UpdateBeta;
-    internal readonly Label UpdateStatus;
+    internal readonly CheckBox Pill, ModeOsd, Startup, AutoCool, AutoOn, AutoRefreshRate, History, CheckUpdates, UpdateBeta;
+    internal readonly Label UpdateStatus, RefreshRateStatus;
     internal readonly UpdateProgressBar UpdateProgress;
     internal readonly Button CheckNow, UpdateNow;
     internal readonly ComboBox OnBattery, OnAc, ProgramName, ProgramMode;
@@ -224,6 +224,10 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
         ProgramMoveDown.Click += (_, _) => MoveProgram(1);
         AddWrapRow(ProgramName, Theme.Caption("→"), ProgramMode, ProgramAdd, ProgramRemove, ProgramMoveUp, ProgramMoveDown);
         AddNote("Programa aberto vence tomada/bateria; o primeiro da lista vale. Escreva o nome do .exe ou abra a lista para escolher um processo aberto. Trocar o modo à mão vale até as regras pedirem outro.");
+        AutoRefreshRate = Theme.Check("Trocar taxa da tela automaticamente (60 Hz na bateria, máxima na tomada)");
+        AutoRefreshRate.CheckedChanged += (_, _) => Change(s => s with { AutoRefreshRate = AutoRefreshRate.Checked });
+        _list.Controls.Add(AutoRefreshRate);
+        RefreshRateStatus = AddNote("Usa 60 Hz na bateria e a taxa máxima na tomada. Trocar à mão no painel rápido vale até a energia mudar.");
 
         _list.Controls.Add(Theme.Header("Histórico", _fonts));
         History = Theme.Check("Gravar o histórico (um minuto por linha, 30 dias)");
@@ -323,6 +327,7 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
             Startup.Checked = startup;
             var rules = s.Auto ?? AutoRules.Default;
             AutoOn.Checked = rules.Enabled;
+            AutoRefreshRate.Checked = s.AutoRefreshRate;
             Select(OnBattery, rules.OnBattery);
             Select(OnAc, rules.OnAc);
             Programs.Items.Clear();
@@ -352,6 +357,19 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
             SyncProgramButtons();
         }
         finally { _syncing = false; }
+    }
+
+    /// <summary>Atualiza a nota de status da taxa de atualização conforme o monitor atual.</summary>
+    public void ShowRefreshRate(RefreshRateInfo? info) =>
+        RefreshRateStatus.Text = FormatRefreshRateStatus(info);
+
+    internal static string FormatRefreshRateStatus(RefreshRateInfo? info)
+    {
+        if (info is not { } rates)
+            return "Não foi possível ler a taxa de atualização do monitor atual.";
+        if (!rates.CanToggle)
+            return $"O monitor atual só suporta {rates.CurrentHz} Hz nesta resolução; nenhuma troca será feita.";
+        return $"Monitor atual: {rates.CurrentHz} Hz (alterna entre {rates.LowHz} Hz na bateria e {rates.HighHz} Hz na tomada). Trocar à mão no painel rápido vale até a energia mudar.";
     }
 
     /// <summary>Mostra o estado atual da verificação/download de atualização e ajusta os botões inline.</summary>

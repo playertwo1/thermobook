@@ -2,13 +2,43 @@ using System.Runtime.InteropServices;
 
 namespace ThermoBook.Services;
 
-/// <summary>Desliga o monitor sem suspender o PC (equivalente ao desligar_tela.bat).</summary>
+/// <summary>Informações de taxa de atualização suportadas no monitor principal para a resolução atual.</summary>
+internal readonly record struct RefreshRateInfo(int CurrentHz, int LowHz, int HighHz, IReadOnlyList<int> SupportedRates)
+{
+    /// <summary>Indica se o monitor suporta ao menos duas taxas distintas (baixa e alta) na resolução atual.</summary>
+    public bool CanToggle => HighHz > LowHz;
+
+    /// <summary>Próxima taxa ao alternar manualmente: sobe para a máxima se estiver na baixa (ou abaixo), senão cai para a baixa.</summary>
+    public int ToggleTarget => CurrentHz <= LowHz ? HighHz : LowHz;
+}
+
+/// <summary>Resultado de uma tentativa de troca de taxa de atualização.</summary>
+internal readonly record struct RefreshRateChangeResult(bool Succeeded, bool Changed, int AppliedHz, string? Error = null);
+
+/// <summary>Controle da tela: desligar o monitor e ler/alternar a taxa de atualização do monitor principal.</summary>
 internal static partial class DisplayService
 {
     internal const int DelayMs = 500; // o soltar do clique/tecla não pode religar a tela na hora
+    internal const int PreferredLowHz = 60;
     private static readonly IntPtr HwndBroadcast = new(0xFFFF);
     private const uint WM_SYSCOMMAND = 0x0112;
     private static readonly IntPtr SC_MONITORPOWER = new(0xF170), MonitorOff = new(2);
+
+    private const uint ENUM_CURRENT_SETTINGS = unchecked((uint)-1);
+    private const uint DM_DISPLAYORIENTATION = 0x00000080;
+    private const uint DM_BITSPERPEL = 0x00040000;
+    private const uint DM_PELSWIDTH = 0x00080000;
+    private const uint DM_PELSHEIGHT = 0x00100000;
+    private const uint DM_DISPLAYFREQUENCY = 0x00400000;
+    private const uint CDS_TEST = 0x00000002;
+    internal const int DISP_CHANGE_SUCCESSFUL = 0;
+    internal const int DISP_CHANGE_RESTART = 1;
+    internal const int DISP_CHANGE_FAILED = -1;
+    internal const int DISP_CHANGE_BADMODE = -2;
+    internal const int DISP_CHANGE_NOTUPDATED = -3;
+    internal const int DISP_CHANGE_BADFLAGS = -4;
+    internal const int DISP_CHANGE_BADPARAM = -5;
+    internal const int DISP_CHANGE_BADDUALVIEW = -6;
 
     /// <summary>Não bloqueia a interface: espera o atraso numa tarefa e posta a mensagem.</summary>
     public static void TurnOff() => Task.Run(async () =>
@@ -18,7 +48,183 @@ internal static partial class DisplayService
         PostMessage(HwndBroadcast, WM_SYSCOMMAND, SC_MONITORPOWER, MonitorOff);
     });
 
+    /// <summary>Calcula as taxas baixa (60 Hz ou a menor >= 60 Hz) e alta (máxima) a partir das taxas suportadas.</summary>
+    public static RefreshRateInfo? SelectRates(int currentHz, IEnumerable<int> supportedRates)
+    {
+        SortedSet<int> unique = [];
+        foreach (int rate in supportedRates)
+        {
+            if (rate > 1) unique.Add(rate);
+        }
+        if (currentHz > 1) unique.Add(currentHz);
+        if (unique.Count == 0) return null;
+
+        int[] sorted = [.. unique];
+        int effectiveCurrent = currentHz > 1 ? currentHz : sorted[0];
+        int lowHz = sorted[0];
+        if (unique.Contains(PreferredLowHz))
+        {
+            lowHz = PreferredLowHz;
+        }
+        else
+        {
+            foreach (int rate in sorted)
+            {
+                if (rate >= PreferredLowHz)
+                {
+                    lowHz = rate;
+                    break;
+                }
+            }
+        }
+        int highHz = sorted[^1];
+        return new RefreshRateInfo(effectiveCurrent, lowHz, highHz, sorted);
+    }
+
+    /// <summary>Lê o modo atual e enumera todas as taxas suportadas na mesma resolução e profundidade de cor do monitor principal.</summary>
+    public static RefreshRateInfo? QueryPrimary()
+    {
+        var current = CreateDevMode();
+        if (!EnumDisplaySettingsW(null, ENUM_CURRENT_SETTINGS, ref current) || current.dmDisplayFrequency <= 1)
+            return null;
+
+        List<int> rates = [(int)current.dmDisplayFrequency];
+        bool matchOrientation = (current.dmFields & DM_DISPLAYORIENTATION) != 0;
+        for (uint modeNum = 0; ; modeNum++)
+        {
+            var mode = CreateDevMode();
+            if (!EnumDisplaySettingsW(null, modeNum, ref mode))
+                break;
+
+            if (mode.dmPelsWidth != current.dmPelsWidth
+                || mode.dmPelsHeight != current.dmPelsHeight
+                || mode.dmBitsPerPel != current.dmBitsPerPel)
+                continue;
+
+            if (matchOrientation
+                && (mode.dmFields & DM_DISPLAYORIENTATION) != 0
+                && mode.dmDisplayOrientation != current.dmDisplayOrientation)
+                continue;
+
+            if (mode.dmDisplayFrequency > 1)
+                rates.Add((int)mode.dmDisplayFrequency);
+        }
+
+        return SelectRates((int)current.dmDisplayFrequency, rates);
+    }
+
+    /// <summary>Altera a taxa de atualização do monitor principal preservando resolução, orientação e profundidade de cor.</summary>
+    public static RefreshRateChangeResult SetRefreshRate(int targetHz)
+    {
+        if (targetHz <= 1)
+            return new RefreshRateChangeResult(false, false, 0, "Taxa de atualização inválida.");
+
+        var current = CreateDevMode();
+        if (!EnumDisplaySettingsW(null, ENUM_CURRENT_SETTINGS, ref current) || current.dmDisplayFrequency <= 1)
+            return new RefreshRateChangeResult(false, false, 0, "Não consegui ler o modo atual do monitor.");
+
+        var next = current;
+        next.dmDisplayFrequency = (uint)targetHz;
+        next.dmFields = DM_DISPLAYFREQUENCY
+            | DM_PELSWIDTH
+            | DM_PELSHEIGHT
+            | DM_BITSPERPEL
+            | (current.dmFields & DM_DISPLAYORIENTATION);
+
+        return ApplyRefreshRateCore(
+            targetHz,
+            readCurrentHz: () => (int)current.dmDisplayFrequency,
+            testMode: _ => ChangeDisplaySettingsW(ref next, CDS_TEST),
+            applyMode: _ => ChangeDisplaySettingsW(ref next, 0));
+    }
+
+    /// <summary>Lógica pura de troca de taxa: evita troca redundante, valida com CDS_TEST e só aplica se o teste passar.</summary>
+    internal static RefreshRateChangeResult ApplyRefreshRateCore(
+        int targetHz,
+        Func<int?> readCurrentHz,
+        Func<int, int> testMode,
+        Func<int, int> applyMode)
+    {
+        if (targetHz <= 1)
+            return new RefreshRateChangeResult(false, false, 0, "Taxa de atualização inválida.");
+
+        int? currentHz = readCurrentHz();
+        if (currentHz is not { } current || current <= 1)
+            return new RefreshRateChangeResult(false, false, 0, "Não consegui ler a taxa de atualização atual do monitor.");
+
+        if (current == targetHz)
+            return new RefreshRateChangeResult(true, false, current);
+
+        int testResult = testMode(targetHz);
+        if (testResult != DISP_CHANGE_SUCCESSFUL)
+            return new RefreshRateChangeResult(false, false, current,
+                $"Não consegui validar {targetHz} Hz no monitor ({FormatChangeError(testResult)}).");
+
+        int applyResult = applyMode(targetHz);
+        if (applyResult != DISP_CHANGE_SUCCESSFUL)
+            return new RefreshRateChangeResult(false, false, current,
+                $"Não consegui mudar o monitor para {targetHz} Hz ({FormatChangeError(applyResult)}).");
+
+        return new RefreshRateChangeResult(true, true, targetHz);
+    }
+
+    internal static string FormatChangeError(int code) => code switch
+    {
+        DISP_CHANGE_RESTART => "exige reinicialização",
+        DISP_CHANGE_BADMODE => "modo não suportado",
+        DISP_CHANGE_NOTUPDATED => "configuração não gravada",
+        DISP_CHANGE_BADFLAGS => "parâmetro de sinalização inválido",
+        DISP_CHANGE_BADPARAM => "parâmetro inválido",
+        DISP_CHANGE_BADDUALVIEW => "incompatível com DualView",
+        DISP_CHANGE_FAILED => "o driver de vídeo recusou a mudança",
+        _ => $"código {code}",
+    };
+
+    private static DevModeW CreateDevMode() => new() { dmSize = (ushort)Marshal.SizeOf<DevModeW>() };
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe struct DevModeW
+    {
+        public fixed ushort dmDeviceName[32];
+        public ushort dmSpecVersion;
+        public ushort dmDriverVersion;
+        public ushort dmSize;
+        public ushort dmDriverExtra;
+        public uint dmFields;
+        public int dmPositionX;
+        public int dmPositionY;
+        public uint dmDisplayOrientation;
+        public uint dmDisplayFixedOutput;
+        public short dmColor;
+        public short dmDuplex;
+        public short dmYResolution;
+        public short dmTTOption;
+        public short dmCollate;
+        public fixed ushort dmFormName[32];
+        public ushort dmLogPixels;
+        public uint dmBitsPerPel;
+        public uint dmPelsWidth;
+        public uint dmPelsHeight;
+        public uint dmDisplayFlags;
+        public uint dmDisplayFrequency;
+        public uint dmICMMethod;
+        public uint dmICMIntent;
+        public uint dmMediaType;
+        public uint dmDitherType;
+        public uint dmReserved1;
+        public uint dmReserved2;
+        public uint dmPanningWidth;
+        public uint dmPanningHeight;
+    }
+
     [LibraryImport("user32.dll", EntryPoint = "PostMessageW")]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static partial bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+
+    [LibraryImport("user32.dll", EntryPoint = "EnumDisplaySettingsW", StringMarshalling = StringMarshalling.Utf16)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool EnumDisplaySettingsW(string? lpszDeviceName, uint iModeNum, ref DevModeW lpDevMode);
+
+    [LibraryImport("user32.dll", EntryPoint = "ChangeDisplaySettingsW")]
+    private static partial int ChangeDisplaySettingsW(ref DevModeW lpDevMode, uint dwFlags);
 }

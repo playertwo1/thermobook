@@ -15,6 +15,7 @@ internal sealed class QuickPanel : FloatingForm
     private readonly Button _background;
     private readonly Button _screen;
     private readonly Button _full;
+    private readonly Button _refreshRate;
     private readonly Label _modeCaption;
     private readonly ToolTip _tip = new();
     private readonly ContextMenuStrip? _backgroundMenu;
@@ -35,14 +36,15 @@ internal sealed class QuickPanel : FloatingForm
     protected override int RegionRadius => (int)Math.Round(14 * DeviceDpi / 96f);
     protected override Color? BorderColor => Theme.Border;
     internal ContextMenuStrip? BackgroundMenu => _backgroundMenu;
+    internal Button RefreshRateButton => _refreshRate;
 
-    public QuickPanel(Action<PowerMode> applyMode, Action toggleBackground, Action turnOffDisplay, Action openFull, Action openTools)
-        : this(applyMode, toggleBackground, enableBackground: null, disableBackground: null, turnOffDisplay, openFull, openTools) { }
+    public QuickPanel(Action<PowerMode> applyMode, Action toggleBackground, Action turnOffDisplay, Action openFull, Action openTools, Action? toggleRefreshRate = null)
+        : this(applyMode, toggleBackground, enableBackground: null, disableBackground: null, turnOffDisplay, openFull, openTools, toggleRefreshRate) { }
 
-    public QuickPanel(Action<PowerMode> applyMode, Action<TimeSpan?> enableBackground, Action disableBackground, Action turnOffDisplay, Action openFull, Action openTools)
-        : this(applyMode, toggleBackground: null, enableBackground, disableBackground, turnOffDisplay, openFull, openTools) { }
+    public QuickPanel(Action<PowerMode> applyMode, Action<TimeSpan?> enableBackground, Action disableBackground, Action turnOffDisplay, Action openFull, Action openTools, Action? toggleRefreshRate = null)
+        : this(applyMode, toggleBackground: null, enableBackground, disableBackground, turnOffDisplay, openFull, openTools, toggleRefreshRate) { }
 
-    private QuickPanel(Action<PowerMode> applyMode, Action? toggleBackground, Action<TimeSpan?>? enableBackground, Action? disableBackground, Action turnOffDisplay, Action openFull, Action openTools)
+    private QuickPanel(Action<PowerMode> applyMode, Action? toggleBackground, Action<TimeSpan?>? enableBackground, Action? disableBackground, Action turnOffDisplay, Action openFull, Action openTools, Action? toggleRefreshRate)
     {
         SuspendLayout();
         Text = "Painel rápido do ThermoBook";
@@ -70,12 +72,12 @@ internal sealed class QuickPanel : FloatingForm
             Dock = DockStyle.Fill,
             BackColor = Bg,
             ColumnCount = 3,
-            RowCount = 6,
+            RowCount = 7,
             Margin = Padding.Empty,
             Padding = Padding.Empty,
         };
         for (int c = 0; c < 3; c++) layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 33.3333f));
-        for (int r = 0; r < 6; r++) layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        for (int r = 0; r < 7; r++) layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
         int tabIndex = 0;
         _modeCaption = Caption("Modo de energia", new Padding(2, 0, 2, 4));
@@ -147,9 +149,19 @@ internal sealed class QuickPanel : FloatingForm
         layout.Controls.Add(_screen, 1, 4);
         layout.Controls.Add(tools, 2, 4);
 
+        const string refreshUnavailableTip = "Não foi possível ler a taxa de atualização do monitor.";
+        _refreshRate = MakeButton("Tela: -- Hz", new Size(0, 34), new Padding(2, 4, 2, 0), tabIndex++, _smallFont);
+        _refreshRate.Enabled = false;
+        _refreshRate.AccessibleDescription = refreshUnavailableTip;
+        _tip.SetToolTip(_refreshRate, refreshUnavailableTip);
+        if (toggleRefreshRate is not null)
+            _refreshRate.Click += (_, _) => toggleRefreshRate();
+        layout.Controls.Add(_refreshRate, 0, 5);
+        layout.SetColumnSpan(_refreshRate, 3);
+
         _full = MakeButton("Abrir painel completo", new Size(0, 36), new Padding(2, 6, 2, 0), tabIndex++);
         _full.Click += (_, _) => { Hide(); openFull(); };
-        layout.Controls.Add(_full, 0, 5);
+        layout.Controls.Add(_full, 0, 6);
         layout.SetColumnSpan(_full, 3);
 
         Controls.Add(layout);
@@ -159,6 +171,7 @@ internal sealed class QuickPanel : FloatingForm
             modeGrid[0..3],
             modeGrid[3..6],
             [_background, _screen, tools],
+            [_refreshRate],
             [_full],
         ];
         ResumeLayout(true);
@@ -282,6 +295,47 @@ internal sealed class QuickPanel : FloatingForm
         Theme.Highlight(_background, background);
     }
 
+    /// <summary>Formata o texto do botão de taxa de atualização no painel rápido.</summary>
+    internal static string FormatRefreshRateButtonText(RefreshRateInfo? info, bool autoActive)
+    {
+        if (info is not { } rates) return "Tela: -- Hz";
+        if (!rates.CanToggle) return $"Tela: {rates.CurrentHz} Hz (única)";
+        return autoActive ? $"Tela: {rates.CurrentHz} Hz · automático" : $"Tela: {rates.CurrentHz} Hz";
+    }
+
+    /// <summary>Atualiza o botão de taxa de atualização com o estado do monitor e do modo automático.</summary>
+    public void SetRefreshRate(RefreshRateInfo? info, bool autoActive = false)
+    {
+        _refreshRate.Text = FormatRefreshRateButtonText(info, autoActive);
+        if (info is not { } rates)
+        {
+            _refreshRate.Enabled = false;
+            const string tip = "Não foi possível ler a taxa de atualização do monitor.";
+            _refreshRate.AccessibleDescription = tip;
+            _tip.SetToolTip(_refreshRate, tip);
+            Theme.Highlight(_refreshRate, false);
+            return;
+        }
+
+        if (!rates.CanToggle)
+        {
+            _refreshRate.Enabled = false;
+            string tip = $"O monitor atual só suporta {rates.CurrentHz} Hz nesta resolução.";
+            _refreshRate.AccessibleDescription = tip;
+            _tip.SetToolTip(_refreshRate, tip);
+            Theme.Highlight(_refreshRate, false);
+            return;
+        }
+
+        _refreshRate.Enabled = true;
+        string toggleTip = autoActive
+            ? $"Alterna entre {rates.LowHz} Hz e {rates.HighHz} Hz (clique para mudar para {rates.ToggleTarget} Hz). Modo automático ativo."
+            : $"Alterna entre {rates.LowHz} Hz e {rates.HighHz} Hz (clique para mudar para {rates.ToggleTarget} Hz).";
+        _refreshRate.AccessibleDescription = toggleTip;
+        _tip.SetToolTip(_refreshRate, toggleTip);
+        Theme.Highlight(_refreshRate, rates.CurrentHz > rates.LowHz);
+    }
+
     /// <summary>Atualiza a contagem regressiva exibida no botão do segundo plano sem mexer nos outros botões.</summary>
     public void RefreshBackgroundCountdown(DateTime? nowUtc = null)
     {
@@ -365,14 +419,20 @@ internal sealed class QuickPanel : FloatingForm
         if (keyData == Keys.Escape) { Hide(); return true; }
         if (keyData is Keys.Left or Keys.Right or Keys.Up or Keys.Down)
         {
-            for (int r = 0; r < _navRows.Length; r++)
+            List<Button[]> activeRows = [];
+            foreach (var row in _navRows)
             {
-                int c = Array.IndexOf(_navRows[r], ActiveControl);
+                var enabled = Array.FindAll(row, b => b.Visible && b.Enabled);
+                if (enabled.Length > 0) activeRows.Add(enabled);
+            }
+            for (int r = 0; r < activeRows.Count; r++)
+            {
+                int c = Array.IndexOf(activeRows[r], ActiveControl);
                 if (c < 0) continue;
-                var lengths = new int[_navRows.Length];
-                for (int i = 0; i < _navRows.Length; i++) lengths[i] = _navRows[i].Length;
+                var lengths = new int[activeRows.Count];
+                for (int i = 0; i < activeRows.Count; i++) lengths[i] = activeRows[i].Length;
                 var (nr, nc) = NavigateGrid(r, c, lengths, keyData);
-                var target = _navRows[nr][nc];
+                var target = activeRows[nr][nc];
                 ActiveControl = target;
                 target.Focus();
                 return true;
