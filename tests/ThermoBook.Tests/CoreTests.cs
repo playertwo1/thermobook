@@ -150,6 +150,20 @@ public class SettingsStoreTests
     }
 
     [Fact]
+    public void ShowModeOsd_padrao_e_true_quando_omitido_no_json_e_persiste_false()
+    {
+        var path = TempFile();
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        File.WriteAllText(path, """{ "Profile": "Frio" }""");
+        var loaded = new SettingsStore(path).Load();
+        Assert.True(loaded.ShowModeOsd);
+
+        var store = new SettingsStore(TempFile());
+        store.Save(new Settings(ShowModeOsd: false));
+        Assert.False(store.Load().ShowModeOsd);
+    }
+
+    [Fact]
     public void Overwrite_is_atomic_and_leaves_no_temp_files()
     {
         var dir = Path.Combine(Path.GetTempPath(), "thermobook-tests", Guid.NewGuid().ToString("N"));
@@ -1085,6 +1099,24 @@ public class SettingsPageTests
 
         var s = salvas[^1];
         Assert.Equal(new Settings(ShowPill: false, AutoCool: true, AlertCelsius: 85, AlertSeconds: 45), s);
+    }
+
+    [Fact]
+    public void ModeOsd_sincroniza_e_altera_ShowModeOsd()
+    {
+        List<Settings> salvas = [];
+        using var pagina = Pagina(salvas);
+        Assert.True(pagina.ModeOsd.Checked);
+
+        pagina.Show(new Settings(ShowModeOsd: false), startup: false);
+        Assert.Empty(salvas);
+        Assert.False(pagina.ModeOsd.Checked);
+
+        pagina.ModeOsd.Checked = true;
+        Assert.True(salvas[^1].ShowModeOsd);
+
+        pagina.ModeOsd.Checked = false;
+        Assert.False(salvas[^1].ShowModeOsd);
     }
 
     [Theory]
@@ -11072,6 +11104,80 @@ public class QuickPanelModesMonitorUiStateTests
         PaintToBitmap(form.TempGraph);
     }
 }
+
+public class ModeToastFormTests
+{
+    private static void PaintToast(ModeToastForm toast)
+    {
+        int w = Math.Max(1, toast.Width);
+        int h = Math.Max(1, toast.Height);
+        using var bmp = new Bitmap(w, h);
+        toast.DrawToBitmap(bmp, new Rectangle(0, 0, w, h));
+    }
+
+    [Fact]
+    public void CreateParams_inclui_WS_EX_NOACTIVATE_e_WS_EX_TRANSPARENT()
+    {
+        using var toast = new ModeToastForm();
+        int exStyle = toast.WindowCreateParams.ExStyle;
+        Assert.Equal(ModeToastForm.WsExToolWindow, exStyle & ModeToastForm.WsExToolWindow);
+        Assert.Equal(ModeToastForm.WsExNoActivate, exStyle & ModeToastForm.WsExNoActivate);
+        Assert.Equal(ModeToastForm.WsExTransparent, exStyle & ModeToastForm.WsExTransparent);
+        Assert.Equal(ModeToastForm.DefaultDurationMs, toast.DismissIntervalMs);
+    }
+
+    [Fact]
+    public void ShowMode_atualiza_texto_reinicia_temporizador_e_repinta_sem_erro()
+    {
+        using var toast = new ModeToastForm();
+
+        toast.ShowMode("Frio", isAuto: false);
+        Assert.True(toast.Visible);
+        Assert.Equal("Frio", toast.ModeName);
+        Assert.False(toast.IsAuto);
+        Assert.True(toast.IsDismissTimerRunning);
+        Assert.Equal(1, toast.TimerRestartCount);
+        PaintToast(toast);
+
+        // Atualizações rápidas substituem o texto no lugar e reiniciam o temporizador.
+        toast.ShowMode("Equilibrado", isAuto: true);
+        Assert.True(toast.Visible);
+        Assert.Equal("Equilibrado", toast.ModeName);
+        Assert.True(toast.IsAuto);
+        Assert.True(toast.IsDismissTimerRunning);
+        Assert.Equal(2, toast.TimerRestartCount);
+        PaintToast(toast);
+
+        toast.ShowMode("Máximo", isAuto: false);
+        Assert.True(toast.Visible);
+        Assert.Equal("Máximo", toast.ModeName);
+        Assert.False(toast.IsAuto);
+        Assert.True(toast.IsDismissTimerRunning);
+        Assert.Equal(3, toast.TimerRestartCount);
+        PaintToast(toast);
+
+        toast.TriggerDismissTick();
+        Assert.False(toast.Visible);
+        Assert.False(toast.IsDismissTimerRunning);
+    }
+
+    [Fact]
+    public void ShowMode_apos_Dispose_ou_texto_vazio_e_no_op()
+    {
+        var toast = new ModeToastForm();
+        toast.ShowMode("");
+        toast.ShowMode("   ");
+        Assert.False(toast.Visible);
+        Assert.False(toast.IsDismissTimerRunning);
+        Assert.Equal(0, toast.TimerRestartCount);
+
+        toast.Dispose();
+        toast.ShowMode("Alto", isAuto: true);
+        toast.HideToast();
+        toast.TriggerDismissTick();
+    }
+}
+
 
 
 
