@@ -3,6 +3,14 @@ using ThermoBook.Services;
 
 namespace ThermoBook;
 
+/// <summary>Tipo do balão ativo na bandeja para rotear cliques sem acionar ações antigas.</summary>
+internal enum TrayBalloonKind
+{
+    None,
+    OverheatAlert,
+    UpdateAvailable,
+}
+
 /// <summary>Estados visuais da seção de atualizações na aba Configurações.</summary>
 internal enum UpdateUiKind
 {
@@ -81,7 +89,7 @@ internal sealed class TrayApp : ApplicationContext
     private bool _powerReadFailed;
     private readonly UiTickScheduler _tickScheduler = new(Environment.TickCount64);
     private bool _menuOpen;
-    private bool _alertBalloonShown; // o clique no balão só troca de perfil se o balão for o do alerta
+    private TrayBalloonKind _activeBalloon = TrayBalloonKind.None;
     private readonly AutoMode _auto = new();
     private readonly System.Threading.Timer _processTimer;
     private bool _processTimerActive;
@@ -95,7 +103,6 @@ internal sealed class TrayApp : ApplicationContext
     private long _updateCheckGeneration;
     private CancellationTokenSource? _updateCheckCts;
     private Task _installTask = Task.CompletedTask;
-    private bool _updateBalloonShown;
     private volatile bool _installing;
     private readonly HistoryWriter _history = new(HistoryWriter.DefaultDir);
     private readonly CancellationTokenSource _shutdown = new();
@@ -156,6 +163,7 @@ internal sealed class TrayApp : ApplicationContext
         _quick = new QuickPanel(m => ApplyMode(m), duration => SetBackground(enable: true, duration), () => SetBackground(enable: false),
             DisplayService.TurnOff, () => ShowPanel(), () => ShowPanel(PanelTab.Tools), ToggleRefreshRate);
         _quick.DpiChanged += (_, _) => { if (_quick.Visible) PositionQuickPanel(); };
+        _quick.VisibleChanged += OnQuickVisibilityChanged;
         _pill.Clicked += ToggleQuickPanel;
         _pill.Restore(_settings.PillMonitor, _settings.PillPositions);
         _pill.PlacementChanged += (key, pos) =>
@@ -233,11 +241,8 @@ internal sealed class TrayApp : ApplicationContext
         {
             if (e.Button == MouseButtons.Left) ShowPanel();
         };
-        _tray.BalloonTipClicked += (_, _) =>
-        {
-            if (_alertBalloonShown) ApplyMode(Cold);
-            else if (_updateBalloonShown) StartInstallUpdate();
-        };
+        _tray.BalloonTipClicked += (_, _) => OnBalloonTipClicked();
+        _tray.BalloonTipClosed += (_, _) => OnBalloonTipClosed();
 
         _backgroundExpiryTimer = new System.Threading.Timer(_ => OnBackgroundExpiryTimer(), null, Timeout.Infinite, Timeout.Infinite);
         _modeState.Changed += OnModeStateChanged; // antes da primeira leitura: todas as janelas recebem o estado inicial
@@ -270,9 +275,32 @@ internal sealed class TrayApp : ApplicationContext
 
     private SystemActivityMode ActivityMode => _activityMonitor?.Mode ?? SystemActivityMode.Active;
 
-    private bool IsAnyUiVisible =>
-        ActivityMode == SystemActivityMode.Active
-        && ((_panel.Visible && _panel.WindowState != FormWindowState.Minimized) || _pill.Visible || _flyout.IsActive || _menuOpen);
+    private bool IsAnyUiVisible => ComputeAnyUiVisible(
+        ActivityMode,
+        _panel.Visible,
+        _panel.WindowState,
+        _pill.Visible,
+        _flyout.IsActive,
+        _menuOpen,
+        _quick.Visible);
+
+    /// <summary>Indica se alguma superfície visível do app exige cadência ativa enquanto o sistema está ativo.</summary>
+    internal static bool ComputeAnyUiVisible(
+        SystemActivityMode activityMode,
+        bool panelVisible,
+        FormWindowState panelWindowState,
+        bool pillVisible,
+        bool flyoutActive,
+        bool menuOpen,
+        bool quickVisible) =>
+        activityMode == SystemActivityMode.Active
+        && ((panelVisible && panelWindowState != FormWindowState.Minimized)
+            || pillVisible
+            || flyoutActive
+            || menuOpen
+            || quickVisible);
+
+    private void OnQuickVisibilityChanged(object? sender, EventArgs e) => SyncSensorPolling();
 
     private SensorDemand CurrentSensorDemand =>
         ActivityMode != SystemActivityMode.Active
@@ -891,9 +919,7 @@ internal sealed class TrayApp : ApplicationContext
         if (applied.SettingsChanged) SaveSettings(applied.NextSettings);
         ShowUpdate();
         if (!applied.NotifyBalloon || _update is not { } info || IsExiting) return;
-        _alertBalloonShown = false;
-        _updateBalloonShown = true;
-        _tray.ShowBalloonTip(10_000, "ThermoBook: atualização disponível", $"A versão {info.Version} saiu. Clique aqui para atualizar.", ToolTipIcon.Info);
+        ShowBalloon(TrayBalloonKind.UpdateAvailable, 10_000, "ThermoBook: atualização disponível", $"A versão {info.Version} saiu. Clique aqui para atualizar.", ToolTipIcon.Info);
     }
 
     /// <summary>Menu e aba Configurações refletem o estado atual de atualização.</summary>
@@ -946,8 +972,7 @@ internal sealed class TrayApp : ApplicationContext
             {
                 _updateState = UpdateUiState.Downloading(info, 0);
                 ShowUpdate();
-                _tray.ShowBalloonTip(5000, "ThermoBook", "Baixando a atualização...", ToolTipIcon.Info);
-                _updateBalloonShown = false;
+                ShowBalloon(TrayBalloonKind.None, 5000, "ThermoBook", "Baixando a atualização...", ToolTipIcon.Info);
             },
             downloadAsync: (upd, token) => UpdateInstaller.DownloadAsync(upd, UpdateInstaller.DefaultDir, progress: progress, cancel: token),
             startInstaller: path => UpdateInstaller.Start(path),
@@ -1299,19 +1324,56 @@ internal sealed class TrayApp : ApplicationContext
         return new TickDispatch(updateIcon, pushPanel, pushPill, updateFlyout, UpdateFlyoutError: false);
     }
 
+    /// <summary>Define o texto e o tipo acionável do balão de temperatura alta.</summary>
+    internal static (TrayBalloonKind Kind, string Text) PrepareOverheatBalloon(double celsius, int alertSeconds, bool turboOn, bool autoCooled)
+    {
+        string text = $"Está em {celsius:0} °C há mais de {alertSeconds} s.";
+        if (autoCooled)
+            return (TrayBalloonKind.None, text + " Troquei para o perfil Frio.");
+        if (turboOn)
+            return (TrayBalloonKind.OverheatAlert, text + " Clique aqui para trocar para o perfil Frio.");
+        return (TrayBalloonKind.None, text);
+    }
+
+    /// <summary>Consome o tipo do balão ativo no clique e o limpa imediatamente para evitar reuso.</summary>
+    internal static TrayBalloonKind ConsumeBalloonClick(ref TrayBalloonKind activeBalloon)
+    {
+        var kind = activeBalloon;
+        activeBalloon = TrayBalloonKind.None;
+        return kind;
+    }
+
+    /// <summary>Limpa o tipo do balão ativo ao fechar ou substituir um aviso na bandeja.</summary>
+    internal static void ClearBalloon(ref TrayBalloonKind activeBalloon) =>
+        activeBalloon = TrayBalloonKind.None;
+
+    private void ShowBalloon(TrayBalloonKind kind, int timeout, string title, string text, ToolTipIcon icon)
+    {
+        _activeBalloon = kind;
+        _tray.ShowBalloonTip(timeout, title, text, icon);
+    }
+
+    private void OnBalloonTipClicked()
+    {
+        switch (ConsumeBalloonClick(ref _activeBalloon))
+        {
+            case TrayBalloonKind.OverheatAlert:
+                ApplyMode(Cold);
+                break;
+            case TrayBalloonKind.UpdateAvailable:
+                StartInstallUpdate();
+                break;
+        }
+    }
+
+    private void OnBalloonTipClosed() => ClearBalloon(ref _activeBalloon);
+
     private void OnOverheat(double celsius)
     {
-        string text = $"Está em {celsius:0} °C há mais de {_settings.AlertSeconds} s.";
         bool turboOn = _turbo is > 0; // Frio e Silencioso já estão com o turbo desligado
-        _alertBalloonShown = false;
-        if (turboOn && _settings.AutoCool && ApplyMode(Cold))
-            text += " Troquei para o perfil Frio.";
-        else if (turboOn)
-        {
-            text += " Clique aqui para trocar para o perfil Frio.";
-            _alertBalloonShown = true;
-        }
-        _tray.ShowBalloonTip(10_000, "ThermoBook: temperatura alta", text, ToolTipIcon.Warning);
+        bool autoCooled = turboOn && _settings.AutoCool && ApplyMode(Cold);
+        var (kind, text) = PrepareOverheatBalloon(celsius, _settings.AlertSeconds, turboOn, autoCooled);
+        ShowBalloon(kind, 10_000, "ThermoBook: temperatura alta", text, ToolTipIcon.Warning);
     }
 
     private void UpdateIcon(bool force, Snapshot? snapshot = null)
@@ -1387,9 +1449,7 @@ internal sealed class TrayApp : ApplicationContext
     private void ShowError(string message)
     {
         if (IsExiting || _panel.IsDisposed) return;
-        _alertBalloonShown = false;
-        _updateBalloonShown = false;
-        _tray.ShowBalloonTip(5000, "ThermoBook", message, ToolTipIcon.Error);
+        ShowBalloon(TrayBalloonKind.None, 5000, "ThermoBook", message, ToolTipIcon.Error);
     }
 
     protected override void ExitThreadCore()
@@ -1422,6 +1482,7 @@ internal sealed class TrayApp : ApplicationContext
         _tray.Visible = false;
         _tray.Dispose();
         _panel.Dispose();
+        _quick.VisibleChanged -= OnQuickVisibilityChanged;
         _quick.Dispose();
         _modeToast.Dispose();
         _flyout.ActivityChanged -= SyncSensorPolling;
