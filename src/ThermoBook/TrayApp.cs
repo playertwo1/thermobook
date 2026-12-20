@@ -66,6 +66,7 @@ internal sealed class TrayApp : ApplicationContext
     private readonly PillForm _pill = new();
     private readonly PillFlyout _flyout;
     private readonly QuickPanel _quick;
+    private readonly ModeToastForm _modeToast = new();
     private readonly ModeStore _modeState = new();
     private bool _fullscreenApp;
     private readonly SystemActivityMonitor _activityMonitor;
@@ -119,7 +120,12 @@ internal sealed class TrayApp : ApplicationContext
             : null;
         var tools = new ToolsPage(new(_settings.TweakBackup ?? []), b => SaveSettings(_settings with { TweakBackup = b }),
             getSchedule: () => _settings.CleanupAuto, setSchedule: s => SaveSettings(_settings with { CleanupAuto = s }));
-        _settingsPage = new SettingsPage(ChangeSettings, SetStartup, StartInstallUpdate, () => StartUpdateCheck(manual: true, supersede: true));
+        _settingsPage = new SettingsPage(
+            edit => ChangeSettings(edit),
+            SetStartup,
+            StartInstallUpdate,
+            () => StartUpdateCheck(manual: true, supersede: true),
+            applyHotkey: (action, edit) => ChangeSettings(edit, action));
         _updateState = InitialUpdateState(_settings, DateTime.Now, Application.ProductVersion);
         _panel = new MainForm(m => ApplyMode(m), (turbo, limit) => ApplyPower(turbo, limit), openFan, tools, _settingsPage);
         _panel.MonitorVisibilityChanged += SyncSensorPolling;
@@ -478,7 +484,14 @@ internal sealed class TrayApp : ApplicationContext
     {
         if (IsExiting || _panel.IsDisposed) return;
         var current = _modeState.State is { } state ? state.Mode : PowerService.Current();
-        ApplyMode(NextPowerMode(current));
+        var next = NextPowerMode(current);
+        if (ApplyMode(next)) ShowModeToast(next, isAuto: false);
+    }
+
+    private void ShowModeToast(PowerMode mode, bool isAuto)
+    {
+        if (IsExiting || _modeToast.IsDisposed || !_settings.ShowModeOsd) return;
+        _modeToast.ShowMode(mode.Name, isAuto);
     }
 
     private bool ApplyMode(PowerMode mode) => Apply(mode.Name, () => PowerService.Apply(mode), mode.Name);
@@ -505,11 +518,11 @@ internal sealed class TrayApp : ApplicationContext
     }
 
     /// <summary>Única porta para mudar configurações (aba Configurações e menu da bandeja). Devolve o erro para mostrar, ou null.</summary>
-    private string? ChangeSettings(Func<Settings, Settings> edit)
+    private string? ChangeSettings(Func<Settings, Settings> edit, HotkeyAction? retryHotkey = null)
     {
         var previous = _settings;
         var next = edit(previous);
-        var (resolved, error) = ReconcileHotkeys(previous, next, _hotkeyWindow.Register);
+        var (resolved, error) = ReconcileHotkeys(previous, next, _hotkeyWindow.Register, _hotkeyWindow.IsRegistered, retryHotkey);
         next = resolved;
         if (next.AlertCelsius != previous.AlertCelsius || next.AlertSeconds != previous.AlertSeconds)
             _alert = new TempAlert(next.AlertCelsius, TimeSpan.FromSeconds(next.AlertSeconds));
@@ -520,6 +533,7 @@ internal sealed class TrayApp : ApplicationContext
         _update = updateChange.NextUpdate;
         _updateState = updateChange.NextUiState;
         SaveSettings(next);
+        if (!next.ShowModeOsd) _modeToast.HideToast();
         SyncBackgroundTimers();
         UpdatePillVisibility();
         SyncSensorPolling();
@@ -1054,7 +1068,10 @@ internal sealed class TrayApp : ApplicationContext
         bool hot = _settings.AutoCool && _alert.Active;
         var before = _auto.Wanted;
         var mode = _auto.Decide(_settings.Auto, onAc, hot, _running);
-        if (mode is not null && _modeState.State?.Mode != mode) ApplyMode(mode);
+        if (mode is not null && _modeState.State?.Mode != mode)
+        {
+            if (ApplyMode(mode)) ShowModeToast(mode, isAuto: true);
+        }
         else if (_auto.Wanted != before) RefreshPowerState(); // só o selo "automático" muda
     }
 
@@ -1322,6 +1339,7 @@ internal sealed class TrayApp : ApplicationContext
         _tray.Dispose();
         _panel.Dispose();
         _quick.Dispose();
+        _modeToast.Dispose();
         _flyout.ActivityChanged -= SyncSensorPolling;
         _flyout.Dispose();
         _pill.Dispose();
@@ -1381,47 +1399,148 @@ internal sealed class TrayApp : ApplicationContext
         };
     }
 
-    /// <summary>Valida colisões entre os três atalhos, registra apenas os alterados e reverte só o que falhar.</summary>
+    private readonly record struct PendingHotkeyUpdate(HotkeySlot Slot, string OldText, string NewText, bool WasLive);
+
+    /// <summary>Valida colisões com base no estado vivo, libera os atalhos atualizados antes de registrar os novos e verifica o rollback.</summary>
     internal static (Settings Resolved, string? Error) ReconcileHotkeys(
         Settings previous,
         Settings next,
-        Func<HotkeyAction, string?, bool> register)
+        Func<HotkeyAction, string?, bool> register,
+        Func<HotkeyAction, bool>? isRegistered = null,
+        HotkeyAction? retryAction = null)
     {
         var resolved = next;
         List<string> errors = [];
+        List<PendingHotkeyUpdate> pending = [];
+        List<(HotkeySlot Slot, string Binding)> activeUnchanged = [];
+        List<HotkeySlot> inactiveUnchanged = [];
 
         foreach (var slot in HotkeySlots)
         {
             string oldText = slot.Get(previous) ?? "";
             string newText = slot.Get(next) ?? "";
-            if (newText == oldText) continue;
+            bool wasLive = isRegistered is not null
+                ? isRegistered(slot.Action)
+                : !string.IsNullOrWhiteSpace(oldText);
+            bool isRetry = retryAction == slot.Action && !string.IsNullOrWhiteSpace(newText) && !wasLive;
 
-            HotkeySlot? collision = null;
-            if (!string.IsNullOrWhiteSpace(newText))
+            if (newText != oldText || isRetry)
             {
-                foreach (var other in HotkeySlots)
+                pending.Add(new PendingHotkeyUpdate(slot, oldText, newText, wasLive));
+            }
+            else if (wasLive && !string.IsNullOrWhiteSpace(oldText))
+            {
+                activeUnchanged.Add((slot, oldText));
+            }
+            else
+            {
+                inactiveUnchanged.Add(slot);
+            }
+        }
+
+        // Valida colisões até estabilizar: se um atalho rejeitado mantém o anterior ativo, outro atualizado que tente tomá-lo também colide.
+        bool changed;
+        do
+        {
+            changed = false;
+            List<PendingHotkeyUpdate> validated = [];
+
+            foreach (var entry in pending)
+            {
+                HotkeySlot? collision = null;
+                if (!string.IsNullOrWhiteSpace(entry.NewText))
                 {
-                    if (other.Action == slot.Action) continue;
-                    if (HotkeyService.SameBinding(newText, other.Get(resolved)))
+                    foreach (var (otherSlot, otherBinding) in activeUnchanged)
                     {
-                        collision = other;
-                        break;
+                        if (HotkeyService.SameBinding(entry.NewText, otherBinding))
+                        {
+                            collision = otherSlot;
+                            break;
+                        }
+                    }
+
+                    if (collision is null)
+                    {
+                        foreach (var other in validated)
+                        {
+                            if (!string.IsNullOrWhiteSpace(other.NewText)
+                                && HotkeyService.SameBinding(entry.NewText, other.NewText))
+                            {
+                                collision = other.Slot;
+                                break;
+                            }
+                        }
                     }
                 }
+
+                if (collision is { } collidedSlot)
+                {
+                    if (entry.WasLive && !string.IsNullOrWhiteSpace(entry.OldText))
+                    {
+                        resolved = entry.Slot.Set(resolved, entry.OldText);
+                        activeUnchanged.Add((entry.Slot, entry.OldText));
+                        errors.Add($"O atalho {entry.NewText} já está em uso em \"{collidedSlot.Label}\". Ficou o atalho anterior.");
+                    }
+                    else
+                    {
+                        resolved = entry.Slot.Set(resolved, "");
+                        errors.Add($"O atalho {entry.NewText} já está em uso em \"{collidedSlot.Label}\". O atalho ficou desativado.");
+                    }
+                    changed = true;
+                    continue;
+                }
+
+                validated.Add(entry);
             }
 
-            if (collision is { } otherSlot)
+            pending = validated;
+        }
+        while (changed);
+
+        // Fase 1: libera todos os atalhos atualizados antes de registrar os novos (permite troca entre dois slots sem autoconflito).
+        foreach (var entry in pending)
+        {
+            if (entry.WasLive || string.IsNullOrWhiteSpace(entry.NewText))
+                register(entry.Slot.Action, "");
+        }
+
+        // Fase 2: registra os novos atalhos e verifica o resultado do rollback em caso de falha.
+        List<string> registeredInPass = [];
+        foreach (var entry in pending)
+        {
+            if (string.IsNullOrWhiteSpace(entry.NewText)) continue;
+
+            if (register(entry.Slot.Action, entry.NewText))
             {
-                resolved = slot.Set(resolved, oldText);
-                errors.Add($"O atalho {newText} já está em uso em \"{otherSlot.Label}\". Ficou o atalho anterior.");
+                registeredInPass.Add(entry.NewText);
+                foreach (var staleSlot in inactiveUnchanged)
+                {
+                    if (HotkeyService.SameBinding(staleSlot.Get(resolved), entry.NewText))
+                        resolved = staleSlot.Set(resolved, "");
+                }
                 continue;
             }
 
-            if (!register(slot.Action, newText))
+            if (entry.WasLive && !string.IsNullOrWhiteSpace(entry.OldText))
             {
-                resolved = slot.Set(resolved, oldText);
-                register(slot.Action, oldText);
-                errors.Add($"Não consegui registrar {newText} (já em uso por outro programa). Ficou o atalho anterior.");
+                bool oldTakenByOther = registeredInPass.Any(b => HotkeyService.SameBinding(b, entry.OldText));
+                bool rolledBack = !oldTakenByOther && register(entry.Slot.Action, entry.OldText);
+                if (rolledBack)
+                {
+                    resolved = entry.Slot.Set(resolved, entry.OldText);
+                    registeredInPass.Add(entry.OldText);
+                    errors.Add($"Não consegui registrar {entry.NewText} (já em uso por outro programa). Ficou o atalho anterior.");
+                }
+                else
+                {
+                    resolved = entry.Slot.Set(resolved, "");
+                    errors.Add($"Não consegui registrar {entry.NewText} nem restaurar o atalho anterior ({entry.OldText}). O atalho ficou desativado.");
+                }
+            }
+            else
+            {
+                resolved = entry.Slot.Set(resolved, "");
+                errors.Add($"Não consegui registrar {entry.NewText} (já em uso por outro programa). O atalho ficou desativado.");
             }
         }
 
@@ -1440,6 +1559,9 @@ internal sealed class TrayApp : ApplicationContext
             _handlers = handlers;
             CreateHandle(new CreateParams());
         }
+
+        /// <summary>Indica se o atalho da ação está registrado no sistema.</summary>
+        public bool IsRegistered(HotkeyAction action) => _registered.Contains(action);
 
         /// <summary>Troca o atalho de uma ação (solta o anterior). Vazio só solta e conta como sucesso.</summary>
         public bool Register(HotkeyAction action, string? text)

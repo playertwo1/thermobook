@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -561,59 +562,12 @@ internal sealed class IncrementalHistoryReader
         _lastSnapshot = null;
         _reloadGeneration++;
 
-        bool needsSort = false;
-        DateTime lastTime = DateTime.MinValue;
-        long totalBytes = 0;
-        int totalLines = 0;
-        List<HistoryReadError>? errors = null;
-
-        for (var day = from.Date; day <= now.Date; day = day.AddDays(1))
-        {
-            string path = HistoryReader.PathFor(_dir, day);
-            DateTime writeUtc = TryGetLastWriteTimeUtc(path);
-            bool ok = HistoryReader.StreamFile(
-                path,
-                startOffset: 0,
-                from,
-                now,
-                _appendPoint,
-                ref _byteBuf,
-                ref _lineBuf,
-                ref _charBuf,
-                ref lastTime,
-                ref needsSort,
-                out long newOffset,
-                out long fileLength,
-                out long bytesRead,
-                out int linesParsed,
-                out bool hasFuturePoints,
-                out bool opened,
-                out var error);
-
-            totalBytes += bytesRead;
-            totalLines += linesParsed;
-
-            if (error is not null)
-                (errors ??= []).Add(error);
-
-            if (ok && opened)
-            {
-                _files[day] = new FileCursor
-                {
-                    Offset = newOffset,
-                    LastLength = fileLength,
-                    LastWriteUtc = writeUtc,
-                    HasFuturePoints = hasFuturePoints,
-                };
-            }
-        }
+        var (needsSort, errors) = StreamDaysLocked(from, now, useExistingCursors: false);
 
         if (needsSort && _count > 1)
             Array.Sort(_buffer, _head, _count, HistoryPointTimeComparer.Instance);
 
-        LastRefreshBytesRead = totalBytes;
-        LastRefreshLinesParsed = totalLines;
-        return errors is null ? [] : errors;
+        return errors;
     }
 
     private IReadOnlyList<HistoryReadError> IncrementalRefreshLocked(DateTime from, DateTime now)
@@ -638,6 +592,30 @@ internal sealed class IncrementalHistoryReader
         }
         _baseIndex += evicted;
 
+        var (needsSort, errors) = StreamDaysLocked(from, now, useExistingCursors: true);
+
+        if (needsSort && _count > 1)
+        {
+            // Ordenar in-place corromperia snapshots anteriores já publicados; copia para novo buffer antes de ordenar.
+            if (_hasPublishedBuffer)
+            {
+                var next = new HistoryPoint[Math.Max(InitialBufferCapacity, _count * 2)];
+                Array.Copy(_buffer, _head, next, 0, _count);
+                _buffer = next;
+                _head = 0;
+                _hasPublishedBuffer = false;
+            }
+            Array.Sort(_buffer, _head, _count, HistoryPointTimeComparer.Instance);
+            _baseIndex = 0;
+            _reloadGeneration++;
+            _lastSnapshot = null;
+        }
+
+        return errors;
+    }
+
+    private (bool NeedsSort, IReadOnlyList<HistoryReadError> Errors) StreamDaysLocked(DateTime from, DateTime now, bool useExistingCursors)
+    {
         bool needsSort = false;
         DateTime lastTime = _count > 0 ? _buffer[_head + _count - 1].Time : DateTime.MinValue;
         long totalBytes = 0;
@@ -647,8 +625,9 @@ internal sealed class IncrementalHistoryReader
         for (var day = from.Date; day <= now.Date; day = day.AddDays(1))
         {
             string path = HistoryReader.PathFor(_dir, day);
-            bool hasCursor = _files.TryGetValue(day, out var cursor);
-            long startOffset = hasCursor ? cursor.Offset : 0;
+            long startOffset = useExistingCursors && _files.TryGetValue(day, out var cursor)
+                ? cursor.Offset
+                : 0;
 
             DateTime writeUtc = TryGetLastWriteTimeUtc(path);
             bool ok = HistoryReader.StreamFile(
@@ -688,26 +667,9 @@ internal sealed class IncrementalHistoryReader
             }
         }
 
-        if (needsSort && _count > 1)
-        {
-            // Ordenar in-place corromperia snapshots anteriores já publicados; copia para novo buffer antes de ordenar.
-            if (_hasPublishedBuffer)
-            {
-                var next = new HistoryPoint[Math.Max(InitialBufferCapacity, _count * 2)];
-                Array.Copy(_buffer, _head, next, 0, _count);
-                _buffer = next;
-                _head = 0;
-                _hasPublishedBuffer = false;
-            }
-            Array.Sort(_buffer, _head, _count, HistoryPointTimeComparer.Instance);
-            _baseIndex = 0;
-            _reloadGeneration++;
-            _lastSnapshot = null;
-        }
-
         LastRefreshBytesRead = totalBytes;
         LastRefreshLinesParsed = totalLines;
-        return errors is null ? [] : errors;
+        return (needsSort, errors is null ? [] : errors);
     }
 
     private void AppendPointLocked(HistoryPoint point)
@@ -1242,6 +1204,7 @@ internal sealed partial class HistoryWriter : IDisposable
     {
         if (_workerThread is null && !_disposed)
         {
+            Interlocked.Exchange(ref _cleanupState, 0);
             var thread = new Thread(WorkerLoop)
             {
                 IsBackground = true,
@@ -1268,112 +1231,170 @@ internal sealed partial class HistoryWriter : IDisposable
     {
         var ct = _cts.Token;
         var waitHandles = new WaitHandle[] { ct.WaitHandle, _signal };
+        List<TaskCompletionSource<bool>>? activeFlushWaiters = null;
         try
         {
             while (!ct.IsCancellationRequested)
             {
                 DateTime? pruneDate = null;
                 List<(DateTime Minute, string Line)>? batch = null;
-                List<TaskCompletionSource<bool>>? activeFlushWaiters = null;
+                activeFlushWaiters = null;
                 TimeSpan? waitDelay = null;
 
-                lock (_gate)
+                try
                 {
-                    var now = _timeProvider.GetUtcNow();
-
-                    if (_pendingPruneDate is { } pd)
-                    {
-                        pruneDate = pd;
-                        _pendingPruneDate = null;
-                        _writing = true;
-                        _isIdle = false;
-                    }
-                    else if (_pending.Count > 0 && (_flushRequested || _nextRetryAt is null || now >= _nextRetryAt.Value))
-                    {
-                        batch = [.. _pending];
-                        _pending.Clear();
-                        if (_flushWaiters.Count > 0)
-                        {
-                            activeFlushWaiters = [.. _flushWaiters];
-                            _flushWaiters.Clear();
-                        }
-                        _flushRequested = false;
-                        _writing = true;
-                        _isIdle = false;
-                    }
-                    else
-                    {
-                        if (_pending.Count == 0 && _flushWaiters.Count > 0)
-                        {
-                            activeFlushWaiters = [.. _flushWaiters];
-                            _flushWaiters.Clear();
-                            _flushRequested = false;
-                        }
-
-                        if (_pending.Count > 0 && _nextRetryAt is { } retryAt)
-                        {
-                            var remaining = retryAt - now;
-                            waitDelay = remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero;
-                        }
-                    }
-                }
-
-                if (pruneDate is { } dateToPrune)
-                {
-                    _pruneDay(dateToPrune);
-                    lock (_gate) _writing = false;
-                    continue;
-                }
-
-                if (batch is not null)
-                {
-                    var (failed, batchError) = WriteBatch(batch);
-                    List<TaskCompletionSource<bool>>? extraFlushWaiters = null;
-                    HistoryWriteStatus? statusToNotify;
-
                     lock (_gate)
                     {
-                        _writing = false;
-                        if (failed.Count > 0)
+                        var now = _timeProvider.GetUtcNow();
+
+                        if (_pendingPruneDate is { } pd)
                         {
-                            _pending.InsertRange(0, failed);
-                            TrimPendingLocked();
-                            _lastWriteError = batchError ?? "Falha ao gravar o arquivo de histórico.";
-                            _backoff = NextBackoff(_backoff);
-                            _nextRetryAt = _timeProvider.GetUtcNow() + _backoff;
+                            pruneDate = pd;
+                            _pendingPruneDate = null;
+                            _writing = true;
+                            _isIdle = false;
+                        }
+                        else if (_pending.Count > 0 && (_flushRequested || _nextRetryAt is null || now >= _nextRetryAt.Value))
+                        {
+                            batch = [.. _pending];
+                            _pending.Clear();
+                            if (_flushWaiters.Count > 0)
+                            {
+                                activeFlushWaiters = [.. _flushWaiters];
+                                _flushWaiters.Clear();
+                            }
+                            _flushRequested = false;
+                            _writing = true;
+                            _isIdle = false;
                         }
                         else
                         {
-                            _lastWriteError = null;
-                            _droppedRows = 0;
-                            _backoff = TimeSpan.Zero;
-                            _nextRetryAt = null;
                             if (_pending.Count == 0 && _flushWaiters.Count > 0)
                             {
-                                extraFlushWaiters = [.. _flushWaiters];
+                                activeFlushWaiters = [.. _flushWaiters];
                                 _flushWaiters.Clear();
                                 _flushRequested = false;
                             }
+
+                            if (_pending.Count > 0 && _nextRetryAt is { } retryAt)
+                            {
+                                var remaining = retryAt - now;
+                                waitDelay = remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero;
+                            }
                         }
-                        statusToNotify = UpdateWriteStatusLocked();
                     }
 
-                    NotifyWriteStatus(statusToNotify);
+                    if (pruneDate is { } dateToPrune)
+                    {
+                        try
+                        {
+                            _pruneDay(dateToPrune);
+                        }
+                        catch (Exception ex) when (!IsFatal(ex))
+                        {
+                            Debug.WriteLine(ex);
+                        }
+                        finally
+                        {
+                            lock (_gate) _writing = false;
+                        }
+                        continue;
+                    }
+
+                    if (batch is not null)
+                    {
+                        var (failed, batchError) = WriteBatch(batch);
+                        List<TaskCompletionSource<bool>>? extraFlushWaiters = null;
+                        HistoryWriteStatus? statusToNotify;
+
+                        lock (_gate)
+                        {
+                            _writing = false;
+                            batch = null;
+                            if (failed.Count > 0)
+                            {
+                                _pending.InsertRange(0, failed);
+                                TrimPendingLocked();
+                                _lastWriteError = batchError ?? "Falha ao gravar o arquivo de histórico.";
+                                _backoff = NextBackoff(_backoff);
+                                _nextRetryAt = _timeProvider.GetUtcNow() + _backoff;
+                            }
+                            else
+                            {
+                                _lastWriteError = null;
+                                _droppedRows = 0;
+                                _backoff = TimeSpan.Zero;
+                                _nextRetryAt = null;
+                                if (_pending.Count == 0 && _flushWaiters.Count > 0)
+                                {
+                                    extraFlushWaiters = [.. _flushWaiters];
+                                    _flushWaiters.Clear();
+                                    _flushRequested = false;
+                                }
+                            }
+                            statusToNotify = UpdateWriteStatusLocked();
+                        }
+
+                        NotifyWriteStatus(statusToNotify);
+                        CompleteAll(activeFlushWaiters, result: failed.Count == 0);
+                        activeFlushWaiters = null;
+                        CompleteAll(extraFlushWaiters, result: true);
+                        continue;
+                    }
+
                     CompleteAll(activeFlushWaiters, result: true);
-                    CompleteAll(extraFlushWaiters, result: true);
-                    continue;
+                    activeFlushWaiters = null;
+
+                    WaitForSignalOrDelay(waitDelay, waitHandles, ct);
                 }
-
-                CompleteAll(activeFlushWaiters, result: true);
-
-                WaitForSignalOrDelay(waitDelay, waitHandles, ct);
+                catch (Exception ex) when (!IsFatal(ex))
+                {
+                    Debug.WriteLine(ex);
+                    HistoryWriteStatus? statusToNotify = null;
+                    lock (_gate)
+                    {
+                        _writing = false;
+                        if (batch is not null)
+                        {
+                            _pending.InsertRange(0, batch);
+                            TrimPendingLocked();
+                            _lastWriteError = string.IsNullOrWhiteSpace(ex.Message) ? ex.GetType().Name : ex.Message;
+                            _backoff = NextBackoff(_backoff);
+                            _nextRetryAt = _timeProvider.GetUtcNow() + _backoff;
+                            batch = null;
+                            statusToNotify = UpdateWriteStatusLocked();
+                        }
+                    }
+                    NotifyWriteStatus(statusToNotify);
+                    CompleteAll(activeFlushWaiters, result: false);
+                    activeFlushWaiters = null;
+                }
             }
         }
         finally
         {
-            CompleteAllPendingWaiters();
+            List<TaskCompletionSource<bool>> flushWaiters;
+            List<TaskCompletionSource<bool>> idleWaiters;
+            bool disposed;
+            lock (_gate)
+            {
+                if (ReferenceEquals(_workerThread, Thread.CurrentThread))
+                    Volatile.Write(ref _workerThread, null);
+                disposed = _disposed;
+                flushWaiters = [.. _flushWaiters];
+                _flushWaiters.Clear();
+                idleWaiters = [.. _idleWaiters];
+                _idleWaiters.Clear();
+                _flushRequested = false;
+                _writing = false;
+            }
+
+            CompleteAll(activeFlushWaiters, result: false);
+            CompleteAll(flushWaiters, result: false);
+            CompleteAll(idleWaiters, result: true);
+
             // Se Dispose() expirou no Join e transferiu a posse (1), descartamos _signal e _cts aqui.
-            if (Interlocked.CompareExchange(ref _cleanupState, 2, 0) == 1)
+            if (disposed && Interlocked.CompareExchange(ref _cleanupState, 2, 0) == 1)
             {
                 _signal.Dispose();
                 _cts.Dispose();
@@ -1437,10 +1458,11 @@ internal sealed partial class HistoryWriter : IDisposable
             {
                 _writeDay(day.Key, lines);
             }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            catch (Exception ex) when (!IsFatal(ex))
             {
+                Debug.WriteLine(ex);
                 failed.AddRange(rows);
-                lastError = string.IsNullOrWhiteSpace(e.Message) ? e.GetType().Name : e.Message;
+                lastError = string.IsNullOrWhiteSpace(ex.Message) ? ex.GetType().Name : ex.Message;
             }
         }
         return (failed, lastError);
@@ -1471,11 +1493,14 @@ internal sealed partial class HistoryWriter : IDisposable
                 var m = FileName().Match(Path.GetFileName(path));
                 if (!m.Success || !DateTime.TryParseExact(m.Groups[1].Value, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var day)) continue;
                 if (today.Date - day > TimeSpan.FromDays(KeepDays))
-                    try { File.Delete(path); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+                    try { File.Delete(path); } catch (Exception ex) when (!IsFatal(ex)) { Debug.WriteLine(ex); }
             }
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        catch (Exception ex) when (!IsFatal(ex)) { Debug.WriteLine(ex); }
     }
+
+    private static bool IsFatal(Exception ex) =>
+        ex is OutOfMemoryException or StackOverflowException or AccessViolationException;
 
     private void CompleteAllPendingWaiters()
     {

@@ -26,6 +26,7 @@ internal sealed class QuickPanel : FloatingForm
     protected override bool CanActivate => true;
     protected override int RegionRadius => (int)Math.Round(14 * DeviceDpi / 96f);
     protected override Color? BorderColor => Theme.Border;
+    internal ContextMenuStrip? BackgroundMenu => _backgroundMenu;
 
     public QuickPanel(Action<PowerMode> applyMode, Action toggleBackground, Action turnOffDisplay, Action openFull, Action openTools)
         : this(applyMode, toggleBackground, enableBackground: null, disableBackground: null, turnOffDisplay, openFull, openTools) { }
@@ -103,7 +104,8 @@ internal sealed class QuickPanel : FloatingForm
                 var captured = duration;
                 _backgroundMenu.Items.Add(new ToolStripMenuItem(label, null, (_, _) => enableBackground(captured)));
             }
-            _backgroundMenu.Closed += (_, _) => _backgroundMenuOpen = false;
+            _backgroundMenu.Closed += (_, e) =>
+                HandleBackgroundMenuClosed(e.CloseReason, ContainsFocus, DesktopBounds.Contains(Control.MousePosition));
             _background.Click += (_, _) =>
             {
                 if (_backgroundActive)
@@ -249,6 +251,47 @@ internal sealed class QuickPanel : FloatingForm
         Keys.Down => (Math.Min(rowLengths.Length - 1, row + 1), Math.Min(col, rowLengths[Math.Min(rowLengths.Length - 1, row + 1)] - 1)),
         _ => (row, col),
     };
+
+    internal enum BackgroundMenuCloseAction
+    {
+        None,
+        Hide,
+        Reactivate,
+    }
+
+    /// <summary>Classifica o que fazer com o painel rápido quando o menu de segundo plano fecha.</summary>
+    internal static BackgroundMenuCloseAction ClassifyBackgroundMenuClose(
+        ToolStripDropDownCloseReason reason,
+        bool containsFocus,
+        bool pointerInsidePanel) => reason switch
+    {
+        ToolStripDropDownCloseReason.AppFocusChange => BackgroundMenuCloseAction.Hide,
+        ToolStripDropDownCloseReason.AppClicked => containsFocus || pointerInsidePanel
+            ? BackgroundMenuCloseAction.None
+            : BackgroundMenuCloseAction.Hide,
+        ToolStripDropDownCloseReason.Keyboard or ToolStripDropDownCloseReason.ItemClicked =>
+            BackgroundMenuCloseAction.Reactivate,
+        _ => BackgroundMenuCloseAction.None,
+    };
+
+    /// <summary>Atualiza o estado do painel rápido ao fechar o menu de segundo plano.</summary>
+    internal void HandleBackgroundMenuClosed(ToolStripDropDownCloseReason reason, bool containsFocus, bool pointerInsidePanel)
+    {
+        _backgroundMenuOpen = false;
+        if (!Visible || IsDisposed) return;
+
+        switch (ClassifyBackgroundMenuClose(reason, containsFocus, pointerInsidePanel))
+        {
+            case BackgroundMenuCloseAction.Hide:
+                Hide();
+                break;
+            case BackgroundMenuCloseAction.Reactivate:
+                Activate();
+                ActiveControl = _background;
+                _background.Focus();
+                break;
+        }
+    }
 
     protected override void OnDeactivate(EventArgs e)
     {
