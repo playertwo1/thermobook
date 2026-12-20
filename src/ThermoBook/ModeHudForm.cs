@@ -72,7 +72,7 @@ internal sealed class ModeHudForm : FloatingForm
     /// <summary>Exibe ou atualiza o HUD no lugar com o modo ativo e reinicia o temporizador de fechamento.</summary>
     public void ShowMode(PowerMode mode, Rectangle workArea)
     {
-        if (IsDisposed) return;
+        if (IsDisposed || Disposing) return;
         _mode = mode;
         _lastWorkArea = workArea;
         AccessibleName = $"Modo de energia: {mode.Name}. {mode.Description}";
@@ -82,6 +82,14 @@ internal sealed class ModeHudForm : FloatingForm
         else Invalidate();
         _dismissTimer.Stop();
         _dismissTimer.Start();
+    }
+
+    /// <summary>Esconde o HUD imediatamente e interrompe o temporizador.</summary>
+    public void HideHud()
+    {
+        if (IsDisposed || Disposing) return;
+        _dismissTimer.Stop();
+        if (Visible) Hide();
     }
 
     private void UpdateScale(float nextScale)

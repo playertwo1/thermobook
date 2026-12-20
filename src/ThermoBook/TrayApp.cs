@@ -90,6 +90,7 @@ internal sealed class TrayApp : ApplicationContext
     private readonly PillFlyout _flyout;
     private readonly QuickPanel _quick;
     private readonly ModeHudForm _modeHud = new();
+    private readonly ModeToastForm _modeToast = new();
     private readonly ModeStore _modeState = new();
     private bool _fullscreenApp;
     private readonly SystemActivityMonitor _activityMonitor;
@@ -513,8 +514,21 @@ internal sealed class TrayApp : ApplicationContext
         if (IsExiting || _panel.IsDisposed) return;
         var current = _modeState.State is { } state ? state.Mode : PowerService.Current();
         var next = NextPowerMode(current);
-        if (ApplyMode(next))
-            _modeHud.ShowMode(next, Screen.FromPoint(Cursor.Position).WorkingArea);
+        if (ApplyMode(next)) ShowModeHud(next);
+    }
+
+    private void ShowModeHud(PowerMode mode)
+    {
+        if (IsExiting || _modeHud.IsDisposed || !_settings.ShowModeOsd) return;
+        _modeToast.HideToast();
+        _modeHud.ShowMode(mode, Screen.FromPoint(Cursor.Position).WorkingArea);
+    }
+
+    private void ShowModeToast(PowerMode mode, bool isAuto)
+    {
+        if (IsExiting || _modeToast.IsDisposed || !_settings.ShowModeOsd) return;
+        _modeHud.HideHud();
+        _modeToast.ShowMode(mode.Name, isAuto);
     }
 
     private bool ApplyMode(PowerMode mode) => Apply(mode.Name, () => PowerService.Apply(mode), mode.Name);
@@ -556,6 +570,11 @@ internal sealed class TrayApp : ApplicationContext
         _update = updateChange.NextUpdate;
         _updateState = updateChange.NextUiState;
         SaveSettings(next);
+        if (!next.ShowModeOsd)
+        {
+            _modeToast.HideToast();
+            _modeHud.HideHud();
+        }
         SyncBackgroundTimers();
         UpdatePillVisibility();
         SyncSensorPolling();
@@ -1140,7 +1159,10 @@ internal sealed class TrayApp : ApplicationContext
         bool hot = _settings.AutoCool && _alert.Active;
         var before = _auto.Wanted;
         var mode = _auto.Decide(_settings.Auto, onAc, hot, _running);
-        if (mode is not null && _modeState.State?.Mode != mode) ApplyMode(mode);
+        if (mode is not null && _modeState.State?.Mode != mode)
+        {
+            if (ApplyMode(mode)) ShowModeToast(mode, isAuto: true);
+        }
         else if (_auto.Wanted != before) RefreshPowerState(); // só o selo "automático" muda
     }
 
@@ -1408,6 +1430,7 @@ internal sealed class TrayApp : ApplicationContext
         _panel.Dispose();
         _quick.Dispose();
         _modeHud.Dispose();
+        _modeToast.Dispose();
         _flyout.ActivityChanged -= SyncSensorPolling;
         _flyout.Dispose();
         _pill.Dispose();

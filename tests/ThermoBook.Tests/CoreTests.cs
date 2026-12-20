@@ -150,6 +150,20 @@ public class SettingsStoreTests
     }
 
     [Fact]
+    public void ShowModeOsd_padrao_e_true_quando_omitido_no_json_e_persiste_false()
+    {
+        var path = TempFile();
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        File.WriteAllText(path, """{ "Profile": "Frio" }""");
+        var loaded = new SettingsStore(path).Load();
+        Assert.True(loaded.ShowModeOsd);
+
+        var store = new SettingsStore(TempFile());
+        store.Save(new Settings(ShowModeOsd: false));
+        Assert.False(store.Load().ShowModeOsd);
+    }
+
+    [Fact]
     public void Overwrite_is_atomic_and_leaves_no_temp_files()
     {
         var dir = Path.Combine(Path.GetTempPath(), "thermobook-tests", Guid.NewGuid().ToString("N"));
@@ -1085,6 +1099,24 @@ public class SettingsPageTests
 
         var s = salvas[^1];
         Assert.Equal(new Settings(ShowPill: false, AutoCool: true, AlertCelsius: 85, AlertSeconds: 45), s);
+    }
+
+    [Fact]
+    public void ModeOsd_sincroniza_e_altera_ShowModeOsd()
+    {
+        List<Settings> salvas = [];
+        using var pagina = Pagina(salvas);
+        Assert.True(pagina.ModeOsd.Checked);
+
+        pagina.Show(new Settings(ShowModeOsd: false), startup: false);
+        Assert.Empty(salvas);
+        Assert.False(pagina.ModeOsd.Checked);
+
+        pagina.ModeOsd.Checked = true;
+        Assert.True(salvas[^1].ShowModeOsd);
+
+        pagina.ModeOsd.Checked = false;
+        Assert.False(salvas[^1].ShowModeOsd);
     }
 
     [Theory]
@@ -4929,25 +4961,30 @@ public class TweaksTests
             elevated: _ => pendente.Task,
             listApps: () => [], removeApp: _ => Task.CompletedTask, defenderStatus: () => "", confirm: _ => true,
             getSchedule: () => salva, setSchedule: s => salva = s, readLog: () => null);
+        tela.ShowApps(Apps);
 
         Button[] acoes = [tela.CleanButton, tela.ScheduleApply, tela.ApplyTweaksButton, tela.UndoTweaksButton, tela.SelectUnappliedButton, tela.RemoveAppsButton];
 
         var limpeza = tela.CleanAsync();
         Assert.Equal("Trabalhando...", tela.CleanStatus.Text);
+        Assert.Equal(Theme.Accent, tela.CleanStatus.ForeColor);
         Assert.All(acoes, b => Assert.False(b.Enabled));
         pendente.SetResult(new(TaskOutcome.Ok, "1,2 GB liberados"));
         await limpeza;
         Assert.Equal("1,2 GB liberados", tela.CleanStatus.Text);
+        Assert.Equal(Theme.TempOk, tela.CleanStatus.ForeColor);
         Assert.All(acoes, b => Assert.True(b.Enabled));
 
         pendente = new();
         tela.ScheduleKind.SelectedIndex = 1;
         var agendamento = tela.ApplyScheduleAsync();
         Assert.Equal("Trabalhando...", tela.ScheduleStatus.Text);
+        Assert.Equal(Theme.Accent, tela.ScheduleStatus.ForeColor);
         Assert.All(acoes, b => Assert.False(b.Enabled));
         pendente.SetResult(new(TaskOutcome.Ok, "Agendamento salvo."));
         await agendamento;
         Assert.Equal("Agendamento salvo.", tela.ScheduleStatus.Text);
+        Assert.Equal(Theme.TempOk, tela.ScheduleStatus.ForeColor);
         Assert.All(acoes, b => Assert.True(b.Enabled));
     }
 
@@ -4983,8 +5020,247 @@ public class TweaksTests
         await tela.LoadInitialDataAsync();
 
         Assert.Contains("Defender", tela.DefenderLabel.Text);
-        Assert.Contains("WMI indisponível", tela.DefenderLabel.Text);
+        Assert.DoesNotContain("WMI indisponível", tela.DefenderLabel.Text);
+        Assert.Equal(Theme.TempHot, tela.DefenderLabel.ForeColor);
+        Assert.True(tela.RetryDefenderButton.Visible);
+        Assert.True(tela.RetryDefenderButton.Enabled);
+        Assert.Equal("Tentar novamente", tela.RetryDefenderButton.Text);
         Assert.Equal(Apps.Length, tela.AppBoxes.Count);
+    }
+
+    [Fact]
+    public async Task LoadApps_falha_mostra_erro_em_TempHot_desabilita_remover_e_permite_tentar_novamente()
+    {
+        using var raiz = new Raiz();
+        int chamadasApps = 0, chamadasDefender = 0;
+        using var tela = new ToolsPage(new(), _ => { }, raiz.Key,
+            elevated: _ => Task.FromResult(new TaskReport(TaskOutcome.Ok, "ok")),
+            listApps: () => ++chamadasApps == 1 ? throw new InvalidOperationException("COM 0x80070005") : Apps,
+            removeApp: _ => Task.CompletedTask,
+            defenderStatus: () => { chamadasDefender++; return "Defender ativo."; },
+            confirm: _ => true);
+
+        await tela.LoadInitialDataAsync();
+
+        Assert.Equal(Theme.TempHot, tela.AppsNote.ForeColor);
+        Assert.DoesNotContain("0x80070005", tela.AppsNote.Text);
+        Assert.False(tela.RemoveAppsButton.Enabled);
+        Assert.True(tela.RetryAppsButton.Visible);
+        Assert.True(tela.RetryAppsButton.Enabled);
+        Assert.Equal("Tentar novamente", tela.RetryAppsButton.Text);
+        Assert.Equal("Defender ativo.", tela.DefenderLabel.Text);
+        Assert.Equal(Theme.Muted, tela.DefenderLabel.ForeColor);
+        Assert.False(tela.RetryDefenderButton.Visible);
+
+        tela.RetryAppsButton.PerformClick();
+        await tela.AppsLoadTask;
+
+        Assert.Equal(2, chamadasApps);
+        Assert.Equal(1, chamadasDefender); // seção saudável não é recarregada
+        Assert.Equal(Apps.Length, tela.AppBoxes.Count);
+        Assert.Equal(Theme.Muted, tela.AppsNote.ForeColor);
+        Assert.False(tela.RetryAppsButton.Visible);
+        Assert.True(tela.RemoveAppsButton.Enabled);
+    }
+
+    [Fact]
+    public async Task LoadDefender_falha_e_tentar_novamente_recarrega_so_o_Defender()
+    {
+        using var raiz = new Raiz();
+        int chamadasApps = 0, chamadasDefender = 0;
+        using var tela = new ToolsPage(new(), _ => { }, raiz.Key,
+            elevated: _ => Task.FromResult(new TaskReport(TaskOutcome.Ok, "ok")),
+            listApps: () => { chamadasApps++; return Apps; },
+            removeApp: _ => Task.CompletedTask,
+            defenderStatus: () => ++chamadasDefender == 1 ? throw new InvalidOperationException("WMI timeout") : "Defender ativo.",
+            confirm: _ => true);
+
+        await tela.LoadInitialDataAsync();
+
+        Assert.Equal(Theme.TempHot, tela.DefenderLabel.ForeColor);
+        Assert.DoesNotContain("WMI timeout", tela.DefenderLabel.Text);
+        Assert.True(tela.RetryDefenderButton.Visible);
+        Assert.Contains(tela.RetryDefenderButton, tela.BottomBar.Controls.Cast<Control>());
+
+        tela.RetryDefenderButton.PerformClick();
+        await tela.DefenderLoadTask;
+
+        Assert.Equal(1, chamadasApps); // apps saudáveis não são recarregados
+        Assert.Equal(2, chamadasDefender);
+        Assert.Equal("Defender ativo.", tela.DefenderLabel.Text);
+        Assert.Equal(Theme.Muted, tela.DefenderLabel.ForeColor);
+        Assert.False(tela.RetryDefenderButton.Visible);
+        Assert.DoesNotContain(tela.RetryDefenderButton, tela.BottomBar.Controls.Cast<Control>());
+    }
+
+    [Fact]
+    public async Task RemoveAppsButton_fica_desabilitado_durante_carga_inicial_e_quando_lista_vazia()
+    {
+        using var raiz = new Raiz();
+        var iniciou = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var liberar = new ManualResetEventSlim();
+        IReadOnlyList<BloatApp> retorno = [];
+        using var tela = new ToolsPage(new(), _ => { }, raiz.Key,
+            elevated: _ => Task.FromResult(new TaskReport(TaskOutcome.Ok, "ok")),
+            listApps: () => { iniciou.TrySetResult(); liberar.Wait(); return retorno; },
+            removeApp: _ => Task.CompletedTask,
+            defenderStatus: () => "Defender ativo.",
+            confirm: _ => true);
+
+        Assert.False(tela.RemoveAppsButton.Enabled);
+
+        var carga = tela.LoadInitialDataAsync();
+        await iniciou.Task;
+        Assert.False(tela.RemoveAppsButton.Enabled);
+        Assert.Equal(Theme.Accent, tela.AppsNote.ForeColor);
+
+        liberar.Set();
+        await carga;
+        Assert.False(tela.RemoveAppsButton.Enabled);
+        Assert.Equal(Theme.Muted, tela.AppsNote.ForeColor);
+
+        retorno = Apps;
+        await tela.LoadAppsAsync();
+        Assert.True(tela.RemoveAppsButton.Enabled);
+    }
+
+    [Fact]
+    public async Task Acoes_elevadas_aplicam_cores_semanticas_por_TaskOutcome()
+    {
+        foreach (var (outcome, corEsperada) in new[]
+        {
+            (TaskOutcome.Ok, Theme.TempOk),
+            (TaskOutcome.Cancelled, Theme.TempWarm),
+            (TaskOutcome.Failed, Theme.TempHot),
+        })
+        {
+            using var raiz = new Raiz();
+            CleanupSchedule? salva = null;
+            using var tela = new ToolsPage(new(), _ => { }, raiz.Key,
+                elevated: _ => Task.FromResult(new TaskReport(outcome, "resultado")),
+                listApps: () => [], removeApp: _ => Task.CompletedTask, defenderStatus: () => "", confirm: _ => true,
+                getSchedule: () => salva, setSchedule: s => salva = s, readLog: () => null);
+
+            await tela.CleanAsync();
+            Assert.Equal(corEsperada, tela.CleanStatus.ForeColor);
+
+            tela.ScheduleKind.SelectedIndex = 1;
+            await tela.ApplyScheduleAsync();
+            Assert.Equal(corEsperada, tela.ScheduleStatus.ForeColor);
+
+            tela.Trim.Checked = true;
+            await tela.ApplyTweaksAsync();
+            Assert.Equal(corEsperada, tela.TweaksStatus.ForeColor);
+
+            Assert.True(Tweaks.ApplyMachine(raiz.Key));
+            var machine = Tweaks.All.First(t => t.Machine);
+            tela.TweakBoxes[machine].Checked = true;
+            await tela.UndoAsync();
+            Assert.Equal(corEsperada, tela.TweaksStatus.ForeColor);
+        }
+    }
+
+    [Fact]
+    public async Task RemoveApps_mostra_progresso_por_app_e_colore_resumo_final()
+    {
+        BloatApp[] tres = [new("A", "App A", "A_1"), new("B", "App B", "B_1"), new("C", "App C", "C_1")];
+
+        // Sucesso total: progresso 1..3 em Theme.Accent e resumo final em Theme.TempOk
+        {
+            using var raiz = new Raiz();
+            List<(string Text, Color Color)> passos = [];
+            ToolsPage? telaRef = null;
+            using var tela = new ToolsPage(new(), _ => { }, raiz.Key,
+                elevated: _ => Task.FromResult(new TaskReport(TaskOutcome.Ok, "ok")),
+                listApps: () => tres,
+                removeApp: _ =>
+                {
+                    passos.Add((telaRef!.AppsStatus.Text, telaRef.AppsStatus.ForeColor));
+                    return Task.CompletedTask;
+                },
+                defenderStatus: () => "", confirm: _ => true);
+            telaRef = tela;
+            tela.ShowApps(tres);
+            foreach (var (_, box) in tela.AppBoxes) box.Checked = true;
+
+            await tela.RemoveAppsAsync();
+
+            Assert.Equal([
+                ("Removendo 1 de 3: App A...", Theme.Accent),
+                ("Removendo 2 de 3: App B...", Theme.Accent),
+                ("Removendo 3 de 3: App C...", Theme.Accent),
+            ], passos);
+            Assert.Equal(Theme.TempOk, tela.AppsStatus.ForeColor);
+            Assert.False(tela.RemoveAppsButton.Enabled); // todos removidos
+        }
+
+        // Sucesso parcial: resumo em Theme.TempWarm e sem ex.Message cru
+        {
+            using var raiz = new Raiz();
+            using var tela = new ToolsPage(new(), _ => { }, raiz.Key,
+                elevated: _ => Task.FromResult(new TaskReport(TaskOutcome.Ok, "ok")),
+                listApps: () => tres,
+                removeApp: fullName => fullName == "B_1"
+                    ? Task.FromException(new InvalidOperationException("HRESULT 0x80073CFA"))
+                    : Task.CompletedTask,
+                defenderStatus: () => "", confirm: _ => true);
+            tela.ShowApps(tres);
+            foreach (var (_, box) in tela.AppBoxes) box.Checked = true;
+
+            await tela.RemoveAppsAsync();
+
+            Assert.Equal(Theme.TempWarm, tela.AppsStatus.ForeColor);
+            Assert.Contains("Removido: App A.", tela.AppsStatus.Text);
+            Assert.Contains("App B", tela.AppsStatus.Text);
+            Assert.DoesNotContain("0x80073CFA", tela.AppsStatus.Text);
+            Assert.True(tela.RemoveAppsButton.Enabled); // ainda resta App B
+        }
+
+        // Falha total: resumo em Theme.TempHot e sem ex.Message cru
+        {
+            using var raiz = new Raiz();
+            using var tela = new ToolsPage(new(), _ => { }, raiz.Key,
+                elevated: _ => Task.FromResult(new TaskReport(TaskOutcome.Ok, "ok")),
+                listApps: () => Apps,
+                removeApp: _ => Task.FromException(new InvalidOperationException("deployment blocked")),
+                defenderStatus: () => "", confirm: _ => true);
+            tela.ShowApps(Apps);
+            tela.AppBoxes[0].Box.Checked = true;
+
+            await tela.RemoveAppsAsync();
+
+            Assert.Equal(Theme.TempHot, tela.AppsStatus.ForeColor);
+            Assert.DoesNotContain("deployment blocked", tela.AppsStatus.Text);
+        }
+    }
+
+    [Fact]
+    public async Task Desfazer_com_apenas_ajustes_nao_aplicados_marcados_avisa_sem_confirmar_nem_desfazer()
+    {
+        using var raiz = new Raiz();
+        List<string> elevadas = [], removidos = [], perguntas = [];
+        using var tela = Tela(raiz, elevadas, removidos, confirma: true, perguntas);
+
+        var hkcu = Tweaks.All.Where(t => !t.Machine).Take(2).ToArray();
+        tela.TweakBoxes[hkcu[0]].Checked = true;
+        await tela.ApplyTweaksAsync();
+
+        // Marca apenas um ajuste ainda NÃO aplicado e clica em Desfazer
+        tela.TweakBoxes[hkcu[1]].Checked = true;
+        await tela.UndoAsync();
+
+        Assert.Empty(perguntas);
+        Assert.Equal(hkcu[0].Value, raiz.Valor(hkcu[0]));
+        Assert.Equal(Theme.TempWarm, tela.TweaksStatus.ForeColor);
+        Assert.Contains("Nenhum dos ajustes marcados", tela.TweaksStatus.Text);
+
+        // Desmarcando tudo, preserva o fluxo de confirmação para desfazer todos os aplicados
+        tela.TweakBoxes[hkcu[1]].Checked = false;
+        await tela.UndoAsync();
+
+        Assert.Single(perguntas);
+        Assert.Null(raiz.Valor(hkcu[0]));
+        Assert.Equal(Theme.TempOk, tela.TweaksStatus.ForeColor);
     }
 
     [Fact]
@@ -6692,12 +6968,13 @@ public class HistoryWriterTests : IDisposable
             await lockedWriter.WaitForIdleAsync().WaitAsync(TimeSpan.FromSeconds(5));
             Assert.Equal(1, Volatile.Read(ref attempts));
 
-            // Flush fura o backoff ativo, tenta imediatamente e retorna sem travar.
+            // Flush fura o backoff ativo, tenta imediatamente e retorna false sem travar.
             var sw = System.Diagnostics.Stopwatch.StartNew();
-            lockedWriter.Flush();
+            bool flushed = lockedWriter.Flush();
             lockedWriter.Dispose();
             sw.Stop();
 
+            Assert.False(flushed);
             Assert.Equal(2, Volatile.Read(ref attempts));
             Assert.True(sw.Elapsed < TimeSpan.FromSeconds(2), $"Flush/Dispose levou {sw.ElapsedMilliseconds} ms");
         }
@@ -6900,6 +7177,126 @@ public class HistoryWriterTests : IDisposable
         writer.Dispose();
         Assert.False(writer.HasWorkerThread);
         Assert.True(writer.IsSignalDisposed);
+    }
+
+    [Fact]
+    public async Task Excecao_inesperada_no_writeDay_retorna_false_no_Flush_mantem_fila_e_permite_recuperacao()
+    {
+        var fakeTime = new FakeTimeProvider(new DateTimeOffset(2026, 11, 18, 12, 0, 0, TimeSpan.Zero));
+        bool shouldFail = true;
+        int attempts = 0;
+        var written = new List<string>();
+
+        using var writer = new HistoryWriter(
+            _dir,
+            timeProvider: fakeTime,
+            writeDay: (_, lines) =>
+            {
+                Interlocked.Increment(ref attempts);
+                if (Volatile.Read(ref shouldFail))
+                    throw new InvalidOperationException("falha inesperada ao gravar");
+                lock (written) written.AddRange(lines);
+            });
+
+        writer.Add(T, S(50, 10));
+        bool firstFlush = writer.Flush();
+
+        Assert.False(firstFlush);
+        Assert.Equal(1, Volatile.Read(ref attempts));
+        Assert.True(writer.HasWorkerThread);
+
+        await writer.WaitForIdleAsync().WaitAsync(TimeSpan.FromSeconds(5));
+
+        Volatile.Write(ref shouldFail, false);
+        writer.Add(T.AddMinutes(1), S(55, 20));
+        bool secondFlush = writer.Flush();
+
+        Assert.True(secondFlush);
+        Assert.Equal(2, Volatile.Read(ref attempts));
+        lock (written)
+        {
+            Assert.Equal(2, written.Count);
+            Assert.StartsWith("2026-11-18 12:00;50,0;", written[0]);
+            Assert.StartsWith("2026-11-18 12:01;55,0;", written[1]);
+        }
+    }
+
+    [Fact]
+    public async Task Excecao_inesperada_no_pruneDay_nao_encerra_worker_e_gravacoes_seguem_funcionando()
+    {
+        int pruneCalls = 0;
+        var written = new List<string>();
+
+        using var writer = new HistoryWriter(
+            _dir,
+            writeDay: (_, lines) =>
+            {
+                lock (written) written.AddRange(lines);
+            },
+            pruneDay: _ =>
+            {
+                Interlocked.Increment(ref pruneCalls);
+                throw new InvalidOperationException("falha inesperada na poda");
+            });
+
+        writer.SchedulePrune(T);
+        await writer.WaitForIdleAsync().WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal(1, Volatile.Read(ref pruneCalls));
+        Assert.True(writer.HasWorkerThread);
+
+        writer.Add(T, S(61.5, 30));
+        bool flushed = writer.Flush();
+
+        Assert.True(flushed);
+        lock (written)
+        {
+            Assert.Single(written);
+            Assert.StartsWith("2026-11-18 12:00;61,5;", written[0]);
+        }
+    }
+
+    [Fact]
+    public async Task Segundo_Flush_durante_lote_com_falha_tenta_nova_gravacao_para_o_segundo_chamador()
+    {
+        var fakeTime = new FakeTimeProvider(new DateTimeOffset(2026, 11, 18, 12, 0, 0, TimeSpan.Zero));
+        using var firstAttemptStarted = new ManualResetEventSlim(false);
+        using var releaseFirstAttempt = new ManualResetEventSlim(false);
+        int attempts = 0;
+        var written = new List<string>();
+
+        using var writer = new HistoryWriter(
+            _dir,
+            timeProvider: fakeTime,
+            writeDay: (_, lines) =>
+            {
+                int attempt = Interlocked.Increment(ref attempts);
+                if (attempt == 1)
+                {
+                    firstAttemptStarted.Set();
+                    releaseFirstAttempt.Wait(TimeSpan.FromSeconds(5));
+                    throw new IOException("arquivo bloqueado na primeira tentativa");
+                }
+                lock (written) written.AddRange(lines);
+            });
+
+        writer.Add(T, S(52, 15));
+        var firstFlushTask = Task.Run(() => writer.Flush());
+        Assert.True(firstAttemptStarted.Wait(TimeSpan.FromSeconds(5)));
+
+        var secondFlushTask = Task.Run(() => writer.Flush());
+        // Garante que o segundo Flush entrou na fila antes de liberar a primeira tentativa.
+        await Task.Delay(50);
+        releaseFirstAttempt.Set();
+
+        Assert.False(await firstFlushTask.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.True(await secondFlushTask.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Equal(2, Volatile.Read(ref attempts));
+        lock (written)
+        {
+            Assert.Single(written);
+            Assert.StartsWith("2026-11-18 12:00;52,0;", written[0]);
+        }
     }
 
     private sealed class FakeTimeProvider(DateTimeOffset start) : TimeProvider
@@ -9103,6 +9500,69 @@ public class BackgroundTimersTests
         Assert.True(pagina.UpdateNow.Enabled);
         Assert.True(pagina.CheckNow.Enabled);
     }
+
+    [Fact]
+    public void SettingsPage_ShowUpdate_usa_fallbacks_e_mantem_progresso_visivel_em_downloading()
+    {
+        var info = new UpdateInfo(AppVersion.Parse("0.4.0")!, "v0.4.0",
+            "https://github.com/playertwo1/thermobook/releases/download/v0.4.0/ThermoBook-Setup-0.4.0.exe",
+            "ThermoBook-Setup-0.4.0.exe", 1024, new string('a', 64),
+            "https://github.com/playertwo1/thermobook/releases/tag/v0.4.0");
+        using var pagina = new SettingsPage(_ => null, _ => { });
+
+        pagina.ShowUpdate(new UpdateUiState(UpdateUiKind.Available));
+        Assert.Equal("Nova versão disponível.", pagina.UpdateStatus.Text);
+        Assert.Equal(Theme.Accent, pagina.UpdateStatus.ForeColor);
+        Assert.False(pagina.UpdateProgress.Visible);
+        Assert.Equal(0, pagina.UpdateProgress.Percent);
+        Assert.True(pagina.CheckNow.Enabled);
+        Assert.Equal("Verificar agora", pagina.CheckNow.Text);
+        Assert.True(pagina.UpdateNow.Visible);
+        Assert.True(pagina.UpdateNow.Enabled);
+        Assert.Equal("Atualizar agora", pagina.UpdateNow.Text);
+
+        pagina.ShowUpdate(new UpdateUiState(UpdateUiKind.CheckFailed, Error: "   "));
+        Assert.Equal("Não foi possível verificar atualizações.", pagina.UpdateStatus.Text);
+        Assert.Equal(Theme.TempHot, pagina.UpdateStatus.ForeColor);
+        Assert.Equal("Tentar novamente", pagina.CheckNow.Text);
+        Assert.True(pagina.CheckNow.Enabled);
+        Assert.False(pagina.UpdateNow.Visible);
+        Assert.False(pagina.UpdateNow.Enabled);
+
+        pagina.ShowUpdate(new UpdateUiState(UpdateUiKind.InstallFailed, Error: "\t "));
+        Assert.Equal("Não foi possível instalar a atualização.", pagina.UpdateStatus.Text);
+        Assert.Equal(Theme.TempHot, pagina.UpdateStatus.ForeColor);
+        Assert.Equal("Verificar agora", pagina.CheckNow.Text);
+        Assert.True(pagina.CheckNow.Enabled);
+        Assert.False(pagina.UpdateNow.Visible);
+        Assert.False(pagina.UpdateNow.Enabled);
+
+        pagina.ShowUpdate(new UpdateUiState(UpdateUiKind.Downloading, ProgressPercent: 25));
+        Assert.Equal("Baixando atualização... 25%", pagina.UpdateStatus.Text);
+        Assert.Equal(Theme.Accent, pagina.UpdateStatus.ForeColor);
+        Assert.True(pagina.UpdateProgress.Visible);
+        Assert.Equal(25, pagina.UpdateProgress.Percent);
+        Assert.Equal("Baixando 25%...", pagina.UpdateNow.Text);
+        Assert.False(pagina.CheckNow.Enabled);
+        Assert.True(pagina.UpdateNow.Visible);
+        Assert.False(pagina.UpdateNow.Enabled);
+
+        int visibleChanges = 0;
+        pagina.UpdateProgress.VisibleChanged += (_, _) => visibleChanges++;
+        pagina.ShowUpdate(UpdateUiState.Downloading(info, 80));
+        Assert.Equal(0, visibleChanges);
+        Assert.Equal("Versão 0.4.0 disponível · Baixando atualização... 80%", pagina.UpdateStatus.Text);
+        Assert.True(pagina.UpdateProgress.Visible);
+        Assert.Equal(80, pagina.UpdateProgress.Percent);
+        Assert.Equal("Baixando 80%...", pagina.UpdateNow.Text);
+
+        // Valor desconhecido não lança exceção nem altera os controles atuais.
+        pagina.ShowUpdate(new UpdateUiState((UpdateUiKind)999));
+        Assert.Equal("Versão 0.4.0 disponível · Baixando atualização... 80%", pagina.UpdateStatus.Text);
+        Assert.True(pagina.UpdateProgress.Visible);
+        Assert.Equal(80, pagina.UpdateProgress.Percent);
+        Assert.Equal("Baixando 80%...", pagina.UpdateNow.Text);
+    }
 }
 
 public class ConsolidatedIntegrationTests
@@ -10644,6 +11104,80 @@ public class QuickPanelModesMonitorUiStateTests
         PaintToBitmap(form.TempGraph);
     }
 }
+
+public class ModeToastFormTests
+{
+    private static void PaintToast(ModeToastForm toast)
+    {
+        int w = Math.Max(1, toast.Width);
+        int h = Math.Max(1, toast.Height);
+        using var bmp = new Bitmap(w, h);
+        toast.DrawToBitmap(bmp, new Rectangle(0, 0, w, h));
+    }
+
+    [Fact]
+    public void CreateParams_inclui_WS_EX_NOACTIVATE_e_WS_EX_TRANSPARENT()
+    {
+        using var toast = new ModeToastForm();
+        int exStyle = toast.WindowCreateParams.ExStyle;
+        Assert.Equal(ModeToastForm.WsExToolWindow, exStyle & ModeToastForm.WsExToolWindow);
+        Assert.Equal(ModeToastForm.WsExNoActivate, exStyle & ModeToastForm.WsExNoActivate);
+        Assert.Equal(ModeToastForm.WsExTransparent, exStyle & ModeToastForm.WsExTransparent);
+        Assert.Equal(ModeToastForm.DefaultDurationMs, toast.DismissIntervalMs);
+    }
+
+    [Fact]
+    public void ShowMode_atualiza_texto_reinicia_temporizador_e_repinta_sem_erro()
+    {
+        using var toast = new ModeToastForm();
+
+        toast.ShowMode("Frio", isAuto: false);
+        Assert.True(toast.Visible);
+        Assert.Equal("Frio", toast.ModeName);
+        Assert.False(toast.IsAuto);
+        Assert.True(toast.IsDismissTimerRunning);
+        Assert.Equal(1, toast.TimerRestartCount);
+        PaintToast(toast);
+
+        // Atualizações rápidas substituem o texto no lugar e reiniciam o temporizador.
+        toast.ShowMode("Equilibrado", isAuto: true);
+        Assert.True(toast.Visible);
+        Assert.Equal("Equilibrado", toast.ModeName);
+        Assert.True(toast.IsAuto);
+        Assert.True(toast.IsDismissTimerRunning);
+        Assert.Equal(2, toast.TimerRestartCount);
+        PaintToast(toast);
+
+        toast.ShowMode("Máximo", isAuto: false);
+        Assert.True(toast.Visible);
+        Assert.Equal("Máximo", toast.ModeName);
+        Assert.False(toast.IsAuto);
+        Assert.True(toast.IsDismissTimerRunning);
+        Assert.Equal(3, toast.TimerRestartCount);
+        PaintToast(toast);
+
+        toast.TriggerDismissTick();
+        Assert.False(toast.Visible);
+        Assert.False(toast.IsDismissTimerRunning);
+    }
+
+    [Fact]
+    public void ShowMode_apos_Dispose_ou_texto_vazio_e_no_op()
+    {
+        var toast = new ModeToastForm();
+        toast.ShowMode("");
+        toast.ShowMode("   ");
+        Assert.False(toast.Visible);
+        Assert.False(toast.IsDismissTimerRunning);
+        Assert.Equal(0, toast.TimerRestartCount);
+
+        toast.Dispose();
+        toast.ShowMode("Alto", isAuto: true);
+        toast.HideToast();
+        toast.TriggerDismissTick();
+    }
+}
+
 
 
 
