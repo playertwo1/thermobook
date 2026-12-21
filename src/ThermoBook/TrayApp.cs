@@ -136,6 +136,7 @@ internal sealed class TrayApp : ApplicationContext
         _updateState = InitialUpdateState(_settings, DateTime.Now, Application.ProductVersion);
         _panel = new MainForm(m => ApplyMode(m), (turbo, limit) => ApplyPower(turbo, limit), openFan, tools, _settingsPage);
         _panel.MonitorVisibilityChanged += SyncSensorPolling;
+        _history.WriteStatusChanged += OnHistoryWriteStatusChanged;
         _ = _panel.Handle; // cria a janela (escondida) para o BeginInvoke do sinal de outra instância
         _openPanelWait = ThreadPool.RegisterWaitForSingleObject(openPanelSignal,
             (_, _) => PostToUi(() => ShowPanel()), null, Timeout.Infinite, executeOnlyOnce: false);
@@ -601,6 +602,7 @@ internal sealed class TrayApp : ApplicationContext
         if (_updateItem is not null) ShowUpdate(); // ligar/desligar a procura esconde ou mostra o aviso na hora
         _autoCoolItem.Text = $"Trocar para Frio acima de {_settings.AlertCelsius:0} °C";
         _autoCoolItem.ToolTipText = $"Quando passar de {_settings.AlertCelsius:0} °C por {_settings.AlertSeconds} s, desliga o turbo sozinho.";
+        _panel.SetHistoryEnabled(_settings.History);
         _settingsPage.Show(_settings, startup);
     }
 
@@ -1059,6 +1061,9 @@ internal sealed class TrayApp : ApplicationContext
         }
     }
 
+    private void OnHistoryWriteStatusChanged(HistoryWriteStatus status) =>
+        PostToUi(() => _panel.SetHistoryWriteStatus(status));
+
     /// <summary>Thread de sensores (nunca a da interface): grava histórico e mantém proteção térmica/automática em modo ocioso.</summary>
     private void OnSensorSnapshot(Snapshot s)
     {
@@ -1486,6 +1491,7 @@ internal sealed class TrayApp : ApplicationContext
         bool updateCheckDrained = WaitTask(Volatile.Read(ref _updateCheckTask), remainingMs);
         remainingMs = (int)Math.Max(0, BackgroundTimers.ShutdownDrainTimeoutMs - drainSw.ElapsedMilliseconds);
         bool installDrained = WaitTask(Volatile.Read(ref _installTask), remainingMs);
+        _history.WriteStatusChanged -= OnHistoryWriteStatusChanged;
         _history.Flush(); // o minuto em andamento não se perde ao sair
         _history.Dispose();
         _activityMonitor.Dispose();
