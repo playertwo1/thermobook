@@ -177,6 +177,7 @@ public class HotkeyUxTests
         Assert.All(profiles.Values, item => Assert.DoesNotContain("Alternar modo:", item.ToolTipText));
 
         using var panel = new QuickPanel(_ => { }, () => { }, () => { }, () => { }, () => { });
+        panel.SetState(PowerService.Modes[0], background: false); // modo conhecido: sem o sufixo "Personalizado" no cabeçalho
         panel.SetShortcuts("Ctrl+Alt+Shift+D", "Ctrl+Alt+Shift+M", "Ctrl+Alt+Shift+P");
         Assert.Contains("Ctrl+Alt+Shift+M", panel.ModeCaptionLabel.Text);
         Assert.Contains("Ctrl+Alt+Shift+D", panel.GetToolTip(panel.ScreenButton));
