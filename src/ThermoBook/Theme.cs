@@ -122,6 +122,12 @@ internal static partial class Theme
     internal const string DarkComboTheme = "DarkMode_CFD";
     internal const string DarkExplorerTheme = "DarkMode_Explorer";
 
+    internal const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
+    internal const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
+    internal const int DWMWCP_DONOTROUND = 1;
+    internal const int DWMWA_BORDER_COLOR = 34;
+    internal const uint DWMWA_COLOR_NONE = 0xFFFFFFFE;
+
     /// <summary>Escala um valor lógico em pixels (base 96 DPI) para o DPI do monitor, com piso de 96 DPI.</summary>
     internal static int Scale(int logicalPx, int deviceDpi)
     {
@@ -320,6 +326,25 @@ internal static partial class Theme
         Apply();
     }
 
+    /// <summary>Ativa a barra de título escura nativa via <c>DwmSetWindowAttribute</c>.</summary>
+    internal static void ApplyDarkTitleBar(IntPtr hwnd)
+    {
+        int dark = 1;
+        _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, ref dark, sizeof(int));
+    }
+
+    /// <summary>
+    /// Desliga o arredondamento e a borda automática do DWM no Windows 11 para janelas flutuantes com <see cref="Region"/> própria.
+    /// No Windows 10 os atributos não existem e as chamadas são ignoradas.
+    /// </summary>
+    internal static void DisableWindowChromeRounding(IntPtr hwnd)
+    {
+        int pref = DWMWCP_DONOTROUND;
+        _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, ref pref, sizeof(int));
+        int none = unchecked((int)DWMWA_COLOR_NONE);
+        _ = DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, ref none, sizeof(int));
+    }
+
     /// <summary>Tabela de cores AMOLED para <see cref="ContextMenuStrip"/>.</summary>
     internal sealed class DarkMenuColorTable : ProfessionalColorTable
     {
@@ -421,4 +446,7 @@ internal static partial class Theme
 
     [LibraryImport("uxtheme.dll", StringMarshalling = StringMarshalling.Utf16)]
     private static partial int SetWindowTheme(IntPtr hwnd, string? subAppName, string? subIdList);
+
+    [LibraryImport("dwmapi.dll")]
+    private static partial int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
 }
