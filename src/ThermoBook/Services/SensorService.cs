@@ -19,8 +19,10 @@ internal enum SensorDemand
     GpuMemory = 1 << 2,
     /// <summary>Leitura de temperatura da GPU NVIDIA via NVML (apenas na thread de fundo).</summary>
     NvidiaTemp = 1 << 3,
+    /// <summary>Leitura contínua de telemetria detalhada de bateria via IOCTLs Win32.</summary>
+    Battery = 1 << 4,
     /// <summary>Todos os sensores e cadência ativa (ex.: aba Monitor visível ou diagnóstico).</summary>
-    All = ActiveCadence | Disk | GpuMemory | NvidiaTemp,
+    All = ActiveCadence | Disk | GpuMemory | NvidiaTemp | Battery,
 }
 
 /// <summary>Uma leitura de todos os sensores.</summary>
@@ -72,6 +74,7 @@ internal sealed partial class SensorService : IDisposable
     internal const int IdlePollIntervalMs = 2000;
     internal const int MinPollWaitMs = 100;
     internal const int DefaultJoinTimeoutMs = 2000;
+    internal static readonly TimeSpan DefaultBatteryBackgroundCooldown = TimeSpan.FromSeconds(30);
     internal const string CimV2Namespace = @"\\.\root\cimv2";
     internal const string GpuEngineWql =
         "SELECT Name, UtilizationPercentage FROM Win32_PerfFormattedData_GPUPerformanceCounters_GPUEngine WHERE UtilizationPercentage > 0";
@@ -90,6 +93,11 @@ internal sealed partial class SensorService : IDisposable
     private volatile string? _lastError;
     private readonly NvidiaSensor _nvidia;
     private readonly BatterySensor _battery;
+    private readonly TimeSpan _batteryBackgroundCooldown;
+    private readonly Func<DateTime> _utcNow;
+    private readonly object _batteryCacheGate = new();
+    private BatteryTelemetry? _cachedBattery;
+    private DateTime _lastBatteryReadUtc = DateTime.MinValue;
     private int _disposed;
     private int _wakeCleanup; // 0 = ativo, 1 = posse transferida para Loop(), 2 = Loop() já encerrou
 
@@ -112,13 +120,17 @@ internal sealed partial class SensorService : IDisposable
         SensorDemand initialDemand = SensorDemand.None,
         Action<Snapshot>? onSnapshot = null,
         bool initialPaused = false,
-        BatterySensor? battery = null)
+        BatterySensor? battery = null,
+        TimeSpan? batteryBackgroundCooldown = null,
+        Func<DateTime>? utcNow = null)
     {
         _demand = (int)initialDemand;
         _paused = initialPaused ? 1 : 0;
         _readSnapshot = readSnapshot ?? ((demand, ct) => Read(_wmi, demand, ct));
         _nvidia = nvidia ?? new NvidiaSensor();
         _battery = battery ?? new BatterySensor();
+        _batteryBackgroundCooldown = batteryBackgroundCooldown ?? DefaultBatteryBackgroundCooldown;
+        _utcNow = utcNow ?? (() => DateTime.UtcNow);
         _joinTimeoutMs = joinTimeoutMs;
         if (onSnapshot is not null) SnapshotUpdated += onSnapshot;
         _thread = new Thread(Loop) { IsBackground = true, Name = "ThermoBook sensores", Priority = ThreadPriority.BelowNormal };
@@ -132,9 +144,9 @@ internal sealed partial class SensorService : IDisposable
         if (monitorVisible || pillVisible || flyoutActive)
             demand |= SensorDemand.ActiveCadence | SensorDemand.Disk;
         if (monitorVisible)
-            demand |= SensorDemand.GpuMemory | SensorDemand.NvidiaTemp;
+            demand |= SensorDemand.GpuMemory | SensorDemand.NvidiaTemp | SensorDemand.Battery;
         if (flyoutActive)
-            demand |= SensorDemand.NvidiaTemp;
+            demand |= SensorDemand.NvidiaTemp | SensorDemand.Battery;
         return demand;
     }
 
@@ -184,6 +196,42 @@ internal sealed partial class SensorService : IDisposable
         }
     }
 
+    /// <summary>Limpa o cache de dispositivos e o intervalo de espera da bateria, forçando nova leitura imediata.</summary>
+    public void InvalidateBatteryCache()
+    {
+        _battery.InvalidateDeviceCache();
+        lock (_batteryCacheGate)
+        {
+            _lastBatteryReadUtc = DateTime.MinValue;
+        }
+        Wake();
+    }
+
+    private BatteryTelemetry ReadBatteryWithCooldown(SensorDemand demand)
+    {
+        var nowUtc = _utcNow();
+        if (!demand.HasFlag(SensorDemand.Battery))
+        {
+            lock (_batteryCacheGate)
+            {
+                if (_cachedBattery is not null
+                    && _lastBatteryReadUtc != DateTime.MinValue
+                    && nowUtc - _lastBatteryReadUtc < _batteryBackgroundCooldown)
+                {
+                    return _cachedBattery;
+                }
+            }
+        }
+
+        var reading = _battery.Read();
+        lock (_batteryCacheGate)
+        {
+            _cachedBattery = reading;
+            _lastBatteryReadUtc = nowUtc;
+        }
+        return reading;
+    }
+
     private void Loop()
     {
         var token = _cts.Token;
@@ -216,7 +264,7 @@ internal sealed partial class SensorService : IDisposable
                     if (token.IsCancellationRequested) break;
                     if (Volatile.Read(ref _paused) != 0) continue;
                     double? gpuTemp = demand.HasFlag(SensorDemand.NvidiaTemp) ? _nvidia.Read() : null; // NVML só nesta thread e só sob demanda
-                    var battery = snapshot.Battery ?? _battery.Read();
+                    var battery = snapshot.Battery ?? ReadBatteryWithCooldown(demand);
                     published = snapshot with { GpuTemp = gpuTemp, Battery = battery };
                     _latest = published;
                     _lastError = _wmi.ActiveError(demand);

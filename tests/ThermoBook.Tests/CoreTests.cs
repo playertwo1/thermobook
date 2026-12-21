@@ -2560,8 +2560,8 @@ public class SensorServiceTests
         [
             (false, false, false, SensorDemand.None),
             (false, true, false, SensorDemand.ActiveCadence | SensorDemand.Disk),
-            (false, true, true, SensorDemand.ActiveCadence | SensorDemand.Disk | SensorDemand.NvidiaTemp),
-            (false, false, true, SensorDemand.ActiveCadence | SensorDemand.Disk | SensorDemand.NvidiaTemp),
+            (false, true, true, SensorDemand.ActiveCadence | SensorDemand.Disk | SensorDemand.NvidiaTemp | SensorDemand.Battery),
+            (false, false, true, SensorDemand.ActiveCadence | SensorDemand.Disk | SensorDemand.NvidiaTemp | SensorDemand.Battery),
             (true, false, false, SensorDemand.All),
             (true, true, false, SensorDemand.All),
             (true, false, true, SensorDemand.All),
@@ -2581,6 +2581,7 @@ public class SensorServiceTests
             (SensorDemand.None, SensorDemand.ActiveCadence | SensorDemand.Disk, true),
             (SensorDemand.ActiveCadence | SensorDemand.Disk, SensorDemand.ActiveCadence | SensorDemand.Disk, false),
             (SensorDemand.ActiveCadence | SensorDemand.Disk, SensorDemand.ActiveCadence | SensorDemand.Disk | SensorDemand.NvidiaTemp, true),
+            (SensorDemand.ActiveCadence | SensorDemand.Disk, SensorDemand.ActiveCadence | SensorDemand.Disk | SensorDemand.Battery, true),
             (SensorDemand.ActiveCadence | SensorDemand.Disk, SensorDemand.All, true),
             (SensorDemand.None, SensorDemand.All, true),
             (SensorDemand.All, SensorDemand.ActiveCadence | SensorDemand.Disk, false),

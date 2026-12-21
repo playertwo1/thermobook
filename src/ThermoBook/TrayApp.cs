@@ -76,6 +76,17 @@ internal sealed class TrayApp : ApplicationContext
     private const string DisplayOffMenuTip = "Desliga o monitor sem suspender o PC. Mexer o mouse religa.";
     private const string QuickPanelMenuTip = "Abre ou fecha o painel rápido de modos e ações.";
     internal const int SuspendFlushTimeoutMs = 500;
+    internal const long TrayTooltipMinIntervalMs = 5_000;
+
+    internal struct TrayTooltipThrottleState
+    {
+        public string? ShownTip;
+        public string? LastError;
+        public double? LastTemp;
+        public double? LastBatteryPercent;
+        public long LastUpdateMs;
+        public bool HasUpdated;
+    }
 
     private readonly SettingsStore _store;
     private volatile Settings _settings;
@@ -108,7 +119,7 @@ internal sealed class TrayApp : ApplicationContext
     private Icon _icon;
     private double? _shownTemp;
     private string? _shownStatus;
-    private string? _shownTip;
+    private TrayTooltipThrottleState _trayTipState;
     private string _profileLabel = "?";
     private uint? _turbo;
     private bool _powerReadFailed;
@@ -297,7 +308,7 @@ internal sealed class TrayApp : ApplicationContext
         _processTimer = new System.Threading.Timer(_ => PollProcesses(), null, procDue, procPeriod);
         // Primeira procura 30 s depois de abrir (não disputa a partida); depois confere de hora em hora se já passou um dia.
         _updateTimer = new System.Threading.Timer(_ => StartUpdateCheck(), null, 30_000, 3_600_000);
-        _activityMonitor = new SystemActivityMonitor(OnPlanChanged, OnActivityModeChanged);
+        _activityMonitor = new SystemActivityMonitor(OnPlanChanged, OnActivityModeChanged, OnPowerStatusChanged);
         _timer.Tick += (_, _) => OnTick();
         if (showPanel) ShowPanel();
         SyncBackgroundTimers();
@@ -390,6 +401,13 @@ internal sealed class TrayApp : ApplicationContext
         ReapplySavedProfile();
         if (!ExpireBackgroundIfDue() && BackgroundMode.IsOn(_settings)) ReapplyBackground();
         RefreshPowerState(syncControls: true);
+    }
+
+    /// <summary>Mudança de alimentação AC/bateria ou retomada da suspensão: limpa o cache de bateria para refletir imediatamente.</summary>
+    private void OnPowerStatusChanged()
+    {
+        if (IsExiting || _panel.IsDisposed) return;
+        _sensors.InvalidateBatteryCache();
     }
 
     /// <summary>Coordena timers, coleta de sensores e flush do histórico ao alternar entre ativo, ocioso e suspenso.</summary>
@@ -1501,7 +1519,8 @@ internal sealed class TrayApp : ApplicationContext
             _shownTemp = temp;
         }
 
-        var (statusChanged, summary, tipChanged, tip) = PrepareTrayText(s, _profileLabel, error, ref _shownStatus, ref _shownTip);
+        var (statusChanged, summary, tipChanged, tip) = PrepareTrayText(
+            s, _profileLabel, error, force, Environment.TickCount64, ref _shownStatus, ref _trayTipState);
         if (statusChanged) _status.Text = summary;
         if (tipChanged) _tray.Text = tip;
     }
@@ -1520,6 +1539,48 @@ internal sealed class TrayApp : ApplicationContext
         if (tipChanged) shownTip = tip;
 
         return (statusChanged, summary, tipChanged, tip);
+    }
+
+    /// <summary>
+    /// Formata o status e o tooltip da bandeja aplicando intervalo mínimo de <see cref="TrayTooltipMinIntervalMs"/>
+    /// para atualizações não forçadas de <c>NotifyIcon.Text</c>, salvo mudança de erro, temperatura ou percentual da bateria.
+    /// </summary>
+    internal static (bool StatusChanged, string Summary, bool TipChanged, string Tip) PrepareTrayText(
+        Snapshot? s, string profileLabel, string? sensorError,
+        bool force, long nowMs,
+        ref string? shownStatus, ref TrayTooltipThrottleState tipState)
+    {
+        var (summary, tip) = FormatTrayStatus(s, profileLabel, sensorError);
+
+        bool statusChanged = !string.Equals(shownStatus, summary, StringComparison.Ordinal);
+        if (statusChanged) shownStatus = summary;
+
+        if (string.Equals(tipState.ShownTip, tip, StringComparison.Ordinal))
+            return (statusChanged, summary, TipChanged: false, tip);
+
+        string? normalizedError = string.IsNullOrWhiteSpace(sensorError) ? null : sensorError.Trim();
+        double? temp = s?.TempMax is { } t ? Math.Round(t) : null;
+        double? batteryPct = s?.Battery is { HasBattery: true } b && double.IsFinite(b.Percent)
+            ? Math.Round(b.Percent)
+            : null;
+
+        bool urgent = force
+            || !tipState.HasUpdated
+            || !string.Equals(normalizedError, tipState.LastError, StringComparison.Ordinal)
+            || temp != tipState.LastTemp
+            || batteryPct != tipState.LastBatteryPercent
+            || nowMs - tipState.LastUpdateMs >= TrayTooltipMinIntervalMs;
+
+        if (!urgent)
+            return (statusChanged, summary, TipChanged: false, tip);
+
+        tipState.ShownTip = tip;
+        tipState.LastError = normalizedError;
+        tipState.LastTemp = temp;
+        tipState.LastBatteryPercent = batteryPct;
+        tipState.LastUpdateMs = nowMs;
+        tipState.HasUpdated = true;
+        return (statusChanged, summary, TipChanged: true, tip);
     }
 
     /// <summary>Monta o resumo do menu e o tooltip da bandeja (máx. 127 caracteres), cobrindo sensores ausentes e erros WMI.</summary>
