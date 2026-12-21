@@ -222,8 +222,6 @@ internal static partial class PowerService
 
     public static Guid ActivePlan() => ActiveScheme();
 
-    public static void UnregisterPlanChange(IntPtr handle) => UnregisterPowerSetting(handle);
-
     [LibraryImport("user32.dll")]
     private static partial IntPtr RegisterPowerSettingNotification(IntPtr recipient, ref Guid setting, int flags);
 

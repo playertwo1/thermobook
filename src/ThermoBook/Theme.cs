@@ -29,8 +29,6 @@ internal static partial class Theme
         private float _scale = 1f;
         private bool _disposed;
 
-        internal float Scale => _scale;
-
         /// <summary>Retorna o fator de escala entre dois DPIs, ou 1 quando não há transição válida.</summary>
         internal static float ScaleFactor(int oldDpi, int newDpi) =>
             oldDpi > 0 && newDpi > 0 && newDpi != oldDpi ? (float)newDpi / oldDpi : 1f;

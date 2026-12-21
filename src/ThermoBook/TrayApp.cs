@@ -439,15 +439,6 @@ internal sealed class TrayApp : ApplicationContext
         UpdateIcon(force: true);
     }
 
-    private void ToggleBackground(TimeSpan? duration = null)
-    {
-        if (duration is not null) ApplyBackground(duration);
-        else if (BackgroundMode.IsOn(_settings)) DisableBackground();
-        else ApplyBackground(null);
-        RefreshPowerState(); // publica o novo estado a todas as janelas na hora, sem esperar a leitura de sensores
-        UpdateIcon(force: true);
-    }
-
     private bool ExpireBackgroundIfDue()
     {
         if (!BackgroundMode.IsExpired(_settings)) return false;
