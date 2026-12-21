@@ -126,8 +126,8 @@ internal sealed class TrayApp : ApplicationContext
         Action? openFan = Directory.Exists(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Packages", SamsungSettingsPackage))
             ? () => Process.Start("explorer.exe", $@"shell:AppsFolder\{SamsungSettingsPackage}!App")
             : null;
-        var tools = new ToolsPage(new(_settings.TweakBackup ?? []), b => SaveSettings(_settings with { TweakBackup = b }),
-            getSchedule: () => _settings.CleanupAuto, setSchedule: s => SaveSettings(_settings with { CleanupAuto = s }));
+        var tools = new ToolsPage(new(_settings.TweakBackup ?? []), b => PersistSettings(_settings with { TweakBackup = b }),
+            getSchedule: () => _settings.CleanupAuto, setSchedule: s => TrySaveSettings(_settings with { CleanupAuto = s }));
         _settingsPage = new SettingsPage(
             edit => ChangeSettings(edit),
             SetStartup,
@@ -164,7 +164,7 @@ internal sealed class TrayApp : ApplicationContext
         _pill.Clicked += ToggleQuickPanel;
         _pill.Restore(_settings.PillMonitor, _settings.PillPositions);
         _pill.PlacementChanged += (key, pos) =>
-            SaveSettings(_settings with { PillMonitor = key, PillPositions = new(_settings.PillPositions ?? []) { [key] = pos } });
+            TrySaveSettings(_settings with { PillMonitor = key, PillPositions = new(_settings.PillPositions ?? []) { [key] = pos } });
         _pillItem = new ToolStripMenuItem("Mostrar pílula") { CheckOnClick = true };
         _pillItem.Click += (_, _) => ChangeSettings(s => s with { ShowPill = _pillItem.Checked });
         _menu.Items.Add(_pillItem);
@@ -399,11 +399,10 @@ internal sealed class TrayApp : ApplicationContext
     {
         try
         {
-            _settings = BackgroundMode.Enable(_settings, PowerService.ActivePlan(), PowerService.ReadPlan, PowerService.WritePlan, SaveSettings, duration);
-            PowerService.Commit();
-            SyncBackgroundExpiryTimer();
+            _settings = BackgroundMode.Enable(_settings, PowerService.ActivePlan(), PowerService.ReadPlan, PowerService.WritePlan, PersistSettings, duration, commit: PowerService.Commit);
         }
         catch (Exception ex) { ShowError($"Não consegui ligar o modo segundo plano: {ex.Message}"); }
+        finally { SyncBackgroundExpiryTimer(); }
     }
 
     /// <summary>Reaplica no plano ativo mantendo o prazo UTC salvo.</summary>
@@ -411,37 +410,26 @@ internal sealed class TrayApp : ApplicationContext
     {
         try
         {
-            _settings = BackgroundMode.EnableUntil(_settings, PowerService.ActivePlan(), PowerService.ReadPlan, PowerService.WritePlan, SaveSettings, _settings.BackgroundUntilUtc);
-            PowerService.Commit();
-            SyncBackgroundExpiryTimer();
+            _settings = BackgroundMode.EnableUntil(_settings, PowerService.ActivePlan(), PowerService.ReadPlan, PowerService.WritePlan, PersistSettings, _settings.BackgroundUntilUtc, commit: PowerService.Commit);
         }
         catch (Exception ex) { ShowError($"Não consegui ligar o modo segundo plano: {ex.Message}"); }
+        finally { SyncBackgroundExpiryTimer(); }
     }
 
     private void DisableBackground()
     {
         try
         {
-            _settings = BackgroundMode.Disable(_settings, PowerService.WritePlan, SaveSettings);
-            PowerService.Commit();
-            SyncBackgroundExpiryTimer();
+            _settings = BackgroundMode.Disable(_settings, PowerService.WritePlan, PersistSettings, commit: PowerService.Commit);
         }
         catch (Exception ex) { ShowError($"Não consegui mudar o modo segundo plano: {ex.Message}"); }
+        finally { SyncBackgroundExpiryTimer(); }
     }
 
     private void SetBackground(bool enable, TimeSpan? duration = null)
     {
         if (enable) ApplyBackground(duration);
         else DisableBackground();
-        RefreshPowerState(); // publica o novo estado a todas as janelas na hora, sem esperar a leitura de sensores
-        UpdateIcon(force: true);
-    }
-
-    private void ToggleBackground(TimeSpan? duration = null)
-    {
-        if (duration is not null) ApplyBackground(duration);
-        else if (BackgroundMode.IsOn(_settings)) DisableBackground();
-        else ApplyBackground(null);
         RefreshPowerState(); // publica o novo estado a todas as janelas na hora, sem esperar a leitura de sensores
         UpdateIcon(force: true);
     }
@@ -533,7 +521,7 @@ internal sealed class TrayApp : ApplicationContext
         var (nextSettings, savedMode, error) = PowerService.SaveCustomProfile(_settings, name, turbo, limit, replaceName);
         if (error is not null || savedMode is null) return error;
 
-        SaveSettings(nextSettings);
+        if (!TrySaveSettings(nextSettings)) return "Não consegui salvar as configurações.";
         SyncCustomProfiles();
         SyncSettingsViews();
         ApplyMode(savedMode);
@@ -545,7 +533,7 @@ internal sealed class TrayApp : ApplicationContext
         var (nextSettings, removed) = PowerService.DeleteCustomProfile(_settings, name);
         if (!removed) return;
 
-        SaveSettings(nextSettings);
+        if (!TrySaveSettings(nextSettings)) return;
         if (_auto.Wanted is { } wanted && string.Equals(wanted.Name, name, StringComparison.OrdinalIgnoreCase))
             _auto.Reset();
         SyncCustomProfiles();
@@ -601,7 +589,7 @@ internal sealed class TrayApp : ApplicationContext
         try
         {
             apply();
-            SaveSettings(_settings with { Profile = saveAs });
+            TrySaveSettings(_settings with { Profile = saveAs });
         }
         catch (Exception ex)
         {
@@ -628,7 +616,7 @@ internal sealed class TrayApp : ApplicationContext
         next = updateChange.AdjustedNext;
         _update = updateChange.NextUpdate;
         _updateState = updateChange.NextUiState;
-        SaveSettings(next);
+        TrySaveSettings(next);
         if (!next.ShowModeOsd) _modeToast.HideToast();
         SyncBackgroundTimers();
         UpdatePillVisibility();
@@ -674,12 +662,34 @@ internal sealed class TrayApp : ApplicationContext
         _settingsPage.Show(_settings, startup);
     }
 
-    private void SaveSettings(Settings settings)
+    /// <summary>Grava em disco antes de confirmar em memória; propaga falhas para fluxos críticos (backup de energia e registro).</summary>
+    internal static void PersistSettingsCore(Settings candidate, Action<Settings> save, Action<Settings> commit)
     {
-        _settings = settings;
-        try { _store.Save(settings); }
-        catch (Exception ex) { ShowError($"Não consegui salvar as configurações: {ex.Message}"); }
+        save(candidate);
+        commit(candidate);
     }
+
+    /// <summary>Grava em disco antes de confirmar em memória; em falhas mantém o estado anterior e reporta o erro.</summary>
+    internal static bool TryPersistSettings(Settings candidate, Action<Settings> save, Action<Settings> commit, Action<string> onError)
+    {
+        try
+        {
+            PersistSettingsCore(candidate, save, commit);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            onError(ex.Message);
+            return false;
+        }
+    }
+
+    private void PersistSettings(Settings settings) =>
+        PersistSettingsCore(settings, _store.Save, committed => _settings = committed);
+
+    private bool TrySaveSettings(Settings settings) =>
+        TryPersistSettings(settings, _store.Save, committed => _settings = committed,
+            message => ShowError($"Não consegui salvar as configurações: {message}"));
 
     /// <summary>Executa a leitura do plano de energia e encaminha sucesso ou erro aos callbacks.</summary>
     internal static bool RefreshPowerStateCore(
@@ -974,7 +984,7 @@ internal sealed class TrayApp : ApplicationContext
         var applied = ApplyUpdateCheckResult(_settings, result, DateTime.Now, Application.ProductVersion, manual, _update);
         _update = applied.NextUpdate;
         _updateState = applied.UiState;
-        if (applied.SettingsChanged) SaveSettings(applied.NextSettings);
+        if (applied.SettingsChanged) TrySaveSettings(applied.NextSettings);
         ShowUpdate();
         if (!applied.NotifyBalloon || _update is not { } info || IsExiting) return;
         ShowBalloon(TrayBalloonKind.UpdateAvailable, 10_000, "ThermoBook: atualização disponível", $"A versão {info.Version} saiu. Clique aqui para atualizar.", ToolTipIcon.Info);
@@ -1495,9 +1505,10 @@ internal sealed class TrayApp : ApplicationContext
             string ramText = s.RamPercent is { } r ? $"{r:0}%" : "--";
             string summary = $"{tempText} · CPU {s.CpuUse:0}% · GPU {s.Gpu:0}% · RAM {ramText}";
             status = hasError ? $"{summary} · Erro WMI" : summary;
+            string batLine = s.Battery is { HasBattery: true } bat ? $"\n{BatteryFormatter.FormatTraySegment(bat)}" : "";
             tip = hasError
-                ? $"ThermoBook - {tempText}\nCPU {s.CpuUse:0}% · GPU {s.Gpu:0}% · RAM {ramText}\nAviso: erro nos sensores\nPerfil: {profileLabel}"
-                : $"ThermoBook - {tempText}\nCPU {s.CpuUse:0}% · GPU {s.Gpu:0}% · RAM {ramText}\nPerfil: {profileLabel}";
+                ? $"ThermoBook - {tempText}\nCPU {s.CpuUse:0}% · GPU {s.Gpu:0}% · RAM {ramText}{batLine}\nAviso: erro nos sensores\nPerfil: {profileLabel}"
+                : $"ThermoBook - {tempText}\nCPU {s.CpuUse:0}% · GPU {s.Gpu:0}% · RAM {ramText}{batLine}\nPerfil: {profileLabel}";
         }
 
         if (tip.Length > 127) tip = tip[..127]; // limite do Windows para o tooltip
