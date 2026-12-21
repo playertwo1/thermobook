@@ -67,6 +67,7 @@ internal sealed class TrayApp : ApplicationContext
     private readonly ContextMenuStrip _menu = new();
     private readonly Font _menuBoldFont;
     private readonly ToolStripMenuItem _status;
+    private readonly ToolStripSeparator _profileStartSeparator = new();
     private readonly Dictionary<PowerMode, ToolStripMenuItem> _profileItems = [];
     private readonly ToolStripMenuItem _background;
     private readonly ToolStripMenuItem _backgroundOffItem;
@@ -134,7 +135,8 @@ internal sealed class TrayApp : ApplicationContext
             () => StartUpdateCheck(manual: true, supersede: true),
             applyHotkey: (action, edit) => ChangeSettings(edit, action));
         _updateState = InitialUpdateState(_settings, DateTime.Now, Application.ProductVersion);
-        _panel = new MainForm(m => ApplyMode(m), (turbo, limit) => ApplyPower(turbo, limit), openFan, tools, _settingsPage);
+        _panel = new MainForm(m => ApplyMode(m), (turbo, limit) => ApplyPower(turbo, limit), openFan, tools, _settingsPage,
+            saveCustomProfile: SaveCustomProfile, deleteCustomProfile: DeleteCustomProfile);
         _panel.MonitorVisibilityChanged += SyncSensorPolling;
         _ = _panel.Handle; // cria a janela (escondida) para o BeginInvoke do sinal de outra instância
         _openPanelWait = ThreadPool.RegisterWaitForSingleObject(openPanelSignal,
@@ -146,13 +148,8 @@ internal sealed class TrayApp : ApplicationContext
         _menu.Items.Add(new ToolStripSeparator());
         _menuBoldFont = new Font(_menu.Font, FontStyle.Bold);
         _menu.Items.Add(new ToolStripMenuItem("Abrir painel", null, (_, _) => ShowPanel()) { Font = _menuBoldFont });
-        _menu.Items.Add(new ToolStripSeparator());
-        foreach (var p in PowerService.Modes)
-        {
-            var item = new ToolStripMenuItem(p.Name, null, (_, _) => ApplyMode(p)) { ToolTipText = p.Description };
-            _profileItems[p] = item;
-            _menu.Items.Add(item);
-        }
+        _menu.Items.Add(_profileStartSeparator);
+        RebuildProfileMenu();
         _menu.Items.Add(new ToolStripSeparator());
         _menu.Items.Add(new ToolStripMenuItem("Desligar a tela", null, (_, _) => DisplayService.TurnOff())
             { ToolTipText = "Desliga o monitor sem suspender o PC. Mexer o mouse religa." });
@@ -246,6 +243,7 @@ internal sealed class TrayApp : ApplicationContext
 
         _backgroundExpiryTimer = new System.Threading.Timer(_ => OnBackgroundExpiryTimer(), null, Timeout.Infinite, Timeout.Infinite);
         _modeState.Changed += OnModeStateChanged; // antes da primeira leitura: todas as janelas recebem o estado inicial
+        SyncCustomProfiles();
         ReapplySavedProfile();
         if (BackgroundMode.IsExpired(_settings)) ExpireBackgroundIfDue();
         else if (BackgroundMode.IsOn(_settings)) ReapplyBackground(); // continua ligado depois de fechar o app ou reiniciar o PC
@@ -496,24 +494,84 @@ internal sealed class TrayApp : ApplicationContext
         _background.Text = $"Modo segundo plano ({BackgroundMode.FormatRemaining(rem)})";
     }
 
+    private void RebuildProfileMenu()
+    {
+        foreach (var old in _profileItems.Values)
+        {
+            _menu.Items.Remove(old);
+            old.Dispose();
+        }
+        _profileItems.Clear();
+
+        int insertAt = _menu.Items.IndexOf(_profileStartSeparator) + 1;
+        if (insertAt <= 0) return;
+
+        var active = _modeState.State?.Mode;
+        foreach (var p in PowerService.AllModes(_settings.CustomProfiles))
+        {
+            var mode = p;
+            var item = new ToolStripMenuItem(mode.Name, null, (_, _) => ApplyMode(mode))
+            {
+                ToolTipText = mode.Description,
+                Checked = mode == active,
+            };
+            _profileItems[mode] = item;
+            _menu.Items.Insert(insertAt++, item);
+        }
+    }
+
+    private void SyncCustomProfiles()
+    {
+        RebuildProfileMenu();
+        _panel.SetCustomProfiles(_settings.CustomProfiles);
+        _quick.SetCustomProfiles(_settings.CustomProfiles);
+        if (_quick.Visible) PositionQuickPanel();
+    }
+
+    private string? SaveCustomProfile(string name, uint turbo, uint limit, string? replaceName)
+    {
+        var (nextSettings, savedMode, error) = PowerService.SaveCustomProfile(_settings, name, turbo, limit, replaceName);
+        if (error is not null || savedMode is null) return error;
+
+        SaveSettings(nextSettings);
+        SyncCustomProfiles();
+        SyncSettingsViews();
+        ApplyMode(savedMode);
+        return null;
+    }
+
+    private void DeleteCustomProfile(string name)
+    {
+        var (nextSettings, removed) = PowerService.DeleteCustomProfile(_settings, name);
+        if (!removed) return;
+
+        SaveSettings(nextSettings);
+        if (_auto.Wanted is { } wanted && string.Equals(wanted.Name, name, StringComparison.OrdinalIgnoreCase))
+            _auto.Reset();
+        SyncCustomProfiles();
+        SyncSettingsViews();
+        RefreshPowerState(syncControls: true);
+        UpdateIcon(force: true);
+    }
+
     private void ReapplySavedProfile()
     {
-        var saved = PowerService.ModeByName(_settings.Profile);
-        if (saved is null || PowerService.Current() == saved) return;
+        var saved = PowerService.ModeByName(_settings.Profile, _settings.CustomProfiles);
+        if (saved is null || PowerService.Current(_settings.CustomProfiles, _settings.Profile) == saved) return;
         try { PowerService.Apply(saved); }
         catch (Exception ex) { ShowError($"Não consegui reaplicar o perfil {saved.Name}: {ex.Message}"); }
     }
 
-    /// <summary>Retorna o próximo modo de energia no catálogo; envolve de Máximo para Economia e começa em Economia quando Personalizado.</summary>
-    internal static PowerMode NextPowerMode(PowerMode? current)
+    /// <summary>Retorna o próximo modo de energia no catálogo (incluindo perfis personalizados); envolve para Economia e começa em Economia quando Personalizado.</summary>
+    internal static PowerMode NextPowerMode(PowerMode? current, IEnumerable<CustomPowerProfile>? customProfiles = null)
     {
-        var modes = PowerService.Modes;
+        var modes = PowerService.AllModes(customProfiles);
         if (current is null) return modes[0];
         int index = Array.IndexOf(modes, current);
         if (index < 0)
         {
             for (int i = 0; i < modes.Length; i++)
-                if (modes[i].Name == current.Name) { index = i; break; }
+                if (string.Equals(modes[i].Name, current.Name, StringComparison.OrdinalIgnoreCase)) { index = i; break; }
         }
         return index < 0 ? modes[0] : modes[(index + 1) % modes.Length];
     }
@@ -521,8 +579,8 @@ internal sealed class TrayApp : ApplicationContext
     private void CyclePowerMode()
     {
         if (IsExiting || _panel.IsDisposed) return;
-        var current = _modeState.State is { } state ? state.Mode : PowerService.Current();
-        var next = NextPowerMode(current);
+        var current = _modeState.State is { } state ? state.Mode : PowerService.Current(_settings.CustomProfiles, _settings.Profile);
+        var next = NextPowerMode(current, _settings.CustomProfiles);
         if (ApplyMode(next)) ShowModeToast(next, isAuto: false);
     }
 
@@ -647,7 +705,7 @@ internal sealed class TrayApp : ApplicationContext
     {
         _tickScheduler.MarkPowerRefreshed(Environment.TickCount64);
         RefreshPowerStateCore(
-            PowerService.ReadCurrentState,
+            () => PowerService.ReadCurrentState(_settings.CustomProfiles, _settings.Profile),
             power =>
             {
                 bool recovered = _powerReadFailed;
@@ -1106,7 +1164,7 @@ internal sealed class TrayApp : ApplicationContext
             bool onAc = SystemInformation.PowerStatus.PowerLineStatus != PowerLineStatus.Offline;
             bool hot = _settings.AutoCool && _alert.Active;
             var before = _auto.Wanted;
-            var mode = _auto.Decide(_settings.Auto, onAc, hot, _running);
+            var mode = _auto.Decide(_settings.Auto, onAc, hot, _running, _settings.CustomProfiles);
             if (mode is not null && _modeState.State?.Mode != mode)
             {
                 if (ApplyMode(mode)) ShowModeToast(mode, isAuto: true);

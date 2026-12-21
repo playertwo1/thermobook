@@ -2,10 +2,12 @@ using System.Runtime.InteropServices;
 
 namespace ThermoBook.Services;
 
-/// <summary>Modo de energia do catálogo. Valores tirados do Ativar_Segundo_Plano.bat (ROADMAP 7.2).</summary>
+/// <summary>Modo de energia do catálogo ou perfil personalizado salvo pelo usuário.</summary>
 /// <param name="DiskIdleSeconds">0 = nunca desligar o disco.</param>
+/// <param name="IsCustom">true quando o modo veio de um perfil personalizado salvo pelo usuário.</param>
 internal sealed record PowerMode(string Name, string Description, Guid Overlay,
-    uint CpuMinAc, uint CpuMinDc, uint CpuMax, uint Turbo, uint Epp, uint CoresMinAc, uint CoresMinDc, uint DiskIdleSeconds);
+    uint CpuMinAc, uint CpuMinDc, uint CpuMax, uint Turbo, uint Epp, uint CoresMinAc, uint CoresMinDc, uint DiskIdleSeconds,
+    bool IsCustom = false);
 
 /// <summary>
 /// Lê e grava configurações do plano de energia ativo (tomada e bateria) e aplica o catálogo de modos,
@@ -13,6 +15,9 @@ internal sealed record PowerMode(string Name, string Description, Guid Overlay,
 /// </summary>
 internal static partial class PowerService
 {
+    public const int MaxCustomProfiles = 10;
+    public const int MaxCustomProfileNameLength = 32;
+
     // Frio = Equilibrado com turbo desligado (ROADMAP A1).
     public static readonly PowerMode[] Modes =
     [
@@ -24,13 +29,188 @@ internal static partial class PowerService
         new("Máximo", "Desempenho máximo, sem economia. O mais quente.", OverlayMaxPerformance, 100, 100, 100, 2, 0, 100, 100, 0),
     ];
 
-    /// <summary>Modo pelo nome salvo; aceita os nomes da v0.1 (Silencioso → Economia, Normal → Eficiência).</summary>
-    public static PowerMode? ModeByName(string? name) => name switch
+    /// <summary>Indica se o nome é vazio ou reservado (modos internos, apelidos da v0.1 ou "Personalizado").</summary>
+    public static bool IsReservedName(string? name)
     {
-        "Silencioso" => ModeByName("Economia"),
-        "Normal" => ModeByName("Eficiência"),
-        _ => Modes.FirstOrDefault(m => m.Name == name),
-    };
+        if (string.IsNullOrWhiteSpace(name)) return true;
+        string trimmed = name.Trim();
+        if (string.Equals(trimmed, "Silencioso", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "Normal", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "Personalizado", StringComparison.OrdinalIgnoreCase))
+            return true;
+        foreach (var m in Modes)
+            if (string.Equals(m.Name, trimmed, StringComparison.OrdinalIgnoreCase))
+                return true;
+        return false;
+    }
+
+    /// <summary>Valida um nome de perfil personalizado; devolve a mensagem de erro ou null se válido.</summary>
+    public static string? ValidateCustomProfileName(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name))
+            return "Digite um nome para o perfil.";
+        string trimmed = name.Trim();
+        if (trimmed.Length > MaxCustomProfileNameLength)
+            return $"O nome pode ter no máximo {MaxCustomProfileNameLength} caracteres.";
+        if (IsReservedName(trimmed))
+            return "Esse nome é reservado pelo ThermoBook. Escolha outro nome.";
+        return null;
+    }
+
+    /// <summary>Descrição curta exibida em botões, menus e dicas de um perfil personalizado.</summary>
+    public static string CustomDescription(uint turbo, uint cpuMax) =>
+        $"Perfil personalizado: turbo {TurboNames.GetValueOrDefault(turbo, turbo.ToString())}, CPU máx. {cpuMax}%.";
+
+    /// <summary>Converte um perfil personalizado salvo em <see cref="PowerMode"/>.</summary>
+    public static PowerMode ToPowerMode(CustomPowerProfile profile)
+    {
+        uint turbo = Math.Clamp(profile.Turbo, 0u, 4u);
+        uint cpuMax = Math.Clamp(profile.CpuMax, 50u, 100u);
+        string name = profile.Name.Trim();
+        return new PowerMode(name, CustomDescription(turbo, cpuMax), OverlayBalanced,
+            5, 5, cpuMax, turbo, 50, 75, 25, 900, IsCustom: true);
+    }
+
+    /// <summary>Filtra nomes inválidos/duplicados, limita valores a faixas válidas e aplica o teto de perfis personalizados.</summary>
+    public static List<CustomPowerProfile> NormalizeCustomProfiles(IEnumerable<CustomPowerProfile>? customProfiles)
+    {
+        var result = new List<CustomPowerProfile>();
+        if (customProfiles is null) return result;
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var profile in customProfiles)
+        {
+            if (profile is null || ValidateCustomProfileName(profile.Name) is not null) continue;
+            string trimmed = profile.Name.Trim();
+            if (!seen.Add(trimmed)) continue;
+            result.Add(new CustomPowerProfile(trimmed, Math.Clamp(profile.Turbo, 0u, 4u), Math.Clamp(profile.CpuMax, 50u, 100u)));
+            if (result.Count >= MaxCustomProfiles) break;
+        }
+        return result;
+    }
+
+    /// <summary>Combina os 6 modos internos com os perfis personalizados salvos.</summary>
+    public static PowerMode[] AllModes(IEnumerable<CustomPowerProfile>? customProfiles = null)
+    {
+        var custom = NormalizeCustomProfiles(customProfiles);
+        if (custom.Count == 0) return Modes;
+        var all = new PowerMode[Modes.Length + custom.Count];
+        Array.Copy(Modes, all, Modes.Length);
+        for (int i = 0; i < custom.Count; i++)
+            all[Modes.Length + i] = ToPowerMode(custom[i]);
+        return all;
+    }
+
+    /// <summary>
+    /// Cria, sobrescreve ou renomeia um perfil personalizado em <see cref="Settings"/>.
+    /// Ao renomear (<paramref name="replaceName"/> informado), atualiza referências em <see cref="Settings.Profile"/> e <see cref="Settings.Auto"/>.
+    /// </summary>
+    public static (Settings Settings, PowerMode? SavedMode, string? Error) SaveCustomProfile(
+        Settings settings, string? name, uint turbo, uint cpuMax, string? replaceName = null)
+    {
+        if (ValidateCustomProfileName(name) is { } validationError)
+            return (settings, null, validationError);
+
+        string trimmed = name!.Trim();
+        var updated = new CustomPowerProfile(trimmed, Math.Clamp(turbo, 0u, 4u), Math.Clamp(cpuMax, 50u, 100u));
+        var list = NormalizeCustomProfiles(settings.CustomProfiles);
+
+        string? replaceTrimmed = string.IsNullOrWhiteSpace(replaceName) ? null : replaceName.Trim();
+        int replaceIndex = replaceTrimmed is null
+            ? -1
+            : list.FindIndex(p => string.Equals(p.Name, replaceTrimmed, StringComparison.OrdinalIgnoreCase));
+        int existingIndex = list.FindIndex(p => string.Equals(p.Name, trimmed, StringComparison.OrdinalIgnoreCase));
+
+        if (replaceIndex >= 0)
+        {
+            if (existingIndex >= 0 && existingIndex != replaceIndex)
+                return (settings, null, "Já existe um perfil personalizado com esse nome.");
+            list[replaceIndex] = updated;
+        }
+        else if (existingIndex >= 0)
+        {
+            list[existingIndex] = updated;
+        }
+        else
+        {
+            if (list.Count >= MaxCustomProfiles)
+                return (settings, null, $"Limite de {MaxCustomProfiles} perfis personalizados atingido. Exclua um perfil antes de criar outro.");
+            list.Add(updated);
+        }
+
+        string? nextProfile = settings.Profile;
+        AutoRules? nextAuto = settings.Auto;
+        if (replaceIndex >= 0 && replaceTrimmed is not null && !string.Equals(replaceTrimmed, trimmed, StringComparison.Ordinal))
+        {
+            if (string.Equals(nextProfile, replaceTrimmed, StringComparison.OrdinalIgnoreCase))
+                nextProfile = trimmed;
+            if (nextAuto is not null)
+            {
+                string? onBattery = string.Equals(nextAuto.OnBattery, replaceTrimmed, StringComparison.OrdinalIgnoreCase) ? trimmed : nextAuto.OnBattery;
+                string? onAc = string.Equals(nextAuto.OnAc, replaceTrimmed, StringComparison.OrdinalIgnoreCase) ? trimmed : nextAuto.OnAc;
+                List<ProgramRule>? programs = nextAuto.Programs is null
+                    ? null
+                    : nextAuto.Programs.Select(r => string.Equals(r.Mode, replaceTrimmed, StringComparison.OrdinalIgnoreCase) ? r with { Mode = trimmed } : r).ToList();
+                nextAuto = nextAuto with { OnBattery = onBattery, OnAc = onAc, Programs = programs };
+            }
+        }
+
+        var nextSettings = settings with
+        {
+            Profile = nextProfile,
+            Auto = nextAuto,
+            CustomProfiles = list.Count > 0 ? list : null,
+        };
+        return (nextSettings, ToPowerMode(updated), null);
+    }
+
+    /// <summary>Remove um perfil personalizado de <see cref="Settings"/> e limpa referências em <see cref="Settings.Profile"/> e <see cref="Settings.Auto"/>.</summary>
+    public static (Settings Settings, bool Removed) DeleteCustomProfile(Settings settings, string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return (settings, false);
+        string trimmed = name.Trim();
+        var list = NormalizeCustomProfiles(settings.CustomProfiles);
+        int removedCount = list.RemoveAll(p => string.Equals(p.Name, trimmed, StringComparison.OrdinalIgnoreCase));
+        if (removedCount == 0) return (settings, false);
+
+        string? nextProfile = string.Equals(settings.Profile, trimmed, StringComparison.OrdinalIgnoreCase) ? null : settings.Profile;
+        AutoRules? nextAuto = settings.Auto;
+        if (nextAuto is not null)
+        {
+            string? onBattery = string.Equals(nextAuto.OnBattery, trimmed, StringComparison.OrdinalIgnoreCase) ? null : nextAuto.OnBattery;
+            string? onAc = string.Equals(nextAuto.OnAc, trimmed, StringComparison.OrdinalIgnoreCase) ? null : nextAuto.OnAc;
+            List<ProgramRule>? programs = nextAuto.Programs is null
+                ? null
+                : nextAuto.Programs.Where(r => !string.Equals(r.Mode, trimmed, StringComparison.OrdinalIgnoreCase)).ToList();
+            nextAuto = nextAuto with { OnBattery = onBattery, OnAc = onAc, Programs = programs };
+        }
+
+        var nextSettings = settings with
+        {
+            Profile = nextProfile,
+            Auto = nextAuto,
+            CustomProfiles = list.Count > 0 ? list : null,
+        };
+        return (nextSettings, true);
+    }
+
+    /// <summary>Modo pelo nome salvo; aceita os nomes da v0.1 (Silencioso → Economia, Normal → Eficiência) e perfis personalizados.</summary>
+    public static PowerMode? ModeByName(string? name, IEnumerable<CustomPowerProfile>? customProfiles = null)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return null;
+        string trimmed = name.Trim();
+        var builtIn = trimmed switch
+        {
+            "Silencioso" => Modes[0],
+            "Normal" => Modes[2],
+            _ => Modes.FirstOrDefault(m => string.Equals(m.Name, trimmed, StringComparison.Ordinal)),
+        };
+        if (builtIn is not null) return builtIn;
+        if (customProfiles is null) return null;
+        foreach (var profile in NormalizeCustomProfiles(customProfiles))
+            if (string.Equals(profile.Name, trimmed, StringComparison.OrdinalIgnoreCase))
+                return ToPowerMode(profile);
+        return null;
+    }
 
     public static readonly Dictionary<uint, string> TurboNames = new()
     {
@@ -76,25 +256,48 @@ internal static partial class PowerService
     public static uint GetLimit() => Read(SubProcessor, ProcThrottleMax)?.Ac ?? 100;
 
     /// <summary>Lê turbo, limite, EPP, CPU mínima (apenas AC) e resolve o modo ativo com uma única consulta ao plano ativo.</summary>
-    public static PowerState ReadCurrentState() => ReadCurrentState(ActiveScheme, ReadPlanAc);
+    public static PowerState ReadCurrentState(IEnumerable<CustomPowerProfile>? customProfiles = null, string? preferredName = null) =>
+        ReadCurrentState(ActiveScheme, ReadPlanAc, customProfiles, preferredName);
 
-    internal static PowerState ReadCurrentState(Func<Guid> activeScheme, Func<Guid, Guid, Guid, uint?> readAc)
+    internal static PowerState ReadCurrentState(Func<Guid> activeScheme, Func<Guid, Guid, Guid, uint?> readAc,
+        IEnumerable<CustomPowerProfile>? customProfiles = null, string? preferredName = null)
     {
         var scheme = activeScheme();
         uint turbo = readAc(scheme, SubProcessor, PerfBoostMode) ?? 0;
         uint limit = readAc(scheme, SubProcessor, ProcThrottleMax) ?? 100;
         uint? epp = readAc(scheme, SubProcessor, PerfEpp);
         uint? cpuMin = readAc(scheme, SubProcessor, ProcThrottleMin);
-        return new PowerState(Match(turbo, limit, epp, cpuMin), turbo, limit, epp, cpuMin);
+        return new PowerState(Match(turbo, limit, epp, cpuMin, customProfiles, preferredName), turbo, limit, epp, cpuMin);
     }
 
     /// <summary>Modo cujos valores batem com o plano ativo, ou null ("Personalizado").</summary>
-    public static PowerMode? Current() => ReadCurrentState().Mode;
+    public static PowerMode? Current(IEnumerable<CustomPowerProfile>? customProfiles = null, string? preferredName = null) =>
+        ReadCurrentState(customProfiles, preferredName).Mode;
 
     // shortcut: o overlay não entra na comparação porque fora do plano Equilibrado ele não pega e o modo nunca bateria. Upgrade: comparar o overlay só quando o plano ativo for o Equilibrado.
     /// <param name="cpuMin">null = não comparar (hardware sem a configuração).</param>
-    public static PowerMode? Match(uint turbo, uint limit, uint? epp, uint? cpuMin = null) =>
-        Modes.FirstOrDefault(m => m.Turbo == turbo && m.CpuMax == limit && m.Epp == epp && (cpuMin is null || m.CpuMinAc == cpuMin));
+    public static PowerMode? Match(uint turbo, uint limit, uint? epp, uint? cpuMin = null,
+        IEnumerable<CustomPowerProfile>? customProfiles = null, string? preferredName = null)
+    {
+        List<CustomPowerProfile>? normalized = customProfiles is null ? null : NormalizeCustomProfiles(customProfiles);
+        if (normalized is { Count: > 0 } && !string.IsNullOrWhiteSpace(preferredName))
+        {
+            string trimmedPreferred = preferredName.Trim();
+            foreach (var p in normalized)
+                if (string.Equals(p.Name, trimmedPreferred, StringComparison.OrdinalIgnoreCase) && p.Turbo == turbo && p.CpuMax == limit)
+                    return ToPowerMode(p);
+        }
+
+        var builtIn = Modes.FirstOrDefault(m => m.Turbo == turbo && m.CpuMax == limit && m.Epp == epp && (cpuMin is null || m.CpuMinAc == cpuMin));
+        if (builtIn is not null) return builtIn;
+
+        if (normalized is { Count: > 0 })
+            foreach (var p in normalized)
+                if (p.Turbo == turbo && p.CpuMax == limit)
+                    return ToPowerMode(p);
+
+        return null;
+    }
 
     /// <summary>Lê apenas o valor em tomada (AC) no plano informado; null se a configuração não existe.</summary>
     internal static uint? ReadPlanAc(Guid scheme, Guid sub, Guid setting)
@@ -154,9 +357,14 @@ internal static partial class PowerService
         Commit();
     }
 
-    /// <summary>Aplica um modo inteiro. Configuração que não existe neste hardware é pulada (Write devolve false).</summary>
+    /// <summary>Aplica um modo inteiro (ou turbo + limite quando for perfil personalizado). Configuração que não existe neste hardware é pulada (Write devolve false).</summary>
     public static void Apply(PowerMode m)
     {
+        if (m.IsCustom)
+        {
+            Apply(m.Turbo, m.CpuMax);
+            return;
+        }
         // shortcut: o overlay só pega com o plano Equilibrado ativo (RISCO no STATE.md); fora dele os valores abaixo valem mesmo assim. Upgrade: avisar na bandeja.
         try { SetOverlay(m.Overlay); } catch (System.ComponentModel.Win32Exception) { }
         Write(SubProcessor, CpMinCores, m.CoresMinAc, m.CoresMinDc);
