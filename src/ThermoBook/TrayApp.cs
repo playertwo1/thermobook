@@ -48,10 +48,33 @@ internal sealed record UpdateUiState(
         new(UpdateUiKind.InstallFailed, Info: info, Error: error);
 }
 
+/// <summary>Estado de registro de um atalho global no sistema.</summary>
+internal enum HotkeyRegistrationStatus
+{
+    Active,
+    Disabled,
+    Conflict,
+    Invalid,
+}
+
+/// <summary>Estado persistente por slot de atalho global (inclui motivo de conflito ou erro de validação).</summary>
+internal readonly record struct HotkeySlotState(
+    HotkeyRegistrationStatus Status,
+    string? Message = null)
+{
+    public static HotkeySlotState Active() => new(HotkeyRegistrationStatus.Active);
+    public static HotkeySlotState Disabled() => new(HotkeyRegistrationStatus.Disabled);
+    public static HotkeySlotState Conflict(string message) => new(HotkeyRegistrationStatus.Conflict, message);
+    public static HotkeySlotState Invalid(string message) => new(HotkeyRegistrationStatus.Invalid, message);
+    public bool IsError => Status is HotkeyRegistrationStatus.Conflict or HotkeyRegistrationStatus.Invalid;
+}
+
 /// <summary>Ícone na bandeja com a temperatura, menu de perfis, painel e alerta de temperatura.</summary>
 internal sealed class TrayApp : ApplicationContext
 {
     private const string SamsungSettingsPackage = "SAMSUNGELECTRONICSCO.LTD.SamsungSettings1.5_3c1yjt4zspk6g";
+    private const string DisplayOffMenuTip = "Desliga o monitor sem suspender o PC. Mexer o mouse religa.";
+    private const string QuickPanelMenuTip = "Abre ou fecha o painel rápido de modos e ações.";
     internal const int SuspendFlushTimeoutMs = 500;
 
     private readonly SettingsStore _store;
@@ -61,7 +84,7 @@ internal sealed class TrayApp : ApplicationContext
     private TempAlert _alert;
     private readonly MainForm _panel;
     private readonly SettingsPage _settingsPage;
-    private readonly ToolStripMenuItem _pillItem, _startupItem, _autoCoolItem, _autoModeItem, _autoRefreshRateItem;
+    private readonly ToolStripMenuItem _pillItem, _startupItem, _autoCoolItem, _autoModeItem, _autoRefreshRateItem, _displayOffItem, _quickPanelItem;
     private readonly RegisteredWaitHandle _openPanelWait;
     private readonly NotifyIcon _tray;
     private readonly ContextMenuStrip _menu = new();
@@ -74,11 +97,13 @@ internal sealed class TrayApp : ApplicationContext
     private readonly PillForm _pill = new();
     private readonly PillFlyout _flyout;
     private readonly QuickPanel _quick;
+    private readonly ModeHudForm _modeHud = new();
     private readonly ModeToastForm _modeToast = new();
     private readonly ModeStore _modeState = new();
     private bool _fullscreenApp;
     private readonly SystemActivityMonitor _activityMonitor;
     private readonly HotkeyWindow _hotkeyWindow;
+    private Dictionary<HotkeyAction, HotkeySlotState> _hotkeyStates = [];
     private readonly System.Windows.Forms.Timer _timer = new() { Interval = SensorService.ActivePollIntervalMs };
     private Icon _icon;
     private double? _shownTemp;
@@ -132,7 +157,8 @@ internal sealed class TrayApp : ApplicationContext
             SetStartup,
             StartInstallUpdate,
             () => StartUpdateCheck(manual: true, supersede: true),
-            applyHotkey: (action, edit) => ChangeSettings(edit, action));
+            applyHotkey: (action, edit) => ChangeSettings(edit, action),
+            onHotkeyCaptureChanged: capturing => _hotkeyWindow?.SetCaptureSuspended(capturing));
         _updateState = InitialUpdateState(_settings, DateTime.Now, Application.ProductVersion);
         _panel = new MainForm(m => ApplyMode(m), (turbo, limit) => ApplyPower(turbo, limit), openFan, tools, _settingsPage);
         _panel.MonitorVisibilityChanged += SyncSensorPolling;
@@ -147,6 +173,8 @@ internal sealed class TrayApp : ApplicationContext
         _menu.Items.Add(new ToolStripSeparator());
         _menuBoldFont = new Font(_menu.Font, FontStyle.Bold);
         _menu.Items.Add(new ToolStripMenuItem("Abrir painel", null, (_, _) => ShowPanel()) { Font = _menuBoldFont });
+        _quickPanelItem = new ToolStripMenuItem("Painel rápido", null, (_, _) => ToggleQuickPanel()) { ToolTipText = QuickPanelMenuTip };
+        _menu.Items.Add(_quickPanelItem);
         _menu.Items.Add(new ToolStripSeparator());
         foreach (var p in PowerService.Modes)
         {
@@ -155,8 +183,9 @@ internal sealed class TrayApp : ApplicationContext
             _menu.Items.Add(item);
         }
         _menu.Items.Add(new ToolStripSeparator());
-        _menu.Items.Add(new ToolStripMenuItem("Desligar a tela", null, (_, _) => DisplayService.TurnOff())
-            { ToolTipText = "Desliga o monitor sem suspender o PC. Mexer o mouse religa." });
+        _displayOffItem = new ToolStripMenuItem("Desligar a tela", null, (_, _) => DisplayService.TurnOff())
+            { ToolTipText = DisplayOffMenuTip };
+        _menu.Items.Add(_displayOffItem);
         _menu.Items.Add(new ToolStripMenuItem("Ferramentas...", null, (_, _) => ShowPanel(PanelTab.Tools))
             { ToolTipText = "Limpeza e otimização do Windows (abre o painel na aba Ferramentas)." });
         _flyout = new PillFlyout(_pill);
@@ -256,8 +285,9 @@ internal sealed class TrayApp : ApplicationContext
             [HotkeyAction.CycleMode] = CyclePowerMode,
             [HotkeyAction.QuickPanel] = ToggleQuickPanel,
         });
-        if (RegisterInitialHotkeys(_settings, _hotkeyWindow.Register) is { } hotkeyError)
+        if (RegisterInitialHotkeys(_settings, _hotkeyWindow.Register, out _hotkeyStates) is { } hotkeyError)
             ShowError(hotkeyError);
+        SyncSettingsViews();
         RefreshPowerState(syncControls: true);
         RefreshDisplayState();
         _sensors.SnapshotUpdated += OnSensorSnapshot;
@@ -512,12 +542,20 @@ internal sealed class TrayApp : ApplicationContext
         if (IsExiting || _panel.IsDisposed) return;
         var current = _modeState.State is { } state ? state.Mode : PowerService.Current();
         var next = NextPowerMode(current);
-        if (ApplyMode(next)) ShowModeToast(next, isAuto: false);
+        if (ApplyMode(next)) ShowModeHud(next);
+    }
+
+    private void ShowModeHud(PowerMode mode)
+    {
+        if (IsExiting || _modeHud.IsDisposed || !_settings.ShowModeOsd) return;
+        _modeToast.HideToast();
+        _modeHud.ShowMode(mode, Screen.FromPoint(Cursor.Position).WorkingArea);
     }
 
     private void ShowModeToast(PowerMode mode, bool isAuto)
     {
         if (IsExiting || _modeToast.IsDisposed || !_settings.ShowModeOsd) return;
+        _modeHud.HideHud();
         _modeToast.ShowMode(mode.Name, isAuto);
     }
 
@@ -549,7 +587,7 @@ internal sealed class TrayApp : ApplicationContext
     {
         var previous = _settings;
         var next = edit(previous);
-        var (resolved, error) = ReconcileHotkeys(previous, next, _hotkeyWindow.Register, _hotkeyWindow.IsRegistered, retryHotkey);
+        var (resolved, error) = ReconcileHotkeys(previous, next, _hotkeyWindow.Register, _hotkeyWindow.IsRegistered, retryHotkey, _hotkeyStates);
         next = resolved;
         if (next.AlertCelsius != previous.AlertCelsius || next.AlertSeconds != previous.AlertSeconds)
             _alert = new TempAlert(next.AlertCelsius, TimeSpan.FromSeconds(next.AlertSeconds));
@@ -560,7 +598,11 @@ internal sealed class TrayApp : ApplicationContext
         _update = updateChange.NextUpdate;
         _updateState = updateChange.NextUiState;
         TrySaveSettings(next);
-        if (!next.ShowModeOsd) _modeToast.HideToast();
+        if (!next.ShowModeOsd)
+        {
+            _modeToast.HideToast();
+            _modeHud.HideHud();
+        }
         SyncBackgroundTimers();
         UpdatePillVisibility();
         SyncSensorPolling();
@@ -590,7 +632,54 @@ internal sealed class TrayApp : ApplicationContext
         SyncSettingsViews();
     }
 
-    /// <summary>Menu da bandeja e aba Configurações mostram o que está salvo.</summary>
+    /// <summary>Retorna o texto canônico do atalho quando está ativo (e null se desativado, em conflito ou inválido).</summary>
+    internal static string? ActiveShortcutText(
+        Settings settings,
+        HotkeyAction action,
+        IReadOnlyDictionary<HotkeyAction, HotkeySlotState>? states = null)
+    {
+        if (states is not null && states.TryGetValue(action, out var state) && state.Status != HotkeyRegistrationStatus.Active)
+            return null;
+
+        string raw = action switch
+        {
+            HotkeyAction.DisplayOff => settings.Hotkey,
+            HotkeyAction.CycleMode => settings.CycleModeHotkey,
+            HotkeyAction.QuickPanel => settings.QuickPanelHotkey,
+            _ => "",
+        };
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        return HotkeyService.TryFormat(raw, out string normalized, out _) ? normalized : null;
+    }
+
+    /// <summary>Atualiza as dicas de atalhos globais ativos nos itens do menu da bandeja.</summary>
+    internal static void ApplyTrayShortcutHints(
+        ToolStripMenuItem displayOffItem,
+        ToolStripMenuItem quickPanelItem,
+        IReadOnlyDictionary<PowerMode, ToolStripMenuItem> profileItems,
+        string? displayOffShortcut,
+        string? cycleModeShortcut,
+        string? quickPanelShortcut)
+    {
+        displayOffItem.ShortcutKeyDisplayString = displayOffShortcut ?? "";
+        displayOffItem.ToolTipText = string.IsNullOrWhiteSpace(displayOffShortcut)
+            ? DisplayOffMenuTip
+            : $"{DisplayOffMenuTip} Atalho: {displayOffShortcut}.";
+
+        quickPanelItem.ShortcutKeyDisplayString = quickPanelShortcut ?? "";
+        quickPanelItem.ToolTipText = string.IsNullOrWhiteSpace(quickPanelShortcut)
+            ? QuickPanelMenuTip
+            : $"{QuickPanelMenuTip} Atalho: {quickPanelShortcut}.";
+
+        foreach (var (mode, item) in profileItems)
+        {
+            item.ToolTipText = string.IsNullOrWhiteSpace(cycleModeShortcut)
+                ? mode.Description
+                : $"{mode.Description} Alternar modo: {cycleModeShortcut}.";
+        }
+    }
+
+    /// <summary>Menu da bandeja, painel rápido e aba Configurações mostram o que está salvo.</summary>
     private void SyncSettingsViews()
     {
         bool startup = _startup.IsEnabled;
@@ -602,8 +691,14 @@ internal sealed class TrayApp : ApplicationContext
         if (_updateItem is not null) ShowUpdate(); // ligar/desligar a procura esconde ou mostra o aviso na hora
         _autoCoolItem.Text = $"Trocar para Frio acima de {_settings.AlertCelsius:0} °C";
         _autoCoolItem.ToolTipText = $"Quando passar de {_settings.AlertCelsius:0} °C por {_settings.AlertSeconds} s, desliga o turbo sozinho.";
+        string? displayShortcut = ActiveShortcutText(_settings, HotkeyAction.DisplayOff, _hotkeyStates);
+        string? cycleShortcut = ActiveShortcutText(_settings, HotkeyAction.CycleMode, _hotkeyStates);
+        string? quickPanelShortcut = ActiveShortcutText(_settings, HotkeyAction.QuickPanel, _hotkeyStates);
+        ApplyTrayShortcutHints(_displayOffItem, _quickPanelItem, _profileItems, displayShortcut, cycleShortcut, quickPanelShortcut);
+        _quick.SetShortcuts(displayShortcut, cycleShortcut, quickPanelShortcut);
+
         _panel.SetHistoryEnabled(_settings.History);
-        _settingsPage.Show(_settings, startup);
+        _settingsPage.Show(_settings, startup, _hotkeyStates);
     }
 
     /// <summary>Grava em disco antes de confirmar em memória; propaga falhas para fluxos críticos (backup de energia e registro).</summary>
@@ -1501,6 +1596,7 @@ internal sealed class TrayApp : ApplicationContext
         _panel.Dispose();
         _quick.VisibleChanged -= OnQuickVisibilityChanged;
         _quick.Dispose();
+        _modeHud.Dispose();
         _modeToast.Dispose();
         _flyout.ActivityChanged -= SyncSensorPolling;
         _flyout.Dispose();
@@ -1535,8 +1631,16 @@ internal sealed class TrayApp : ApplicationContext
 
     /// <summary>Registra todos os atalhos iniciais independentemente e junta eventuais falhas num único aviso.</summary>
     internal static string? RegisterInitialHotkeys(Settings settings, Func<HotkeyAction, string?, bool> register)
+        => RegisterInitialHotkeys(settings, register, out _);
+
+    /// <summary>Registra todos os atalhos iniciais, preenche o estado persistente de cada slot e junta eventuais falhas num único aviso.</summary>
+    internal static string? RegisterInitialHotkeys(
+        Settings settings,
+        Func<HotkeyAction, string?, bool> register,
+        out Dictionary<HotkeyAction, HotkeySlotState> states)
     {
-        List<string> registered = [];
+        states = new Dictionary<HotkeyAction, HotkeySlotState>(HotkeySlots.Length);
+        List<(HotkeySlot Slot, string Text)> registered = [];
         List<string> failed = [];
         foreach (var slot in HotkeySlots)
         {
@@ -1544,14 +1648,30 @@ internal sealed class TrayApp : ApplicationContext
             if (string.IsNullOrWhiteSpace(text))
             {
                 register(slot.Action, "");
+                states[slot.Action] = HotkeySlotState.Disabled();
                 continue;
             }
-            if (registered.Any(prev => HotkeyService.SameBinding(prev, text)) || !register(slot.Action, text))
+            if (!HotkeyService.TryParse(text, out _, out _, out string? parseError))
             {
+                states[slot.Action] = HotkeySlotState.Invalid(parseError!);
                 failed.Add($"{slot.Label} ({text})");
                 continue;
             }
-            registered.Add(text);
+            var duplicate = registered.FirstOrDefault(prev => HotkeyService.SameBinding(prev.Text, text));
+            if (duplicate.Text is not null)
+            {
+                states[slot.Action] = HotkeySlotState.Conflict($"O atalho {text} já está em uso em \"{duplicate.Slot.Label}\".");
+                failed.Add($"{slot.Label} ({text})");
+                continue;
+            }
+            if (!register(slot.Action, text))
+            {
+                states[slot.Action] = HotkeySlotState.Conflict($"Não consegui registrar {text} (já em uso por outro programa).");
+                failed.Add($"{slot.Label} ({text})");
+                continue;
+            }
+            registered.Add((slot, text));
+            states[slot.Action] = HotkeySlotState.Active();
         }
         return failed.Count switch
         {
@@ -1569,7 +1689,8 @@ internal sealed class TrayApp : ApplicationContext
         Settings next,
         Func<HotkeyAction, string?, bool> register,
         Func<HotkeyAction, bool>? isRegistered = null,
-        HotkeyAction? retryAction = null)
+        HotkeyAction? retryAction = null,
+        IDictionary<HotkeyAction, HotkeySlotState>? slotStates = null)
     {
         var resolved = next;
         List<string> errors = [];
@@ -1593,10 +1714,24 @@ internal sealed class TrayApp : ApplicationContext
             else if (wasLive && !string.IsNullOrWhiteSpace(oldText))
             {
                 activeUnchanged.Add((slot, oldText));
+                if (slotStates is not null) slotStates[slot.Action] = HotkeySlotState.Active();
             }
             else
             {
                 inactiveUnchanged.Add(slot);
+                if (slotStates is not null)
+                {
+                    if (string.IsNullOrWhiteSpace(oldText))
+                    {
+                        slotStates[slot.Action] = HotkeySlotState.Disabled();
+                    }
+                    else if (!slotStates.TryGetValue(slot.Action, out var existing) || !existing.IsError)
+                    {
+                        slotStates[slot.Action] = HotkeyService.TryParse(oldText, out _, out _, out string? parseError)
+                            ? HotkeySlotState.Conflict($"Não consegui registrar {oldText} (já em uso por outro programa).")
+                            : HotkeySlotState.Invalid(parseError!);
+                    }
+                }
             }
         }
 
@@ -1641,11 +1776,13 @@ internal sealed class TrayApp : ApplicationContext
                     {
                         resolved = entry.Slot.Set(resolved, entry.OldText);
                         activeUnchanged.Add((entry.Slot, entry.OldText));
+                        if (slotStates is not null) slotStates[entry.Slot.Action] = HotkeySlotState.Active();
                         errors.Add($"O atalho {entry.NewText} já está em uso em \"{collidedSlot.Label}\". Ficou o atalho anterior.");
                     }
                     else
                     {
                         resolved = entry.Slot.Set(resolved, "");
+                        if (slotStates is not null) slotStates[entry.Slot.Action] = HotkeySlotState.Disabled();
                         errors.Add($"O atalho {entry.NewText} já está em uso em \"{collidedSlot.Label}\". O atalho ficou desativado.");
                     }
                     changed = true;
@@ -1670,15 +1807,23 @@ internal sealed class TrayApp : ApplicationContext
         List<string> registeredInPass = [];
         foreach (var entry in pending)
         {
-            if (string.IsNullOrWhiteSpace(entry.NewText)) continue;
+            if (string.IsNullOrWhiteSpace(entry.NewText))
+            {
+                if (slotStates is not null) slotStates[entry.Slot.Action] = HotkeySlotState.Disabled();
+                continue;
+            }
 
             if (register(entry.Slot.Action, entry.NewText))
             {
                 registeredInPass.Add(entry.NewText);
+                if (slotStates is not null) slotStates[entry.Slot.Action] = HotkeySlotState.Active();
                 foreach (var staleSlot in inactiveUnchanged)
                 {
                     if (HotkeyService.SameBinding(staleSlot.Get(resolved), entry.NewText))
+                    {
                         resolved = staleSlot.Set(resolved, "");
+                        if (slotStates is not null) slotStates[staleSlot.Action] = HotkeySlotState.Disabled();
+                    }
                 }
                 continue;
             }
@@ -1691,17 +1836,20 @@ internal sealed class TrayApp : ApplicationContext
                 {
                     resolved = entry.Slot.Set(resolved, entry.OldText);
                     registeredInPass.Add(entry.OldText);
+                    if (slotStates is not null) slotStates[entry.Slot.Action] = HotkeySlotState.Active();
                     errors.Add($"Não consegui registrar {entry.NewText} (já em uso por outro programa). Ficou o atalho anterior.");
                 }
                 else
                 {
                     resolved = entry.Slot.Set(resolved, "");
+                    if (slotStates is not null) slotStates[entry.Slot.Action] = HotkeySlotState.Disabled();
                     errors.Add($"Não consegui registrar {entry.NewText} nem restaurar o atalho anterior ({entry.OldText}). O atalho ficou desativado.");
                 }
             }
             else
             {
                 resolved = entry.Slot.Set(resolved, "");
+                if (slotStates is not null) slotStates[entry.Slot.Action] = HotkeySlotState.Disabled();
                 errors.Add($"Não consegui registrar {entry.NewText} (já em uso por outro programa). O atalho ficou desativado.");
             }
         }
@@ -1714,7 +1862,8 @@ internal sealed class TrayApp : ApplicationContext
     {
         private const int WM_HOTKEY = 0x0312;
         private readonly IReadOnlyDictionary<HotkeyAction, Action> _handlers;
-        private readonly HashSet<HotkeyAction> _registered = [];
+        private readonly Dictionary<HotkeyAction, string> _registered = [];
+        private bool _captureSuspended;
 
         public HotkeyWindow(IReadOnlyDictionary<HotkeyAction, Action> handlers)
         {
@@ -1723,29 +1872,58 @@ internal sealed class TrayApp : ApplicationContext
         }
 
         /// <summary>Indica se o atalho da ação está registrado no sistema.</summary>
-        public bool IsRegistered(HotkeyAction action) => _registered.Contains(action);
+        public bool IsRegistered(HotkeyAction action) => _registered.ContainsKey(action);
+
+        /// <summary>Indica se os atalhos globais estão temporariamente suspensos durante a captura de teclas.</summary>
+        public bool IsCaptureSuspended => _captureSuspended;
+
+        /// <summary>Suspende ou retoma os atalhos globais no sistema operacional durante a captura em Configurações.</summary>
+        public void SetCaptureSuspended(bool suspended)
+        {
+            if (_captureSuspended == suspended) return;
+            _captureSuspended = suspended;
+            if (suspended)
+            {
+                foreach (var action in _registered.Keys)
+                    HotkeyService.Unregister(Handle, (int)action);
+            }
+            else
+            {
+                foreach (var (action, text) in _registered.ToArray())
+                {
+                    if (!HotkeyService.Register(Handle, (int)action, text))
+                        _registered.Remove(action);
+                }
+            }
+        }
 
         /// <summary>Troca o atalho de uma ação (solta o anterior). Vazio só solta e conta como sucesso.</summary>
         public bool Register(HotkeyAction action, string? text)
         {
-            if (_registered.Remove(action)) HotkeyService.Unregister(Handle, (int)action);
+            if (_registered.Remove(action) && !_captureSuspended)
+                HotkeyService.Unregister(Handle, (int)action);
             if (string.IsNullOrWhiteSpace(text)) return true;
             if (!HotkeyService.Register(Handle, (int)action, text)) return false;
-            _registered.Add(action);
+            _registered[action] = text;
+            if (_captureSuspended)
+                HotkeyService.Unregister(Handle, (int)action);
             return true;
         }
 
         protected override void WndProc(ref Message m)
         {
-            if (m.Msg == WM_HOTKEY && _handlers.TryGetValue((HotkeyAction)(int)m.WParam, out var onPressed))
+            if (!_captureSuspended && m.Msg == WM_HOTKEY && _handlers.TryGetValue((HotkeyAction)(int)m.WParam, out var onPressed))
                 onPressed();
             base.WndProc(ref m);
         }
 
         public void Dispose()
         {
-            foreach (var action in _registered)
-                HotkeyService.Unregister(Handle, (int)action);
+            if (!_captureSuspended)
+            {
+                foreach (var action in _registered.Keys)
+                    HotkeyService.Unregister(Handle, (int)action);
+            }
             _registered.Clear();
             DestroyHandle();
         }

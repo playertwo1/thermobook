@@ -274,13 +274,15 @@ internal sealed class PillForm : FloatingForm
     }
 
     // Sem vermelho nem laranja: essas cores são só de temperatura e alertas (DESIGN.md).
-    private static Color ModeColor(string name) => name switch
+    internal static Color ModeColor(string? name) => name switch
     {
         "Economia" => Theme.TempOk,
         "Frio" => CpuColor,
         "Eficiência" => RamColor,
         "Equilibrado" => Fg,
-        _ => GpuColor, // Alto e Máximo
+        "Alto" => GpuColor,
+        "Máximo" => DiskColor,
+        _ => Muted,
     };
 
     /// <summary>Texto lido pelo leitor de tela para cada linha.</summary>
