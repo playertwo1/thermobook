@@ -1001,8 +1001,23 @@ public class MainFormTests
         }
     }
 
+    /// <summary>
+    /// Espera a leitura de 24 h terminar e bombeia a fila de mensagens desta thread (a do formulário) até o resultado
+    /// postado via BeginInvoke ser aplicado. Um único DoEvents após um await podia rodar em outra thread ou antes do post.
+    /// </summary>
+    private static void AguardarLeituraDoDia(MainForm form, Func<bool> aplicado)
+    {
+        Assert.True(form.LastDayLoadTask.Wait(TimeSpan.FromSeconds(5)));
+        var limite = DateTime.UtcNow.AddSeconds(5);
+        while (!aplicado() && DateTime.UtcNow < limite)
+        {
+            Application.DoEvents();
+            Thread.Sleep(10);
+        }
+    }
+
     [Fact]
-    public async Task Modo_24h_exibe_erro_com_tentar_novamente_quando_leitura_lanca_excecao()
+    public void Modo_24h_exibe_erro_com_tentar_novamente_quando_leitura_lanca_excecao()
     {
         int tentativas = 0;
         var agora = new DateTime(2026, 11, 18, 12, 0, 0);
@@ -1017,8 +1032,7 @@ public class MainFormTests
         form.Show();
 
         form.SetDayMode(true);
-        await form.LastDayLoadTask.WaitAsync(TimeSpan.FromSeconds(5));
-        Application.DoEvents();
+        AguardarLeituraDoDia(form, () => form.DayState == DayViewState.Error);
 
         Assert.Equal(DayViewState.Error, form.DayState);
         Assert.True(form.BannerVisible);
@@ -1029,8 +1043,7 @@ public class MainFormTests
         Assert.Equal("Não foi possível ler o histórico de 24 h", form.TempChartMessage);
 
         FindButton(form, "Tentar novamente").PerformClick();
-        await form.LastDayLoadTask.WaitAsync(TimeSpan.FromSeconds(5));
-        Application.DoEvents();
+        AguardarLeituraDoDia(form, () => form.DayState == DayViewState.Loaded);
 
         Assert.Equal(2, tentativas);
         Assert.Equal(DayViewState.Loaded, form.DayState);
