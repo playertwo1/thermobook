@@ -165,7 +165,7 @@ public sealed class BatterySensorTests
             string detail = MainForm.BatteryText(reading);
             Assert.Contains("Na tomada", detail);
             Assert.Contains("Saúde 90%", detail);
-            Assert.DoesNotContain(" W", detail);
+            Assert.DoesNotMatch(@" W(?!h)", detail); // sem potência; "54,0 Wh" da capacidade cheia continua permitido
             Assert.DoesNotContain("ciclo", detail);
         }
         finally
