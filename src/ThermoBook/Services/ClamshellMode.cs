@@ -1,0 +1,239 @@
+namespace ThermoBook.Services;
+
+/// <summary>Transição de estado do modo tampa fechada automático após uma conciliação.</summary>
+internal enum ClamshellTransition
+{
+    None,
+    Activated,
+    Deactivated,
+}
+
+/// <summary>Resultado de uma conciliação do modo tampa fechada automático.</summary>
+internal readonly record struct ClamshellResult(Settings Settings, ClamshellTransition Transition);
+
+/// <summary>Resumo em tempo real exibido na aba Configurações e no menu da bandeja.</summary>
+internal readonly record struct ClamshellStatus(bool Enabled, bool OnAc, bool HasExternalDisplay, bool Active);
+
+/// <summary>
+/// Controlador puro do modo tampa fechada automático (clamshell):
+/// quando há monitor externo ativo e o notebook está na tomada (AC), guarda a ação AC original da tampa
+/// em <see cref="Settings.ClamshellPlans"/> (separado de <see cref="Settings.BackgroundPlans"/>) e grava 0 (não fazer nada) apenas em AC.
+/// Ao desconectar o monitor/tomada, trocar o plano de energia, desligar a opção ou sair do app, restaura o valor salvo.
+/// </summary>
+internal static class ClamshellMode
+{
+    public const uint LidActionDoNothing = 0;
+
+    public delegate uint? ReadAcFn(Guid plan, Guid sub, Guid setting);
+    public delegate bool WriteAcFn(Guid plan, Guid sub, Guid setting, uint ac);
+
+    /// <summary>Indica se o modo tampa fechada automático tem algum plano atualmente sobrescrito.</summary>
+    public static bool IsActive(Settings s) => s.ClamshellPlans is { Count: > 0 };
+
+    /// <summary>Condição para ativação: recurso ligado, conectado à tomada (AC) e monitor externo ativo.</summary>
+    public static bool ShouldActivate(bool autoClamshell, bool onAc, bool hasExternalDisplay) =>
+        autoClamshell && onAc && hasExternalDisplay;
+
+    /// <summary>
+    /// Concilia o estado atual com a condição desejada (dock/undock, troca de plano, ligar/desligar ou retomada).
+    /// </summary>
+    /// <param name="reapply">Quando true, garante que o valor 0 em AC está aplicado no plano ativo mesmo se o snapshot já existia (ex.: startup ou após encerrar o modo segundo plano).</param>
+    public static ClamshellResult Reconcile(
+        Settings s,
+        bool onAc,
+        bool hasExternalDisplay,
+        Guid activePlan,
+        ReadAcFn readAc,
+        WriteAcFn writeAc,
+        Action<Settings> save,
+        Action? commit = null,
+        bool reapply = false)
+    {
+        bool shouldBeActive = ShouldActivate(s.AutoClamshell, onAc, hasExternalDisplay);
+        bool wasActive = IsActive(s);
+
+        if (shouldBeActive)
+            return Activate(s, activePlan, readAc, writeAc, save, commit, reapply);
+
+        if (wasActive)
+            return Deactivate(s, writeAc, save, commit);
+
+        return new ClamshellResult(s, ClamshellTransition.None);
+    }
+
+    /// <summary>
+    /// Ativa o modo tampa fechada no plano ativo (apenas AC).
+    /// Se houver snapshots de outros planos (troca de plano com o notebook docado), restaura os planos antigos antes de aplicar o novo.
+    /// </summary>
+    public static ClamshellResult Activate(
+        Settings s,
+        Guid activePlan,
+        ReadAcFn readAc,
+        WriteAcFn writeAc,
+        Action<Settings> save,
+        Action? commit = null,
+        bool reapply = false)
+    {
+        bool wasActive = IsActive(s);
+        string activeKey = activePlan.ToString();
+        var existing = s.ClamshellPlans ?? [];
+
+        // Se já está ativo exatamente neste plano e não há outros planos pendentes:
+        if (existing.Count == 1 && existing.ContainsKey(activeKey))
+        {
+            if (reapply)
+            {
+                if (readAc(activePlan, PowerService.SubButtons, PowerService.LidAction) != LidActionDoNothing)
+                {
+                    if (writeAc(activePlan, PowerService.SubButtons, PowerService.LidAction, LidActionDoNothing))
+                        commit?.Invoke();
+                }
+            }
+            return new ClamshellResult(s, ClamshellTransition.None);
+        }
+
+        var previous = s;
+        var nextPlans = new Dictionary<string, uint>(StringComparer.OrdinalIgnoreCase);
+
+        // Restaura planos antigos caso o usuário tenha trocado de plano de energia enquanto docado.
+        bool restoredOtherPlan = false;
+        foreach (var (key, originalAc) in existing)
+        {
+            if (string.Equals(key, activeKey, StringComparison.OrdinalIgnoreCase))
+            {
+                nextPlans[activeKey] = originalAc;
+                continue;
+            }
+            if (Guid.TryParse(key, out var otherPlan))
+            {
+                writeAc(otherPlan, PowerService.SubButtons, PowerService.LidAction, originalAc);
+                restoredOtherPlan = true;
+            }
+        }
+
+        bool capturedNewPlan = !nextPlans.ContainsKey(activeKey);
+        uint originalActiveAc;
+        if (capturedNewPlan)
+        {
+            uint? resolvedOriginal = ResolveOriginalAcLid(s, activePlan, activeKey, readAc);
+            if (resolvedOriginal is not { } original)
+            {
+                // Hardware/plano sem configuração de tampa: limpa planos antigos restaurados (se houver) sem ativar.
+                if (restoredOtherPlan)
+                {
+                    commit?.Invoke();
+                    var cleaned = s with { ClamshellPlans = null };
+                    save(cleaned);
+                    return new ClamshellResult(cleaned, wasActive ? ClamshellTransition.Deactivated : ClamshellTransition.None);
+                }
+                return new ClamshellResult(s, ClamshellTransition.None);
+            }
+            originalActiveAc = original;
+            nextPlans[activeKey] = originalActiveAc;
+        }
+        else
+        {
+            originalActiveAc = nextPlans[activeKey];
+        }
+
+        // Salva o snapshot ANTES de gravar no plano para garantir recuperação segura em caso de queda.
+        var updated = s with { ClamshellPlans = nextPlans };
+        save(updated);
+
+        bool wroteActive = false;
+        try
+        {
+            wroteActive = writeAc(activePlan, PowerService.SubButtons, PowerService.LidAction, LidActionDoNothing);
+            if (!wroteActive)
+            {
+                if (restoredOtherPlan) commit?.Invoke();
+                var fallback = previous with { ClamshellPlans = null };
+                if (wasActive || restoredOtherPlan) save(fallback);
+                else save(previous);
+                return new ClamshellResult(wasActive || restoredOtherPlan ? fallback : previous,
+                    wasActive ? ClamshellTransition.Deactivated : ClamshellTransition.None);
+            }
+            commit?.Invoke();
+        }
+        catch
+        {
+            bool rolledBack = true;
+            if (wroteActive && capturedNewPlan)
+            {
+                try
+                {
+                    if (!writeAc(activePlan, PowerService.SubButtons, PowerService.LidAction, originalActiveAc))
+                        rolledBack = false;
+                }
+                catch
+                {
+                    rolledBack = false;
+                }
+            }
+            if (rolledBack)
+            {
+                try { save(previous); }
+                catch { }
+            }
+            throw;
+        }
+
+        return new ClamshellResult(updated, wasActive ? ClamshellTransition.None : ClamshellTransition.Activated);
+    }
+
+    /// <summary>
+    /// Desativa o modo tampa fechada: restaura o valor AC salvo de todos os planos em <see cref="Settings.ClamshellPlans"/>,
+    /// aplica o plano e só então limpa o snapshot (mantendo <see cref="Settings.BackgroundPlans"/> intacto).
+    /// </summary>
+    public static ClamshellResult Deactivate(
+        Settings s,
+        WriteAcFn writeAc,
+        Action<Settings> save,
+        Action? commit = null)
+    {
+        if (!IsActive(s))
+            return new ClamshellResult(s, ClamshellTransition.None);
+
+        foreach (var (key, originalAc) in s.ClamshellPlans!)
+        {
+            if (!Guid.TryParse(key, out var plan)) continue;
+            writeAc(plan, PowerService.SubButtons, PowerService.LidAction, originalAc);
+        }
+        commit?.Invoke();
+
+        var updated = s with { ClamshellPlans = null };
+        save(updated);
+        return new ClamshellResult(updated, ClamshellTransition.Deactivated);
+    }
+
+    /// <summary>Formata a nota de status em tempo real para a aba Configurações.</summary>
+    public static string FormatStatus(ClamshellStatus status)
+    {
+        string displayText = status.HasExternalDisplay ? "conectado" : "não detectado";
+        string powerText = status.OnAc ? "tomada" : "bateria";
+
+        if (status.Active)
+            return "Ativo agora · Monitor externo conectado · Na tomada (fechar a tampa não suspende).";
+        if (status.Enabled)
+            return $"Aguardando · Monitor externo: {displayText} · Energia: {powerText}. Só altera a ação da tampa na tomada.";
+        return $"Desativado · Monitor externo: {displayText} · Energia: {powerText}. Quando ligado, evita suspender ao fechar a tampa na tomada com monitor externo.";
+    }
+
+    /// <summary>
+    /// Se o modo segundo plano manual já estiver ativo neste plano, usa o valor AC original guardado lá
+    /// para não capturar 0 como se fosse a preferência do usuário.
+    /// </summary>
+    private static uint? ResolveOriginalAcLid(Settings s, Guid plan, string planKey, ReadAcFn readAc)
+    {
+        if (s.BackgroundPlans is not null)
+        {
+            foreach (var (bgKey, snap) in s.BackgroundPlans)
+            {
+                if (string.Equals(bgKey, planKey, StringComparison.OrdinalIgnoreCase)
+                    && snap.TryGetValue("lid", out var pair))
+                    return pair.Ac;
+            }
+        }
+        return readAc(plan, PowerService.SubButtons, PowerService.LidAction);
+    }
+}

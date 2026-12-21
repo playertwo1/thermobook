@@ -105,6 +105,15 @@ internal static partial class PowerService
         return ac;
     }
 
+    /// <summary>Grava apenas o valor em tomada (AC) no plano informado (não altera DC nem ativa o plano). Devolve false se a configuração não existe.</summary>
+    internal static bool WritePlanAc(Guid scheme, Guid sub, Guid setting, uint ac)
+    {
+        var err = PowerWriteACValueIndex(IntPtr.Zero, ref scheme, ref sub, ref setting, ac);
+        if (IsMissing(err)) return false;
+        Check(err);
+        return true;
+    }
+
     /// <summary>Lê o valor em tomada (AC) e bateria (DC) no plano ativo; null se a configuração não existe.</summary>
     public static (uint Ac, uint Dc)? Read(Guid sub, Guid setting) => ReadPlan(ActiveScheme(), sub, setting);
 

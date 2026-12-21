@@ -25,6 +25,7 @@ internal sealed class ModeToastForm : FloatingForm
     private Font? _titleFont;
     private Font? _subtitleFont;
     private string _modeName = "";
+    private string? _subtitle;
     private bool _isAuto;
 
     public ModeToastForm() : this(DefaultDurationMs) { }
@@ -47,6 +48,7 @@ internal sealed class ModeToastForm : FloatingForm
     protected override Color? BorderColor => Theme.Border;
 
     internal string ModeName => _modeName;
+    internal string? Subtitle => _subtitle;
     internal bool IsAuto => _isAuto;
     internal int DismissIntervalMs => _hideTimer.Interval;
     internal bool IsDismissTimerRunning => _hideTimer.Enabled;
@@ -68,11 +70,29 @@ internal sealed class ModeToastForm : FloatingForm
     {
         if (IsDisposed || Disposing || string.IsNullOrWhiteSpace(modeName)) return;
 
-        _modeName = modeName.Trim();
+        string trimmed = modeName.Trim();
+        string label = isAuto ? $"Modo {trimmed}, automático" : $"Modo {trimmed}";
+        ShowCore(trimmed, isAuto ? AutoSubtitle : null, isAuto, label);
+    }
+
+    /// <summary>Exibe ou atualiza um aviso temporário com título e subtítulo opcional (ex.: modo tampa fechada).</summary>
+    public void ShowMessage(string title, string? subtitle = null)
+    {
+        if (IsDisposed || Disposing || string.IsNullOrWhiteSpace(title)) return;
+
+        string trimmedTitle = title.Trim();
+        string? trimmedSubtitle = string.IsNullOrWhiteSpace(subtitle) ? null : subtitle.Trim();
+        string label = trimmedSubtitle is not null ? $"{trimmedTitle}, {trimmedSubtitle}" : trimmedTitle;
+        ShowCore(trimmedTitle, trimmedSubtitle, isAuto: trimmedSubtitle is not null, label);
+    }
+
+    private void ShowCore(string title, string? subtitle, bool isAuto, string accessibleLabel)
+    {
+        _modeName = title;
+        _subtitle = subtitle;
         _isAuto = isAuto;
-        string label = isAuto ? $"Modo {_modeName}, automático" : $"Modo {_modeName}";
-        Text = label;
-        AccessibleName = label;
+        Text = accessibleLabel;
+        AccessibleName = accessibleLabel;
 
         var area = Screen.FromPoint(Cursor.Position).WorkingArea;
         UpdateLayout(DeviceDpi / 96f);
@@ -141,9 +161,9 @@ internal sealed class ModeToastForm : FloatingForm
         int contentWidth = titleSize.Width;
         int contentHeight = titleSize.Height;
 
-        if (_isAuto)
+        if (!string.IsNullOrEmpty(_subtitle))
         {
-            var subSize = TextRenderer.MeasureText(AutoSubtitle, _subtitleFont!, Size.Empty, MeasureFlags);
+            var subSize = TextRenderer.MeasureText(_subtitle, _subtitleFont!, Size.Empty, MeasureFlags);
             contentWidth = Math.Max(contentWidth, subSize.Width);
             contentHeight += gap + subSize.Height;
         }
@@ -185,7 +205,7 @@ internal sealed class ModeToastForm : FloatingForm
         int innerWidth = Math.Max(0, ClientSize.Width - 2 * padX);
         int titleHeight = _titleFont!.Height;
 
-        if (_isAuto)
+        if (!string.IsNullOrEmpty(_subtitle))
         {
             int subHeight = _subtitleFont!.Height;
             int totalHeight = titleHeight + gap + subHeight;
@@ -194,7 +214,7 @@ internal sealed class ModeToastForm : FloatingForm
             var titleRect = new Rectangle(padX, top, innerWidth, titleHeight);
             var subRect = new Rectangle(padX, top + titleHeight + gap, innerWidth, subHeight);
             TextRenderer.DrawText(e.Graphics, _modeName, _titleFont, titleRect, Theme.Fg, DrawFlags);
-            TextRenderer.DrawText(e.Graphics, AutoSubtitle, _subtitleFont, subRect, Theme.Muted, DrawFlags);
+            TextRenderer.DrawText(e.Graphics, _subtitle, _subtitleFont, subRect, Theme.Muted, DrawFlags);
         }
         else
         {

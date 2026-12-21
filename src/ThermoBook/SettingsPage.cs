@@ -26,8 +26,8 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
     internal const int ProgramsMaxWidth = 330;
     internal const int UpdateProgressMaxWidth = 420;
 
-    internal readonly CheckBox Pill, ModeOsd, Startup, AutoCool, AutoOn, AutoRefreshRate, History, CheckUpdates, UpdateBeta;
-    internal readonly Label UpdateStatus, RefreshRateStatus;
+    internal readonly CheckBox Pill, ModeOsd, Startup, AutoCool, AutoOn, AutoRefreshRate, AutoClamshell, History, CheckUpdates, UpdateBeta;
+    internal readonly Label UpdateStatus, RefreshRateStatus, ClamshellStatus;
     internal readonly UpdateProgressBar UpdateProgress;
     internal readonly Button CheckNow, UpdateNow;
     internal readonly ComboBox OnBattery, OnAc, ProgramName, ProgramMode;
@@ -231,6 +231,10 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
         AutoRefreshRate.CheckedChanged += (_, _) => Change(s => s with { AutoRefreshRate = AutoRefreshRate.Checked });
         _list.Controls.Add(AutoRefreshRate);
         RefreshRateStatus = AddNote("Usa 60 Hz na bateria e a taxa máxima na tomada. Trocar à mão no painel rápido vale até a energia mudar.");
+        AutoClamshell = Theme.Check("Modo tampa fechada automático (monitor externo na tomada)");
+        AutoClamshell.CheckedChanged += (_, _) => Change(s => s with { AutoClamshell = AutoClamshell.Checked });
+        _list.Controls.Add(AutoClamshell);
+        ClamshellStatus = AddNote("Quando há monitor externo ativo e o notebook está na tomada, fechar a tampa não suspende. Só altera a tomada; na bateria segue o padrão do Windows.");
 
         _list.Controls.Add(Theme.Header("Histórico", _fonts));
         History = Theme.Check("Gravar o histórico (um minuto por linha, 30 dias)");
@@ -334,6 +338,7 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
             var rules = s.Auto ?? AutoRules.Default;
             AutoOn.Checked = rules.Enabled;
             AutoRefreshRate.Checked = s.AutoRefreshRate;
+            AutoClamshell.Checked = s.AutoClamshell;
             Select(OnBattery, rules.OnBattery);
             Select(OnAc, rules.OnAc);
             Programs.Items.Clear();
@@ -377,6 +382,13 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
             return $"O monitor atual só suporta {rates.CurrentHz} Hz nesta resolução; nenhuma troca será feita.";
         return $"Monitor atual: {rates.CurrentHz} Hz (alterna entre {rates.LowHz} Hz na bateria e {rates.HighHz} Hz na tomada). Trocar à mão no painel rápido vale até a energia mudar.";
     }
+
+    /// <summary>Atualiza a nota de status em tempo real do modo tampa fechada automático.</summary>
+    public void ShowClamshellStatus(ClamshellStatus status) =>
+        ClamshellStatus.Text = FormatClamshellStatus(status);
+
+    internal static string FormatClamshellStatus(ClamshellStatus status) =>
+        ClamshellMode.FormatStatus(status);
 
     /// <summary>Mostra o estado atual da verificação/download de atualização e ajusta os botões inline.</summary>
     public void ShowUpdate(UpdateUiState state, bool installing = false)
