@@ -979,11 +979,13 @@ public class MainFormTests
 
         var host = form.Controls.OfType<Panel>().Single(p => p.Dock == DockStyle.Fill);
         var modes = host.Controls.OfType<FlowLayoutPanel>().Single(p => p.Visible);
-        var advanced = modes.Controls.OfType<FlowLayoutPanel>().Single();
+        // A aba Modos agora tem outras linhas (salvar perfil personalizado): a do Avançado é a que tem o limite da CPU.
+        var advanced = modes.Controls.OfType<FlowLayoutPanel>().Single(p => p.Controls.OfType<TrackBar>().Any());
         Assert.True(advanced.WrapContents);
         Assert.True(advanced.MaximumSize.Width > 0);
 
-        var table = modes.Controls.OfType<TableLayoutPanel>().Single();
+        // A primeira tabela é a dos modos embutidos; a segunda é a dos perfis personalizados.
+        var table = modes.Controls.OfType<TableLayoutPanel>().First();
         var descriptions = table.Controls.OfType<Label>().ToList();
         Assert.Equal(PowerService.Modes.Length, descriptions.Count);
         Assert.All(descriptions, d => Assert.True(d.MaximumSize.Width > 0));
