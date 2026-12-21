@@ -35,8 +35,9 @@ internal sealed class ModeToastForm : FloatingForm
         AccessibleName = "Modo de energia";
         BackColor = Theme.Bg;
         ForeColor = Theme.Fg;
+        // AllowTransparency ativa WS_EX_LAYERED mantendo a opacidade padrão (1.0 / alpha 255).
+        // Não atribuir Opacity = 1.0 aqui: no WinForms isso zera o estado interno layered quando TransparencyKey está vazio.
         AllowTransparency = true;
-        Opacity = 1.0;
         _hideTimer.Interval = Math.Max(1, durationMs);
         _hideTimer.Tick += OnHideTimerTick;
     }
