@@ -11714,7 +11714,10 @@ public class ModeToastFormTests
         int exStyle = toast.WindowCreateParams.ExStyle;
         Assert.Equal(ModeToastForm.WsExToolWindow, exStyle & ModeToastForm.WsExToolWindow);
         Assert.Equal(ModeToastForm.WsExNoActivate, exStyle & ModeToastForm.WsExNoActivate);
+        Assert.Equal(ModeToastForm.WsExLayered, exStyle & ModeToastForm.WsExLayered);
         Assert.Equal(ModeToastForm.WsExTransparent, exStyle & ModeToastForm.WsExTransparent);
+        Assert.True(toast.AllowTransparency);
+        Assert.Equal(1.0, toast.Opacity);
         Assert.Equal(ModeToastForm.DefaultDurationMs, toast.DismissIntervalMs);
     }
 
