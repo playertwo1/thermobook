@@ -624,7 +624,7 @@ public class StartupServiceTests
     }
 }
 
-public class MainFormTests
+public partial class MainFormTests
 {
     [Theory]
     [InlineData(512.0 * 1024, "512 KB")]
@@ -6869,7 +6869,7 @@ public class UpdateInstallerTests : IDisposable
     }
 }
 
-public class HistoryWriterTests : IDisposable
+public partial class HistoryWriterTests : IDisposable
 {
     private readonly string _dir = Path.Combine(Path.GetTempPath(), "thermobook-tests", "hist-" + Guid.NewGuid().ToString("N"));
     private readonly HistoryWriter _w;
@@ -8263,9 +8263,10 @@ public class AccessibilityAndNavigationTests
 
         int beforeDay = form.TotalGraphInvalidations;
         form.SetDayMode(true);
+        Assert.Equal(beforeDay + 4, form.TotalGraphInvalidations); // 4 cartões de histórico entram em estado de carregamento
         var now = new DateTime(2026, 11, 18, 12, 0, 0);
         form.ApplyDay([new(now.AddMinutes(-5), 55, 25, 10, 40), new(now, 68, 60, 12, 45)], now);
-        Assert.Equal(beforeDay + 6, form.TotalGraphInvalidations);
+        Assert.Equal(beforeDay + 8, form.TotalGraphInvalidations);
         Assert.Contains("últimas 24 horas", form.TempGraph.AccessibilityObject.Name);
         Assert.Contains("mínimo 55 °C", form.TempGraph.AccessibilityObject.Description);
         Assert.Contains("máximo 68 °C", form.TempGraph.AccessibilityObject.Description);
@@ -11713,7 +11714,10 @@ public class ModeToastFormTests
         int exStyle = toast.WindowCreateParams.ExStyle;
         Assert.Equal(ModeToastForm.WsExToolWindow, exStyle & ModeToastForm.WsExToolWindow);
         Assert.Equal(ModeToastForm.WsExNoActivate, exStyle & ModeToastForm.WsExNoActivate);
+        Assert.Equal(ModeToastForm.WsExLayered, exStyle & ModeToastForm.WsExLayered);
         Assert.Equal(ModeToastForm.WsExTransparent, exStyle & ModeToastForm.WsExTransparent);
+        Assert.True(toast.AllowTransparency);
+        Assert.Equal(1.0, toast.Opacity);
         Assert.Equal(ModeToastForm.DefaultDurationMs, toast.DismissIntervalMs);
     }
 
