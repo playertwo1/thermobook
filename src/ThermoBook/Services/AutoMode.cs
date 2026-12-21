@@ -12,6 +12,13 @@ internal sealed record AutoRules(bool Enabled = false, string? OnBattery = "Econ
     public static AutoRules Default => new(Programs: [new("ffmpeg", "Frio")]);
 }
 
+/// <summary>Alvo de taxa de atualização da tela escolhido pela fonte de energia (bateria = baixa, tomada = máxima).</summary>
+internal enum RefreshRateTarget
+{
+    Low,
+    High,
+}
+
 /// <summary>
 /// Decide o modo pelas regras. Prioridade: temperatura alta (Frio automático do alerta) > programa aberto > tomada/bateria.
 /// Só pede troca quando o modo que as regras querem <b>muda</b>: assim uma troca manual (pelo app ou pelo Windows)
@@ -21,9 +28,14 @@ internal sealed class AutoMode
 {
     private PowerMode? _last;
     private bool _active;
+    private RefreshRateTarget? _lastRefreshRate;
+    private bool _refreshRateActive;
 
     /// <summary>O modo que as regras querem desde a última <see cref="Decide"/>; null se desligado ou sem regra.</summary>
     public PowerMode? Wanted => _active ? _last : null;
+
+    /// <summary>O alvo de taxa de atualização desde a última <see cref="DecideRefreshRate"/>; null se desligado.</summary>
+    public RefreshRateTarget? WantedRefreshRate => _refreshRateActive ? _lastRefreshRate : null;
 
     /// <summary>Desativa o estado interno; ao religar, aplica de novo o que as regras querem. Devolve true se <see cref="Wanted"/> estava definido.</summary>
     public bool Reset()
@@ -31,6 +43,39 @@ internal sealed class AutoMode
         bool hadWanted = Wanted is not null;
         _active = false;
         return hadWanted;
+    }
+
+    /// <summary>Desativa o estado interno de taxa de atualização; ao religar, aplica de novo. Devolve true se <see cref="WantedRefreshRate"/> estava definido.</summary>
+    public bool ResetRefreshRate()
+    {
+        bool hadWanted = WantedRefreshRate is not null;
+        _refreshRateActive = false;
+        return hadWanted;
+    }
+
+    /// <summary>Alvo de taxa de atualização para a fonte de energia atual: máxima na tomada, baixa (60 Hz) na bateria.</summary>
+    public static RefreshRateTarget RefreshRateForPower(bool onAc) => onAc ? RefreshRateTarget.High : RefreshRateTarget.Low;
+
+    /// <summary>Traduz o alvo de taxa em Hz concretos para o monitor atual; devolve null se o monitor tiver apenas uma taxa.</summary>
+    public static int? ResolveRefreshRate(RefreshRateTarget target, RefreshRateInfo? info)
+    {
+        if (info is not { CanToggle: true } rates) return null;
+        return target == RefreshRateTarget.High ? rates.HighHz : rates.LowHz;
+    }
+
+    /// <returns>O alvo de taxa de atualização a aplicar agora, ou null se desligado ou sem mudança na fonte de energia.</returns>
+    public RefreshRateTarget? DecideRefreshRate(bool enabled, bool onAc)
+    {
+        if (!enabled)
+        {
+            _refreshRateActive = false; // ao religar, aplica de novo o alvo da fonte de energia atual
+            return null;
+        }
+        var target = RefreshRateForPower(onAc);
+        bool changed = !_refreshRateActive || target != _lastRefreshRate;
+        _refreshRateActive = true;
+        _lastRefreshRate = target;
+        return changed ? target : null;
     }
 
     /// <summary>Conjunto vazio de nomes de processos já normalizados.</summary>

@@ -1,5 +1,4 @@
 using System.Drawing.Drawing2D;
-using System.Runtime.InteropServices;
 using ThermoBook.Services;
 
 namespace ThermoBook;
@@ -32,7 +31,7 @@ internal sealed record MonitorBannerState(
 /// Painel completo em abas (12.1), no jeito do OpenUsage: faixa de botões de segmento no topo, uma página por vez e rodapé com o status.
 /// Monitor e Modos são montados aqui; Ferramentas e Configurações chegam prontas do TrayApp.
 /// </summary>
-internal sealed partial class MainForm : Form
+internal sealed class MainForm : Form
 {
     private const int HistoryLength = 60; // um ponto por segundo: o último minuto
     private const int LimitLabelLogicalWidth = 48;
@@ -608,8 +607,7 @@ internal sealed partial class MainForm : Form
     protected override void OnHandleCreated(EventArgs e)
     {
         base.OnHandleCreated(e);
-        int dark = 1;
-        DwmSetWindowAttribute(Handle, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, ref dark, sizeof(int));
+        Theme.ApplyDarkTitleBar(Handle);
     }
 
     protected override void OnFormClosing(FormClosingEventArgs e)
@@ -1603,7 +1601,4 @@ internal sealed partial class MainForm : Form
             public override string? Value => graph.GetSummary();
         }
     }
-
-    [LibraryImport("dwmapi.dll")]
-    private static partial int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
 }

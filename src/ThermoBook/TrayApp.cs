@@ -3,6 +3,14 @@ using ThermoBook.Services;
 
 namespace ThermoBook;
 
+/// <summary>Tipo do balão ativo na bandeja para rotear cliques sem acionar ações antigas.</summary>
+internal enum TrayBalloonKind
+{
+    None,
+    OverheatAlert,
+    UpdateAvailable,
+}
+
 /// <summary>Estados visuais da seção de atualizações na aba Configurações.</summary>
 internal enum UpdateUiKind
 {
@@ -53,7 +61,7 @@ internal sealed class TrayApp : ApplicationContext
     private TempAlert _alert;
     private readonly MainForm _panel;
     private readonly SettingsPage _settingsPage;
-    private readonly ToolStripMenuItem _pillItem, _startupItem, _autoCoolItem, _autoModeItem;
+    private readonly ToolStripMenuItem _pillItem, _startupItem, _autoCoolItem, _autoModeItem, _autoRefreshRateItem;
     private readonly RegisteredWaitHandle _openPanelWait;
     private readonly NotifyIcon _tray;
     private readonly ContextMenuStrip _menu = new();
@@ -81,7 +89,7 @@ internal sealed class TrayApp : ApplicationContext
     private bool _powerReadFailed;
     private readonly UiTickScheduler _tickScheduler = new(Environment.TickCount64);
     private bool _menuOpen;
-    private bool _alertBalloonShown; // o clique no balão só troca de perfil se o balão for o do alerta
+    private TrayBalloonKind _activeBalloon = TrayBalloonKind.None;
     private readonly AutoMode _auto = new();
     private readonly System.Threading.Timer _processTimer;
     private bool _processTimerActive;
@@ -95,7 +103,6 @@ internal sealed class TrayApp : ApplicationContext
     private long _updateCheckGeneration;
     private CancellationTokenSource? _updateCheckCts;
     private Task _installTask = Task.CompletedTask;
-    private bool _updateBalloonShown;
     private volatile bool _installing;
     private readonly HistoryWriter _history = new(HistoryWriter.DefaultDir);
     private readonly CancellationTokenSource _shutdown = new();
@@ -118,8 +125,8 @@ internal sealed class TrayApp : ApplicationContext
         Action? openFan = Directory.Exists(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Packages", SamsungSettingsPackage))
             ? () => Process.Start("explorer.exe", $@"shell:AppsFolder\{SamsungSettingsPackage}!App")
             : null;
-        var tools = new ToolsPage(new(_settings.TweakBackup ?? []), b => SaveSettings(_settings with { TweakBackup = b }),
-            getSchedule: () => _settings.CleanupAuto, setSchedule: s => SaveSettings(_settings with { CleanupAuto = s }));
+        var tools = new ToolsPage(new(_settings.TweakBackup ?? []), b => PersistSettings(_settings with { TweakBackup = b }),
+            getSchedule: () => _settings.CleanupAuto, setSchedule: s => TrySaveSettings(_settings with { CleanupAuto = s }));
         _settingsPage = new SettingsPage(
             edit => ChangeSettings(edit),
             SetStartup,
@@ -155,12 +162,13 @@ internal sealed class TrayApp : ApplicationContext
         _flyout = new PillFlyout(_pill);
         _flyout.ActivityChanged += SyncSensorPolling;
         _quick = new QuickPanel(m => ApplyMode(m), duration => SetBackground(enable: true, duration), () => SetBackground(enable: false),
-            DisplayService.TurnOff, () => ShowPanel(), () => ShowPanel(PanelTab.Tools));
+            DisplayService.TurnOff, () => ShowPanel(), () => ShowPanel(PanelTab.Tools), ToggleRefreshRate);
         _quick.DpiChanged += (_, _) => { if (_quick.Visible) PositionQuickPanel(); };
+        _quick.VisibleChanged += OnQuickVisibilityChanged;
         _pill.Clicked += ToggleQuickPanel;
         _pill.Restore(_settings.PillMonitor, _settings.PillPositions);
         _pill.PlacementChanged += (key, pos) =>
-            SaveSettings(_settings with { PillMonitor = key, PillPositions = new(_settings.PillPositions ?? []) { [key] = pos } });
+            TrySaveSettings(_settings with { PillMonitor = key, PillPositions = new(_settings.PillPositions ?? []) { [key] = pos } });
         _pillItem = new ToolStripMenuItem("Mostrar pílula") { CheckOnClick = true };
         _pillItem.Click += (_, _) => ChangeSettings(s => s with { ShowPill = _pillItem.Checked });
         _menu.Items.Add(_pillItem);
@@ -189,6 +197,13 @@ internal sealed class TrayApp : ApplicationContext
         _autoModeItem = new ToolStripMenuItem("Modo automático") { CheckOnClick = true, ToolTipText = "Troca o modo pela tomada/bateria e por programas abertos (regras em Configurações)." };
         _autoModeItem.Click += (_, _) => ChangeSettings(s => s with { Auto = (s.Auto ?? AutoRules.Default) with { Enabled = _autoModeItem.Checked } });
         _menu.Items.Add(_autoModeItem);
+        _autoRefreshRateItem = new ToolStripMenuItem("Taxa da tela automática (60 Hz / máx.)")
+        {
+            CheckOnClick = true,
+            ToolTipText = "Usa 60 Hz na bateria e a taxa máxima na tomada. Trocar à mão no painel rápido vale até a energia mudar.",
+        };
+        _autoRefreshRateItem.Click += (_, _) => ChangeSettings(s => s with { AutoRefreshRate = _autoRefreshRateItem.Checked });
+        _menu.Items.Add(_autoRefreshRateItem);
         _updateItem = new ToolStripMenuItem("Atualizar", null, (_, _) => StartInstallUpdate()) { Visible = false, Font = _menuBoldFont };
         _menu.Items.Add(_updateItem);
         if (openFan is not null)
@@ -227,11 +242,8 @@ internal sealed class TrayApp : ApplicationContext
         {
             if (e.Button == MouseButtons.Left) ShowPanel();
         };
-        _tray.BalloonTipClicked += (_, _) =>
-        {
-            if (_alertBalloonShown) ApplyMode(Cold);
-            else if (_updateBalloonShown) StartInstallUpdate();
-        };
+        _tray.BalloonTipClicked += (_, _) => OnBalloonTipClicked();
+        _tray.BalloonTipClosed += (_, _) => OnBalloonTipClosed();
 
         _backgroundExpiryTimer = new System.Threading.Timer(_ => OnBackgroundExpiryTimer(), null, Timeout.Infinite, Timeout.Infinite);
         _modeState.Changed += OnModeStateChanged; // antes da primeira leitura: todas as janelas recebem o estado inicial
@@ -247,6 +259,7 @@ internal sealed class TrayApp : ApplicationContext
         if (RegisterInitialHotkeys(_settings, _hotkeyWindow.Register) is { } hotkeyError)
             ShowError(hotkeyError);
         RefreshPowerState(syncControls: true);
+        RefreshDisplayState();
         _sensors.SnapshotUpdated += OnSensorSnapshot;
         UpdatePillVisibility();
         _processTimerActive = BackgroundTimers.ShouldPollProcesses(_settings);
@@ -263,9 +276,32 @@ internal sealed class TrayApp : ApplicationContext
 
     private SystemActivityMode ActivityMode => _activityMonitor?.Mode ?? SystemActivityMode.Active;
 
-    private bool IsAnyUiVisible =>
-        ActivityMode == SystemActivityMode.Active
-        && ((_panel.Visible && _panel.WindowState != FormWindowState.Minimized) || _pill.Visible || _flyout.IsActive || _menuOpen);
+    private bool IsAnyUiVisible => ComputeAnyUiVisible(
+        ActivityMode,
+        _panel.Visible,
+        _panel.WindowState,
+        _pill.Visible,
+        _flyout.IsActive,
+        _menuOpen,
+        _quick.Visible);
+
+    /// <summary>Indica se alguma superfície visível do app exige cadência ativa enquanto o sistema está ativo.</summary>
+    internal static bool ComputeAnyUiVisible(
+        SystemActivityMode activityMode,
+        bool panelVisible,
+        FormWindowState panelWindowState,
+        bool pillVisible,
+        bool flyoutActive,
+        bool menuOpen,
+        bool quickVisible) =>
+        activityMode == SystemActivityMode.Active
+        && ((panelVisible && panelWindowState != FormWindowState.Minimized)
+            || pillVisible
+            || flyoutActive
+            || menuOpen
+            || quickVisible);
+
+    private void OnQuickVisibilityChanged(object? sender, EventArgs e) => SyncSensorPolling();
 
     private SensorDemand CurrentSensorDemand =>
         ActivityMode != SystemActivityMode.Active
@@ -304,6 +340,7 @@ internal sealed class TrayApp : ApplicationContext
         if (_panel.Tab == PanelTab.Monitor && ActivityMode == SystemActivityMode.Active)
             _sensors.SetDemand(SensorService.ComputeDemand(monitorVisible: true, _pill.Visible, _flyout.IsActive));
         RefreshPowerState(syncControls: true);
+        RefreshDisplayState();
         _panel.Show();
         if (_panel.WindowState == FormWindowState.Minimized) _panel.WindowState = FormWindowState.Normal;
         _panel.RefreshMonitor();
@@ -354,6 +391,8 @@ internal sealed class TrayApp : ApplicationContext
             ExpireBackgroundIfDue();
             SyncBackgroundExpiryTimer();
             RefreshPowerState(syncControls: true);
+            RunAutoRefreshRate();
+            RefreshDisplayState();
             _sensors.Wake();
         }
     }
@@ -363,11 +402,10 @@ internal sealed class TrayApp : ApplicationContext
     {
         try
         {
-            _settings = BackgroundMode.Enable(_settings, PowerService.ActivePlan(), PowerService.ReadPlan, PowerService.WritePlan, SaveSettings, duration);
-            PowerService.Commit();
-            SyncBackgroundExpiryTimer();
+            _settings = BackgroundMode.Enable(_settings, PowerService.ActivePlan(), PowerService.ReadPlan, PowerService.WritePlan, PersistSettings, duration, commit: PowerService.Commit);
         }
         catch (Exception ex) { ShowError($"Não consegui ligar o modo segundo plano: {ex.Message}"); }
+        finally { SyncBackgroundExpiryTimer(); }
     }
 
     /// <summary>Reaplica no plano ativo mantendo o prazo UTC salvo.</summary>
@@ -375,37 +413,26 @@ internal sealed class TrayApp : ApplicationContext
     {
         try
         {
-            _settings = BackgroundMode.EnableUntil(_settings, PowerService.ActivePlan(), PowerService.ReadPlan, PowerService.WritePlan, SaveSettings, _settings.BackgroundUntilUtc);
-            PowerService.Commit();
-            SyncBackgroundExpiryTimer();
+            _settings = BackgroundMode.EnableUntil(_settings, PowerService.ActivePlan(), PowerService.ReadPlan, PowerService.WritePlan, PersistSettings, _settings.BackgroundUntilUtc, commit: PowerService.Commit);
         }
         catch (Exception ex) { ShowError($"Não consegui ligar o modo segundo plano: {ex.Message}"); }
+        finally { SyncBackgroundExpiryTimer(); }
     }
 
     private void DisableBackground()
     {
         try
         {
-            _settings = BackgroundMode.Disable(_settings, PowerService.WritePlan, SaveSettings);
-            PowerService.Commit();
-            SyncBackgroundExpiryTimer();
+            _settings = BackgroundMode.Disable(_settings, PowerService.WritePlan, PersistSettings, commit: PowerService.Commit);
         }
         catch (Exception ex) { ShowError($"Não consegui mudar o modo segundo plano: {ex.Message}"); }
+        finally { SyncBackgroundExpiryTimer(); }
     }
 
     private void SetBackground(bool enable, TimeSpan? duration = null)
     {
         if (enable) ApplyBackground(duration);
         else DisableBackground();
-        RefreshPowerState(); // publica o novo estado a todas as janelas na hora, sem esperar a leitura de sensores
-        UpdateIcon(force: true);
-    }
-
-    private void ToggleBackground(TimeSpan? duration = null)
-    {
-        if (duration is not null) ApplyBackground(duration);
-        else if (BackgroundMode.IsOn(_settings)) DisableBackground();
-        else ApplyBackground(null);
         RefreshPowerState(); // publica o novo estado a todas as janelas na hora, sem esperar a leitura de sensores
         UpdateIcon(force: true);
     }
@@ -505,7 +532,7 @@ internal sealed class TrayApp : ApplicationContext
         try
         {
             apply();
-            SaveSettings(_settings with { Profile = saveAs });
+            TrySaveSettings(_settings with { Profile = saveAs });
         }
         catch (Exception ex)
         {
@@ -532,12 +559,18 @@ internal sealed class TrayApp : ApplicationContext
         next = updateChange.AdjustedNext;
         _update = updateChange.NextUpdate;
         _updateState = updateChange.NextUiState;
-        SaveSettings(next);
+        TrySaveSettings(next);
         if (!next.ShowModeOsd) _modeToast.HideToast();
         SyncBackgroundTimers();
         UpdatePillVisibility();
         SyncSensorPolling();
         SyncSettingsViews();
+        if (next.AutoRefreshRate != previous.AutoRefreshRate)
+        {
+            if (ActivityMode == SystemActivityMode.Active) RunAutoRefreshRate();
+            else if (!next.AutoRefreshRate) _auto.ResetRefreshRate();
+            RefreshDisplayState();
+        }
         if (updateChange.TriggerCheck) StartUpdateCheck(manual: false, supersede: true);
         return error;
     }
@@ -565,6 +598,7 @@ internal sealed class TrayApp : ApplicationContext
         _startupItem.Checked = startup;
         _autoCoolItem.Checked = _settings.AutoCool;
         _autoModeItem.Checked = _settings.Auto is { Enabled: true };
+        _autoRefreshRateItem.Checked = _settings.AutoRefreshRate;
         if (_updateItem is not null) ShowUpdate(); // ligar/desligar a procura esconde ou mostra o aviso na hora
         _autoCoolItem.Text = $"Trocar para Frio acima de {_settings.AlertCelsius:0} °C";
         _autoCoolItem.ToolTipText = $"Quando passar de {_settings.AlertCelsius:0} °C por {_settings.AlertSeconds} s, desliga o turbo sozinho.";
@@ -572,12 +606,34 @@ internal sealed class TrayApp : ApplicationContext
         _settingsPage.Show(_settings, startup);
     }
 
-    private void SaveSettings(Settings settings)
+    /// <summary>Grava em disco antes de confirmar em memória; propaga falhas para fluxos críticos (backup de energia e registro).</summary>
+    internal static void PersistSettingsCore(Settings candidate, Action<Settings> save, Action<Settings> commit)
     {
-        _settings = settings;
-        try { _store.Save(settings); }
-        catch (Exception ex) { ShowError($"Não consegui salvar as configurações: {ex.Message}"); }
+        save(candidate);
+        commit(candidate);
     }
+
+    /// <summary>Grava em disco antes de confirmar em memória; em falhas mantém o estado anterior e reporta o erro.</summary>
+    internal static bool TryPersistSettings(Settings candidate, Action<Settings> save, Action<Settings> commit, Action<string> onError)
+    {
+        try
+        {
+            PersistSettingsCore(candidate, save, commit);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            onError(ex.Message);
+            return false;
+        }
+    }
+
+    private void PersistSettings(Settings settings) =>
+        PersistSettingsCore(settings, _store.Save, committed => _settings = committed);
+
+    private bool TrySaveSettings(Settings settings) =>
+        TryPersistSettings(settings, _store.Save, committed => _settings = committed,
+            message => ShowError($"Não consegui salvar as configurações: {message}"));
 
     /// <summary>Executa a leitura do plano de energia e encaminha sucesso ou erro aos callbacks.</summary>
     internal static bool RefreshPowerStateCore(
@@ -872,12 +928,10 @@ internal sealed class TrayApp : ApplicationContext
         var applied = ApplyUpdateCheckResult(_settings, result, DateTime.Now, Application.ProductVersion, manual, _update);
         _update = applied.NextUpdate;
         _updateState = applied.UiState;
-        if (applied.SettingsChanged) SaveSettings(applied.NextSettings);
+        if (applied.SettingsChanged) TrySaveSettings(applied.NextSettings);
         ShowUpdate();
         if (!applied.NotifyBalloon || _update is not { } info || IsExiting) return;
-        _alertBalloonShown = false;
-        _updateBalloonShown = true;
-        _tray.ShowBalloonTip(10_000, "ThermoBook: atualização disponível", $"A versão {info.Version} saiu. Clique aqui para atualizar.", ToolTipIcon.Info);
+        ShowBalloon(TrayBalloonKind.UpdateAvailable, 10_000, "ThermoBook: atualização disponível", $"A versão {info.Version} saiu. Clique aqui para atualizar.", ToolTipIcon.Info);
     }
 
     /// <summary>Menu e aba Configurações refletem o estado atual de atualização.</summary>
@@ -930,8 +984,7 @@ internal sealed class TrayApp : ApplicationContext
             {
                 _updateState = UpdateUiState.Downloading(info, 0);
                 ShowUpdate();
-                _tray.ShowBalloonTip(5000, "ThermoBook", "Baixando a atualização...", ToolTipIcon.Info);
-                _updateBalloonShown = false;
+                ShowBalloon(TrayBalloonKind.None, 5000, "ThermoBook", "Baixando a atualização...", ToolTipIcon.Info);
             },
             downloadAsync: (upd, token) => UpdateInstaller.DownloadAsync(upd, UpdateInstaller.DefaultDir, progress: progress, cancel: token),
             startInstaller: path => UpdateInstaller.Start(path),
@@ -1061,18 +1114,89 @@ internal sealed class TrayApp : ApplicationContext
         if (_settings.Auto is not { Enabled: true })
         {
             if (_auto.Reset()) RefreshPowerState(); // limpa o selo "automático" uma única vez ao desligar
+        }
+        else
+        {
+            // Unknown (desktop sem bateria) conta como tomada.
+            bool onAc = SystemInformation.PowerStatus.PowerLineStatus != PowerLineStatus.Offline;
+            bool hot = _settings.AutoCool && _alert.Active;
+            var before = _auto.Wanted;
+            var mode = _auto.Decide(_settings.Auto, onAc, hot, _running);
+            if (mode is not null && _modeState.State?.Mode != mode)
+            {
+                if (ApplyMode(mode)) ShowModeToast(mode, isAuto: true);
+            }
+            else if (_auto.Wanted != before) RefreshPowerState(); // só o selo "automático" muda
+        }
+
+        RunAutoRefreshRate();
+    }
+
+    /// <summary>Indica se o selo "automático" da taxa da tela deve aparecer no painel rápido.</summary>
+    internal static bool ShouldShowRefreshRateAuto(bool autoEnabled, RefreshRateTarget? wanted, RefreshRateInfo? info)
+    {
+        if (!autoEnabled || info is not { CanToggle: true } rates) return false;
+        if (wanted is not { } target) return true;
+        int expectedHz = target == RefreshRateTarget.High ? rates.HighHz : rates.LowHz;
+        return rates.CurrentHz == expectedHz;
+    }
+
+    /// <summary>Aplica a troca automática de taxa de atualização (60 Hz na bateria, máxima na tomada) apenas com a tela ativa.</summary>
+    private void RunAutoRefreshRate()
+    {
+        if (ActivityMode != SystemActivityMode.Active) return;
+        if (!_settings.AutoRefreshRate)
+        {
+            if (_auto.ResetRefreshRate()) RefreshDisplayState();
             return;
         }
-        // Unknown (desktop sem bateria) conta como tomada.
+
         bool onAc = SystemInformation.PowerStatus.PowerLineStatus != PowerLineStatus.Offline;
-        bool hot = _settings.AutoCool && _alert.Active;
-        var before = _auto.Wanted;
-        var mode = _auto.Decide(_settings.Auto, onAc, hot, _running);
-        if (mode is not null && _modeState.State?.Mode != mode)
+        var before = _auto.WantedRefreshRate;
+        var target = _auto.DecideRefreshRate(enabled: true, onAc);
+        if (target is null)
         {
-            if (ApplyMode(mode)) ShowModeToast(mode, isAuto: true);
+            if (_auto.WantedRefreshRate != before) RefreshDisplayState();
+            return;
         }
-        else if (_auto.Wanted != before) RefreshPowerState(); // só o selo "automático" muda
+
+        var info = DisplayService.QueryPrimary();
+        if (AutoMode.ResolveRefreshRate(target.Value, info) is not { } targetHz)
+        {
+            UpdateDisplayViews(info);
+            return;
+        }
+
+        var result = DisplayService.SetRefreshRate(targetHz);
+        if (!result.Succeeded && result.Error is not null)
+            ShowError(result.Error);
+        RefreshDisplayState();
+    }
+
+    /// <summary>Alterna manualmente entre a taxa baixa (60 Hz) e a máxima no painel rápido; vale até a próxima troca tomada/bateria.</summary>
+    private void ToggleRefreshRate()
+    {
+        if (IsExiting || _panel.IsDisposed) return;
+        var info = DisplayService.QueryPrimary();
+        if (info is not { CanToggle: true } rates)
+        {
+            UpdateDisplayViews(info);
+            return;
+        }
+
+        var result = DisplayService.SetRefreshRate(rates.ToggleTarget);
+        if (!result.Succeeded && result.Error is not null)
+            ShowError(result.Error);
+        RefreshDisplayState();
+    }
+
+    private void RefreshDisplayState() => UpdateDisplayViews(DisplayService.QueryPrimary());
+
+    private void UpdateDisplayViews(RefreshRateInfo? info)
+    {
+        bool autoActive = ShouldShowRefreshRateAuto(_settings.AutoRefreshRate, _auto.WantedRefreshRate, info);
+        _quick.SetRefreshRate(info, autoActive);
+        _settingsPage.ShowRefreshRate(info);
     }
 
     /// <summary>Pílula visível se o usuário quer e nenhum app em tela cheia (jogo, vídeo, apresentação) está na frente.</summary>
@@ -1115,6 +1239,7 @@ internal sealed class TrayApp : ApplicationContext
         if (_quick.Visible) { _quick.Hide(); return; }
         ExpireBackgroundIfDue();
         _quick.RefreshBackgroundCountdown();
+        RefreshDisplayState();
         PositionQuickPanel();
         _quick.Show();
         PositionQuickPanel();
@@ -1214,19 +1339,56 @@ internal sealed class TrayApp : ApplicationContext
         return new TickDispatch(updateIcon, pushPanel, pushPill, updateFlyout, UpdateFlyoutError: false);
     }
 
+    /// <summary>Define o texto e o tipo acionável do balão de temperatura alta.</summary>
+    internal static (TrayBalloonKind Kind, string Text) PrepareOverheatBalloon(double celsius, int alertSeconds, bool turboOn, bool autoCooled)
+    {
+        string text = $"Está em {celsius:0} °C há mais de {alertSeconds} s.";
+        if (autoCooled)
+            return (TrayBalloonKind.None, text + " Troquei para o perfil Frio.");
+        if (turboOn)
+            return (TrayBalloonKind.OverheatAlert, text + " Clique aqui para trocar para o perfil Frio.");
+        return (TrayBalloonKind.None, text);
+    }
+
+    /// <summary>Consome o tipo do balão ativo no clique e o limpa imediatamente para evitar reuso.</summary>
+    internal static TrayBalloonKind ConsumeBalloonClick(ref TrayBalloonKind activeBalloon)
+    {
+        var kind = activeBalloon;
+        activeBalloon = TrayBalloonKind.None;
+        return kind;
+    }
+
+    /// <summary>Limpa o tipo do balão ativo ao fechar ou substituir um aviso na bandeja.</summary>
+    internal static void ClearBalloon(ref TrayBalloonKind activeBalloon) =>
+        activeBalloon = TrayBalloonKind.None;
+
+    private void ShowBalloon(TrayBalloonKind kind, int timeout, string title, string text, ToolTipIcon icon)
+    {
+        _activeBalloon = kind;
+        _tray.ShowBalloonTip(timeout, title, text, icon);
+    }
+
+    private void OnBalloonTipClicked()
+    {
+        switch (ConsumeBalloonClick(ref _activeBalloon))
+        {
+            case TrayBalloonKind.OverheatAlert:
+                ApplyMode(Cold);
+                break;
+            case TrayBalloonKind.UpdateAvailable:
+                StartInstallUpdate();
+                break;
+        }
+    }
+
+    private void OnBalloonTipClosed() => ClearBalloon(ref _activeBalloon);
+
     private void OnOverheat(double celsius)
     {
-        string text = $"Está em {celsius:0} °C há mais de {_settings.AlertSeconds} s.";
         bool turboOn = _turbo is > 0; // Frio e Silencioso já estão com o turbo desligado
-        _alertBalloonShown = false;
-        if (turboOn && _settings.AutoCool && ApplyMode(Cold))
-            text += " Troquei para o perfil Frio.";
-        else if (turboOn)
-        {
-            text += " Clique aqui para trocar para o perfil Frio.";
-            _alertBalloonShown = true;
-        }
-        _tray.ShowBalloonTip(10_000, "ThermoBook: temperatura alta", text, ToolTipIcon.Warning);
+        bool autoCooled = turboOn && _settings.AutoCool && ApplyMode(Cold);
+        var (kind, text) = PrepareOverheatBalloon(celsius, _settings.AlertSeconds, turboOn, autoCooled);
+        ShowBalloon(kind, 10_000, "ThermoBook: temperatura alta", text, ToolTipIcon.Warning);
     }
 
     private void UpdateIcon(bool force, Snapshot? snapshot = null)
@@ -1302,9 +1464,7 @@ internal sealed class TrayApp : ApplicationContext
     private void ShowError(string message)
     {
         if (IsExiting || _panel.IsDisposed) return;
-        _alertBalloonShown = false;
-        _updateBalloonShown = false;
-        _tray.ShowBalloonTip(5000, "ThermoBook", message, ToolTipIcon.Error);
+        ShowBalloon(TrayBalloonKind.None, 5000, "ThermoBook", message, ToolTipIcon.Error);
     }
 
     protected override void ExitThreadCore()
@@ -1338,6 +1498,7 @@ internal sealed class TrayApp : ApplicationContext
         _tray.Visible = false;
         _tray.Dispose();
         _panel.Dispose();
+        _quick.VisibleChanged -= OnQuickVisibilityChanged;
         _quick.Dispose();
         _modeToast.Dispose();
         _flyout.ActivityChanged -= SyncSensorPolling;

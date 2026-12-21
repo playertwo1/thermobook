@@ -17,14 +17,15 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
     private Settings _shown = new();
     private bool _syncing;
     private int _lastViewportWidth = -1;
+    private int _currentDpi;
     private readonly HotkeyBinding _displayHotkey, _cycleModeHotkey, _quickPanelHotkey;
     private readonly HotkeyBinding[] _hotkeyBindings;
 
     internal const int ProgramsMaxWidth = 330;
     internal const int UpdateProgressMaxWidth = 420;
 
-    internal readonly CheckBox Pill, ModeOsd, Startup, AutoCool, AutoOn, History, CheckUpdates, UpdateBeta;
-    internal readonly Label UpdateStatus;
+    internal readonly CheckBox Pill, ModeOsd, Startup, AutoCool, AutoOn, AutoRefreshRate, History, CheckUpdates, UpdateBeta;
+    internal readonly Label UpdateStatus, RefreshRateStatus;
     internal readonly UpdateProgressBar UpdateProgress;
     internal readonly Button CheckNow, UpdateNow;
     internal readonly ComboBox OnBattery, OnAc, ProgramName, ProgramMode;
@@ -37,6 +38,7 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
     internal Font HeaderFont => _fonts.Get(Theme.FontRole.Header);
     internal FlowLayoutPanel ListPanel => _list;
     internal IReadOnlyList<FlowLayoutPanel> WrapRows => _wrapRows;
+    internal int CurrentDpi => _currentDpi;
 
     /// <param name="change">Aplica uma mudança nas configurações; devolve a mensagem de erro, ou null.</param>
     /// <param name="setStartup">Liga/desliga a Run key (não fica no settings.json).</param>
@@ -52,6 +54,7 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
     {
         _change = change;
         _applyHotkey = applyHotkey;
+        _currentDpi = Math.Max(96, DeviceDpi);
         SuspendLayout();
         BackColor = Theme.Bg;
         ForeColor = Theme.Fg;
@@ -198,6 +201,10 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
         ProgramMoveDown.Click += (_, _) => MoveProgram(1);
         AddWrapRow(ProgramName, Theme.Caption("→"), ProgramMode, ProgramAdd, ProgramRemove, ProgramMoveUp, ProgramMoveDown);
         AddNote("Programa aberto vence tomada/bateria; o primeiro da lista vale. Escreva o nome do .exe ou abra a lista para escolher um processo aberto. Trocar o modo à mão vale até as regras pedirem outro.");
+        AutoRefreshRate = Theme.Check("Trocar taxa da tela automaticamente (60 Hz na bateria, máxima na tomada)");
+        AutoRefreshRate.CheckedChanged += (_, _) => Change(s => s with { AutoRefreshRate = AutoRefreshRate.Checked });
+        _list.Controls.Add(AutoRefreshRate);
+        RefreshRateStatus = AddNote("Usa 60 Hz na bateria e a taxa máxima na tomada. Trocar à mão no painel rápido vale até a energia mudar.");
 
         _list.Controls.Add(Theme.Header("Histórico", _fonts));
         History = Theme.Check("Gravar o histórico (um minuto por linha, 30 dias)");
@@ -258,14 +265,17 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
             label.MaximumSize = new Size(ComputeWrapWidth(viewportW, _list.Padding.Horizontal, label.Margin.Horizontal), 0);
         foreach (var row in _wrapRows)
             row.MaximumSize = new Size(ComputeWrapWidth(viewportW, _list.Padding.Horizontal, row.Margin.Horizontal), 0);
-        Programs.Width = Math.Min(ProgramsMaxWidth, ComputeWrapWidth(viewportW, _list.Padding.Horizontal, Programs.Margin.Horizontal));
-        UpdateProgress.Width = Math.Min(UpdateProgressMaxWidth, ComputeWrapWidth(viewportW, _list.Padding.Horizontal, UpdateProgress.Margin.Horizontal));
+        int programsMax = Theme.Scale(ProgramsMaxWidth, _currentDpi);
+        int progressMax = Theme.Scale(UpdateProgressMaxWidth, _currentDpi);
+        Programs.Width = Math.Min(programsMax, ComputeWrapWidth(viewportW, _list.Padding.Horizontal, Programs.Margin.Horizontal));
+        UpdateProgress.Width = Math.Min(progressMax, ComputeWrapWidth(viewportW, _list.Padding.Horizontal, UpdateProgress.Margin.Horizontal));
         _list.ResumeLayout(true);
     }
 
     public void RescaleDpi(int oldDpi, int newDpi)
     {
         if (!_fonts.Rescale(oldDpi, newDpi)) return;
+        _currentDpi = Math.Max(96, newDpi);
         UpdateWrap(force: true);
     }
 
@@ -292,6 +302,7 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
             Startup.Checked = startup;
             var rules = s.Auto ?? AutoRules.Default;
             AutoOn.Checked = rules.Enabled;
+            AutoRefreshRate.Checked = s.AutoRefreshRate;
             Select(OnBattery, rules.OnBattery);
             Select(OnAc, rules.OnAc);
             Programs.Items.Clear();
@@ -310,6 +321,19 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
             SyncProgramButtons();
         }
         finally { _syncing = false; }
+    }
+
+    /// <summary>Atualiza a nota de status da taxa de atualização conforme o monitor atual.</summary>
+    public void ShowRefreshRate(RefreshRateInfo? info) =>
+        RefreshRateStatus.Text = FormatRefreshRateStatus(info);
+
+    internal static string FormatRefreshRateStatus(RefreshRateInfo? info)
+    {
+        if (info is not { } rates)
+            return "Não foi possível ler a taxa de atualização do monitor atual.";
+        if (!rates.CanToggle)
+            return $"O monitor atual só suporta {rates.CurrentHz} Hz nesta resolução; nenhuma troca será feita.";
+        return $"Monitor atual: {rates.CurrentHz} Hz (alterna entre {rates.LowHz} Hz na bateria e {rates.HighHz} Hz na tomada). Trocar à mão no painel rápido vale até a energia mudar.";
     }
 
     /// <summary>Mostra o estado atual da verificação/download de atualização e ajusta os botões inline.</summary>
