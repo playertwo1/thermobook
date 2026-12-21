@@ -47,6 +47,8 @@ internal static class FlyoutText
         if (s.GpuTemp is { } g) l.Add(new($"GPU NVIDIA: {g:0} °C, {Heat(g)}", g));
         l.Add(new(s.RamPercent is not null ? $"RAM: {MainForm.Bytes(s.RamUsed)} de {MainForm.Bytes(s.RamTotal)}" : "RAM: indisponível"));
         l.Add(new($"Disco: {Pct(s.DiskActive)}"));
+        if (s.Battery is { HasBattery: true } bat)
+            l.Add(new(BatteryFormatter.FormatFlyoutLine(bat)));
         l.Add(new($"Modo: {mode?.Name ?? "Personalizado"}{(auto ? " · automático" : "")}"));
         string bgText = !background ? "desligado"
             : backgroundUntilUtc is { } until

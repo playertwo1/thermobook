@@ -1437,9 +1437,10 @@ internal sealed class TrayApp : ApplicationContext
             string ramText = s.RamPercent is { } r ? $"{r:0}%" : "--";
             string summary = $"{tempText} · CPU {s.CpuUse:0}% · GPU {s.Gpu:0}% · RAM {ramText}";
             status = hasError ? $"{summary} · Erro WMI" : summary;
+            string batLine = s.Battery is { HasBattery: true } bat ? $"\n{BatteryFormatter.FormatTraySegment(bat)}" : "";
             tip = hasError
-                ? $"ThermoBook - {tempText}\nCPU {s.CpuUse:0}% · GPU {s.Gpu:0}% · RAM {ramText}\nAviso: erro nos sensores\nPerfil: {profileLabel}"
-                : $"ThermoBook - {tempText}\nCPU {s.CpuUse:0}% · GPU {s.Gpu:0}% · RAM {ramText}\nPerfil: {profileLabel}";
+                ? $"ThermoBook - {tempText}\nCPU {s.CpuUse:0}% · GPU {s.Gpu:0}% · RAM {ramText}{batLine}\nAviso: erro nos sensores\nPerfil: {profileLabel}"
+                : $"ThermoBook - {tempText}\nCPU {s.CpuUse:0}% · GPU {s.Gpu:0}% · RAM {ramText}{batLine}\nPerfil: {profileLabel}";
         }
 
         if (tip.Length > 127) tip = tip[..127]; // limite do Windows para o tooltip
