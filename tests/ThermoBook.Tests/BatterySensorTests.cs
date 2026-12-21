@@ -573,7 +573,11 @@ public sealed class BatterySensorTests
     [Fact]
     public void SensorService_aplica_cooldown_de_30s_para_bateria_em_segundo_plano_e_atualiza_sob_demanda_ou_invalidacao()
     {
-        var nowUtc = new DateTime(2026, 12, 21, 12, 0, 0, DateTimeKind.Utc);
+        long nowTicks = new DateTime(2026, 12, 21, 12, 0, 0, DateTimeKind.Utc).Ticks;
+        DateTime ReadNowUtc() => new(Interlocked.Read(ref nowTicks), DateTimeKind.Utc);
+        void AdvanceSeconds(int seconds) => Interlocked.Add(ref nowTicks, TimeSpan.FromSeconds(seconds).Ticks);
+
+        uint powerState = BatterySensor.BatteryDischarging;
         int rateMw = -10000;
         int snapshotCount = 0;
 
@@ -584,7 +588,7 @@ public sealed class BatterySensorTests
             OpenDeviceFunc = _ => new FakeBatteryDevice(
                 getTag: () => 1,
                 getInfo: _ => new BatteryStaticInfo(0x80000000, DesignedCapacity: 70000, FullChargedCapacity: 63000, CycleCount: 15),
-                getStatus: _ => new BatteryDynamicStatus(BatterySensor.BatteryDischarging, Capacity: 50000, Voltage: 15000, Rate: Volatile.Read(ref rateMw)))
+                getStatus: _ => new BatteryDynamicStatus(Volatile.Read(ref powerState), Capacity: 50000, Voltage: 15000, Rate: Volatile.Read(ref rateMw)))
         };
 
         using var service = new SensorService(
@@ -593,9 +597,9 @@ public sealed class BatterySensorTests
             joinTimeoutMs: 5000,
             initialDemand: SensorDemand.ActiveCadence,
             onSnapshot: _ => Interlocked.Increment(ref snapshotCount),
-            battery: new BatterySensor(api, utcNow: () => nowUtc),
+            battery: new BatterySensor(api, utcNow: ReadNowUtc),
             batteryBackgroundCooldown: TimeSpan.FromSeconds(30),
-            utcNow: () => nowUtc);
+            utcNow: ReadNowUtc);
 
         // 1º ciclo sem SensorDemand.Battery: popula Snapshot.Battery inicialmente.
         Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref snapshotCount) >= 1, TimeSpan.FromSeconds(10)));
@@ -605,7 +609,7 @@ public sealed class BatterySensorTests
         Assert.Equal(1, api.EnumerateCalls);
 
         // 2º ciclo dentro do cooldown de 30 s: reutiliza BatteryTelemetry em cache sem chamar IOCTL.
-        nowUtc = nowUtc.AddSeconds(5);
+        AdvanceSeconds(5);
         Volatile.Write(ref rateMw, -15000);
         int beforeSecond = Volatile.Read(ref snapshotCount);
         service.Wake();
@@ -614,7 +618,7 @@ public sealed class BatterySensorTests
         Assert.Equal(-10.0, service.Latest!.Battery!.PowerWatts);
 
         // Após 30 s de cooldown: realiza nova leitura em segundo plano usando caminho em cache.
-        nowUtc = nowUtc.AddSeconds(26);
+        AdvanceSeconds(26);
         int beforeCooldown = Volatile.Read(ref snapshotCount);
         service.Wake();
         Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref snapshotCount) > beforeCooldown, TimeSpan.FromSeconds(10)));
@@ -622,7 +626,8 @@ public sealed class BatterySensorTests
         Assert.Equal(1, api.EnumerateCalls);
         Assert.Equal(-15.0, service.Latest!.Battery!.PowerWatts);
 
-        // InvalidateBatteryCache limpa cache de dispositivo e cooldown imediatamente.
+        // InvalidateBatteryCache limpa cache de dispositivo e cooldown imediatamente (ex.: conectou na tomada).
+        Volatile.Write(ref powerState, BatterySensor.BatteryPowerOnLine | BatterySensor.BatteryCharging);
         Volatile.Write(ref rateMw, 22000);
         int beforeInvalidate = Volatile.Read(ref snapshotCount);
         service.InvalidateBatteryCache();
