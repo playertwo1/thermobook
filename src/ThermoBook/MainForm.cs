@@ -29,6 +29,8 @@ internal sealed class MainForm : Form
                 power.BatteryChargeStatus.HasFlag(BatteryChargeStatus.Charging),
                 power.BatteryLifeRemaining);
         }
+
+        public BatteryTelemetry ToTelemetry() => new(HasBattery, Percent, Plugged, Charging, SecondsLeft);
     }
 
     private static readonly Color Bg = Theme.Bg, CardBg = Theme.Raised, Fg = Theme.Fg, Dim = Theme.Muted;
@@ -57,6 +59,7 @@ internal sealed class MainForm : Form
     private readonly IncrementalHistoryReader? _incrementalReader;
     private DateTime _dayLoaded;
     private Snapshot? _latest;
+    private BatteryTelemetry? _latestBattery;
     private DateTime _latestAt;
     private string? _sensorError;
     private string? _lastStatusToolTip;
@@ -508,8 +511,8 @@ internal sealed class MainForm : Form
         _ram.Record(s.RamPercent ?? double.NaN);
         _disk.Record(s.DiskActive);
 
-        PowerStatusReadCount++;
-        var battery = _readBattery();
+        var battery = ResolveBattery(s);
+        _latestBattery = battery;
         _lastBatteryAvailable = battery.HasBattery;
         _bat.Record(battery.HasBattery ? battery.Percent : double.NaN);
         _bat.SetLiveEmptyMessage(battery.HasBattery ? null : "Sem bateria");
@@ -523,11 +526,18 @@ internal sealed class MainForm : Form
         RenderSnapshot(s, battery);
     }
 
+    private BatteryTelemetry ResolveBattery(Snapshot s)
+    {
+        if (s.Battery is { } battery) return battery;
+        PowerStatusReadCount++;
+        return _readBattery().ToTelemetry();
+    }
+
     /// <summary>Atualiza os cartões e redesenha os 6 gráficos imediatamente com a última leitura, se o Monitor estiver visível.</summary>
     public void RefreshMonitor()
     {
         if (!_dirty || _latest is not { } s || !IsMonitorVisible) return;
-        RenderSnapshot(s, _readBattery());
+        RenderSnapshot(s, _latestBattery ?? ResolveBattery(s));
     }
 
     /// <summary>Atualiza o aviso de erro dos sensores na barra de status do painel (null limpa o aviso).</summary>
@@ -539,7 +549,7 @@ internal sealed class MainForm : Form
         UpdateStatusBar();
     }
 
-    private void RenderSnapshot(Snapshot s, BatteryReading battery)
+    private void RenderSnapshot(Snapshot s, BatteryTelemetry battery)
     {
         _dirty = false;
         if (s.TempMax is { } t)
@@ -562,7 +572,7 @@ internal sealed class MainForm : Form
         if (!battery.HasBattery)
             _bat.Render("--", "Sem bateria", liveEmptyMessage: "Sem bateria");
         else
-            _bat.Render($"{battery.Percent:0}%", BatteryText(battery.Plugged, battery.Charging, battery.SecondsLeft));
+            _bat.Render(double.IsFinite(battery.Percent) ? $"{battery.Percent:0}%" : "--", BatteryText(battery));
 
         if (DayMode && DateTime.Now - _dayLoaded > TimeSpan.FromMinutes(1)) LoadDay(); // uma linha nova por minuto
         UpdateStatusBar();
@@ -649,6 +659,8 @@ internal sealed class MainForm : Form
         plugged ? (charging ? "Na tomada, carregando" : "Na tomada")
         : secondsLeft > 0 ? $"Na bateria, ~{secondsLeft / 3600}h{secondsLeft % 3600 / 60:00} restantes"
         : "Na bateria";
+
+    public static string BatteryText(BatteryTelemetry battery) => BatteryFormatter.FormatMonitorDetail(battery);
 
     /// <summary>Calcula as larguras máximas de quebra das descrições dos modos e da linha Avançado para evitar rolagem horizontal.</summary>
     internal static (int DescriptionMaxWidth, int AdvancedMaxWidth) ComputeModesWrapWidths(
