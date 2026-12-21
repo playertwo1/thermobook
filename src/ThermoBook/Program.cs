@@ -45,6 +45,7 @@ static partial class Program
             GPU: {s.Gpu:N0}% | 3D {s.Gpu3D:N0}% | video {s.GpuVideo:N0}% | mem {s.GpuMem / 1e9:N2} GB | temperatura {(gpuTemp is { } g ? $"{g:N0} C" : "indisponivel (sem NVIDIA)")}
             RAM: {(s.RamPercent is { } ramPct ? $"{MainForm.Bytes(s.RamUsed)} / {MainForm.Bytes(s.RamTotal)} ({ramPct:N0}%)" : "indisponivel")}
             Disco: {s.DiskActive:N0}% | ler {s.DiskRead / 1e6:N1} MB/s | gravar {s.DiskWrite / 1e6:N1} MB/s | C: livre {s.CFree / 1e9:N0} GB
+            Bateria: {(s.Battery is { HasBattery: true } bat ? $"{(double.IsFinite(bat.Percent) ? $"{bat.Percent:N0}%" : "--")} | {MainForm.BatteryText(bat)}" : "sem bateria")}
             Energia: turbo {turbo} ({PowerService.TurboNames.GetValueOrDefault(turbo, "?")}), limite {limit}% -> modo {PowerService.Current()?.Name ?? "Personalizado"}
             """);
         // Plano personalizado: compara com o modo salvo, que é o que o app reaplicaria.

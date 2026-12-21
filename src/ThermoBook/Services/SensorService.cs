@@ -29,7 +29,7 @@ internal sealed record Snapshot(
     double Gpu, double Gpu3D, double GpuVideo, double GpuMem,
     double RamUsed, double RamTotal,
     double DiskActive, double DiskRead, double DiskWrite, double CFree,
-    double[] Temps, double? GpuTemp = null)
+    double[] Temps, double? GpuTemp = null, BatteryTelemetry? Battery = null)
 {
     public double? TempMax => Temps.Length > 0 ? Temps.Max() : null;
     public double? RamPercent => RamTotal > 0 ? RamUsed / RamTotal * 100 : null;
@@ -89,6 +89,7 @@ internal sealed partial class SensorService : IDisposable
     private volatile Snapshot? _latest;
     private volatile string? _lastError;
     private readonly NvidiaSensor _nvidia;
+    private readonly BatterySensor _battery;
     private int _disposed;
     private int _wakeCleanup; // 0 = ativo, 1 = posse transferida para Loop(), 2 = Loop() já encerrou
 
@@ -110,12 +111,14 @@ internal sealed partial class SensorService : IDisposable
         int joinTimeoutMs = DefaultJoinTimeoutMs,
         SensorDemand initialDemand = SensorDemand.None,
         Action<Snapshot>? onSnapshot = null,
-        bool initialPaused = false)
+        bool initialPaused = false,
+        BatterySensor? battery = null)
     {
         _demand = (int)initialDemand;
         _paused = initialPaused ? 1 : 0;
         _readSnapshot = readSnapshot ?? ((demand, ct) => Read(_wmi, demand, ct));
         _nvidia = nvidia ?? new NvidiaSensor();
+        _battery = battery ?? new BatterySensor();
         _joinTimeoutMs = joinTimeoutMs;
         if (onSnapshot is not null) SnapshotUpdated += onSnapshot;
         _thread = new Thread(Loop) { IsBackground = true, Name = "ThermoBook sensores", Priority = ThreadPriority.BelowNormal };
@@ -213,7 +216,8 @@ internal sealed partial class SensorService : IDisposable
                     if (token.IsCancellationRequested) break;
                     if (Volatile.Read(ref _paused) != 0) continue;
                     double? gpuTemp = demand.HasFlag(SensorDemand.NvidiaTemp) ? _nvidia.Read() : null; // NVML só nesta thread e só sob demanda
-                    published = snapshot with { GpuTemp = gpuTemp };
+                    var battery = snapshot.Battery ?? _battery.Read();
+                    published = snapshot with { GpuTemp = gpuTemp, Battery = battery };
                     _latest = published;
                     _lastError = _wmi.ActiveError(demand);
                 }
@@ -264,7 +268,8 @@ internal sealed partial class SensorService : IDisposable
         }
     }
 
-    public static Snapshot Read(SensorDemand demand = SensorDemand.All) => Read(new WmiSessions(), demand, CancellationToken.None);
+    public static Snapshot Read(SensorDemand demand = SensorDemand.All) =>
+        Read(new WmiSessions(), demand, CancellationToken.None) with { Battery = new BatterySensor().Read() };
 
     private static Snapshot Read(WmiSessions wmi, SensorDemand demand, CancellationToken cancellationToken = default)
     {
