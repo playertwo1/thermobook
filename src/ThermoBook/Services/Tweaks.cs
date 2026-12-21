@@ -190,22 +190,23 @@ internal static class Tweaks
     }
 
     /// <summary>Status do Defender, só leitura (fora da thread da interface: é WMI).</summary>
-    internal static string DefenderStatus()
+    internal static string DefenderStatus() => DefenderStatus(QueryDefenderStatus);
+
+    internal static string DefenderStatus(Func<IEnumerable<(bool AntivirusEnabled, bool RealTimeProtectionEnabled, string? SignatureUpdated)>> query)
     {
-        try
-        {
-            using var search = new ManagementObjectSearcher(@"root\Microsoft\Windows\Defender",
-                "SELECT AntivirusEnabled, RealTimeProtectionEnabled, AntivirusSignatureLastUpdated FROM MSFT_MpComputerStatus");
-            using var statuses = search.Get();
-            foreach (ManagementObject s in statuses)
-                using (s)
-                {
-                    DateTime? updated = ParseDmtfDate(s["AntivirusSignatureLastUpdated"] as string);
-                    return DescribeDefender(s["AntivirusEnabled"] is true, s["RealTimeProtectionEnabled"] is true, updated);
-                }
-        }
-        catch (Exception e) when (e is ManagementException or COMException or UnauthorizedAccessException) { }
+        foreach (var (antivirus, realTime, signatureUpdated) in query())
+            return DescribeDefender(antivirus, realTime, ParseDmtfDate(signatureUpdated));
         return "Defender: não consegui ler o status (outro antivírus instalado?).";
+    }
+
+    private static IEnumerable<(bool AntivirusEnabled, bool RealTimeProtectionEnabled, string? SignatureUpdated)> QueryDefenderStatus()
+    {
+        using var search = new ManagementObjectSearcher(@"root\Microsoft\Windows\Defender",
+            "SELECT AntivirusEnabled, RealTimeProtectionEnabled, AntivirusSignatureLastUpdated FROM MSFT_MpComputerStatus");
+        using var statuses = search.Get();
+        foreach (ManagementObject s in statuses)
+            using (s)
+                yield return (s["AntivirusEnabled"] is true, s["RealTimeProtectionEnabled"] is true, s["AntivirusSignatureLastUpdated"] as string);
     }
 
     internal static string DescribeDefender(bool antivirus, bool realTime, DateTime? updated)

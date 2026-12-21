@@ -1,5 +1,6 @@
 using System.Drawing;
 using System.Management;
+using System.Runtime.InteropServices;
 using System.Windows.Forms;
 using ThermoBook.Services;
 
@@ -5130,6 +5131,72 @@ public class TweaksTests
         Assert.Equal("Defender ativo.", tela.DefenderLabel.Text);
         Assert.Equal(Theme.Muted, tela.DefenderLabel.ForeColor);
         Assert.False(tela.RetryDefenderButton.Visible);
+        Assert.DoesNotContain(tela.RetryDefenderButton, tela.BottomBar.Controls.Cast<Control>());
+    }
+
+    [Fact]
+    public async Task DefenderStatus_propaga_erros_COM_e_acesso_para_retry_da_ToolsPage()
+    {
+        Exception[] erros =
+        [
+            new COMException("WMI COM 0x80041003"),
+            new UnauthorizedAccessException("Acesso negado ao Defender"),
+            new ManagementException("Falha WMI"),
+        ];
+
+        foreach (var erro in erros)
+        {
+            var lancada = Assert.Throws(erro.GetType(), () => Tweaks.DefenderStatus(() => throw erro));
+            Assert.Same(erro, lancada);
+
+            using var raiz = new Raiz();
+            int chamadas = 0;
+            using var tela = new ToolsPage(new(), _ => { }, raiz.Key,
+                elevated: _ => Task.FromResult(new TaskReport(TaskOutcome.Ok, "ok")),
+                listApps: () => Apps,
+                removeApp: _ => Task.CompletedTask,
+                defenderStatus: () => Tweaks.DefenderStatus(() =>
+                    ++chamadas == 1 ? throw erro : [(true, true, "20261115070530.000000+000")]),
+                confirm: _ => true);
+
+            await tela.LoadInitialDataAsync();
+
+            Assert.Equal("Defender: não foi possível verificar o status.", tela.DefenderLabel.Text);
+            Assert.DoesNotContain(erro.Message, tela.DefenderLabel.Text);
+            Assert.Equal(Theme.TempHot, tela.DefenderLabel.ForeColor);
+            Assert.True(tela.RetryDefenderButton.Visible);
+            Assert.True(tela.RetryDefenderButton.Enabled);
+            Assert.Contains(tela.RetryDefenderButton, tela.BottomBar.Controls.Cast<Control>());
+            Assert.Equal(Apps.Length, tela.AppBoxes.Count);
+
+            tela.RetryDefenderButton.PerformClick();
+            await tela.DefenderLoadTask;
+
+            Assert.Contains("Defender ativo, proteção em tempo real ligada.", tela.DefenderLabel.Text);
+            Assert.Contains("Assinaturas de ", tela.DefenderLabel.Text);
+            Assert.Equal(Theme.Muted, tela.DefenderLabel.ForeColor);
+            Assert.False(tela.RetryDefenderButton.Visible);
+            Assert.DoesNotContain(tela.RetryDefenderButton, tela.BottomBar.Controls.Cast<Control>());
+        }
+    }
+
+    [Fact]
+    public async Task DefenderStatus_sem_linhas_mostra_fallback_neutro_sem_retry_na_ToolsPage()
+    {
+        using var raiz = new Raiz();
+        using var tela = new ToolsPage(new(), _ => { }, raiz.Key,
+            elevated: _ => Task.FromResult(new TaskReport(TaskOutcome.Ok, "ok")),
+            listApps: () => Apps,
+            removeApp: _ => Task.CompletedTask,
+            defenderStatus: () => Tweaks.DefenderStatus(() => []),
+            confirm: _ => true);
+
+        await tela.LoadInitialDataAsync();
+
+        Assert.Equal("Defender: não consegui ler o status (outro antivírus instalado?).", tela.DefenderLabel.Text);
+        Assert.Equal(Theme.Muted, tela.DefenderLabel.ForeColor);
+        Assert.False(tela.RetryDefenderButton.Visible);
+        Assert.False(tela.RetryDefenderButton.Enabled);
         Assert.DoesNotContain(tela.RetryDefenderButton, tela.BottomBar.Controls.Cast<Control>());
     }
 
