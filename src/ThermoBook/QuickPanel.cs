@@ -25,9 +25,15 @@ internal sealed class QuickPanel : FloatingForm
     private readonly Font _baseFont;
     private Font _smallFont, _captionFont;
     private PowerMode? _currentMode;
+    private bool _auto;
     private bool _backgroundActive;
     private DateTime? _backgroundUntilUtc;
     private bool _backgroundMenuOpen;
+    private string? _displayOffShortcut;
+    private string? _cycleModeShortcut;
+    private string? _quickPanelShortcut;
+
+    private const string ScreenTip = "Desliga o monitor sem suspender o PC. Mexer o mouse religa.";
 
     protected override bool CanActivate => true;
     protected override int RegionRadius => (int)Math.Round(14 * DeviceDpi / 96f);
@@ -134,10 +140,9 @@ internal sealed class QuickPanel : FloatingForm
         _background.AccessibleDescription = backgroundTip;
         _tip.SetToolTip(_background, backgroundTip);
 
-        const string screenTip = "Desliga o monitor sem suspender o PC. Mexer o mouse religa.";
         _screen = MakeButton("Desligar tela", actionMinSize, actionMargin, 0, _smallFont);
-        _screen.AccessibleDescription = screenTip;
-        _tip.SetToolTip(_screen, screenTip);
+        _screen.AccessibleDescription = ScreenTip;
+        _tip.SetToolTip(_screen, ScreenTip);
         _screen.Click += (_, _) => { Hide(); turnOffDisplay(); };
 
         const string toolsTip = "Limpeza e otimização (abre o painel completo na aba Ferramentas)";
@@ -201,8 +206,12 @@ internal sealed class QuickPanel : FloatingForm
                 var m = modes[i];
                 var b = MakeButton(m.Name, new Size(84, 36), new Padding(2), tabIndex++);
                 b.Click += (_, _) => _applyMode(m);
-                b.AccessibleDescription = m.Description;
-                _tip.SetToolTip(b, m.Description);
+                b.AccessibleDescription = _cycleModeShortcut is not null
+                    ? $"{m.Description} Atalho para alternar modo: {_cycleModeShortcut}."
+                    : m.Description;
+                _tip.SetToolTip(b, _cycleModeShortcut is not null
+                    ? $"{m.Description}\nAlternar modo: {_cycleModeShortcut}"
+                    : m.Description);
                 Theme.Highlight(b, m == _currentMode);
                 _modeButtons[m] = b;
                 modeGrid[i] = b;
@@ -271,6 +280,64 @@ internal sealed class QuickPanel : FloatingForm
 
     internal string? GetToolTip(Control control) => _tip.GetToolTip(control);
 
+    internal Label ModeCaptionLabel => _modeCaption;
+    internal Button ScreenButton => _screen;
+    internal Button FullPanelButton => _full;
+
+    /// <summary>Formata o cabeçalho da seção de modos incluindo o atalho global ativo de alternância, quando houver.</summary>
+    internal static string FormatModeCaption(PowerMode? current, bool auto, string? cycleModeShortcut)
+    {
+        string baseCaption = (current is null, auto) switch
+        {
+            (true, true) => "Modo de energia · Personalizado · automático",
+            (true, false) => "Modo de energia · Personalizado",
+            (false, true) => "Modo de energia · automático",
+            (false, false) => "Modo de energia",
+        };
+        return string.IsNullOrWhiteSpace(cycleModeShortcut)
+            ? baseCaption
+            : $"{baseCaption} ({cycleModeShortcut})";
+    }
+
+    /// <summary>Atualiza as dicas de atalhos globais ativos no cabeçalho e nos tooltips do painel rápido.</summary>
+    public void SetShortcuts(string? displayOff, string? cycleMode, string? quickPanel)
+    {
+        _displayOffShortcut = string.IsNullOrWhiteSpace(displayOff) ? null : displayOff;
+        _cycleModeShortcut = string.IsNullOrWhiteSpace(cycleMode) ? null : cycleMode;
+        _quickPanelShortcut = string.IsNullOrWhiteSpace(quickPanel) ? null : quickPanel;
+
+        _modeCaption.Text = FormatModeCaption(_currentMode, _auto, _cycleModeShortcut);
+        _tip.SetToolTip(_modeCaption, _cycleModeShortcut is not null ? $"Alternar modo de energia: {_cycleModeShortcut}" : "");
+
+        foreach (var (m, b) in _modeButtons)
+        {
+            string tip = _cycleModeShortcut is not null
+                ? $"{m.Description}\nAlternar modo: {_cycleModeShortcut}"
+                : m.Description;
+            _tip.SetToolTip(b, tip);
+            b.AccessibleDescription = _cycleModeShortcut is not null
+                ? $"{m.Description} Atalho para alternar modo: {_cycleModeShortcut}."
+                : m.Description;
+        }
+
+        string screenTip = _displayOffShortcut is not null
+            ? $"{ScreenTip}\nAtalho: {_displayOffShortcut}"
+            : ScreenTip;
+        _tip.SetToolTip(_screen, screenTip);
+        _screen.AccessibleDescription = _displayOffShortcut is not null
+            ? $"{ScreenTip} Atalho: {_displayOffShortcut}."
+            : ScreenTip;
+
+        string quickTip = _quickPanelShortcut is not null
+            ? $"Abrir/fechar painel rápido: {_quickPanelShortcut}"
+            : "";
+        _tip.SetToolTip(this, quickTip);
+        _tip.SetToolTip(_full, quickTip);
+        AccessibleDescription = _quickPanelShortcut is not null
+            ? $"Atalho para abrir ou fechar o painel rápido: {_quickPanelShortcut}."
+            : "";
+    }
+
     /// <summary>Formata o texto do botão de segundo plano no painel rápido.</summary>
     internal static string FormatBackgroundButtonText(bool background, DateTime? backgroundUntilUtc, DateTime? nowUtc = null)
     {
@@ -284,15 +351,10 @@ internal sealed class QuickPanel : FloatingForm
     public void SetState(PowerMode? current, bool background, bool auto = false, DateTime? backgroundUntilUtc = null, DateTime? nowUtc = null)
     {
         _currentMode = current;
+        _auto = auto;
         _backgroundActive = background;
         _backgroundUntilUtc = background ? backgroundUntilUtc : null;
-        _modeCaption.Text = (current is null, auto) switch
-        {
-            (true, true) => "Modo de energia · Personalizado · automático",
-            (true, false) => "Modo de energia · Personalizado",
-            (false, true) => "Modo de energia · automático",
-            (false, false) => "Modo de energia",
-        };
+        _modeCaption.Text = FormatModeCaption(current, auto, _cycleModeShortcut);
         foreach (var (m, b) in _modeButtons) Theme.Highlight(b, m == current);
         _background.Text = FormatBackgroundButtonText(background, _backgroundUntilUtc, nowUtc);
         Theme.Highlight(_background, background);

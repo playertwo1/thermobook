@@ -1142,7 +1142,7 @@ public class SettingsPageTests
         pagina.Hotkey.Text = "K";
         pagina.ApplyHotkey();
         Assert.Empty(salvas);
-        Assert.Equal("Atalho inválido.", pagina.HotkeyStatus.Text);
+        Assert.Contains("modificador", pagina.HotkeyStatus.Text, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
@@ -1201,7 +1201,7 @@ public class SettingsPageTests
 
         pagina.Hotkey.Text = "K";
         pagina.ApplyHotkey();
-        Assert.Equal("Atalho inválido.", pagina.HotkeyStatus.Text);
+        Assert.Contains("modificador", pagina.HotkeyStatus.Text, StringComparison.OrdinalIgnoreCase);
         Assert.Equal(Theme.TempHot, pagina.HotkeyStatus.ForeColor);
         Assert.True(pagina.HotkeyStatus.Visible);
 
@@ -1231,7 +1231,7 @@ public class SettingsPageTests
         using var pagina = Pagina(salvas);
         pagina.Hotkey.Text = "K";
         pagina.ApplyHotkey();
-        Assert.Equal("Atalho inválido.", pagina.HotkeyStatus.Text);
+        Assert.Contains("modificador", pagina.HotkeyStatus.Text, StringComparison.OrdinalIgnoreCase);
         Assert.Equal(Theme.TempHot, pagina.HotkeyStatus.ForeColor);
 
         pagina.Show(new Settings(Hotkey: "Ctrl+Alt+Shift+D"), startup: false);
@@ -1288,7 +1288,7 @@ public class SettingsPageTests
         pagina.CycleModeHotkey.Text = "M";
         pagina.ApplyCycleModeHotkey();
         Assert.Empty(salvas);
-        Assert.Equal("Atalho inválido.", pagina.CycleModeHotkeyStatus.Text);
+        Assert.Contains("modificador", pagina.CycleModeHotkeyStatus.Text, StringComparison.OrdinalIgnoreCase);
         Assert.Equal(Theme.TempHot, pagina.CycleModeHotkeyStatus.ForeColor);
         Assert.False(pagina.HotkeyStatus.Visible);
 
@@ -1600,7 +1600,7 @@ public class SettingsPageTests
         pagina.PerformLayout();
         pagina.ListPanel.PerformLayout();
 
-        Assert.Equal(3, pagina.WrapRows.Count);
+        Assert.Equal(6, pagina.WrapRows.Count); // 3 linhas de opções + 3 linhas de captura de atalhos (Desligar a tela, Alternar modo, Painel rápido)
         int viewportW = pagina.ListPanel.ClientSize.Width;
         foreach (var row in pagina.WrapRows)
         {
