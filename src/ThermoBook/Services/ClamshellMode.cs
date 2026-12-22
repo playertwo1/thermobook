@@ -76,7 +76,12 @@ internal static class ClamshellMode
     {
         bool wasActive = IsActive(s);
         string activeKey = activePlan.ToString();
-        var existing = s.ClamshellPlans ?? [];
+        var existing = new Dictionary<string, uint>(StringComparer.OrdinalIgnoreCase);
+        if (s.ClamshellPlans is not null)
+        {
+            foreach (var (key, originalAc) in s.ClamshellPlans)
+                existing.TryAdd(key, originalAc);
+        }
 
         // Se já está ativo exatamente neste plano e não há outros planos pendentes:
         if (existing.Count == 1 && existing.ContainsKey(activeKey))
@@ -96,7 +101,7 @@ internal static class ClamshellMode
         var nextPlans = new Dictionary<string, uint>(StringComparer.OrdinalIgnoreCase);
 
         // Restaura planos antigos caso o usuário tenha trocado de plano de energia enquanto docado.
-        bool restoredOtherPlan = false;
+        var restoredOtherPlans = new List<(string Key, Guid Plan, uint OriginalAc)>();
         foreach (var (key, originalAc) in existing)
         {
             if (string.Equals(key, activeKey, StringComparison.OrdinalIgnoreCase))
@@ -106,10 +111,11 @@ internal static class ClamshellMode
             }
             if (Guid.TryParse(key, out var otherPlan) && !IsLidOwnedByBackground(s, key))
             {
-                writeAc(otherPlan, PowerService.SubButtons, PowerService.LidAction, originalAc);
-                restoredOtherPlan = true;
+                if (writeAc(otherPlan, PowerService.SubButtons, PowerService.LidAction, originalAc))
+                    restoredOtherPlans.Add((key, otherPlan, originalAc));
             }
         }
+        bool restoredOtherPlan = restoredOtherPlans.Count > 0;
 
         bool capturedNewPlan = !nextPlans.ContainsKey(activeKey);
         uint originalActiveAc;
@@ -138,11 +144,13 @@ internal static class ClamshellMode
 
         // Salva o snapshot ANTES de gravar no plano para garantir recuperação segura em caso de queda.
         var updated = s with { ClamshellPlans = nextPlans };
-        save(updated);
-
+        bool savedUpdated = false;
         bool wroteActive = false;
         try
         {
+            save(updated);
+            savedUpdated = true;
+
             wroteActive = writeAc(activePlan, PowerService.SubButtons, PowerService.LidAction, LidActionDoNothing);
             if (!wroteActive)
             {
@@ -157,22 +165,55 @@ internal static class ClamshellMode
         }
         catch
         {
-            bool rolledBack = true;
+            bool activeStillOverridden = false;
             if (wroteActive && capturedNewPlan && !IsLidOwnedByBackground(previous, activeKey))
             {
                 try
                 {
                     if (!writeAc(activePlan, PowerService.SubButtons, PowerService.LidAction, originalActiveAc))
-                        rolledBack = false;
+                        activeStillOverridden = true;
                 }
                 catch
                 {
-                    rolledBack = false;
+                    activeStillOverridden = true;
                 }
             }
-            if (rolledBack)
+
+            var failedOtherRollbacks = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var (key, otherPlan, _) in restoredOtherPlans)
             {
-                try { save(previous); }
+                try
+                {
+                    if (!writeAc(otherPlan, PowerService.SubButtons, PowerService.LidAction, LidActionDoNothing))
+                        failedOtherRollbacks.Add(key);
+                }
+                catch
+                {
+                    failedOtherRollbacks.Add(key);
+                }
+            }
+
+            if (!activeStillOverridden && failedOtherRollbacks.Count == 0)
+            {
+                if (savedUpdated)
+                {
+                    try { save(previous); }
+                    catch { }
+                }
+            }
+            else
+            {
+                var remainingPlans = new Dictionary<string, uint>(StringComparer.OrdinalIgnoreCase);
+                foreach (var (key, originalAc) in existing)
+                {
+                    if (!failedOtherRollbacks.Contains(key))
+                        remainingPlans[key] = originalAc;
+                }
+                if (activeStillOverridden)
+                    remainingPlans[activeKey] = originalActiveAc;
+
+                var remaining = previous with { ClamshellPlans = remainingPlans.Count > 0 ? remainingPlans : null };
+                try { save(remaining); }
                 catch { }
             }
             throw;
