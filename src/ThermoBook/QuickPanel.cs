@@ -30,6 +30,7 @@ internal sealed class QuickPanel : FloatingForm
     private bool _backgroundActive;
     private DateTime? _backgroundUntilUtc;
     private bool _backgroundMenuOpen;
+    private string? _lastBackgroundToolTip;
     private string? _displayOffShortcut;
     private string? _cycleModeShortcut;
     private string? _quickPanelShortcut;
@@ -41,6 +42,8 @@ internal sealed class QuickPanel : FloatingForm
     protected override Color? BorderColor => Theme.Border;
     internal ContextMenuStrip? BackgroundMenu => _backgroundMenu;
     internal Button BackgroundButton => _background;
+    internal int BackgroundToolTipUpdateCount { get; private set; }
+    internal int BackgroundMenuBuildCount => _backgroundMenuItems?.MenuBuildCount ?? 0;
     internal Button RefreshRateButton => _refreshRate;
     internal IReadOnlyDictionary<PowerMode, Button> ModeButtons => _modeButtons;
     internal Button[][] NavRows => _navRows;
@@ -360,8 +363,10 @@ internal sealed class QuickPanel : FloatingForm
     {
         if (_backgroundMenu is null) return;
         string tip = BackgroundMode.FormatToolTip(background, backgroundUntilUtc, nowUtc);
+        if (!MainForm.ShouldUpdateToolTip(ref _lastBackgroundToolTip, tip)) return;
         _tip.SetToolTip(_background, tip);
         _background.AccessibleDescription = tip.Replace('\n', ' ');
+        BackgroundToolTipUpdateCount++;
     }
 
     /// <summary>Marca o modo atual (null = Personalizado), o estado do segundo plano e se o modo veio do modo automático.</summary>
