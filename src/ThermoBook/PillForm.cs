@@ -265,7 +265,7 @@ internal sealed class PillForm : FloatingForm
 
     private void DrawModeDot(Graphics g, Rectangle dot)
     {
-        g.FillEllipse(BrushFor(_mode is null ? Muted : ModeColor(_mode.Name)), dot);
+        g.FillEllipse(BrushFor(_mode is null ? Muted : ModeColor(_mode)), dot);
         if (!_background) return;
         // Anel ao redor: lembrete de que a tampa não suspende.
         int grow = (int)Math.Round(3 * _scale);
@@ -274,6 +274,9 @@ internal sealed class PillForm : FloatingForm
     }
 
     // Sem vermelho nem laranja: essas cores são só de temperatura e alertas (DESIGN.md).
+    internal static Color ModeColor(PowerMode? mode) =>
+        mode is null ? Muted : mode.IsCustom ? DiskColor : ModeColor(mode.Name);
+
     internal static Color ModeColor(string? name) => name switch
     {
         "Economia" => Theme.TempOk,

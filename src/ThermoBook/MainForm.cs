@@ -58,14 +58,27 @@ internal sealed class MainForm : Form
     private static readonly uint[] TurboOrder = [0, 3, 1, 2, 4];
     private static readonly string[] TabNames = ["Monitor", "Modos", "Ferramentas", "Configurações"]; // na ordem de PanelTab
 
+    private readonly Action<PowerMode> _applyMode;
+    private readonly Func<string, uint, uint, string?, string?>? _saveCustomProfile;
+    private readonly Action<string>? _deleteCustomProfile;
     private readonly Card _temp = new("Temperatura", Theme.TempOk, 30, 100), _cpu = new("Processador", Theme.Cpu), _gpu = new("GPU", Theme.Gpu),
         _ram = new("Memória RAM", Theme.Ram), _disk = new("Disco (SSD)", Theme.Disk), _bat = new("Bateria", Theme.Fg);
     private readonly Dictionary<PowerMode, Button> _profileButtons = [];
+    private readonly Dictionary<PowerMode, Button> _customProfileButtons = [];
+    private readonly List<Label> _customDescriptions = [];
+    private readonly Label _customHeader;
+    private readonly TableLayoutPanel _customTable;
     private readonly ComboBox _turbo;
     private readonly TrackBar _limit;
     private readonly Label _limitLabel;
     private readonly Button _apply;
+    private readonly TextBox _profileName;
+    private readonly Button _saveProfile;
+    private readonly Button _cancelEditProfile;
+    private readonly Label _customProfileStatus;
     private readonly Label _current, _status;
+    private string? _editingCustomProfileName;
+    private PowerMode? _lastShownMode;
     private readonly Button[] _tabButtons = new Button[TabNames.Length];
     private readonly Control[] _pages;
     private readonly Icon? _icon;
@@ -135,6 +148,10 @@ internal sealed class MainForm : Form
     internal Color CurrentPowerColor => _current.ForeColor;
     internal Button ApplyButton => _apply;
     internal ComboBox TurboCombo => _turbo;
+    internal TextBox CustomProfileNameBox => _profileName;
+    internal Button SaveProfileButton => _saveProfile;
+    internal string CustomProfileStatusText => _customProfileStatus.Text;
+    internal IReadOnlyDictionary<PowerMode, Button> CustomProfileButtons => _customProfileButtons;
     internal int TotalGraphSummaryFormats => _temp.SummaryFormatCount + _cpu.SummaryFormatCount +
         _gpu.SummaryFormatCount + _ram.SummaryFormatCount + _disk.SummaryFormatCount + _bat.SummaryFormatCount;
     internal int TotalGraphInvalidations => _temp.GraphInvalidationCount + _cpu.GraphInvalidationCount +
@@ -314,8 +331,13 @@ internal sealed class MainForm : Form
     public MainForm(Action<PowerMode> applyMode, Action<uint, uint> applyPower, Action? openFan, Control tools, Control settings,
         Func<DateTime, IReadOnlyList<HistoryPoint>>? readHistory = null, Action? openHistoryFolder = null,
         Func<DateTime, HistoryReadResult>? readHistoryResult = null,
-        Func<BatteryReading>? readBattery = null)
+        Func<BatteryReading>? readBattery = null,
+        Func<string, uint, uint, string?, string?>? saveCustomProfile = null,
+        Action<string>? deleteCustomProfile = null)
     {
+        _applyMode = applyMode;
+        _saveCustomProfile = saveCustomProfile;
+        _deleteCustomProfile = deleteCustomProfile;
         if (readHistoryResult is not null)
         {
             _readHistory = readHistoryResult;
@@ -371,11 +393,16 @@ internal sealed class MainForm : Form
             table.Controls.Add(desc);
         }
         modes.Controls.Add(table);
+        _customHeader = Theme.Header("Perfis personalizados", _fonts);
+        _customHeader.Visible = false;
+        modes.Controls.Add(_customHeader);
+        _customTable = new TableLayoutPanel { AutoSize = true, ColumnCount = 4, Margin = new Padding(8, 0, 0, 0), Visible = false };
+        modes.Controls.Add(_customTable);
         _current = new Label { AutoSize = true, ForeColor = Fg, Margin = new Padding(12, 8, 3, 0) };
         modes.Controls.Add(_current);
 
         modes.Controls.Add(Theme.Header("Avançado", _fonts));
-        var advancedNote = Theme.Note("Turbo e limite da CPU à mão. A combinação aparece como \"Personalizado\" e não é reaplicada ao abrir o app.");
+        var advancedNote = Theme.Note("Turbo e limite da CPU à mão. \"Aplicar\" usa a combinação como \"Personalizado\" (não reaplicada ao abrir); salvar como perfil personalizado reaplica ao abrir o app.");
         modes.Controls.Add(advancedNote);
         _turbo = new ComboBox
         {
@@ -402,7 +429,6 @@ internal sealed class MainForm : Form
         _limit.ValueChanged += (_, _) => _limitLabel.Text = $"{_limit.Value}%";
         _apply = Theme.Button("Aplicar", 90);
         _apply.Enabled = _turbo.SelectedIndex >= 0;
-        _turbo.SelectedIndexChanged += (_, _) => _apply.Enabled = _turbo.SelectedIndex >= 0;
         _apply.Click += (_, _) =>
         {
             if (_turbo.SelectedIndex >= 0) applyPower(TurboOrder[_turbo.SelectedIndex], (uint)_limit.Value);
@@ -416,6 +442,63 @@ internal sealed class MainForm : Form
         };
         advanced.Controls.AddRange([Lbl("Turbo Boost:"), _turbo, Lbl("Limite da CPU:"), _limit, _limitLabel, _apply]);
         modes.Controls.Add(advanced);
+
+        _profileName = new TextBox
+        {
+            Width = 200,
+            MaxLength = PowerService.MaxCustomProfileNameLength,
+            BackColor = CardBg,
+            ForeColor = Fg,
+            BorderStyle = BorderStyle.FixedSingle,
+            Margin = new Padding(4, 8, 8, 0),
+            AccessibleName = "Nome do perfil personalizado",
+        };
+        _saveProfile = Theme.Button("Salvar perfil", 120);
+        _cancelEditProfile = Theme.Button("Cancelar", 90);
+        _cancelEditProfile.Visible = false;
+        _customProfileStatus = new Label
+        {
+            AutoSize = true,
+            ForeColor = Theme.Muted,
+            Margin = new Padding(12, 2, 3, 4),
+            Visible = false,
+        };
+        _turbo.SelectedIndexChanged += (_, _) =>
+        {
+            _apply.Enabled = _turbo.SelectedIndex >= 0;
+            SyncCustomProfileButtons();
+        };
+        _profileName.TextChanged += (_, _) =>
+        {
+            if (_customProfileStatus.Visible) SetCustomProfileStatus(null);
+            SyncCustomProfileButtons();
+        };
+        _profileName.KeyDown += (_, e) =>
+        {
+            if (e.KeyCode == Keys.Enter)
+            {
+                SaveCustomProfileFromInputs();
+                e.SuppressKeyPress = true;
+            }
+            else if (e.KeyCode == Keys.Escape && _editingCustomProfileName is not null)
+            {
+                CancelEditCustomProfile();
+                e.SuppressKeyPress = true;
+            }
+        };
+        _saveProfile.Click += (_, _) => SaveCustomProfileFromInputs();
+        _cancelEditProfile.Click += (_, _) => CancelEditCustomProfile();
+        var saveRow = new FlowLayoutPanel
+        {
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            WrapContents = true,
+            Margin = new Padding(8, 4, 0, 0),
+        };
+        saveRow.Controls.AddRange([Lbl("Nome do perfil:"), _profileName, _saveProfile, _cancelEditProfile]);
+        modes.Controls.Add(saveRow);
+        modes.Controls.Add(_customProfileStatus);
+        SyncCustomProfileButtons();
         if (openFan is not null)
         {
             modes.Controls.Add(Theme.Header("Ventoinha", _fonts));
@@ -437,12 +520,16 @@ internal sealed class MainForm : Form
             var (descMaxW, advancedMaxW) = ComputeModesWrapWidths(
                 viewportW, modes.Padding.Horizontal, table.Margin.Horizontal, buttonColW, descMarginH, advanced.Margin.Horizontal);
             int innerW = Math.Max(120, viewportW - modes.Padding.Horizontal);
+            int customDescMaxW = Math.Max(120, descMaxW - 180);
 
             modes.SuspendLayout();
             foreach (var desc in modeDescriptions) desc.MaximumSize = new Size(descMaxW, 0);
+            foreach (var desc in _customDescriptions) desc.MaximumSize = new Size(customDescMaxW, 0);
             _current.MaximumSize = new Size(Math.Max(120, innerW - _current.Margin.Horizontal), 0);
             advancedNote.MaximumSize = new Size(Math.Max(120, innerW - advancedNote.Margin.Horizontal), 0);
             advanced.MaximumSize = new Size(advancedMaxW, 0);
+            saveRow.MaximumSize = new Size(Math.Max(120, innerW - saveRow.Margin.Horizontal), 0);
+            _customProfileStatus.MaximumSize = new Size(Math.Max(120, innerW - _customProfileStatus.Margin.Horizontal), 0);
             modes.ResumeLayout(true);
         }
         _updateModesWrap = UpdateModesWrap;
@@ -962,22 +1049,143 @@ internal sealed class MainForm : Form
         return true;
     }
 
+    /// <summary>Atualiza a lista de perfis personalizados na aba Modos.</summary>
+    public void SetCustomProfiles(IEnumerable<CustomPowerProfile>? customProfiles)
+    {
+        var list = PowerService.NormalizeCustomProfiles(customProfiles);
+        _customTable.SuspendLayout();
+        try
+        {
+            foreach (Control c in _customTable.Controls) c.Dispose();
+            _customTable.Controls.Clear();
+            _customTable.RowStyles.Clear();
+            _customProfileButtons.Clear();
+            _customDescriptions.Clear();
+
+            foreach (var profile in list)
+            {
+                var mode = PowerService.ToPowerMode(profile);
+                var selectButton = Theme.Button(mode.Name, 130);
+                selectButton.Height = 34;
+                selectButton.AccessibleDescription = mode.Description;
+                selectButton.Click += (_, _) => _applyMode(mode);
+                Theme.Highlight(selectButton, mode == _lastShownMode);
+                _customProfileButtons[mode] = selectButton;
+
+                var desc = new Label
+                {
+                    Text = mode.Description,
+                    AutoSize = true,
+                    ForeColor = Dim,
+                    Anchor = AnchorStyles.Left,
+                    Margin = new Padding(8, 0, 8, 0),
+                };
+                _customDescriptions.Add(desc);
+
+                var editButton = Theme.Button("Editar", 72);
+                editButton.Height = 30;
+                editButton.AccessibleName = $"Editar perfil {mode.Name}";
+                editButton.Click += (_, _) => BeginEditCustomProfile(mode);
+
+                var deleteButton = Theme.Button("Excluir", 76);
+                deleteButton.Height = 30;
+                deleteButton.AccessibleName = $"Excluir perfil {mode.Name}";
+                deleteButton.Enabled = _deleteCustomProfile is not null;
+                deleteButton.Click += (_, _) => _deleteCustomProfile?.Invoke(mode.Name);
+
+                _customTable.Controls.Add(selectButton);
+                _customTable.Controls.Add(desc);
+                _customTable.Controls.Add(editButton);
+                _customTable.Controls.Add(deleteButton);
+            }
+
+            bool hasCustom = list.Count > 0;
+            _customHeader.Visible = hasCustom;
+            _customTable.Visible = hasCustom;
+
+            if (_editingCustomProfileName is not null
+                && !list.Any(p => string.Equals(p.Name, _editingCustomProfileName, StringComparison.OrdinalIgnoreCase)))
+            {
+                CancelEditCustomProfile();
+            }
+        }
+        finally
+        {
+            _customTable.ResumeLayout(true);
+        }
+        _updateModesWrap(true);
+    }
+
+    private void BeginEditCustomProfile(PowerMode mode)
+    {
+        _editingCustomProfileName = mode.Name;
+        _profileName.Text = mode.Name;
+        _turbo.SelectedIndex = Array.IndexOf(TurboOrder, mode.Turbo);
+        _limit.Value = (int)Math.Clamp(mode.CpuMax, 50, 100);
+        SetCustomProfileStatus($"Editando \"{mode.Name}\". Altere os valores ou o nome e clique em Atualizar perfil.", isError: false);
+        SyncCustomProfileButtons();
+        _profileName.Focus();
+        _profileName.SelectAll();
+    }
+
+    private void CancelEditCustomProfile()
+    {
+        _editingCustomProfileName = null;
+        _profileName.Text = "";
+        SetCustomProfileStatus(null);
+        SyncCustomProfileButtons();
+    }
+
+    private void SaveCustomProfileFromInputs()
+    {
+        if (_saveCustomProfile is null || _turbo.SelectedIndex < 0) return;
+        string? error = _saveCustomProfile(_profileName.Text, TurboOrder[_turbo.SelectedIndex], (uint)_limit.Value, _editingCustomProfileName);
+        if (error is not null)
+        {
+            SetCustomProfileStatus(error, isError: true);
+            return;
+        }
+        _editingCustomProfileName = null;
+        _profileName.Text = "";
+        SetCustomProfileStatus(null);
+        SyncCustomProfileButtons();
+    }
+
+    private void SetCustomProfileStatus(string? text, bool isError = false)
+    {
+        _customProfileStatus.Text = text ?? "";
+        _customProfileStatus.ForeColor = isError ? Theme.TempHot : Dim;
+        _customProfileStatus.Visible = !string.IsNullOrEmpty(text);
+    }
+
+    private void SyncCustomProfileButtons()
+    {
+        _saveProfile.Enabled = _saveCustomProfile is not null && _turbo.SelectedIndex >= 0 && _profileName.Text.Trim().Length > 0;
+        _saveProfile.Text = _editingCustomProfileName is null ? "Salvar perfil" : "Atualizar perfil";
+        _cancelEditProfile.Visible = _editingCustomProfileName is not null;
+    }
+
     /// <summary>Mostra um aviso na aba Modos quando a leitura do plano de energia falha.</summary>
     public void ShowPowerError(string message)
     {
         string normalized = string.IsNullOrWhiteSpace(message)
             ? "erro ao ler energia"
             : message.Trim().Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)[0].Trim();
+        _lastShownMode = null;
         foreach (var (_, b) in _profileButtons) Theme.Highlight(b, false);
+        foreach (var (_, b) in _customProfileButtons) Theme.Highlight(b, false);
         _current.ForeColor = Theme.TempWarm;
         _current.Text = $"Aviso: erro ao ler plano de energia ({normalized}).";
         _apply.Enabled = _turbo.SelectedIndex >= 0;
+        SyncCustomProfileButtons();
     }
 
     /// <param name="syncControls">false durante a leitura periódica, para não desfazer o que o usuário está escolhendo.</param>
     public void ShowPower(uint turbo, uint limit, PowerMode? current, bool syncControls)
     {
+        _lastShownMode = current;
         foreach (var (p, b) in _profileButtons) Theme.Highlight(b, p == current);
+        foreach (var (p, b) in _customProfileButtons) Theme.Highlight(b, p == current);
         _current.ForeColor = Fg;
         _current.Text = $"Ativo agora: turbo {PowerService.TurboNames.GetValueOrDefault(turbo, turbo.ToString())}, limite {limit}%"
             + $" ({current?.Name ?? "Personalizado"})";
@@ -987,6 +1195,7 @@ internal sealed class MainForm : Form
             _limit.Value = (int)Math.Clamp(limit, 50, 100);
         }
         _apply.Enabled = _turbo.SelectedIndex >= 0;
+        SyncCustomProfileButtons();
     }
 
     public static string Bytes(double b) => !double.IsFinite(b) ? "–" : b switch
