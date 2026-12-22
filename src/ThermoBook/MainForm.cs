@@ -131,13 +131,19 @@ internal sealed class MainForm : Form
     private bool _lastBatteryAvailable;
     private FormWindowState _lastWindowState = FormWindowState.Normal;
     private bool _wasMonitorVisible;
+    private bool _wasSettingsVisible;
 
     public PanelTab Tab { get; private set; }
 
     internal bool IsMonitorVisible => Visible && WindowState != FormWindowState.Minimized && Tab == PanelTab.Monitor;
 
+    internal bool IsSettingsVisible => Visible && WindowState != FormWindowState.Minimized && Tab == PanelTab.Settings;
+
     /// <summary>Disparado quando <see cref="IsMonitorVisible"/> muda (troca de aba, exibir/ocultar ou minimizar/restaurar).</summary>
     internal event Action? MonitorVisibilityChanged;
+
+    /// <summary>Disparado quando <see cref="IsSettingsVisible"/> muda (troca de aba, exibir/ocultar ou minimizar/restaurar).</summary>
+    internal event Action? SettingsVisibilityChanged;
 
     internal int MinCardHistoryCount => Math.Min(Math.Min(_temp.HistoryCount, _cpu.HistoryCount),
         Math.Min(Math.Min(_gpu.HistoryCount, _ram.HistoryCount),
@@ -817,6 +823,7 @@ internal sealed class MainForm : Form
         ActiveControl = _tabButtons[(int)tab]; // o anel de foco acompanha a aba, mesmo quando ela é aberta pelo painel rápido
         if (tab == PanelTab.Monitor) RefreshMonitor();
         NotifyMonitorVisibilityChanged();
+        NotifySettingsVisibilityChanged();
     }
 
     private void NotifyMonitorVisibilityChanged()
@@ -825,6 +832,14 @@ internal sealed class MainForm : Form
         if (now == _wasMonitorVisible) return;
         _wasMonitorVisible = now;
         MonitorVisibilityChanged?.Invoke();
+    }
+
+    private void NotifySettingsVisibilityChanged()
+    {
+        bool now = IsSettingsVisible;
+        if (now == _wasSettingsVisible) return;
+        _wasSettingsVisible = now;
+        SettingsVisibilityChanged?.Invoke();
     }
 
     /// <summary>Calcula o índice da aba seguinte para as setas, Home e End na faixa de abas.</summary>
@@ -935,6 +950,7 @@ internal sealed class MainForm : Form
         base.OnVisibleChanged(e);
         if (Visible) RefreshMonitor();
         NotifyMonitorVisibilityChanged();
+        NotifySettingsVisibilityChanged();
     }
 
     protected override void OnResize(EventArgs e)
@@ -945,6 +961,7 @@ internal sealed class MainForm : Form
             RefreshMonitor();
         _lastWindowState = state;
         NotifyMonitorVisibilityChanged();
+        NotifySettingsVisibilityChanged();
     }
 
     /// <summary>Acrescenta uma leitura aos cartões. Com o painel escondido, minimizado ou fora da aba Monitor, guarda só o histórico numérico.</summary>

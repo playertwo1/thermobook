@@ -3,21 +3,25 @@ using Microsoft.Win32;
 namespace ThermoBook.Services;
 
 /// <summary>
-/// O que o desinstalador desfaz (<c>ThermoBook.exe --restaurar</c>): segundo plano, ajustes da otimização e o modo.
+/// O que o desinstalador desfaz (<c>ThermoBook.exe --restaurar</c>): segundo plano, tampa fechada, ajustes da otimização e o modo.
 /// Cada passo é independente: um que falha não impede os outros. Sem janela de erro no meio da desinstalação.
 /// </summary>
 internal static class Uninstall
 {
     /// <returns>0 se tudo deu certo, 1 se algum passo falhou ou o UAC foi recusado.</returns>
-    internal static int Run(SettingsStore store, RegistryKey userRoot, RegistryKey machineRoot, BackgroundMode.WriteFn writePlan,
-        Action applyDefaultMode, Func<string, TaskReport> elevated)
+    internal static int Run(SettingsStore store, RegistryKey userRoot, RegistryKey machineRoot,
+        BackgroundMode.WriteFn writePlan, ClamshellMode.WriteAcFn writePlanAc,
+        Action applyDefaultMode, Func<string, TaskReport> elevated, Action? commit = null)
     {
         bool ok = true;
         void Step(Action a) { try { a(); } catch (Exception) { ok = false; } }
         var s = store.Load();
 
         // Primeiro o segundo plano: a tampa volta a suspender como antes, em todos os planos que ele tocou.
-        if (BackgroundMode.IsOn(s)) Step(() => s = BackgroundMode.Disable(s, writePlan, store.Save));
+        if (BackgroundMode.IsOn(s)) Step(() => s = BackgroundMode.Disable(s, writePlan, store.Save, commit));
+
+        // Depois o modo tampa fechada automático: restaura a ação AC original da tampa e limpa o snapshot.
+        if (ClamshellMode.IsActive(s)) Step(() => s = ClamshellMode.Deactivate(s, writePlanAc, store.Save, commit).Settings);
 
         // Ajustes da conta (HKCU): sem administrador.
         if (s.TweakBackup is { Count: > 0 } backup)

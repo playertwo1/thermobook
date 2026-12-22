@@ -276,8 +276,15 @@ internal static class BackgroundMode
         foreach (var (key, snap) in s.BackgroundPlans ?? [])
         {
             if (!Guid.TryParse(key, out var plan)) continue;
+            bool clamshellOwnsPlan = TryGetClamshellOriginalAc(s, key, out _);
             foreach (var (k, sub, setting) in Items)
-                if (snap.TryGetValue(k, out var v)) write(plan, sub, setting, v.Ac, v.Dc);
+            {
+                if (!snap.TryGetValue(k, out var v)) continue;
+                uint ac = k == "lid" && clamshellOwnsPlan
+                    ? ClamshellMode.LidActionDoNothing
+                    : v.Ac;
+                write(plan, sub, setting, ac, v.Dc);
+            }
         }
         commit?.Invoke();
         s = s with { BackgroundPlans = null, BackgroundUntilUtc = null };
