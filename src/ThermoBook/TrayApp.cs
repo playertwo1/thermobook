@@ -157,7 +157,7 @@ internal sealed class TrayApp : ApplicationContext
             StartInstallUpdate,
             () => StartUpdateCheck(manual: true, supersede: true),
             applyHotkey: (action, edit) => ChangeSettings(edit, action),
-            onHotkeyCaptureChanged: capturing => _hotkeyWindow?.SetCaptureSuspended(capturing));
+            onHotkeyCaptureChanged: OnHotkeyCaptureChanged);
         _updateState = InitialUpdateState(_settings, DateTime.Now, Application.ProductVersion);
         _panel = new MainForm(m => ApplyMode(m), (turbo, limit) => ApplyPower(turbo, limit), openFan, tools, _settingsPage);
         _panel.MonitorVisibilityChanged += SyncSensorPolling;
@@ -573,36 +573,146 @@ internal sealed class TrayApp : ApplicationContext
         return ok;
     }
 
+    /// <summary>Executa a transição de configurações com commit condicionado à persistência e rollback de atalhos em falha.</summary>
+    internal static string? ChangeSettingsCore(
+        Settings previous,
+        Func<Settings, Settings> edit,
+        Func<HotkeyAction, string?, bool> registerHotkey,
+        Func<HotkeyAction, bool> isHotkeyRegistered,
+        IDictionary<HotkeyAction, HotkeySlotState> hotkeyStates,
+        bool installing,
+        UpdateInfo? currentUpdate,
+        UpdateUiState currentUpdateState,
+        Func<Settings, bool> trySave,
+        Action<Settings, UpdateInfo?, UpdateUiState, bool> commitRuntime,
+        Action<Settings, bool> applyPostSave,
+        Action syncViews,
+        HotkeyAction? retryHotkey = null)
+    {
+        var next = edit(previous);
+        var (resolved, error) = ReconcileHotkeys(previous, next, registerHotkey, isHotkeyRegistered, retryHotkey, hotkeyStates);
+        next = resolved;
+        var updateChange = PrepareUpdateSettingsChange(previous, next, installing, currentUpdate, currentUpdateState);
+        next = updateChange.AdjustedNext;
+
+        if (!trySave(next))
+        {
+            RollbackHotkeys(previous, resolved, registerHotkey, isHotkeyRegistered, hotkeyStates);
+            syncViews();
+            const string saveFailed = "Não consegui salvar as configurações.";
+            return string.IsNullOrWhiteSpace(error) ? saveFailed : $"{error} {saveFailed}";
+        }
+
+        bool invalidateUpdate = next.CheckUpdates != previous.CheckUpdates || next.UpdateBeta != previous.UpdateBeta;
+        commitRuntime(next, updateChange.NextUpdate, updateChange.NextUiState, invalidateUpdate);
+        syncViews();
+        applyPostSave(next, updateChange.TriggerCheck);
+        return error;
+    }
+
     /// <summary>Única porta para mudar configurações (aba Configurações e menu da bandeja). Devolve o erro para mostrar, ou null.</summary>
     private string? ChangeSettings(Func<Settings, Settings> edit, HotkeyAction? retryHotkey = null)
     {
         var previous = _settings;
-        var next = edit(previous);
-        var (resolved, error) = ReconcileHotkeys(previous, next, _hotkeyWindow.Register, _hotkeyWindow.IsRegistered, retryHotkey, _hotkeyStates);
-        next = resolved;
-        if (next.AlertCelsius != previous.AlertCelsius || next.AlertSeconds != previous.AlertSeconds)
-            _alert = new TempAlert(next.AlertCelsius, TimeSpan.FromSeconds(next.AlertSeconds));
-        if (next.CheckUpdates != previous.CheckUpdates || next.UpdateBeta != previous.UpdateBeta)
-            InvalidateUpdateCheck();
-        var updateChange = PrepareUpdateSettingsChange(previous, next, _installing, _update, _updateState);
-        next = updateChange.AdjustedNext;
-        _update = updateChange.NextUpdate;
-        _updateState = updateChange.NextUiState;
-        TrySaveSettings(next);
-        if (!next.ShowModeOsd)
-            _modeToast.HideToast();
-        SyncBackgroundTimers();
-        UpdatePillVisibility();
-        SyncSensorPolling();
-        SyncSettingsViews();
-        if (next.AutoRefreshRate != previous.AutoRefreshRate)
+        return ChangeSettingsCore(
+            previous,
+            edit,
+            _hotkeyWindow.Register,
+            _hotkeyWindow.IsRegistered,
+            _hotkeyStates,
+            _installing,
+            _update,
+            _updateState,
+            TrySaveSettings,
+            commitRuntime: (committed, nextUpdate, nextUpdateState, invalidateUpdate) =>
+            {
+                if (committed.AlertCelsius != previous.AlertCelsius || committed.AlertSeconds != previous.AlertSeconds)
+                    _alert = new TempAlert(committed.AlertCelsius, TimeSpan.FromSeconds(committed.AlertSeconds));
+                if (invalidateUpdate)
+                    InvalidateUpdateCheck();
+                _update = nextUpdate;
+                _updateState = nextUpdateState;
+            },
+            applyPostSave: (committed, triggerUpdateCheck) =>
+            {
+                if (!committed.ShowModeOsd)
+                    _modeToast.HideToast();
+                SyncBackgroundTimers();
+                UpdatePillVisibility();
+                SyncSensorPolling();
+                if (committed.AutoRefreshRate != previous.AutoRefreshRate)
+                {
+                    if (ActivityMode == SystemActivityMode.Active) RunAutoRefreshRate();
+                    else if (!committed.AutoRefreshRate) _auto.ResetRefreshRate();
+                    RefreshDisplayState();
+                }
+                if (triggerUpdateCheck) StartUpdateCheck(manual: false, supersede: true);
+            },
+            syncViews: SyncSettingsViews,
+            retryHotkey: retryHotkey);
+    }
+
+    private void OnHotkeyCaptureChanged(bool capturing)
+    {
+        if (_hotkeyWindow is null) return;
+        var failed = _hotkeyWindow.SetCaptureSuspended(capturing);
+        if (ApplyCaptureResumeFailures(failed, _hotkeyStates))
+            SyncSettingsViews();
+    }
+
+    /// <summary>Marca como conflito os atalhos que falharam ao ser re-registrados após encerrar a captura.</summary>
+    internal static bool ApplyCaptureResumeFailures(
+        IReadOnlyList<(HotkeyAction Action, string Text)> failed,
+        IDictionary<HotkeyAction, HotkeySlotState> slotStates)
+    {
+        if (failed.Count == 0) return false;
+        foreach (var (action, text) in failed)
+            slotStates[action] = HotkeySlotState.Conflict($"Não consegui registrar {text} (já em uso por outro programa).");
+        return true;
+    }
+
+    /// <summary>Restaura os atalhos anteriores no sistema operacional e sincroniza o estado dos slots após falha de gravação.</summary>
+    private static void RollbackHotkeys(
+        Settings previous,
+        Settings resolved,
+        Func<HotkeyAction, string?, bool> register,
+        Func<HotkeyAction, bool> isRegistered,
+        IDictionary<HotkeyAction, HotkeySlotState> slotStates)
+    {
+        var rollbackBase = resolved;
+        foreach (var slot in HotkeySlots)
         {
-            if (ActivityMode == SystemActivityMode.Active) RunAutoRefreshRate();
-            else if (!next.AutoRefreshRate) _auto.ResetRefreshRate();
-            RefreshDisplayState();
+            string prevText = slot.Get(previous) ?? "";
+            string resText = slot.Get(resolved) ?? "";
+            if (prevText != resText)
+            {
+                register(slot.Action, "");
+                rollbackBase = slot.Set(rollbackBase, "");
+            }
         }
-        if (updateChange.TriggerCheck) StartUpdateCheck(manual: false, supersede: true);
-        return error;
+
+        ReconcileHotkeys(rollbackBase, previous, register, isRegistered, retryAction: null, slotStates);
+
+        foreach (var slot in HotkeySlots)
+        {
+            string prevText = slot.Get(previous) ?? "";
+            if (string.IsNullOrWhiteSpace(prevText))
+            {
+                slotStates[slot.Action] = HotkeySlotState.Disabled();
+            }
+            else if (isRegistered(slot.Action))
+            {
+                slotStates[slot.Action] = HotkeySlotState.Active();
+            }
+            else if (!HotkeyService.TryParse(prevText, out _, out _, out string? parseError))
+            {
+                slotStates[slot.Action] = HotkeySlotState.Invalid(parseError!);
+            }
+            else if (!slotStates.TryGetValue(slot.Action, out var existing) || !existing.IsError)
+            {
+                slotStates[slot.Action] = HotkeySlotState.Conflict($"Não consegui registrar {prevText} (já em uso por outro programa).");
+            }
+        }
     }
 
     private void SyncBackgroundTimers()
@@ -1849,12 +1959,19 @@ internal sealed class TrayApp : ApplicationContext
     {
         private const int WM_HOTKEY = 0x0312;
         private readonly IReadOnlyDictionary<HotkeyAction, Action> _handlers;
+        private readonly Func<IntPtr, int, string?, bool> _osRegister;
+        private readonly Action<IntPtr, int> _osUnregister;
         private readonly Dictionary<HotkeyAction, string> _registered = [];
         private bool _captureSuspended;
 
-        public HotkeyWindow(IReadOnlyDictionary<HotkeyAction, Action> handlers)
+        public HotkeyWindow(
+            IReadOnlyDictionary<HotkeyAction, Action> handlers,
+            Func<IntPtr, int, string?, bool>? osRegister = null,
+            Action<IntPtr, int>? osUnregister = null)
         {
             _handlers = handlers;
+            _osRegister = osRegister ?? HotkeyService.Register;
+            _osUnregister = osUnregister ?? HotkeyService.Unregister;
             CreateHandle(new CreateParams());
         }
 
@@ -1864,36 +1981,40 @@ internal sealed class TrayApp : ApplicationContext
         /// <summary>Indica se os atalhos globais estão temporariamente suspensos durante a captura de teclas.</summary>
         public bool IsCaptureSuspended => _captureSuspended;
 
-        /// <summary>Suspende ou retoma os atalhos globais no sistema operacional durante a captura em Configurações.</summary>
-        public void SetCaptureSuspended(bool suspended)
+        /// <summary>Suspende ou retoma os atalhos globais no sistema operacional durante a captura em Configurações. Retorna os atalhos que falharam ao retomar.</summary>
+        public IReadOnlyList<(HotkeyAction Action, string Text)> SetCaptureSuspended(bool suspended)
         {
-            if (_captureSuspended == suspended) return;
+            if (_captureSuspended == suspended) return [];
             _captureSuspended = suspended;
             if (suspended)
             {
                 foreach (var action in _registered.Keys)
-                    HotkeyService.Unregister(Handle, (int)action);
+                    _osUnregister(Handle, (int)action);
+                return [];
             }
-            else
+
+            List<(HotkeyAction Action, string Text)> failed = [];
+            foreach (var (action, text) in _registered.ToArray())
             {
-                foreach (var (action, text) in _registered.ToArray())
+                if (!_osRegister(Handle, (int)action, text))
                 {
-                    if (!HotkeyService.Register(Handle, (int)action, text))
-                        _registered.Remove(action);
+                    _registered.Remove(action);
+                    failed.Add((action, text));
                 }
             }
+            return failed;
         }
 
         /// <summary>Troca o atalho de uma ação (solta o anterior). Vazio só solta e conta como sucesso.</summary>
         public bool Register(HotkeyAction action, string? text)
         {
             if (_registered.Remove(action) && !_captureSuspended)
-                HotkeyService.Unregister(Handle, (int)action);
+                _osUnregister(Handle, (int)action);
             if (string.IsNullOrWhiteSpace(text)) return true;
-            if (!HotkeyService.Register(Handle, (int)action, text)) return false;
+            if (!_osRegister(Handle, (int)action, text)) return false;
             _registered[action] = text;
             if (_captureSuspended)
-                HotkeyService.Unregister(Handle, (int)action);
+                _osUnregister(Handle, (int)action);
             return true;
         }
 
@@ -1909,7 +2030,7 @@ internal sealed class TrayApp : ApplicationContext
             if (!_captureSuspended)
             {
                 foreach (var action in _registered.Keys)
-                    HotkeyService.Unregister(Handle, (int)action);
+                    _osUnregister(Handle, (int)action);
             }
             _registered.Clear();
             DestroyHandle();

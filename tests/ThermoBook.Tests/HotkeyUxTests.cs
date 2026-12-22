@@ -273,4 +273,153 @@ public class HotkeyUxTests
 
         pagina.Dispose();
     }
+
+    [Fact]
+    public void HotkeyWindow_SetCaptureSuspended_reporta_falhas_e_sincroniza_conflito_na_UI()
+    {
+        var osActive = new Dictionary<int, string>();
+        bool blockDisplayOffResume = false;
+
+        using var window = new TrayApp.HotkeyWindow(
+            new Dictionary<TrayApp.HotkeyAction, Action>(),
+            osRegister: (_, id, text) =>
+            {
+                if (blockDisplayOffResume && id == (int)TrayApp.HotkeyAction.DisplayOff)
+                    return false;
+                osActive[id] = text!;
+                return true;
+            },
+            osUnregister: (_, id) => osActive.Remove(id));
+
+        Assert.True(window.Register(TrayApp.HotkeyAction.DisplayOff, "Ctrl+Alt+D"));
+        Assert.True(window.Register(TrayApp.HotkeyAction.CycleMode, "Ctrl+Alt+M"));
+        Assert.True(window.IsRegistered(TrayApp.HotkeyAction.DisplayOff));
+        Assert.True(window.IsRegistered(TrayApp.HotkeyAction.CycleMode));
+
+        var suspendFailed = window.SetCaptureSuspended(true);
+        Assert.Empty(suspendFailed);
+        Assert.Empty(osActive);
+
+        // Outro programa toma Ctrl+Alt+D enquanto a captura estava ativa.
+        blockDisplayOffResume = true;
+        var resumeFailed = window.SetCaptureSuspended(false);
+
+        var failure = Assert.Single(resumeFailed);
+        Assert.Equal(TrayApp.HotkeyAction.DisplayOff, failure.Action);
+        Assert.Equal("Ctrl+Alt+D", failure.Text);
+        Assert.False(window.IsRegistered(TrayApp.HotkeyAction.DisplayOff));
+        Assert.True(window.IsRegistered(TrayApp.HotkeyAction.CycleMode));
+
+        var states = new Dictionary<TrayApp.HotkeyAction, HotkeySlotState>
+        {
+            [TrayApp.HotkeyAction.DisplayOff] = HotkeySlotState.Active(),
+            [TrayApp.HotkeyAction.CycleMode] = HotkeySlotState.Active(),
+            [TrayApp.HotkeyAction.QuickPanel] = HotkeySlotState.Disabled(),
+        };
+
+        Assert.False(TrayApp.ApplyCaptureResumeFailures([], states));
+        Assert.True(TrayApp.ApplyCaptureResumeFailures(resumeFailed, states));
+        Assert.Equal(HotkeyRegistrationStatus.Conflict, states[TrayApp.HotkeyAction.DisplayOff].Status);
+        Assert.Contains("Ctrl+Alt+D", states[TrayApp.HotkeyAction.DisplayOff].Message!);
+        Assert.Equal(HotkeyRegistrationStatus.Active, states[TrayApp.HotkeyAction.CycleMode].Status);
+
+        var settings = new Settings(Hotkey: "Ctrl+Alt+D", CycleModeHotkey: "Ctrl+Alt+M", QuickPanelHotkey: "");
+        Assert.Null(TrayApp.ActiveShortcutText(settings, TrayApp.HotkeyAction.DisplayOff, states));
+        Assert.Equal("Ctrl+Alt+M", TrayApp.ActiveShortcutText(settings, TrayApp.HotkeyAction.CycleMode, states));
+
+        using var pagina = new SettingsPage(_ => null, _ => { });
+        pagina.Show(settings, startup: false, states);
+        Assert.True(pagina.HotkeyStatus.Visible);
+        Assert.Contains("Ctrl+Alt+D", pagina.HotkeyStatus.Text);
+        Assert.Equal(Theme.TempHot, pagina.HotkeyStatus.ForeColor);
+    }
+
+    [Fact]
+    public void SettingsPage_ApplyHotkeyBinding_exibe_erro_e_reverte_campo_quando_salvar_falha()
+    {
+        var persisted = new Settings(Hotkey: "Ctrl+Alt+D", CycleModeHotkey: "Ctrl+Alt+M", QuickPanelHotkey: "");
+        var live = new Dictionary<TrayApp.HotkeyAction, string>
+        {
+            [TrayApp.HotkeyAction.DisplayOff] = "Ctrl+Alt+D",
+            [TrayApp.HotkeyAction.CycleMode] = "Ctrl+Alt+M",
+        };
+        var states = new Dictionary<TrayApp.HotkeyAction, HotkeySlotState>
+        {
+            [TrayApp.HotkeyAction.DisplayOff] = HotkeySlotState.Active(),
+            [TrayApp.HotkeyAction.CycleMode] = HotkeySlotState.Active(),
+            [TrayApp.HotkeyAction.QuickPanel] = HotkeySlotState.Disabled(),
+        };
+        bool Register(TrayApp.HotkeyAction a, string? t)
+        {
+            if (string.IsNullOrWhiteSpace(t)) { live.Remove(a); return true; }
+            live[a] = t;
+            return true;
+        }
+
+        SettingsPage? pagina = null;
+        pagina = new SettingsPage(
+            _ => null,
+            _ => { },
+            applyHotkey: (action, edit) => TrayApp.ChangeSettingsCore(
+                persisted, edit, Register, live.ContainsKey, states,
+                installing: false, null, UpdateUiState.Idle(),
+                trySave: _ => false,
+                commitRuntime: (_, _, _, _) => { },
+                applyPostSave: (_, _) => { },
+                syncViews: () => pagina!.Show(persisted, startup: false, states),
+                retryHotkey: action));
+        pagina.Show(persisted, startup: false, states);
+
+        pagina.Hotkey.Text = "Ctrl+Alt+K";
+        pagina.ApplyHotkey();
+
+        Assert.Equal("Ctrl+Alt+D", pagina.Hotkey.Text);
+        Assert.Equal("Ctrl+Alt+D", live[TrayApp.HotkeyAction.DisplayOff]);
+        Assert.True(pagina.HotkeyStatus.Visible);
+        Assert.Equal(Theme.TempHot, pagina.HotkeyStatus.ForeColor);
+        Assert.DoesNotContain("Atalho registrado", pagina.HotkeyStatus.Text);
+
+        pagina.Dispose();
+    }
+
+    [Fact]
+    public void ChangeSettingsCore_em_falha_ao_salvar_marca_conflito_se_outro_app_tomou_atalho_anterior()
+    {
+        var previous = new Settings(Hotkey: "Ctrl+Alt+D", CycleModeHotkey: "Ctrl+Alt+M", QuickPanelHotkey: "");
+        var live = new Dictionary<TrayApp.HotkeyAction, string>
+        {
+            [TrayApp.HotkeyAction.DisplayOff] = "Ctrl+Alt+D",
+            [TrayApp.HotkeyAction.CycleMode] = "Ctrl+Alt+M",
+        };
+        var states = new Dictionary<TrayApp.HotkeyAction, HotkeySlotState>
+        {
+            [TrayApp.HotkeyAction.DisplayOff] = HotkeySlotState.Active(),
+            [TrayApp.HotkeyAction.CycleMode] = HotkeySlotState.Active(),
+            [TrayApp.HotkeyAction.QuickPanel] = HotkeySlotState.Disabled(),
+        };
+        bool stolen = false;
+        bool Register(TrayApp.HotkeyAction a, string? t)
+        {
+            if (string.IsNullOrWhiteSpace(t)) { live.Remove(a); return true; }
+            if (stolen && t == "Ctrl+Alt+D") return false;
+            live[a] = t;
+            return true;
+        }
+
+        string? err = TrayApp.ChangeSettingsCore(
+            previous,
+            s => s with { Hotkey = "Ctrl+Alt+K" },
+            Register, live.ContainsKey, states,
+            installing: false, null, UpdateUiState.Idle(),
+            trySave: _ => { stolen = true; return false; },
+            commitRuntime: (_, _, _, _) => Assert.Fail("não deve commitar"),
+            applyPostSave: (_, _) => Assert.Fail("não deve rodar pós-save"),
+            syncViews: () => { });
+
+        Assert.NotNull(err);
+        Assert.False(live.ContainsKey(TrayApp.HotkeyAction.DisplayOff));
+        Assert.Equal(HotkeyRegistrationStatus.Conflict, states[TrayApp.HotkeyAction.DisplayOff].Status);
+        Assert.Null(TrayApp.ActiveShortcutText(previous, TrayApp.HotkeyAction.DisplayOff, states));
+        Assert.Equal(HotkeyRegistrationStatus.Active, states[TrayApp.HotkeyAction.CycleMode].Status);
+    }
 }
