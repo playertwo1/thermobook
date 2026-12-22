@@ -80,6 +80,7 @@ internal sealed class MainForm : Form
     private readonly Label _autoBadge, _backgroundBadge;
     private readonly Button _backgroundButton, _displayOffButton;
     private readonly ContextMenuStrip _backgroundMenu;
+    private readonly BackgroundMenuItems _backgroundMenuItems;
     private readonly FlowLayoutPanel _modesStatusFlow, _modesActionsFlow;
     private bool _backgroundActive;
     private DateTime? _backgroundUntilUtc;
@@ -353,7 +354,8 @@ internal sealed class MainForm : Form
         Func<BatteryReading>? readBattery = null,
         Action<TimeSpan?>? enableBackground = null, Action? disableBackground = null, Action? turnOffDisplay = null,
         Func<string, uint, uint, string?, string?>? saveCustomProfile = null,
-        Action<string>? deleteCustomProfile = null)
+        Action<string>? deleteCustomProfile = null,
+        Action<TimeSpan>? extendBackground = null)
     {
         _applyMode = applyMode;
         _saveCustomProfile = saveCustomProfile;
@@ -476,25 +478,21 @@ internal sealed class MainForm : Form
         modes.Controls.Add(Theme.Header("Ações diárias", _fonts));
         _backgroundMenu = new ContextMenuStrip();
         Theme.StyleMenu(_backgroundMenu);
-        foreach (var (label, duration) in BackgroundMode.Presets)
-        {
-            var captured = duration;
-            _backgroundMenu.Items.Add(new ToolStripMenuItem(label, null, (_, _) => enableBackground?.Invoke(captured)));
-        }
+        _backgroundMenuItems = new BackgroundMenuItems(
+            _backgroundMenu.Items,
+            duration => enableBackground?.Invoke(duration),
+            extendBackground ?? (extra => enableBackground?.Invoke(extra)),
+            () => disableBackground?.Invoke(),
+            includeOffWhenInactive: false);
+        _backgroundMenuItems.Sync(isOn: false, untilUtc: null);
 
-        const string backgroundInactiveTip = "Tampa fechada e inatividade não suspendem o PC. Clique para escolher a duração.";
         _backgroundButton = Theme.Button("Modo segundo plano");
         _backgroundButton.Height = 34;
         _backgroundButton.AccessibleName = "Modo segundo plano";
-        _backgroundButton.AccessibleDescription = backgroundInactiveTip;
-        _tip.SetToolTip(_backgroundButton, backgroundInactiveTip);
+        UpdateBackgroundToolTip(background: false, backgroundUntilUtc: null, nowUtc: null);
         _backgroundButton.Click += (_, _) =>
         {
-            if (_backgroundActive)
-            {
-                disableBackground?.Invoke();
-                return;
-            }
+            _backgroundMenuItems.Sync(_backgroundActive, _backgroundUntilUtc);
             _backgroundMenu.Show(_backgroundButton, new Point(0, _backgroundButton.Height));
         };
 
@@ -888,6 +886,7 @@ internal sealed class MainForm : Form
     {
         base.Dispose(disposing);
         if (!disposing) return;
+        _backgroundMenuItems.Dispose();
         _backgroundMenu.Dispose();
         _tip.Dispose();
         _fonts.Dispose();
@@ -1373,17 +1372,23 @@ internal sealed class MainForm : Form
             _backgroundBadge.Text = nextBadge;
             _backgroundBadge.AccessibleName = nextBadge;
         }
+        UpdateBackgroundToolTip(true, _backgroundUntilUtc, nowUtc);
+        _backgroundMenuItems.Sync(true, _backgroundUntilUtc, nowUtc);
+    }
+
+    private void UpdateBackgroundToolTip(bool background, DateTime? backgroundUntilUtc, DateTime? nowUtc)
+    {
+        string tip = BackgroundMode.FormatToolTip(background, backgroundUntilUtc, nowUtc);
+        _tip.SetToolTip(_backgroundButton, tip);
+        _backgroundButton.AccessibleDescription = tip.Replace('\n', ' ');
     }
 
     private void ApplyBackgroundVisuals(bool background, DateTime? backgroundUntilUtc, DateTime? nowUtc)
     {
         _backgroundButton.Text = FormatBackgroundButtonText(background, backgroundUntilUtc, nowUtc);
         Theme.Highlight(_backgroundButton, background);
-        string tip = background
-            ? "Tampa fechada e inatividade não suspendem o PC. Clique para desligar."
-            : "Tampa fechada e inatividade não suspendem o PC. Clique para escolher a duração.";
-        _backgroundButton.AccessibleDescription = tip;
-        _tip.SetToolTip(_backgroundButton, tip);
+        _backgroundMenuItems.Sync(background, backgroundUntilUtc, nowUtc);
+        UpdateBackgroundToolTip(background, backgroundUntilUtc, nowUtc);
 
         string badgeText = FormatBackgroundBadgeText(background, backgroundUntilUtc, nowUtc);
         _backgroundBadge.Visible = background;
