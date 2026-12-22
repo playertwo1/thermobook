@@ -79,6 +79,7 @@ internal sealed class BatterySensor
     private readonly TimeSpan _staticRefreshInterval;
     private readonly Func<DateTime> _utcNow;
     private readonly Dictionary<string, CachedStatic> _staticCache = new(StringComparer.OrdinalIgnoreCase);
+    private IReadOnlyList<string>? _cachedPaths;
 
     public BatterySensor() : this(Win32BatteryApi.Instance, DefaultStaticRefreshInterval, () => DateTime.UtcNow) { }
 
@@ -89,100 +90,138 @@ internal sealed class BatterySensor
         _utcNow = utcNow ?? (() => DateTime.UtcNow);
     }
 
+    /// <summary>Limpa o cache de caminhos de dispositivos e propriedades estáticas (ex.: após retomada ou troca de energia).</summary>
+    public void InvalidateDeviceCache()
+    {
+        lock (_gate)
+        {
+            _cachedPaths = null;
+            _staticCache.Clear();
+        }
+    }
+
     /// <summary>Coleta uma leitura completa de bateria. Nunca lança exceções nativas.</summary>
     public BatteryTelemetry Read()
     {
         lock (_gate)
         {
             var fallback = ReadFallbackSafe();
+            if (!fallback.HasBattery)
+            {
+                _cachedPaths = null;
+                _staticCache.Clear();
+                return FromFallback(fallback);
+            }
+
             try
             {
-                var paths = _api.EnumerateBatteryDevices();
-                if (paths.Count == 0)
+                for (int attempt = 0; attempt < 2; attempt++)
                 {
-                    _staticCache.Clear();
-                    return FromFallback(fallback);
-                }
-
-                PruneStaleCache(paths);
-                var nowUtc = _utcNow();
-
-                int presentCount = 0;
-                bool anyPlugged = false;
-                bool anyCharging = false;
-                bool anyPowerState = false;
-
-                double sumRemainingMwh = 0;
-                bool anyRemaining = false;
-                bool allRemainingValid = true;
-
-                double sumFullMwh = 0;
-                bool anyFull = false;
-
-                double sumDesignMwh = 0;
-                bool anyDesign = false;
-
-                double sumRateMw = 0;
-                bool anyRate = false;
-
-                uint maxCycles = 0;
-
-                foreach (var path in paths)
-                {
-                    using var device = _api.OpenDevice(path);
-                    if (device is null) continue;
-                    if (!device.TryQueryTag(out uint tag) || tag == BatteryTagInvalid) continue;
-
-                    BatteryStaticInfo? staticInfo = GetOrRefreshStaticInfo(path, tag, device, nowUtc);
-                    bool hasStatus = device.TryQueryStatus(tag, out var status);
-                    if (!hasStatus && staticInfo is null) continue;
-
-                    presentCount++;
-
-                    bool relativeUnits = staticInfo is { } si && (si.Capabilities & BatteryCapacityRelative) != 0;
-
-                    if (staticInfo is { } info)
+                    bool usedCached = _cachedPaths is not null;
+                    var paths = _cachedPaths ?? _api.EnumerateBatteryDevices();
+                    if (paths.Count == 0)
                     {
-                        if (!relativeUnits)
-                        {
-                            if (info.FullChargedCapacity is > 0 and not BatteryUnknownCapacity)
-                            {
-                                sumFullMwh += info.FullChargedCapacity;
-                                anyFull = true;
-                            }
-                            if (info.DesignedCapacity is > 0 and not BatteryUnknownCapacity)
-                            {
-                                sumDesignMwh += info.DesignedCapacity;
-                                anyDesign = true;
-                            }
-                        }
-
-                        if (info.CycleCount > maxCycles)
-                            maxCycles = info.CycleCount;
+                        _cachedPaths = null;
+                        _staticCache.Clear();
+                        return FromFallback(fallback);
                     }
 
-                    if (hasStatus)
-                    {
-                        anyPowerState = true;
-                        if ((status.PowerState & BatteryPowerOnLine) != 0) anyPlugged = true;
-                        if ((status.PowerState & BatteryCharging) != 0) anyCharging = true;
+                    if (!usedCached)
+                        _cachedPaths = paths;
 
-                        if (!relativeUnits)
+                    PruneStaleCache(paths);
+                    var nowUtc = _utcNow();
+
+                    int presentCount = 0;
+                    bool anyDeviceError = false;
+                    bool anyPlugged = false;
+                    bool anyCharging = false;
+                    bool anyPowerState = false;
+
+                    double sumRemainingMwh = 0;
+                    bool anyRemaining = false;
+                    bool allRemainingValid = true;
+
+                    double sumFullMwh = 0;
+                    bool anyFull = false;
+
+                    double sumDesignMwh = 0;
+                    bool anyDesign = false;
+
+                    double sumRateMw = 0;
+                    bool anyRate = false;
+
+                    uint maxCycles = 0;
+
+                    foreach (var path in paths)
+                    {
+                        using var device = _api.OpenDevice(path);
+                        if (device is null)
                         {
-                            if (status.Capacity != BatteryUnknownCapacity)
+                            anyDeviceError = true;
+                            continue;
+                        }
+                        if (!device.TryQueryTag(out uint tag) || tag == BatteryTagInvalid)
+                        {
+                            anyDeviceError = true;
+                            continue;
+                        }
+
+                        BatteryStaticInfo? staticInfo = GetOrRefreshStaticInfo(path, tag, device, nowUtc);
+                        bool hasStatus = device.TryQueryStatus(tag, out var status);
+                        if (!hasStatus && staticInfo is null) continue;
+
+                        presentCount++;
+
+                        bool relativeUnits = staticInfo is { } si && (si.Capabilities & BatteryCapacityRelative) != 0;
+
+                        if (staticInfo is { } info)
+                        {
+                            if (!relativeUnits)
                             {
-                                sumRemainingMwh += status.Capacity;
-                                anyRemaining = true;
+                                if (info.FullChargedCapacity is > 0 and not BatteryUnknownCapacity)
+                                {
+                                    sumFullMwh += info.FullChargedCapacity;
+                                    anyFull = true;
+                                }
+                                if (info.DesignedCapacity is > 0 and not BatteryUnknownCapacity)
+                                {
+                                    sumDesignMwh += info.DesignedCapacity;
+                                    anyDesign = true;
+                                }
+                            }
+
+                            if (info.CycleCount > maxCycles)
+                                maxCycles = info.CycleCount;
+                        }
+
+                        if (hasStatus)
+                        {
+                            anyPowerState = true;
+                            if ((status.PowerState & BatteryPowerOnLine) != 0) anyPlugged = true;
+                            if ((status.PowerState & BatteryCharging) != 0) anyCharging = true;
+
+                            if (!relativeUnits)
+                            {
+                                if (status.Capacity != BatteryUnknownCapacity)
+                                {
+                                    sumRemainingMwh += status.Capacity;
+                                    anyRemaining = true;
+                                }
+                                else
+                                {
+                                    allRemainingValid = false;
+                                }
+
+                                if (status.Rate != BatteryUnknownRate)
+                                {
+                                    sumRateMw += NormalizeRateSign(status.Rate, status.PowerState);
+                                    anyRate = true;
+                                }
                             }
                             else
                             {
                                 allRemainingValid = false;
-                            }
-
-                            if (status.Rate != BatteryUnknownRate)
-                            {
-                                sumRateMw += NormalizeRateSign(status.Rate, status.PowerState);
-                                anyRate = true;
                             }
                         }
                         else
@@ -190,48 +229,62 @@ internal sealed class BatterySensor
                             allRemainingValid = false;
                         }
                     }
-                    else
+
+                    if ((anyDeviceError || presentCount == 0) && usedCached && attempt == 0)
                     {
-                        allRemainingValid = false;
+                        _cachedPaths = null;
+                        _staticCache.Clear();
+                        continue;
                     }
+
+                    if (presentCount == 0)
+                    {
+                        _cachedPaths = null;
+                        _staticCache.Clear();
+                        return FromFallback(fallback);
+                    }
+
+                    if (anyDeviceError)
+                        _cachedPaths = null;
+
+                    double? remainingWh = anyRemaining && allRemainingValid ? sumRemainingMwh / 1000.0 : null;
+                    double? fullWh = anyFull && sumFullMwh > 0 ? sumFullMwh / 1000.0 : null;
+                    double? designWh = anyDesign && sumDesignMwh > 0 ? sumDesignMwh / 1000.0 : null;
+                    double? healthPct = fullWh is > 0 && designWh is > 0
+                        ? Math.Clamp(fullWh.Value / designWh.Value * 100.0, 0.0, 100.0)
+                        : null;
+                    double? powerWatts = anyRate ? sumRateMw / 1000.0 : null;
+                    uint? cycles = maxCycles > 0 ? maxCycles : null;
+
+                    double percent = fallback.HasBattery && double.IsFinite(fallback.Percent)
+                        ? fallback.Percent
+                        : remainingWh is { } rem && fullWh is > 0
+                            ? Math.Round(Math.Clamp(rem / fullWh.Value * 100.0, 0.0, 100.0))
+                            : double.NaN;
+
+                    bool plugged = anyPowerState ? (anyPlugged || fallback.Plugged) : fallback.Plugged;
+                    bool charging = anyPowerState ? anyCharging : fallback.Charging;
+
+                    return new BatteryTelemetry(
+                        HasBattery: true,
+                        Percent: percent,
+                        Plugged: plugged,
+                        Charging: charging,
+                        SecondsLeft: fallback.SecondsLeft,
+                        PowerWatts: powerWatts,
+                        RemainingWh: remainingWh,
+                        FullChargedWh: fullWh,
+                        DesignWh: designWh,
+                        HealthPercent: healthPct,
+                        CycleCount: cycles);
                 }
 
-                if (presentCount == 0)
-                    return FromFallback(fallback);
-
-                double? remainingWh = anyRemaining && allRemainingValid ? sumRemainingMwh / 1000.0 : null;
-                double? fullWh = anyFull && sumFullMwh > 0 ? sumFullMwh / 1000.0 : null;
-                double? designWh = anyDesign && sumDesignMwh > 0 ? sumDesignMwh / 1000.0 : null;
-                double? healthPct = fullWh is > 0 && designWh is > 0
-                    ? Math.Clamp(fullWh.Value / designWh.Value * 100.0, 0.0, 100.0)
-                    : null;
-                double? powerWatts = anyRate ? sumRateMw / 1000.0 : null;
-                uint? cycles = maxCycles > 0 ? maxCycles : null;
-
-                double percent = fallback.HasBattery && double.IsFinite(fallback.Percent)
-                    ? fallback.Percent
-                    : remainingWh is { } rem && fullWh is > 0
-                        ? Math.Round(Math.Clamp(rem / fullWh.Value * 100.0, 0.0, 100.0))
-                        : double.NaN;
-
-                bool plugged = anyPowerState ? (anyPlugged || fallback.Plugged) : fallback.Plugged;
-                bool charging = anyPowerState ? anyCharging : fallback.Charging;
-
-                return new BatteryTelemetry(
-                    HasBattery: true,
-                    Percent: percent,
-                    Plugged: plugged,
-                    Charging: charging,
-                    SecondsLeft: fallback.SecondsLeft,
-                    PowerWatts: powerWatts,
-                    RemainingWh: remainingWh,
-                    FullChargedWh: fullWh,
-                    DesignWh: designWh,
-                    HealthPercent: healthPct,
-                    CycleCount: cycles);
+                return FromFallback(fallback);
             }
             catch
             {
+                _cachedPaths = null;
+                _staticCache.Clear();
                 return FromFallback(fallback);
             }
         }
@@ -320,6 +373,14 @@ internal static class BatteryFormatter
         return rounded > 0 ? $"+{rounded:0.0} W" : $"{rounded:0.0} W";
     }
 
+    /// <summary>Formata potência em Watts inteiros com sinal (+ carregando, - descarregando, sem "-0 W") para o tooltip da bandeja.</summary>
+    public static string FormatWholeWatts(double watts)
+    {
+        double rounded = Math.Round(watts, 0);
+        if (rounded == 0) return "0 W";
+        return rounded > 0 ? $"+{rounded:0} W" : $"{rounded:0} W";
+    }
+
     /// <summary>Formata o detalhe completo do cartão Bateria no Monitor.</summary>
     public static string FormatMonitorDetail(BatteryTelemetry battery)
     {
@@ -370,7 +431,7 @@ internal static class BatteryFormatter
     {
         string pct = double.IsFinite(battery.Percent) ? $"{battery.Percent:0}%" : "--";
         return battery.PowerWatts is { } watts && double.IsFinite(watts)
-            ? $"Bateria {pct} ({FormatWatts(watts)})"
+            ? $"Bateria {pct} ({FormatWholeWatts(watts)})"
             : $"Bateria {pct}";
     }
 }

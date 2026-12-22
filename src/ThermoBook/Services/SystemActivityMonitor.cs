@@ -107,12 +107,14 @@ internal sealed class SystemActivityMonitor : IDisposable
     internal const int WM_POWERBROADCAST = 0x0218;
     internal const int PBT_APMSUSPEND = 0x0004;
     internal const int PBT_APMRESUMESUSPEND = 0x0007;
+    internal const int PBT_APMPOWERSTATUSCHANGE = 0x000A;
     internal const int PBT_APMRESUMEAUTOMATIC = 0x0012;
     internal const int PBT_POWERSETTINGCHANGE = 0x8013;
 
     private readonly SystemActivityPolicy _policy = new();
     private readonly Action _onPlanChanged;
     private readonly Action<SystemActivityMode, SystemActivityMode> _onModeChanged;
+    private readonly Action? _onPowerStatusChanged;
     private readonly Func<Guid> _getActivePlan;
     private readonly ActivityWindow? _window;
     private IntPtr _planRegistration;
@@ -125,8 +127,11 @@ internal sealed class SystemActivityMonitor : IDisposable
     public bool SessionLocked => _policy.SessionLocked;
     public bool Suspended => _policy.Suspended;
 
-    public SystemActivityMonitor(Action onPlanChanged, Action<SystemActivityMode, SystemActivityMode> onModeChanged)
-        : this(onPlanChanged, onModeChanged, PowerService.ActivePlan, createWindow: true)
+    public SystemActivityMonitor(
+        Action onPlanChanged,
+        Action<SystemActivityMode, SystemActivityMode> onModeChanged,
+        Action? onPowerStatusChanged = null)
+        : this(onPlanChanged, onModeChanged, PowerService.ActivePlan, createWindow: true, onPowerStatusChanged)
     {
     }
 
@@ -135,10 +140,12 @@ internal sealed class SystemActivityMonitor : IDisposable
         Action onPlanChanged,
         Action<SystemActivityMode, SystemActivityMode> onModeChanged,
         Func<Guid> getActivePlan,
-        bool createWindow)
+        bool createWindow,
+        Action? onPowerStatusChanged = null)
     {
         _onPlanChanged = onPlanChanged;
         _onModeChanged = onModeChanged;
+        _onPowerStatusChanged = onPowerStatusChanged;
         _getActivePlan = getActivePlan;
         _plan = _getActivePlan();
 
@@ -187,10 +194,15 @@ internal sealed class SystemActivityMonitor : IDisposable
                     _onModeChanged(prevSusp, currSusp);
                 break;
 
+            case PBT_APMPOWERSTATUSCHANGE:
+                _onPowerStatusChanged?.Invoke();
+                break;
+
             case PBT_APMRESUMEAUTOMATIC:
             case PBT_APMRESUMESUSPEND:
                 if (_policy.SetSuspended(false, out var prevRes, out var currRes))
                     _onModeChanged(prevRes, currRes);
+                _onPowerStatusChanged?.Invoke();
                 break;
 
             case PBT_POWERSETTINGCHANGE when settingGuid == PowerService.ActivePowerScheme:
