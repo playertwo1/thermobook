@@ -192,6 +192,9 @@ public class CustomProfileUiAndDeleteTests
             confirm: text => { prompts.Add(text); return confirmResult; });
 
         form.SetCustomProfiles([new CustomPowerProfile("Programação", 3, 80)]);
+        // PerformClick só funciona com o botão visível.
+        form.Show();
+        form.ShowTab(PanelTab.Modes);
         var row = Assert.Single(form.CustomProfileRows);
 
         // Cancelar não exclui

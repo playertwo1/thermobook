@@ -22,10 +22,10 @@ internal sealed class BackgroundMenuItems : IDisposable
     private readonly ToolStripMenuItem _offItem;
     private readonly ToolStripMenuItem[] _extendItems;
     private readonly ToolStripMenuItem[] _presetItems;
-    private readonly ToolStripSeparator _sep1 = new();
-    private readonly ToolStripSeparator _sep2 = new();
-    private readonly ToolStripSeparator _sep3 = new();
+    private readonly ToolStripSeparator[] _separators = [new(), new(), new()];
     private LayoutKind _layout = LayoutKind.None;
+
+    internal int MenuBuildCount { get; private set; }
 
     public BackgroundMenuItems(
         ToolStripItemCollection items,
@@ -58,22 +58,30 @@ internal sealed class BackgroundMenuItems : IDisposable
 
     public void Sync(bool isOn, DateTime? untilUtc, DateTime? nowUtc = null, TimeZoneInfo? timeZone = null)
     {
-        var entries = BackgroundMode.BuildMenuEntries(isOn, untilUtc, nowUtc, _includeOffWhenInactive, timeZone);
         LayoutKind targetLayout = !isOn
             ? LayoutKind.Inactive
             : untilUtc is not null ? LayoutKind.ActiveTimed : LayoutKind.ActiveIndefinite;
 
+        if (_layout == targetLayout)
+        {
+            if (targetLayout == LayoutKind.ActiveTimed && untilUtc is { } until)
+            {
+                string statusText = BackgroundMode.FormatMenuStatusText(until, nowUtc, timeZone);
+                if (!string.Equals(_statusItem.Text, statusText, StringComparison.Ordinal))
+                    _statusItem.Text = statusText;
+            }
+            return;
+        }
+
+        var entries = BackgroundMode.BuildMenuEntries(isOn, untilUtc, nowUtc, _includeOffWhenInactive, timeZone);
+        MenuBuildCount++;
+
         int extendIndex = 0;
         int presetIndex = 0;
         int sepIndex = 0;
-        ToolStripSeparator[] seps = [_sep1, _sep2, _sep3];
 
-        bool rebuild = _layout != targetLayout;
-        if (rebuild)
-        {
-            _items.Clear();
-            _layout = targetLayout;
-        }
+        _items.Clear();
+        _layout = targetLayout;
 
         foreach (var entry in entries)
         {
@@ -83,11 +91,11 @@ internal sealed class BackgroundMenuItems : IDisposable
                 BackgroundMenuItemKind.Off => Apply(_offItem, entry),
                 BackgroundMenuItemKind.Extend => Apply(_extendItems[extendIndex++], entry),
                 BackgroundMenuItemKind.Preset => Apply(_presetItems[presetIndex++], entry),
-                BackgroundMenuItemKind.Separator => seps[sepIndex++],
+                BackgroundMenuItemKind.Separator => _separators[sepIndex++],
                 _ => throw new InvalidOperationException($"Tipo de item desconhecido: {entry.Kind}"),
             };
 
-            if (rebuild) _items.Add(item);
+            _items.Add(item);
         }
     }
 
@@ -108,8 +116,6 @@ internal sealed class BackgroundMenuItems : IDisposable
         _offItem.Dispose();
         foreach (var item in _extendItems) item.Dispose();
         foreach (var item in _presetItems) item.Dispose();
-        _sep1.Dispose();
-        _sep2.Dispose();
-        _sep3.Dispose();
+        foreach (var sep in _separators) sep.Dispose();
     }
 }

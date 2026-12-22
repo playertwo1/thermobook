@@ -126,6 +126,7 @@ internal sealed class MainForm : Form
     private DateTime _latestAt;
     private string? _sensorError;
     private string? _lastStatusToolTip;
+    private string? _lastBackgroundToolTip;
     private bool _dirty;
     private bool _lastBatteryAvailable;
     private FormWindowState _lastWindowState = FormWindowState.Normal;
@@ -161,6 +162,8 @@ internal sealed class MainForm : Form
     internal Color StatusColor => _status.ForeColor;
     internal string? StatusToolTip => _tip.GetToolTip(_status);
     internal int StatusToolTipUpdateCount { get; private set; }
+    internal int BackgroundToolTipUpdateCount { get; private set; }
+    internal int BackgroundMenuBuildCount => _backgroundMenuItems.MenuBuildCount;
     internal Size LimitLabelSize => _limitLabel.Size;
     internal Font LimitLabelFont => _limitLabel.Font;
     internal string CurrentPowerText => _current.Text;
@@ -1473,8 +1476,10 @@ internal sealed class MainForm : Form
     private void UpdateBackgroundToolTip(bool background, DateTime? backgroundUntilUtc, DateTime? nowUtc)
     {
         string tip = BackgroundMode.FormatToolTip(background, backgroundUntilUtc, nowUtc);
+        if (!ShouldUpdateToolTip(ref _lastBackgroundToolTip, tip)) return;
         _tip.SetToolTip(_backgroundButton, tip);
         _backgroundButton.AccessibleDescription = tip.Replace('\n', ' ');
+        BackgroundToolTipUpdateCount++;
     }
 
     private void ApplyBackgroundVisuals(bool background, DateTime? backgroundUntilUtc, DateTime? nowUtc)
