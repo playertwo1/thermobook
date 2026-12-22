@@ -101,6 +101,13 @@ internal static class BackgroundMode
         return $"Segundo plano ligado até {endTime} ({restPrefix} {remText}). Tampa fechada e inatividade não suspendem o PC.\nClique para estender, trocar ou desligar.";
     }
 
+    /// <summary>Formata a linha de status do menu de segundo plano quando há prazo definido.</summary>
+    internal static string FormatMenuStatusText(DateTime untilUtc, DateTime? nowUtc = null, TimeZoneInfo? timeZone = null)
+    {
+        var rem = Remaining(untilUtc, nowUtc) ?? TimeSpan.Zero;
+        return $"Ativo até {FormatLocalEndTime(untilUtc, timeZone)} ({FormatRemaining(rem)})";
+    }
+
     /// <summary>Monta a lista coerente de itens do menu de segundo plano para a bandeja e o painel rápido.</summary>
     public static IReadOnlyList<BackgroundMenuEntry> BuildMenuEntries(
         bool isOn,
@@ -125,9 +132,7 @@ internal static class BackgroundMode
         bool isTimed = untilUtc is not null;
         if (untilUtc is { } until)
         {
-            var rem = Remaining(until, nowUtc) ?? TimeSpan.Zero;
-            string statusText = $"Ativo até {FormatLocalEndTime(until, timeZone)} ({FormatRemaining(rem)})";
-            entries.Add(new BackgroundMenuEntry(BackgroundMenuItemKind.Status, statusText, Enabled: false, Checked: true));
+            entries.Add(new BackgroundMenuEntry(BackgroundMenuItemKind.Status, FormatMenuStatusText(until, nowUtc, timeZone), Enabled: false, Checked: true));
         }
         else
         {
