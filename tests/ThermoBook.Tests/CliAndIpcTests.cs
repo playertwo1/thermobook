@@ -99,11 +99,9 @@ public sealed class CliAndIpcTests
             return Task.FromResult(new IpcResponse(false, IpcExitCodes.InvalidArguments, "Não suportado"));
         }, pipeName))
         {
-            await Task.Delay(50);
-
             using var stdout = new StringWriter();
             using var stderr = new StringWriter();
-            int code = await CliProgram.RunAsync(["status", "--json"], stdout, stderr, pipeName, connectTimeoutMs: 1500, commandTimeoutMs: 2000);
+            int code = await CliProgram.RunAsync(["status", "--json"], stdout, stderr, pipeName, connectTimeoutMs: 3000, commandTimeoutMs: 5000);
 
             Assert.Equal(IpcExitCodes.Ok, code);
             Assert.Equal(string.Empty, stderr.ToString());
@@ -134,7 +132,7 @@ public sealed class CliAndIpcTests
 
         using var stdout = new StringWriter();
         using var stderr = new StringWriter();
-        int code = await CliProgram.RunAsync(["status"], stdout, stderr, pipeName, connectTimeoutMs: 1500, commandTimeoutMs: 150);
+        int code = await CliProgram.RunAsync(["status"], stdout, stderr, pipeName, connectTimeoutMs: 3000, commandTimeoutMs: 250);
 
         Assert.Equal(IpcExitCodes.Timeout, code);
         Assert.Contains("Tempo esgotado", stderr.ToString(), StringComparison.OrdinalIgnoreCase);

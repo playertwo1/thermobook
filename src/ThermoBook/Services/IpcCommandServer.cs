@@ -14,6 +14,7 @@ internal sealed class IpcCommandServer : IDisposable
     private readonly Func<IpcRequest, CancellationToken, Task<IpcResponse>> _handleRequest;
     private readonly CancellationTokenSource _cts = new();
     private readonly Lock _sync = new();
+    private readonly HashSet<NamedPipeServerStream> _activeClients = [];
     private readonly Task _listenTask;
     private NamedPipeServerStream? _listeningServer;
     private bool _disposed;
@@ -24,11 +25,30 @@ internal sealed class IpcCommandServer : IDisposable
     {
         _handleRequest = handleRequest;
         _pipeName = pipeName;
-        _listenTask = Task.Run(() => ListenLoopAsync(_cts.Token));
+        NamedPipeServerStream? initialServer = null;
+        try
+        {
+            initialServer = CreateServerStream();
+            _listeningServer = initialServer;
+        }
+        catch (Exception ex)
+        {
+            Debug.WriteLine(ex);
+        }
+
+        _listenTask = Task.Run(() => ListenLoopAsync(initialServer, _cts.Token));
     }
 
-    private async Task ListenLoopAsync(CancellationToken ct)
+    private NamedPipeServerStream CreateServerStream() => new(
+        _pipeName,
+        PipeDirection.InOut,
+        NamedPipeServerStream.MaxAllowedServerInstances,
+        PipeTransmissionMode.Byte,
+        PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+
+    private async Task ListenLoopAsync(NamedPipeServerStream? initialServer, CancellationToken ct)
     {
+        NamedPipeServerStream? pendingInitial = initialServer;
         while (!ct.IsCancellationRequested)
         {
             NamedPipeServerStream? server = null;
@@ -39,13 +59,17 @@ internal sealed class IpcCommandServer : IDisposable
                     if (_disposed || ct.IsCancellationRequested)
                         break;
 
-                    server = new NamedPipeServerStream(
-                        _pipeName,
-                        PipeDirection.InOut,
-                        NamedPipeServerStream.MaxAllowedServerInstances,
-                        PipeTransmissionMode.Byte,
-                        PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
-                    _listeningServer = server;
+                    if (pendingInitial is not null)
+                    {
+                        server = pendingInitial;
+                        pendingInitial = null;
+                        _listeningServer = server;
+                    }
+                    else
+                    {
+                        server = CreateServerStream();
+                        _listeningServer = server;
+                    }
                 }
 
                 await server.WaitForConnectionAsync(ct).ConfigureAwait(false);
@@ -56,6 +80,8 @@ internal sealed class IpcCommandServer : IDisposable
                     if (ReferenceEquals(_listeningServer, server))
                         _listeningServer = null;
                     accepted = !_disposed && !ct.IsCancellationRequested;
+                    if (accepted)
+                        _activeClients.Add(server);
                 }
 
                 if (!accepted)
@@ -83,6 +109,8 @@ internal sealed class IpcCommandServer : IDisposable
                 catch (OperationCanceledException) { break; }
             }
         }
+
+        DisposeListeningServer(pendingInitial);
     }
 
     private void DisposeListeningServer(NamedPipeServerStream? server)
@@ -102,58 +130,67 @@ internal sealed class IpcCommandServer : IDisposable
 
     private async Task HandleClientAsync(NamedPipeServerStream stream, CancellationToken ct)
     {
-        await using (stream.ConfigureAwait(false))
+        try
         {
-            IpcResponse response;
-            try
+            await using (stream.ConfigureAwait(false))
             {
-                using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: false, bufferSize: 1024, leaveOpen: true);
-                string? line = await reader.ReadLineAsync(ct).ConfigureAwait(false);
-                if (string.IsNullOrWhiteSpace(line))
+                IpcResponse response;
+                try
                 {
-                    response = new IpcResponse(false, IpcExitCodes.InvalidArguments, "Requisição IPC vazia.");
-                }
-                else
-                {
-                    var request = IpcProtocol.DeserializeRequest(line);
-                    if (request is null || string.IsNullOrWhiteSpace(request.Command))
+                    using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: false, bufferSize: 1024, leaveOpen: true);
+                    string? line = await reader.ReadLineAsync(ct).ConfigureAwait(false);
+                    if (string.IsNullOrWhiteSpace(line))
                     {
-                        response = new IpcResponse(false, IpcExitCodes.InvalidArguments, "Requisição IPC inválida.");
+                        response = new IpcResponse(false, IpcExitCodes.InvalidArguments, "Requisição IPC vazia.");
                     }
                     else
                     {
-                        response = await _handleRequest(request, ct).ConfigureAwait(false);
+                        var request = IpcProtocol.DeserializeRequest(line);
+                        if (request is null || string.IsNullOrWhiteSpace(request.Command))
+                        {
+                            response = new IpcResponse(false, IpcExitCodes.InvalidArguments, "Requisição IPC inválida.");
+                        }
+                        else
+                        {
+                            response = await _handleRequest(request, ct).ConfigureAwait(false);
+                        }
                     }
                 }
-            }
-            catch (OperationCanceledException)
-            {
-                response = new IpcResponse(false, IpcExitCodes.Timeout, "ThermoBook está encerrando.");
-            }
-            catch (Exception ex)
-            {
-                Debug.WriteLine(ex);
-                response = new IpcResponse(false, IpcExitCodes.CommandFailed, $"Erro ao processar comando: {ex.Message}");
-            }
-
-            try
-            {
-                using var writer = new StreamWriter(stream, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false), bufferSize: 1024, leaveOpen: true)
+                catch (OperationCanceledException)
                 {
-                    AutoFlush = true,
-                };
-                await writer.WriteLineAsync(IpcProtocol.SerializeResponse(response)).ConfigureAwait(false);
+                    response = new IpcResponse(false, IpcExitCodes.Timeout, "ThermoBook está encerrando.");
+                }
+                catch (Exception ex)
+                {
+                    Debug.WriteLine(ex);
+                    response = new IpcResponse(false, IpcExitCodes.CommandFailed, $"Erro ao processar comando: {ex.Message}");
+                }
+
+                try
+                {
+                    using var writer = new StreamWriter(stream, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false), bufferSize: 1024, leaveOpen: true)
+                    {
+                        AutoFlush = true,
+                    };
+                    await writer.WriteLineAsync(IpcProtocol.SerializeResponse(response)).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    Debug.WriteLine(ex);
+                }
             }
-            catch (Exception ex)
-            {
-                Debug.WriteLine(ex);
-            }
+        }
+        finally
+        {
+            lock (_sync)
+                _activeClients.Remove(stream);
         }
     }
 
     public void Dispose()
     {
         NamedPipeServerStream? listener;
+        NamedPipeServerStream[] activeClients;
         lock (_sync)
         {
             if (_disposed)
@@ -161,6 +198,8 @@ internal sealed class IpcCommandServer : IDisposable
             _disposed = true;
             listener = _listeningServer;
             _listeningServer = null;
+            activeClients = [.. _activeClients];
+            _activeClients.Clear();
         }
 
         try { _cts.Cancel(); }
@@ -168,6 +207,12 @@ internal sealed class IpcCommandServer : IDisposable
 
         try { listener?.Dispose(); }
         catch { }
+
+        foreach (var client in activeClients)
+        {
+            try { client.Dispose(); }
+            catch { }
+        }
 
         bool completed;
         try { completed = _listenTask.Wait(TimeSpan.FromSeconds(5)); }

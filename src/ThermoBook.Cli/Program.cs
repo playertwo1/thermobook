@@ -77,9 +77,9 @@ internal static class Program
                 "O ThermoBook não está em execução. Abra o ThermoBook na bandeja antes de usar a CLI.");
         }
 
+        using var cmdCts = new CancellationTokenSource(commandTimeoutMs);
         try
         {
-            using var cmdCts = new CancellationTokenSource(commandTimeoutMs);
             using var writer = new StreamWriter(client, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false), bufferSize: 1024, leaveOpen: true)
             {
                 AutoFlush = true,
@@ -95,6 +95,10 @@ internal static class Program
                 ?? new IpcResponse(false, IpcExitCodes.CommandFailed, "Resposta inválida recebida do ThermoBook.");
         }
         catch (OperationCanceledException)
+        {
+            return new IpcResponse(false, IpcExitCodes.Timeout, "Tempo esgotado aguardando resposta do ThermoBook.");
+        }
+        catch (IOException) when (cmdCts.IsCancellationRequested)
         {
             return new IpcResponse(false, IpcExitCodes.Timeout, "Tempo esgotado aguardando resposta do ThermoBook.");
         }
