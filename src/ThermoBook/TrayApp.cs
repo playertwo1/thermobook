@@ -77,6 +77,7 @@ internal sealed class TrayApp : ApplicationContext
     private const string DisplayOffMenuTip = "Desliga o monitor sem suspender o PC. Mexer o mouse religa.";
     private const string QuickPanelMenuTip = "Abre ou fecha o painel rápido de modos e ações.";
     internal const int SuspendFlushTimeoutMs = 500;
+    internal const int ClamshellDebounceMs = 350;
 
     private readonly SettingsStore _store;
     private volatile Settings _settings;
@@ -85,7 +86,7 @@ internal sealed class TrayApp : ApplicationContext
     private TempAlert _alert;
     private readonly MainForm _panel;
     private readonly SettingsPage _settingsPage;
-    private readonly ToolStripMenuItem _pillItem, _startupItem, _autoCoolItem, _autoModeItem, _autoRefreshRateItem, _displayOffItem, _quickPanelItem;
+    private readonly ToolStripMenuItem _pillItem, _startupItem, _autoCoolItem, _autoModeItem, _autoRefreshRateItem, _autoClamshellItem, _displayOffItem, _quickPanelItem;
     private readonly RegisteredWaitHandle _openPanelWait;
     private readonly NotifyIcon _tray;
     private readonly ContextMenuStrip _menu = new();
@@ -122,6 +123,7 @@ internal sealed class TrayApp : ApplicationContext
     private readonly System.Threading.Timer _processTimer;
     private bool _processTimerActive;
     private readonly System.Threading.Timer _backgroundExpiryTimer;
+    private readonly System.Threading.Timer _clamshellDebounceTimer;
     private UpdateInfo? _update;
     private UpdateUiState _updateState = UpdateUiState.Idle();
     private ToolStripMenuItem _updateItem = null!;
@@ -232,6 +234,13 @@ internal sealed class TrayApp : ApplicationContext
         };
         _autoRefreshRateItem.Click += (_, _) => ChangeSettings(s => s with { AutoRefreshRate = _autoRefreshRateItem.Checked });
         _menu.Items.Add(_autoRefreshRateItem);
+        _autoClamshellItem = new ToolStripMenuItem("Tampa fechada automática")
+        {
+            CheckOnClick = true,
+            ToolTipText = "Com monitor externo na tomada, fechar a tampa não suspende o PC. Ao desconectar, restaura a ação anterior.",
+        };
+        _autoClamshellItem.Click += (_, _) => ChangeSettings(s => s with { AutoClamshell = _autoClamshellItem.Checked });
+        _menu.Items.Add(_autoClamshellItem);
         _updateItem = new ToolStripMenuItem("Atualizar", null, (_, _) => StartInstallUpdate()) { Visible = false, Font = _menuBoldFont };
         _menu.Items.Add(_updateItem);
         if (openFan is not null)
@@ -255,6 +264,7 @@ internal sealed class TrayApp : ApplicationContext
             ExpireBackgroundIfDue();
             UpdateBackgroundMenu(BackgroundMode.IsOn(_settings), _settings.BackgroundUntilUtc);
             RefreshPowerState();
+            UpdateClamshellViews();
             SyncSensorPolling();
         };
         _menu.Closed += (_, _) =>
@@ -274,11 +284,13 @@ internal sealed class TrayApp : ApplicationContext
         _tray.BalloonTipClosed += (_, _) => OnBalloonTipClosed();
 
         _backgroundExpiryTimer = new System.Threading.Timer(_ => OnBackgroundExpiryTimer(), null, Timeout.Infinite, Timeout.Infinite);
+        _clamshellDebounceTimer = new System.Threading.Timer(_ => OnClamshellDebounceTimer(), null, Timeout.Infinite, Timeout.Infinite);
         _modeState.Changed += OnModeStateChanged; // antes da primeira leitura: todas as janelas recebem o estado inicial
         SyncCustomProfiles();
         ReapplySavedProfile();
         if (BackgroundMode.IsExpired(_settings)) ExpireBackgroundIfDue();
         else if (BackgroundMode.IsOn(_settings)) ReapplyBackground(); // continua ligado depois de fechar o app ou reiniciar o PC
+        EvaluateClamshell(notifyOsd: false, reapply: true);
         _hotkeyWindow = new HotkeyWindow(new Dictionary<HotkeyAction, Action>
         {
             [HotkeyAction.DisplayOff] = DisplayService.TurnOff,
@@ -300,6 +312,7 @@ internal sealed class TrayApp : ApplicationContext
         _activityMonitor = new SystemActivityMonitor(OnPlanChanged, OnActivityModeChanged);
         _displaySyncDebouncer = new DisplaySyncDebouncer(SyncDisplayState, CanSyncDisplay);
         SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
+        SystemEvents.PowerModeChanged += OnPowerModeChanged;
         _timer.Tick += (_, _) => OnTick();
         if (showPanel) ShowPanel();
         SyncBackgroundTimers();
@@ -391,6 +404,7 @@ internal sealed class TrayApp : ApplicationContext
         }
         ReapplySavedProfile();
         if (!ExpireBackgroundIfDue() && BackgroundMode.IsOn(_settings)) ReapplyBackground();
+        EvaluateClamshell(notifyOsd: true, reapply: true);
         RefreshPowerState(syncControls: true);
     }
 
@@ -425,6 +439,7 @@ internal sealed class TrayApp : ApplicationContext
         {
             ExpireBackgroundIfDue();
             SyncBackgroundExpiryTimer();
+            EvaluateClamshell(notifyOsd: true, reapply: true);
             RefreshPowerState(syncControls: true);
             SyncDisplayState();
             _sensors.Wake();
@@ -460,7 +475,12 @@ internal sealed class TrayApp : ApplicationContext
             _settings = BackgroundMode.Disable(_settings, PowerService.WritePlan, PersistSettings, commit: PowerService.Commit);
         }
         catch (Exception ex) { ShowError($"Não consegui mudar o modo segundo plano: {ex.Message}"); }
-        finally { SyncBackgroundExpiryTimer(); }
+        finally
+        {
+            SyncBackgroundExpiryTimer();
+            // Se o modo tampa fechada continuar aplicável após desligar o modo segundo plano manual, reaplica 0 em AC.
+            EvaluateClamshell(notifyOsd: false, reapply: true);
+        }
     }
 
     private void SetBackground(bool enable, TimeSpan? duration = null)
@@ -615,6 +635,16 @@ internal sealed class TrayApp : ApplicationContext
         _modeToast.ShowMode(mode.Name, isAuto, detail: isAuto ? null : mode.Description, accentColor: PillForm.ModeColor(mode));
     }
 
+    private void ShowClamshellToast(ClamshellTransition transition)
+    {
+        if (IsExiting || _modeToast.IsDisposed || !_settings.ShowModeOsd) return;
+        if (transition == ClamshellTransition.None) return;
+        string subtitle = transition == ClamshellTransition.Activated
+            ? "Automático · ativo"
+            : "Automático · restaurado";
+        _modeToast.ShowMessage("Tampa fechada", subtitle);
+    }
+
     private bool ApplyMode(PowerMode mode) => Apply(mode.Name, () => PowerService.Apply(mode), mode.Name);
 
     /// <summary>Combinação personalizada (painel): não é reaplicada ao iniciar.</summary>
@@ -710,6 +740,8 @@ internal sealed class TrayApp : ApplicationContext
                     if (ActivityMode == SystemActivityMode.Active) SyncDisplayState();
                     else if (!committed.AutoRefreshRate) _auto.ResetRefreshRate();
                 }
+                if (committed.AutoClamshell != previous.AutoClamshell)
+                    EvaluateClamshell(notifyOsd: true, reportError: true);
                 if (triggerUpdateCheck) StartUpdateCheck(manual: false, supersede: true);
             },
             syncViews: SyncSettingsViews,
@@ -850,6 +882,8 @@ internal sealed class TrayApp : ApplicationContext
         _autoCoolItem.Checked = _settings.AutoCool;
         _autoModeItem.Checked = _settings.Auto is { Enabled: true };
         _autoRefreshRateItem.Checked = _settings.AutoRefreshRate;
+        _autoClamshellItem.Checked = _settings.AutoClamshell;
+        UpdateClamshellMenuText();
         if (_updateItem is not null) ShowUpdate(); // ligar/desligar a procura esconde ou mostra o aviso na hora
         _autoCoolItem.Text = $"Trocar para Frio acima de {_settings.AlertCelsius:0} °C";
         _autoCoolItem.ToolTipText = $"Quando passar de {_settings.AlertCelsius:0} °C por {_settings.AlertSeconds} s, desliga o turbo sozinho.";
@@ -1405,6 +1439,7 @@ internal sealed class TrayApp : ApplicationContext
     {
         if (IsExiting) return;
         PostToUi(_displaySyncDebouncer.Schedule);
+        ScheduleClamshellEvaluation();
     }
 
     /// <summary>Sincroniza o estado do monitor principal após eventos de tela (com debounce) ou retomada da sessão.</summary>
@@ -1528,6 +1563,7 @@ internal sealed class TrayApp : ApplicationContext
         if (info is { TopologyKey: { } key })
             _lastDisplayTopology = key;
         UpdateDisplayViews(info);
+        UpdateClamshellViews();
     }
 
     private void UpdateDisplayViews(RefreshRateInfo? info) =>
@@ -1537,6 +1573,102 @@ internal sealed class TrayApp : ApplicationContext
     {
         _quick.SetRefreshRate(info, autoActive);
         _settingsPage.ShowRefreshRate(info);
+    }
+
+    private static bool IsOnAcPower() => SystemInformation.PowerStatus.PowerLineStatus != PowerLineStatus.Offline;
+
+    private void OnPowerModeChanged(object? sender, PowerModeChangedEventArgs e)
+    {
+        if (e.Mode is PowerModes.StatusChange or PowerModes.Resume)
+            ScheduleClamshellEvaluation();
+    }
+
+    private void ScheduleClamshellEvaluation()
+    {
+        if (IsExiting) return;
+        try { _clamshellDebounceTimer.Change(ClamshellDebounceMs, Timeout.Infinite); }
+        catch (ObjectDisposedException) { }
+    }
+
+    private void OnClamshellDebounceTimer()
+    {
+        if (IsExiting) return;
+        PostToUi(() =>
+        {
+            if (IsExiting || _panel.IsDisposed) return;
+            EvaluateClamshell(notifyOsd: true);
+            if (ActivityMode == SystemActivityMode.Active)
+            {
+                RunAutoRefreshRate();
+                RefreshDisplayState();
+            }
+        });
+    }
+
+    /// <summary>Concilia o modo tampa fechada automático com o estado atual de tomada (AC) e monitor externo.</summary>
+    private void EvaluateClamshell(bool notifyOsd, bool reapply = false, bool reportError = false)
+    {
+        if (IsExiting || _panel.IsDisposed) return;
+        bool onAc = IsOnAcPower();
+        bool hasExternal = DisplayService.HasExternalDisplay();
+        ClamshellTransition transition = ClamshellTransition.None;
+
+        if (_settings.AutoClamshell || ClamshellMode.IsActive(_settings))
+        {
+            try
+            {
+                var result = ClamshellMode.Reconcile(
+                    _settings,
+                    onAc,
+                    hasExternal,
+                    PowerService.ActivePlan(),
+                    PowerService.ReadPlanAc,
+                    PowerService.WritePlanAc,
+                    PersistSettings,
+                    PowerService.Commit,
+                    reapply: reapply);
+                _settings = result.Settings;
+                transition = result.Transition;
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine(ex);
+                if (reportError)
+                    ShowError($"Não consegui ajustar o modo tampa fechada automático: {ex.Message}");
+            }
+        }
+
+        UpdateClamshellViews(onAc, hasExternal);
+        if (notifyOsd && transition != ClamshellTransition.None)
+            ShowClamshellToast(transition);
+    }
+
+    private void RestoreClamshellOnExit()
+    {
+        if (!ClamshellMode.IsActive(_settings)) return;
+        try
+        {
+            var result = ClamshellMode.Deactivate(_settings, PowerService.WritePlanAc, PersistSettings, PowerService.Commit);
+            _settings = result.Settings;
+        }
+        catch (Exception ex) { Debug.WriteLine(ex); }
+    }
+
+    private void UpdateClamshellMenuText()
+    {
+        if (_autoClamshellItem is null) return;
+        _autoClamshellItem.Text = ClamshellMode.IsActive(_settings)
+            ? "Tampa fechada automática (ativo)"
+            : "Tampa fechada automática";
+    }
+
+    private void UpdateClamshellViews(bool? onAc = null, bool? hasExternal = null)
+    {
+        bool ac = onAc ?? IsOnAcPower();
+        bool external = hasExternal ?? DisplayService.HasExternalDisplay();
+        bool active = ClamshellMode.IsActive(_settings);
+        UpdateClamshellMenuText();
+        _settingsPage.ShowClamshellStatus(new ClamshellStatus(_settings.AutoClamshell, ac, external, active));
     }
 
     /// <summary>Pílula visível se o usuário quer e nenhum app em tela cheia (jogo, vídeo, apresentação) está na frente.</summary>
@@ -1817,8 +1949,9 @@ internal sealed class TrayApp : ApplicationContext
         }
 
         _shutdown.Cancel();
-        InvalidateUpdateCheck();
         SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
+        SystemEvents.PowerModeChanged -= OnPowerModeChanged;
+        InvalidateUpdateCheck();
         _displaySyncDebouncer.Dispose();
         _timer.Stop();
         _timer.Dispose();
@@ -1826,9 +1959,10 @@ internal sealed class TrayApp : ApplicationContext
         _sensors.Dispose(); // encerra a thread de sensores antes de dar Flush no histórico
         var drainSw = Stopwatch.StartNew();
         bool timersDrained = BackgroundTimers.DrainAll(
-            timers: [_processTimer, _updateTimer, _backgroundExpiryTimer],
+            timers: [_processTimer, _updateTimer, _backgroundExpiryTimer, _clamshellDebounceTimer],
             waitHandles: [_openPanelWait],
             totalTimeoutMs: BackgroundTimers.ShutdownDrainTimeoutMs);
+        RestoreClamshellOnExit();
         int remainingMs = (int)Math.Max(0, BackgroundTimers.ShutdownDrainTimeoutMs - drainSw.ElapsedMilliseconds);
         bool updateCheckDrained = WaitTask(Volatile.Read(ref _updateCheckTask), remainingMs);
         remainingMs = (int)Math.Max(0, BackgroundTimers.ShutdownDrainTimeoutMs - drainSw.ElapsedMilliseconds);
