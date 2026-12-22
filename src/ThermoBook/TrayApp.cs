@@ -2338,9 +2338,6 @@ internal sealed class TrayApp : ApplicationContext
         /// <summary>Indica se o atalho da ação está registrado no sistema.</summary>
         public bool IsRegistered(HotkeyAction action) => _registered.ContainsKey(action);
 
-        /// <summary>Indica se os atalhos globais estão temporariamente suspensos durante a captura de teclas.</summary>
-        public bool IsCaptureSuspended => _captureSuspended;
-
         /// <summary>Suspende ou retoma os atalhos globais no sistema operacional durante a captura em Configurações. Retorna os atalhos que falharam ao retomar.</summary>
         public IReadOnlyList<(HotkeyAction Action, string Text)> SetCaptureSuspended(bool suspended)
         {
