@@ -4588,8 +4588,10 @@ public class UninstallTests : IDisposable
     private readonly string _file = Path.Combine(Path.GetTempPath(), $"ThermoBook-{Guid.NewGuid():N}", "settings.json");
     private readonly SettingsStore _store;
     private readonly List<(Guid Plan, uint Ac)> _writes = [];
+    private readonly List<(Guid Plan, uint Ac)> _acWrites = [];
     private readonly List<string> _elevated = [];
     private int _applied;
+    private int _commits;
 
     public UninstallTests()
     {
@@ -4607,9 +4609,11 @@ public class UninstallTests : IDisposable
             Directory.Delete(Path.GetDirectoryName(_file)!, recursive: true);
     }
 
-    private int Run(Action? apply = null, TaskOutcome uac = TaskOutcome.Ok) => Uninstall.Run(_store, _root, _root,
-        (plan, _, _, ac, _) => { _writes.Add((plan, ac)); return true; },
-        apply ?? (() => _applied++), task => { _elevated.Add(task); return new(uac, ""); });
+    private int Run(Action? apply = null, TaskOutcome uac = TaskOutcome.Ok, BackgroundMode.WriteFn? writePlan = null) =>
+        Uninstall.Run(_store, _root, _root,
+            writePlan ?? ((plan, _, _, ac, _) => { _writes.Add((plan, ac)); return true; }),
+            (plan, _, _, ac) => { _acWrites.Add((plan, ac)); return true; },
+            apply ?? (() => _applied++), task => { _elevated.Add(task); return new(uac, ""); }, () => _commits++);
 
     [Fact]
     public void Desfaz_segundo_plano_ajustes_da_conta_e_de_maquina_e_volta_o_modo()
@@ -4682,6 +4686,53 @@ public class UninstallTests : IDisposable
     public void Tarefa_combinada_existe_na_lista_fechada()
     {
         Assert.NotNull(ElevatedTask.Resolve("desinstalar-tudo"));
+    }
+
+    [Fact]
+    public void Desfaz_clamshell_sozinho_e_aplica_o_plano()
+    {
+        var plan = Guid.NewGuid();
+        _store.Save(new Settings(AutoClamshell: true, ClamshellPlans: new() { [plan.ToString()] = 2 }));
+
+        Assert.Equal(0, Run());
+
+        Assert.Empty(_writes);
+        Assert.Equal([(plan, 2u)], _acWrites);
+        Assert.Equal(1, _commits);
+        Assert.Null(_store.Load().ClamshellPlans);
+    }
+
+    [Fact]
+    public void Desfaz_segundo_plano_e_clamshell_juntos_e_limpa_ambos()
+    {
+        var plan = Guid.NewGuid();
+        _store.Save(new Settings(AutoClamshell: true,
+            BackgroundPlans: new() { [plan.ToString()] = new() { ["lid"] = new PairValue(2, 1) } },
+            ClamshellPlans: new() { [plan.ToString()] = 2 }));
+
+        Assert.Equal(0, Run());
+
+        Assert.Equal([(plan, 0u)], _writes);
+        Assert.Equal([(plan, 2u)], _acWrites);
+        Assert.Equal(2, _commits);
+        var s = _store.Load();
+        Assert.Null(s.BackgroundPlans);
+        Assert.Null(s.ClamshellPlans);
+    }
+
+    [Fact]
+    public void Falha_no_segundo_plano_nao_impede_desfazer_clamshell_de_outro_plano()
+    {
+        var bgPlan = Guid.NewGuid();
+        var csPlan = Guid.NewGuid();
+        _store.Save(new Settings(AutoClamshell: true,
+            BackgroundPlans: new() { [bgPlan.ToString()] = new() { ["lid"] = new PairValue(1, 1) } },
+            ClamshellPlans: new() { [csPlan.ToString()] = 3 }));
+
+        Assert.Equal(1, Run(writePlan: (_, _, _, _, _) => throw new InvalidOperationException()));
+        Assert.Equal([(csPlan, 3u)], _acWrites);
+        Assert.Equal(1, _commits);
+        Assert.Null(_store.Load().ClamshellPlans);
     }
 }
 
