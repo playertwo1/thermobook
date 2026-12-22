@@ -121,4 +121,22 @@ public sealed class CliAndIpcTests
         Assert.Equal(IpcExitCodes.NotRunning, closedCode);
         Assert.Contains("não está em execução", closedErr.ToString(), StringComparison.OrdinalIgnoreCase);
     }
+
+    [Fact]
+    public async Task NamedPipe_cli_retorna_timeout_quando_servidor_nao_responde_no_prazo()
+    {
+        string pipeName = $"ThermoBook.Test.Timeout.{Guid.NewGuid():N}";
+        using var server = new IpcCommandServer(async (_, ct) =>
+        {
+            await Task.Delay(TimeSpan.FromSeconds(5), ct);
+            return new IpcResponse(true, IpcExitCodes.Ok, "OK");
+        }, pipeName);
+
+        using var stdout = new StringWriter();
+        using var stderr = new StringWriter();
+        int code = await CliProgram.RunAsync(["status"], stdout, stderr, pipeName, connectTimeoutMs: 1500, commandTimeoutMs: 150);
+
+        Assert.Equal(IpcExitCodes.Timeout, code);
+        Assert.Contains("Tempo esgotado", stderr.ToString(), StringComparison.OrdinalIgnoreCase);
+    }
 }

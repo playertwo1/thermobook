@@ -13,8 +13,10 @@ internal sealed class IpcCommandServer : IDisposable
     private readonly string _pipeName;
     private readonly Func<IpcRequest, CancellationToken, Task<IpcResponse>> _handleRequest;
     private readonly CancellationTokenSource _cts = new();
+    private readonly Lock _sync = new();
     private readonly Task _listenTask;
-    private int _disposed;
+    private NamedPipeServerStream? _listeningServer;
+    private bool _disposed;
 
     public IpcCommandServer(
         Func<IpcRequest, CancellationToken, Task<IpcResponse>> handleRequest,
@@ -32,31 +34,70 @@ internal sealed class IpcCommandServer : IDisposable
             NamedPipeServerStream? server = null;
             try
             {
-                server = new NamedPipeServerStream(
-                    _pipeName,
-                    PipeDirection.InOut,
-                    NamedPipeServerStream.MaxAllowedServerInstances,
-                    PipeTransmissionMode.Byte,
-                    PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+                lock (_sync)
+                {
+                    if (_disposed || ct.IsCancellationRequested)
+                        break;
+
+                    server = new NamedPipeServerStream(
+                        _pipeName,
+                        PipeDirection.InOut,
+                        NamedPipeServerStream.MaxAllowedServerInstances,
+                        PipeTransmissionMode.Byte,
+                        PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+                    _listeningServer = server;
+                }
 
                 await server.WaitForConnectionAsync(ct).ConfigureAwait(false);
+
+                bool accepted;
+                lock (_sync)
+                {
+                    if (ReferenceEquals(_listeningServer, server))
+                        _listeningServer = null;
+                    accepted = !_disposed && !ct.IsCancellationRequested;
+                }
+
+                if (!accepted)
+                {
+                    server.Dispose();
+                    break;
+                }
+
                 var connected = server;
                 server = null;
                 _ = Task.Run(() => HandleClientAsync(connected, ct), CancellationToken.None);
             }
-            catch (OperationCanceledException)
+            catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException)
             {
-                server?.Dispose();
+                DisposeListeningServer(server);
                 break;
             }
             catch (Exception ex)
             {
-                server?.Dispose();
+                DisposeListeningServer(server);
+                if (ct.IsCancellationRequested)
+                    break;
                 Debug.WriteLine(ex);
                 try { await Task.Delay(250, ct).ConfigureAwait(false); }
                 catch (OperationCanceledException) { break; }
             }
         }
+    }
+
+    private void DisposeListeningServer(NamedPipeServerStream? server)
+    {
+        if (server is null)
+            return;
+
+        lock (_sync)
+        {
+            if (ReferenceEquals(_listeningServer, server))
+                _listeningServer = null;
+        }
+
+        try { server.Dispose(); }
+        catch { }
     }
 
     private async Task HandleClientAsync(NamedPipeServerStream stream, CancellationToken ct)
@@ -112,13 +153,28 @@ internal sealed class IpcCommandServer : IDisposable
 
     public void Dispose()
     {
-        if (Interlocked.Exchange(ref _disposed, 1) != 0)
-            return;
+        NamedPipeServerStream? listener;
+        lock (_sync)
+        {
+            if (_disposed)
+                return;
+            _disposed = true;
+            listener = _listeningServer;
+            _listeningServer = null;
+        }
 
-        _cts.Cancel();
-        try { _listenTask.Wait(TimeSpan.FromMilliseconds(500)); }
+        try { _cts.Cancel(); }
+        catch (ObjectDisposedException) { }
+
+        try { listener?.Dispose(); }
         catch { }
-        _cts.Dispose();
+
+        bool completed;
+        try { completed = _listenTask.Wait(TimeSpan.FromSeconds(5)); }
+        catch { completed = true; }
+
+        if (completed)
+            _cts.Dispose();
     }
 }
 

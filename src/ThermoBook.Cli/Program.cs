@@ -67,7 +67,7 @@ internal static class Program
         try
         {
             using var connectCts = new CancellationTokenSource(connectTimeoutMs);
-            await client.ConnectAsync(connectCts.Token).ConfigureAwait(false);
+            await client.ConnectAsync(connectTimeoutMs, connectCts.Token).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is TimeoutException or OperationCanceledException or IOException)
         {
