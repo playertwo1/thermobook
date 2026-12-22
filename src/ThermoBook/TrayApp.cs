@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using Microsoft.Win32;
 using ThermoBook.Services;
 
 namespace ThermoBook;
@@ -104,6 +105,8 @@ internal sealed class TrayApp : ApplicationContext
     private readonly HotkeyWindow _hotkeyWindow;
     private Dictionary<HotkeyAction, HotkeySlotState> _hotkeyStates = [];
     private readonly System.Windows.Forms.Timer _timer = new() { Interval = SensorService.ActivePollIntervalMs };
+    private readonly DisplaySyncDebouncer _displaySyncDebouncer;
+    private string? _lastDisplayTopology;
     private Icon _icon;
     private double? _shownTemp;
     private string? _shownStatus;
@@ -297,6 +300,8 @@ internal sealed class TrayApp : ApplicationContext
         // Primeira procura 30 s depois de abrir (não disputa a partida); depois confere de hora em hora se já passou um dia.
         _updateTimer = new System.Threading.Timer(_ => StartUpdateCheck(), null, 30_000, 3_600_000);
         _activityMonitor = new SystemActivityMonitor(OnPlanChanged, OnActivityModeChanged);
+        _displaySyncDebouncer = new DisplaySyncDebouncer(SyncDisplayState, CanSyncDisplay);
+        SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
         _timer.Tick += (_, _) => OnTick();
         if (showPanel) ShowPanel();
         SyncBackgroundTimers();
@@ -409,6 +414,9 @@ internal sealed class TrayApp : ApplicationContext
         SyncBackgroundTimers();
         SyncSensorPolling();
 
+        if (current != SystemActivityMode.Active)
+            _displaySyncDebouncer.Cancel();
+
         if (current == SystemActivityMode.Suspended)
         {
             _history.Flush(SuspendFlushTimeoutMs);
@@ -420,8 +428,7 @@ internal sealed class TrayApp : ApplicationContext
             ExpireBackgroundIfDue();
             SyncBackgroundExpiryTimer();
             RefreshPowerState(syncControls: true);
-            RunAutoRefreshRate();
-            RefreshDisplayState();
+            SyncDisplayState();
             _sensors.Wake();
         }
     }
@@ -642,9 +649,8 @@ internal sealed class TrayApp : ApplicationContext
                 SyncSensorPolling();
                 if (committed.AutoRefreshRate != previous.AutoRefreshRate)
                 {
-                    if (ActivityMode == SystemActivityMode.Active) RunAutoRefreshRate();
+                    if (ActivityMode == SystemActivityMode.Active) SyncDisplayState();
                     else if (!committed.AutoRefreshRate) _auto.ResetRefreshRate();
-                    RefreshDisplayState();
                 }
                 if (triggerUpdateCheck) StartUpdateCheck(manual: false, supersede: true);
             },
@@ -1334,10 +1340,80 @@ internal sealed class TrayApp : ApplicationContext
         return rates.CurrentHz == expectedHz;
     }
 
+    private bool CanSyncDisplay() => !IsExiting && !_panel.IsDisposed && ActivityMode == SystemActivityMode.Active;
+
+    /// <summary>Evento do Windows disparado fora da thread da interface ao conectar/desconectar monitores ou mudar resolução/taxa.</summary>
+    private void OnDisplaySettingsChanged(object? sender, EventArgs e)
+    {
+        if (IsExiting) return;
+        PostToUi(_displaySyncDebouncer.Schedule);
+    }
+
+    /// <summary>Sincroniza o estado do monitor principal após eventos de tela (com debounce) ou retomada da sessão.</summary>
+    private void SyncDisplayState() => SyncDisplayStateCore(
+        canRun: CanSyncDisplay(),
+        autoEnabled: _settings.AutoRefreshRate,
+        onAc: SystemInformation.PowerStatus.PowerLineStatus != PowerLineStatus.Offline,
+        auto: _auto,
+        queryPrimary: DisplayService.QueryPrimary,
+        setRefreshRate: DisplayService.SetRefreshRate,
+        updateViews: ApplyDisplayViews,
+        onError: ShowError,
+        onTopologyObserved: key => { if (key is not null) _lastDisplayTopology = key; });
+
+    /// <summary>
+    /// Núcleo testável da sincronização de tela: lê o monitor principal, reavalia <see cref="AutoMode.DecideRefreshRate"/>
+    /// com a topologia atual, aplica a taxa quando necessário e sempre atualiza as views abertas.
+    /// </summary>
+    internal static void SyncDisplayStateCore(
+        bool canRun,
+        bool autoEnabled,
+        bool onAc,
+        AutoMode auto,
+        Func<RefreshRateInfo?> queryPrimary,
+        Func<int, RefreshRateChangeResult> setRefreshRate,
+        Action<RefreshRateInfo?, bool> updateViews,
+        Action<string>? onError = null,
+        Action<string?>? onTopologyObserved = null)
+    {
+        if (!canRun) return;
+
+        var info = queryPrimary();
+        if (info is null)
+        {
+            if (!autoEnabled) auto.ResetRefreshRate();
+            updateViews(null, false);
+            return;
+        }
+
+        onTopologyObserved?.Invoke(info.Value.TopologyKey);
+
+        if (!autoEnabled)
+        {
+            auto.ResetRefreshRate();
+            updateViews(info, false);
+            return;
+        }
+
+        var target = auto.DecideRefreshRate(enabled: true, onAc, info.Value.TopologyKey);
+        if (target is not null && AutoMode.ResolveRefreshRate(target.Value, info) is { } targetHz)
+        {
+            var result = setRefreshRate(targetHz);
+            if (!result.Succeeded && result.Error is not null)
+                onError?.Invoke(result.Error);
+            info = queryPrimary();
+            if (info is { TopologyKey: not null })
+                onTopologyObserved?.Invoke(info.Value.TopologyKey);
+        }
+
+        bool autoActive = ShouldShowRefreshRateAuto(autoEnabled: true, auto.WantedRefreshRate, info);
+        updateViews(info, autoActive);
+    }
+
     /// <summary>Aplica a troca automática de taxa de atualização (60 Hz na bateria, máxima na tomada) apenas com a tela ativa.</summary>
     private void RunAutoRefreshRate()
     {
-        if (ActivityMode != SystemActivityMode.Active) return;
+        if (!CanSyncDisplay()) return;
         if (!_settings.AutoRefreshRate)
         {
             if (_auto.ResetRefreshRate()) RefreshDisplayState();
@@ -1346,7 +1422,7 @@ internal sealed class TrayApp : ApplicationContext
 
         bool onAc = SystemInformation.PowerStatus.PowerLineStatus != PowerLineStatus.Offline;
         var before = _auto.WantedRefreshRate;
-        var target = _auto.DecideRefreshRate(enabled: true, onAc);
+        var target = _auto.DecideRefreshRate(enabled: true, onAc, _lastDisplayTopology);
         if (target is null)
         {
             if (_auto.WantedRefreshRate != before) RefreshDisplayState();
@@ -1354,6 +1430,11 @@ internal sealed class TrayApp : ApplicationContext
         }
 
         var info = DisplayService.QueryPrimary();
+        if (info is { TopologyKey: { } realKey } && !string.Equals(realKey, _lastDisplayTopology, StringComparison.OrdinalIgnoreCase))
+        {
+            _lastDisplayTopology = realKey;
+            _auto.DecideRefreshRate(enabled: true, onAc, realKey);
+        }
         if (AutoMode.ResolveRefreshRate(target.Value, info) is not { } targetHz)
         {
             UpdateDisplayViews(info);
@@ -1383,11 +1464,19 @@ internal sealed class TrayApp : ApplicationContext
         RefreshDisplayState();
     }
 
-    private void RefreshDisplayState() => UpdateDisplayViews(DisplayService.QueryPrimary());
-
-    private void UpdateDisplayViews(RefreshRateInfo? info)
+    private void RefreshDisplayState()
     {
-        bool autoActive = ShouldShowRefreshRateAuto(_settings.AutoRefreshRate, _auto.WantedRefreshRate, info);
+        var info = DisplayService.QueryPrimary();
+        if (info is { TopologyKey: { } key })
+            _lastDisplayTopology = key;
+        UpdateDisplayViews(info);
+    }
+
+    private void UpdateDisplayViews(RefreshRateInfo? info) =>
+        ApplyDisplayViews(info, ShouldShowRefreshRateAuto(_settings.AutoRefreshRate, _auto.WantedRefreshRate, info));
+
+    private void ApplyDisplayViews(RefreshRateInfo? info, bool autoActive)
+    {
         _quick.SetRefreshRate(info, autoActive);
         _settingsPage.ShowRefreshRate(info);
     }
@@ -1671,6 +1760,8 @@ internal sealed class TrayApp : ApplicationContext
 
         _shutdown.Cancel();
         InvalidateUpdateCheck();
+        SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
+        _displaySyncDebouncer.Dispose();
         _timer.Stop();
         _timer.Dispose();
         _sensors.SnapshotUpdated -= OnSensorSnapshot;
@@ -2035,5 +2126,61 @@ internal sealed class TrayApp : ApplicationContext
             _registered.Clear();
             DestroyHandle();
         }
+    }
+}
+
+/// <summary>
+/// Agrupa rajadas de <see cref="SystemEvents.DisplaySettingsChanged"/> numa única sincronização após um pequeno intervalo,
+/// respeitando o estado de atividade/encerramento e descartando o timer com segurança ao sair.
+/// </summary>
+internal sealed class DisplaySyncDebouncer : IDisposable
+{
+    internal const int DefaultDelayMs = 250;
+
+    private readonly System.Windows.Forms.Timer _timer;
+    private readonly Action _onElapsed;
+    private readonly Func<bool> _canRun;
+    private bool _disposed;
+
+    public DisplaySyncDebouncer(Action onElapsed, Func<bool> canRun, int delayMs = DefaultDelayMs)
+    {
+        _onElapsed = onElapsed;
+        _canRun = canRun;
+        _timer = new System.Windows.Forms.Timer { Interval = Math.Max(1, delayMs) };
+        _timer.Tick += OnTick;
+    }
+
+    public bool IsPending => !_disposed && _timer.Enabled;
+
+    public void Schedule()
+    {
+        if (_disposed || !_canRun()) return;
+        _timer.Stop();
+        _timer.Start();
+    }
+
+    public void Cancel()
+    {
+        if (_disposed) return;
+        _timer.Stop();
+    }
+
+    internal void FlushForTest() => OnTick(this, EventArgs.Empty);
+
+    private void OnTick(object? sender, EventArgs e)
+    {
+        if (_disposed) return;
+        _timer.Stop();
+        if (!_canRun()) return;
+        _onElapsed();
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        _timer.Tick -= OnTick;
+        _timer.Stop();
+        _timer.Dispose();
     }
 }
