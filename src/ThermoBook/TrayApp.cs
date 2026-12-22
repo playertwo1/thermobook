@@ -98,7 +98,6 @@ internal sealed class TrayApp : ApplicationContext
     private readonly PillForm _pill = new();
     private readonly PillFlyout _flyout;
     private readonly QuickPanel _quick;
-    private readonly ModeHudForm _modeHud = new();
     private readonly ModeToastForm _modeToast = new();
     private readonly ModeStore _modeState = new();
     private bool _fullscreenApp;
@@ -600,21 +599,13 @@ internal sealed class TrayApp : ApplicationContext
         if (IsExiting || _panel.IsDisposed) return;
         var current = _modeState.State is { } state ? state.Mode : PowerService.Current(_settings.CustomProfiles, _settings.Profile);
         var next = NextPowerMode(current, _settings.CustomProfiles);
-        if (ApplyMode(next)) ShowModeHud(next);
-    }
-
-    private void ShowModeHud(PowerMode mode)
-    {
-        if (IsExiting || _modeHud.IsDisposed || !_settings.ShowModeOsd) return;
-        _modeToast.HideToast();
-        _modeHud.ShowMode(mode, Screen.FromPoint(Cursor.Position).WorkingArea);
+        if (ApplyMode(next)) ShowModeToast(next, isAuto: false);
     }
 
     private void ShowModeToast(PowerMode mode, bool isAuto)
     {
         if (IsExiting || _modeToast.IsDisposed || !_settings.ShowModeOsd) return;
-        _modeHud.HideHud();
-        _modeToast.ShowMode(mode.Name, isAuto);
+        _modeToast.ShowMode(mode.Name, isAuto, detail: isAuto ? null : mode.Description, accentColor: PillForm.ModeColor(mode));
     }
 
     private bool ApplyMode(PowerMode mode) => Apply(mode.Name, () => PowerService.Apply(mode), mode.Name);
@@ -657,10 +648,7 @@ internal sealed class TrayApp : ApplicationContext
         _updateState = updateChange.NextUiState;
         TrySaveSettings(next);
         if (!next.ShowModeOsd)
-        {
             _modeToast.HideToast();
-            _modeHud.HideHud();
-        }
         SyncBackgroundTimers();
         UpdatePillVisibility();
         SyncSensorPolling();
@@ -1654,7 +1642,6 @@ internal sealed class TrayApp : ApplicationContext
         _panel.Dispose();
         _quick.VisibleChanged -= OnQuickVisibilityChanged;
         _quick.Dispose();
-        _modeHud.Dispose();
         _modeToast.Dispose();
         _flyout.ActivityChanged -= SyncSensorPolling;
         _flyout.Dispose();

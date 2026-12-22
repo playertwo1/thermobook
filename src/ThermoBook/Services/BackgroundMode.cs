@@ -78,7 +78,7 @@ internal static class BackgroundMode
         string key = plan.ToString();
         bool capturedNewPlan = !plans.ContainsKey(key);
         bool changed = false;
-        Dictionary<string, PairValue>? planSnapshot;
+        Dictionary<string, PairValue> planSnapshot;
         if (capturedNewPlan)
         {
             var snap = new Dictionary<string, PairValue>();
@@ -100,13 +100,18 @@ internal static class BackgroundMode
         }
         if (changed) save(s);
 
-        var written = new List<(string Key, Guid Sub, Guid Setting)>();
+        var attempted = new List<(string Key, Guid Sub, Guid Setting)>();
         try
         {
             foreach (var item in Items)
             {
-                if (write(plan, item.Sub, item.Setting, 0, 0)) // 0 = não fazer nada / nunca
-                    written.Add(item);
+                // Num plano novo, não altere valores que não puderam ser guardados.
+                if (capturedNewPlan && !planSnapshot.ContainsKey(item.Key)) continue;
+
+                // A escrita em tomada pode ocorrer antes de a escrita em bateria lançar.
+                attempted.Add(item);
+                if (!write(plan, item.Sub, item.Setting, 0, 0)) // 0 = não fazer nada / nunca
+                    attempted.RemoveAt(attempted.Count - 1);
             }
             commit?.Invoke();
         }
@@ -115,10 +120,10 @@ internal static class BackgroundMode
             bool restored = true;
             if (capturedNewPlan)
             {
-                for (int i = written.Count - 1; i >= 0; i--)
+                for (int i = attempted.Count - 1; i >= 0; i--)
                 {
-                    var item = written[i];
-                    if (!planSnapshot.TryGetValue(item.Key, out var original)) continue;
+                    var item = attempted[i];
+                    var original = planSnapshot[item.Key];
                     try
                     {
                         if (!write(plan, item.Sub, item.Setting, original.Ac, original.Dc))
