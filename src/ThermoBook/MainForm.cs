@@ -1441,14 +1441,52 @@ internal sealed class MainForm : Form
         bool dayActive,
         CardDayState dayState = CardDayState.Live,
         bool liveOnlyInDayMode = false,
-        string? emptyMessage = null)
+        string? emptyMessage = null) =>
+        FormatGraphSummaryCore(
+            title,
+            unit,
+            live,
+            useDayMode: dayActive || dayState == CardDayState.Loaded,
+            daySegments: daySegments,
+            dayState: dayState,
+            liveOnlyInDayMode: liveOnlyInDayMode,
+            emptyMessage: emptyMessage);
+
+    /// <summary>Resumo em português para leitores de tela no gráfico ao vivo (1 min) ou 24 h.</summary>
+    internal static string FormatGraphSummary(
+        string title,
+        string unit,
+        IReadOnlyList<double> live,
+        IReadOnlyList<(DateTime Time, double Value)>? day,
+        string? emptyMessage = null,
+        CardDayState dayState = CardDayState.Live,
+        bool liveOnlyInDayMode = false) =>
+        FormatGraphSummaryCore(
+            title,
+            unit,
+            live,
+            useDayMode: day is not null,
+            daySegments: day is null ? null : [day],
+            dayState: dayState,
+            liveOnlyInDayMode: liveOnlyInDayMode,
+            emptyMessage: emptyMessage);
+
+    private static string FormatGraphSummaryCore(
+        string title,
+        string unit,
+        IReadOnlyList<double> live,
+        bool useDayMode,
+        IReadOnlyList<IReadOnlyList<(DateTime Time, double Value)>>? daySegments,
+        CardDayState dayState,
+        bool liveOnlyInDayMode,
+        string? emptyMessage)
     {
         if (dayState == CardDayState.Loading)
             return $"{title}, últimas 24 horas: carregando histórico";
         if (dayState == CardDayState.Error)
             return $"{title}, últimas 24 horas: erro ao ler histórico";
 
-        if (dayActive || dayState == CardDayState.Loaded)
+        if (useDayMode)
         {
             double min = double.PositiveInfinity, max = double.NegativeInfinity;
             int count = 0;
@@ -1466,41 +1504,6 @@ internal sealed class MainForm : Form
                         count++;
                     }
                 }
-            }
-            return count == 0
-                ? $"{title}, últimas 24 horas: sem histórico disponível"
-                : $"{title}, últimas 24 horas: mínimo {min:0}{unit}, máximo {max:0}{unit} ({count} leituras)";
-        }
-
-        return FormatGraphSummary(title, unit, live, day: null, emptyMessage: emptyMessage, dayState: CardDayState.Live, liveOnlyInDayMode: liveOnlyInDayMode);
-    }
-
-    /// <summary>Resumo em português para leitores de tela no gráfico ao vivo (1 min) ou 24 h.</summary>
-    internal static string FormatGraphSummary(
-        string title,
-        string unit,
-        IReadOnlyList<double> live,
-        IReadOnlyList<(DateTime Time, double Value)>? day,
-        string? emptyMessage = null,
-        CardDayState dayState = CardDayState.Live,
-        bool liveOnlyInDayMode = false)
-    {
-        if (dayState == CardDayState.Loading)
-            return $"{title}, últimas 24 horas: carregando histórico";
-        if (dayState == CardDayState.Error)
-            return $"{title}, últimas 24 horas: erro ao ler histórico";
-
-        if (day is not null)
-        {
-            double min = double.PositiveInfinity, max = double.NegativeInfinity;
-            int count = 0;
-            for (int i = 0; i < day.Count; i++)
-            {
-                double v = day[i].Value;
-                if (!double.IsFinite(v)) continue;
-                if (v < min) min = v;
-                if (v > max) max = v;
-                count++;
             }
             return count == 0
                 ? $"{title}, últimas 24 horas: sem histórico disponível"
