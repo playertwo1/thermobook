@@ -74,20 +74,51 @@ public class HotkeyUxTests
     }
 
     [Fact]
-    public void ModeHudForm_ComputeLocation_centraliza_na_base_e_limita_na_area_util()
+    public void ModeToastForm_exibe_detalhe_cor_do_modo_e_preserva_click_through_no_atalho()
     {
+        using var toast = new ModeToastForm();
+        int exStyle = toast.WindowCreateParams.ExStyle;
+        Assert.Equal(ModeToastForm.WsExToolWindow, exStyle & ModeToastForm.WsExToolWindow);
+        Assert.Equal(ModeToastForm.WsExNoActivate, exStyle & ModeToastForm.WsExNoActivate);
+        Assert.Equal(ModeToastForm.WsExLayered, exStyle & ModeToastForm.WsExLayered);
+        Assert.Equal(ModeToastForm.WsExTransparent, exStyle & ModeToastForm.WsExTransparent);
+        Assert.True(toast.AllowTransparency);
+        Assert.Equal(1.0, toast.Opacity);
+
+        var mode = PowerService.Modes[0];
         var area = new Rectangle(100, 50, 1920, 1040);
-        var hudSize = new Size(300, 72);
-        var loc100 = ModeHudForm.ComputeLocation(hudSize, area, 1f);
-        Assert.Equal(new Point(910, 970), loc100);
-        Assert.True(area.Contains(new Rectangle(loc100, hudSize)));
+        toast.ShowMode(mode.Name, isAuto: false, detail: mode.Description, accentColor: PillForm.ModeColor(mode.Name), workArea: area);
 
-        var loc150 = ModeHudForm.ComputeLocation(new Size(450, 108), area, 1.5f);
-        Assert.True(area.Contains(new Rectangle(loc150, new Size(450, 108))));
+        Assert.True(toast.Visible);
+        Assert.Equal(mode.Name, toast.ModeName);
+        Assert.False(toast.IsAuto);
+        Assert.Equal(mode.Description, toast.Detail);
+        Assert.Equal(PillForm.ModeColor(mode.Name), toast.AccentColor);
+        Assert.Contains(mode.Name, toast.AccessibleName);
+        Assert.Contains(mode.Description, toast.AccessibleName);
+        Assert.True(toast.IsDismissTimerRunning);
+        Assert.Equal(1, toast.TimerRestartCount);
+        Assert.True(area.Contains(new Rectangle(toast.Location, toast.Size)));
 
-        var tinyArea = new Rectangle(0, 0, 240, 80);
-        var clamped = ModeHudForm.ComputeLocation(new Size(300, 100), tinyArea, 1f);
-        Assert.Equal(new Point(0, 0), clamped);
+        using (var bmp = new Bitmap(Math.Max(1, toast.Width), Math.Max(1, toast.Height)))
+            toast.DrawToBitmap(bmp, new Rectangle(0, 0, bmp.Width, bmp.Height));
+
+        // Troca rápida para modo automático em monitor estreito mantém a janela dentro da área útil.
+        var narrowArea = new Rectangle(0, 0, 240, 120);
+        var nextMode = PowerService.Modes[3];
+        toast.ShowMode(nextMode.Name, isAuto: true, detail: null, accentColor: PillForm.ModeColor(nextMode.Name), workArea: narrowArea);
+
+        Assert.True(toast.Visible);
+        Assert.Equal(nextMode.Name, toast.ModeName);
+        Assert.True(toast.IsAuto);
+        Assert.Null(toast.Detail);
+        Assert.Equal(PillForm.ModeColor(nextMode.Name), toast.AccentColor);
+        Assert.Equal(2, toast.TimerRestartCount);
+        Assert.True(toast.Location.X >= narrowArea.Left && toast.Location.Y >= narrowArea.Top);
+        Assert.True(toast.Width <= narrowArea.Width);
+
+        using (var bmp = new Bitmap(Math.Max(1, toast.Width), Math.Max(1, toast.Height)))
+            toast.DrawToBitmap(bmp, new Rectangle(0, 0, bmp.Width, bmp.Height));
     }
 
     [Fact]
