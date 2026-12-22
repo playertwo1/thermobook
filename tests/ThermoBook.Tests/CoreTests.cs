@@ -3607,6 +3607,87 @@ public class BackgroundModeTests
     }
 
     [Fact]
+    public void ChangeSettingsCore_em_falha_ao_salvar_reverte_atalhos_e_preserva_estado_e_hooks()
+    {
+        var previous = new Settings(Hotkey: "Ctrl+Alt+D", CycleModeHotkey: "Ctrl+Alt+M", AlertCelsius: 85, ShowModeOsd: true, AutoRefreshRate: false, CheckUpdates: false);
+        var live = new Dictionary<TrayApp.HotkeyAction, string>
+        {
+            [TrayApp.HotkeyAction.DisplayOff] = "Ctrl+Alt+D",
+            [TrayApp.HotkeyAction.CycleMode] = "Ctrl+Alt+M",
+        };
+        var states = new Dictionary<TrayApp.HotkeyAction, HotkeySlotState>
+        {
+            [TrayApp.HotkeyAction.DisplayOff] = HotkeySlotState.Active(),
+            [TrayApp.HotkeyAction.CycleMode] = HotkeySlotState.Active(),
+            [TrayApp.HotkeyAction.QuickPanel] = HotkeySlotState.Disabled(),
+        };
+        bool Register(TrayApp.HotkeyAction a, string? t)
+        {
+            if (string.IsNullOrWhiteSpace(t)) { live.Remove(a); return true; }
+            if (t == "Ctrl+Alt+X") return false;
+            live[a] = t;
+            return true;
+        }
+
+        int committed = 0, postSave = 0, synced = 0;
+        var initialUpdate = new UpdateInfo(AppVersion.Parse("1.2.3")!, "v1.2.3", "https://example.invalid/setup.exe", "ThermoBook-Setup.exe", 1, null, "x");
+        var initialUi = UpdateUiState.Available(initialUpdate);
+
+        // Falha ao salvar: reverte atalho, não commita runtime/update, pula hooks pós-save, sincroniza UI e retorna erro.
+        string? err = TrayApp.ChangeSettingsCore(
+            previous,
+            s => s with { Hotkey = "Ctrl+Alt+K", AlertCelsius = 92, ShowModeOsd = false, AutoRefreshRate = true, CheckUpdates = true },
+            Register, live.ContainsKey, states,
+            installing: false, initialUpdate, initialUi,
+            trySave: _ => false,
+            commitRuntime: (_, _, _, _) => committed++,
+            applyPostSave: (_, _) => postSave++,
+            syncViews: () => synced++);
+
+        Assert.NotNull(err);
+        Assert.Equal("Ctrl+Alt+D", live[TrayApp.HotkeyAction.DisplayOff]);
+        Assert.Equal(HotkeyRegistrationStatus.Active, states[TrayApp.HotkeyAction.DisplayOff].Status);
+        Assert.Equal(0, committed);
+        Assert.Equal(0, postSave);
+        Assert.Equal(1, synced);
+
+        // Falha ao salvar mesmo quando ReconcileHotkeys retornou aviso: ainda retorna erro não-nulo.
+        string? errWarn = TrayApp.ChangeSettingsCore(
+            previous,
+            s => s with { Hotkey = "Ctrl+Alt+X" },
+            Register, live.ContainsKey, states,
+            installing: false, initialUpdate, initialUi,
+            trySave: _ => false,
+            commitRuntime: (_, _, _, _) => committed++,
+            applyPostSave: (_, _) => postSave++,
+            syncViews: () => synced++);
+
+        Assert.NotNull(errWarn);
+        Assert.Contains("salvar", errWarn, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(0, committed);
+        Assert.Equal(0, postSave);
+
+        // Sucesso ao salvar: commita runtime e executa hooks pós-save.
+        bool invalidated = false, triggered = false;
+        string? okErr = TrayApp.ChangeSettingsCore(
+            previous,
+            s => s with { Hotkey = "Ctrl+Alt+K", CheckUpdates = true },
+            Register, live.ContainsKey, states,
+            installing: false, initialUpdate, initialUi,
+            trySave: _ => true,
+            commitRuntime: (_, _, _, inv) => { committed++; invalidated = inv; },
+            applyPostSave: (_, trig) => { postSave++; triggered = trig; },
+            syncViews: () => synced++);
+
+        Assert.Null(okErr);
+        Assert.Equal("Ctrl+Alt+K", live[TrayApp.HotkeyAction.DisplayOff]);
+        Assert.Equal(1, committed);
+        Assert.Equal(1, postSave);
+        Assert.True(invalidated);
+        Assert.True(triggered);
+    }
+
+    [Fact]
     public void Flyout_Pill_e_QuickPanel_mostram_contagem_regressiva_do_segundo_plano()
     {
         var now = new DateTime(2026, 12, 18, 12, 0, 0, DateTimeKind.Utc);
