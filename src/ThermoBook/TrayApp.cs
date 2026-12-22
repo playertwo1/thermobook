@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using Microsoft.Win32;
 using ThermoBook.Services;
 
 namespace ThermoBook;
@@ -78,6 +79,7 @@ internal sealed class TrayApp : ApplicationContext
     private const string DisplayOffMenuTip = "Desliga o monitor sem suspender o PC. Mexer o mouse religa.";
     private const string QuickPanelMenuTip = "Abre ou fecha o painel rápido de modos e ações.";
     internal const int SuspendFlushTimeoutMs = 500;
+    internal const int ClamshellDebounceMs = 350;
 
     private readonly SettingsStore _store;
     private volatile Settings _settings;
@@ -86,19 +88,19 @@ internal sealed class TrayApp : ApplicationContext
     private TempAlert _alert;
     private readonly MainForm _panel;
     private readonly SettingsPage _settingsPage;
-    private readonly ToolStripMenuItem _pillItem, _startupItem, _autoCoolItem, _autoModeItem, _autoRefreshRateItem, _displayOffItem, _quickPanelItem;
+    private readonly ToolStripMenuItem _pillItem, _startupItem, _autoCoolItem, _autoModeItem, _autoRefreshRateItem, _autoClamshellItem, _displayOffItem, _quickPanelItem;
     private readonly RegisteredWaitHandle _openPanelWait;
     private readonly NotifyIcon _tray;
     private readonly ContextMenuStrip _menu = new();
     private readonly Font _menuBoldFont;
     private readonly ToolStripMenuItem _status;
+    private readonly ToolStripSeparator _profileStartSeparator = new();
     private readonly Dictionary<PowerMode, ToolStripMenuItem> _profileItems = [];
     private readonly ToolStripMenuItem _background;
     private readonly BackgroundMenuItems _backgroundMenuItems;
     private readonly PillForm _pill = new();
     private readonly PillFlyout _flyout;
     private readonly QuickPanel _quick;
-    private readonly ModeHudForm _modeHud = new();
     private readonly ModeToastForm _modeToast = new();
     private readonly ModeStore _modeState = new();
     private bool _fullscreenApp;
@@ -106,6 +108,8 @@ internal sealed class TrayApp : ApplicationContext
     private readonly HotkeyWindow _hotkeyWindow;
     private Dictionary<HotkeyAction, HotkeySlotState> _hotkeyStates = [];
     private readonly System.Windows.Forms.Timer _timer = new() { Interval = SensorService.ActivePollIntervalMs };
+    private readonly DisplaySyncDebouncer _displaySyncDebouncer;
+    private string? _lastDisplayTopology;
     private Icon _icon;
     private double? _shownTemp;
     private string? _shownStatus;
@@ -121,6 +125,7 @@ internal sealed class TrayApp : ApplicationContext
     private bool _processTimerActive;
     private readonly System.Threading.Timer _backgroundExpiryTimer;
     private readonly BackgroundAlertTracker _backgroundAlerts = new();
+    private readonly System.Threading.Timer _clamshellDebounceTimer;
     private UpdateInfo? _update;
     private UpdateUiState _updateState = UpdateUiState.Idle();
     private ToolStripMenuItem _updateItem = null!;
@@ -160,9 +165,10 @@ internal sealed class TrayApp : ApplicationContext
             StartInstallUpdate,
             () => StartUpdateCheck(manual: true, supersede: true),
             applyHotkey: (action, edit) => ChangeSettings(edit, action),
-            onHotkeyCaptureChanged: capturing => _hotkeyWindow?.SetCaptureSuspended(capturing));
+            onHotkeyCaptureChanged: OnHotkeyCaptureChanged);
         _updateState = InitialUpdateState(_settings, DateTime.Now, Application.ProductVersion);
-        _panel = new MainForm(m => ApplyMode(m), (turbo, limit) => ApplyPower(turbo, limit), openFan, tools, _settingsPage);
+        _panel = new MainForm(m => ApplyMode(m), (turbo, limit) => ApplyPower(turbo, limit), openFan, tools, _settingsPage,
+            saveCustomProfile: SaveCustomProfile, deleteCustomProfile: DeleteCustomProfile);
         _panel.MonitorVisibilityChanged += SyncSensorPolling;
         _history.WriteStatusChanged += OnHistoryWriteStatusChanged;
         _ = _panel.Handle; // cria a janela (escondida) para o BeginInvoke do sinal de outra instância
@@ -177,13 +183,8 @@ internal sealed class TrayApp : ApplicationContext
         _menu.Items.Add(new ToolStripMenuItem("Abrir painel", null, (_, _) => ShowPanel()) { Font = _menuBoldFont });
         _quickPanelItem = new ToolStripMenuItem("Painel rápido", null, (_, _) => ToggleQuickPanel()) { ToolTipText = QuickPanelMenuTip };
         _menu.Items.Add(_quickPanelItem);
-        _menu.Items.Add(new ToolStripSeparator());
-        foreach (var p in PowerService.Modes)
-        {
-            var item = new ToolStripMenuItem(p.Name, null, (_, _) => ApplyMode(p)) { ToolTipText = p.Description };
-            _profileItems[p] = item;
-            _menu.Items.Add(item);
-        }
+        _menu.Items.Add(_profileStartSeparator);
+        RebuildProfileMenu();
         _menu.Items.Add(new ToolStripSeparator());
         _displayOffItem = new ToolStripMenuItem("Desligar a tela", null, (_, _) => DisplayService.TurnOff())
             { ToolTipText = DisplayOffMenuTip };
@@ -229,6 +230,13 @@ internal sealed class TrayApp : ApplicationContext
         };
         _autoRefreshRateItem.Click += (_, _) => ChangeSettings(s => s with { AutoRefreshRate = _autoRefreshRateItem.Checked });
         _menu.Items.Add(_autoRefreshRateItem);
+        _autoClamshellItem = new ToolStripMenuItem("Tampa fechada automática")
+        {
+            CheckOnClick = true,
+            ToolTipText = "Com monitor externo na tomada, fechar a tampa não suspende o PC. Ao desconectar, restaura a ação anterior.",
+        };
+        _autoClamshellItem.Click += (_, _) => ChangeSettings(s => s with { AutoClamshell = _autoClamshellItem.Checked });
+        _menu.Items.Add(_autoClamshellItem);
         _updateItem = new ToolStripMenuItem("Atualizar", null, (_, _) => StartInstallUpdate()) { Visible = false, Font = _menuBoldFont };
         _menu.Items.Add(_updateItem);
         if (openFan is not null)
@@ -253,6 +261,7 @@ internal sealed class TrayApp : ApplicationContext
                 CheckBackgroundPreExpiry();
             UpdateBackgroundMenu(BackgroundMode.IsOn(_settings), _settings.BackgroundUntilUtc);
             RefreshPowerState();
+            UpdateClamshellViews();
             SyncSensorPolling();
         };
         _menu.Closed += (_, _) =>
@@ -272,10 +281,13 @@ internal sealed class TrayApp : ApplicationContext
         _tray.BalloonTipClosed += (_, _) => OnBalloonTipClosed();
 
         _backgroundExpiryTimer = new System.Threading.Timer(_ => OnBackgroundExpiryTimer(), null, Timeout.Infinite, Timeout.Infinite);
+        _clamshellDebounceTimer = new System.Threading.Timer(_ => OnClamshellDebounceTimer(), null, Timeout.Infinite, Timeout.Infinite);
         _modeState.Changed += OnModeStateChanged; // antes da primeira leitura: todas as janelas recebem o estado inicial
+        SyncCustomProfiles();
         ReapplySavedProfile();
         if (BackgroundMode.IsExpired(_settings)) ExpireBackgroundIfDue(notify: false);
         else if (BackgroundMode.IsOn(_settings)) ReapplyBackground(); // continua ligado depois de fechar o app ou reiniciar o PC
+        EvaluateClamshell(notifyOsd: false, reapply: true);
         _hotkeyWindow = new HotkeyWindow(new Dictionary<HotkeyAction, Action>
         {
             [HotkeyAction.DisplayOff] = DisplayService.TurnOff,
@@ -295,6 +307,9 @@ internal sealed class TrayApp : ApplicationContext
         // Primeira procura 30 s depois de abrir (não disputa a partida); depois confere de hora em hora se já passou um dia.
         _updateTimer = new System.Threading.Timer(_ => StartUpdateCheck(), null, 30_000, 3_600_000);
         _activityMonitor = new SystemActivityMonitor(OnPlanChanged, OnActivityModeChanged);
+        _displaySyncDebouncer = new DisplaySyncDebouncer(SyncDisplayState, CanSyncDisplay);
+        SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
+        SystemEvents.PowerModeChanged += OnPowerModeChanged;
         _timer.Tick += (_, _) => OnTick();
         if (showPanel) ShowPanel();
         SyncBackgroundTimers();
@@ -390,6 +405,7 @@ internal sealed class TrayApp : ApplicationContext
             CheckBackgroundPreExpiry();
             ReapplyBackground();
         }
+        EvaluateClamshell(notifyOsd: true, reapply: true);
         RefreshPowerState(syncControls: true);
     }
 
@@ -411,6 +427,9 @@ internal sealed class TrayApp : ApplicationContext
         SyncBackgroundTimers();
         SyncSensorPolling();
 
+        if (current != SystemActivityMode.Active)
+            _displaySyncDebouncer.Cancel();
+
         if (current == SystemActivityMode.Suspended)
         {
             _history.Flush(SuspendFlushTimeoutMs);
@@ -422,9 +441,9 @@ internal sealed class TrayApp : ApplicationContext
             if (!ExpireBackgroundIfDue())
                 CheckBackgroundPreExpiry();
             SyncBackgroundExpiryTimer();
+            EvaluateClamshell(notifyOsd: true, reapply: true);
             RefreshPowerState(syncControls: true);
-            RunAutoRefreshRate();
-            RefreshDisplayState();
+            SyncDisplayState();
             _sensors.Wake();
         }
     }
@@ -458,7 +477,12 @@ internal sealed class TrayApp : ApplicationContext
             _settings = BackgroundMode.Disable(_settings, PowerService.WritePlan, PersistSettings, commit: PowerService.Commit);
         }
         catch (Exception ex) { ShowError($"Não consegui mudar o modo segundo plano: {ex.Message}"); }
-        finally { SyncBackgroundExpiryTimer(); }
+        finally
+        {
+            SyncBackgroundExpiryTimer();
+            // Se o modo tampa fechada continuar aplicável após desligar o modo segundo plano manual, reaplica 0 em AC.
+            EvaluateClamshell(notifyOsd: false, reapply: true);
+        }
     }
 
     /// <summary>Estende o prazo ativo somando <paramref name="extra"/> sem sobrescrever snapshots salvos.</summary>
@@ -550,24 +574,84 @@ internal sealed class TrayApp : ApplicationContext
         _background.Text = $"Modo segundo plano ({BackgroundMode.FormatRemaining(rem)})";
     }
 
+    private void RebuildProfileMenu()
+    {
+        foreach (var old in _profileItems.Values)
+        {
+            _menu.Items.Remove(old);
+            old.Dispose();
+        }
+        _profileItems.Clear();
+
+        int insertAt = _menu.Items.IndexOf(_profileStartSeparator) + 1;
+        if (insertAt <= 0) return;
+
+        var active = _modeState.State?.Mode;
+        foreach (var p in PowerService.AllModes(_settings.CustomProfiles))
+        {
+            var mode = p;
+            var item = new ToolStripMenuItem(mode.Name, null, (_, _) => ApplyMode(mode))
+            {
+                ToolTipText = mode.Description,
+                Checked = mode == active,
+            };
+            _profileItems[mode] = item;
+            _menu.Items.Insert(insertAt++, item);
+        }
+    }
+
+    private void SyncCustomProfiles()
+    {
+        RebuildProfileMenu();
+        _panel.SetCustomProfiles(_settings.CustomProfiles);
+        _quick.SetCustomProfiles(_settings.CustomProfiles);
+        if (_quick.Visible) PositionQuickPanel();
+    }
+
+    private string? SaveCustomProfile(string name, uint turbo, uint limit, string? replaceName)
+    {
+        var (nextSettings, savedMode, error) = PowerService.SaveCustomProfile(_settings, name, turbo, limit, replaceName);
+        if (error is not null || savedMode is null) return error;
+
+        if (!TrySaveSettings(nextSettings)) return "Não consegui salvar as configurações.";
+        SyncCustomProfiles();
+        SyncSettingsViews();
+        ApplyMode(savedMode);
+        return null;
+    }
+
+    private void DeleteCustomProfile(string name)
+    {
+        var (nextSettings, removed) = PowerService.DeleteCustomProfile(_settings, name);
+        if (!removed) return;
+
+        if (!TrySaveSettings(nextSettings)) return;
+        if (_auto.Wanted is { } wanted && string.Equals(wanted.Name, name, StringComparison.OrdinalIgnoreCase))
+            _auto.Reset();
+        SyncCustomProfiles();
+        SyncSettingsViews();
+        RefreshPowerState(syncControls: true);
+        UpdateIcon(force: true);
+    }
+
     private void ReapplySavedProfile()
     {
-        var saved = PowerService.ModeByName(_settings.Profile);
-        if (saved is null || PowerService.Current() == saved) return;
+        var saved = PowerService.ModeByName(_settings.Profile, _settings.CustomProfiles);
+        if (saved is null || PowerService.Current(_settings.CustomProfiles, _settings.Profile) == saved) return;
         try { PowerService.Apply(saved); }
         catch (Exception ex) { ShowError($"Não consegui reaplicar o perfil {saved.Name}: {ex.Message}"); }
     }
 
-    /// <summary>Retorna o próximo modo de energia no catálogo; envolve de Máximo para Economia e começa em Economia quando Personalizado.</summary>
-    internal static PowerMode NextPowerMode(PowerMode? current)
+    /// <summary>Retorna o próximo modo de energia no catálogo (incluindo perfis personalizados); envolve para Economia e começa em Economia quando Personalizado.</summary>
+    internal static PowerMode NextPowerMode(PowerMode? current, IEnumerable<CustomPowerProfile>? customProfiles = null)
     {
-        var modes = PowerService.Modes;
+        var modes = PowerService.AllModes(customProfiles);
         if (current is null) return modes[0];
         int index = Array.IndexOf(modes, current);
         if (index < 0)
         {
             for (int i = 0; i < modes.Length; i++)
-                if (modes[i].Name == current.Name) { index = i; break; }
+                if (string.Equals(modes[i].Name, current.Name, StringComparison.OrdinalIgnoreCase)) { index = i; break; }
         }
         return index < 0 ? modes[0] : modes[(index + 1) % modes.Length];
     }
@@ -575,23 +659,25 @@ internal sealed class TrayApp : ApplicationContext
     private void CyclePowerMode()
     {
         if (IsExiting || _panel.IsDisposed) return;
-        var current = _modeState.State is { } state ? state.Mode : PowerService.Current();
-        var next = NextPowerMode(current);
-        if (ApplyMode(next)) ShowModeHud(next);
-    }
-
-    private void ShowModeHud(PowerMode mode)
-    {
-        if (IsExiting || _modeHud.IsDisposed || !_settings.ShowModeOsd) return;
-        _modeToast.HideToast();
-        _modeHud.ShowMode(mode, Screen.FromPoint(Cursor.Position).WorkingArea);
+        var current = _modeState.State is { } state ? state.Mode : PowerService.Current(_settings.CustomProfiles, _settings.Profile);
+        var next = NextPowerMode(current, _settings.CustomProfiles);
+        if (ApplyMode(next)) ShowModeToast(next, isAuto: false);
     }
 
     private void ShowModeToast(PowerMode mode, bool isAuto)
     {
         if (IsExiting || _modeToast.IsDisposed || !_settings.ShowModeOsd) return;
-        _modeHud.HideHud();
-        _modeToast.ShowMode(mode.Name, isAuto);
+        _modeToast.ShowMode(mode.Name, isAuto, detail: isAuto ? null : mode.Description, accentColor: PillForm.ModeColor(mode));
+    }
+
+    private void ShowClamshellToast(ClamshellTransition transition)
+    {
+        if (IsExiting || _modeToast.IsDisposed || !_settings.ShowModeOsd) return;
+        if (transition == ClamshellTransition.None) return;
+        string subtitle = transition == ClamshellTransition.Activated
+            ? "Automático · ativo"
+            : "Automático · restaurado";
+        _modeToast.ShowMessage("Tampa fechada", subtitle);
     }
 
     private bool ApplyMode(PowerMode mode) => Apply(mode.Name, () => PowerService.Apply(mode), mode.Name);
@@ -617,39 +703,147 @@ internal sealed class TrayApp : ApplicationContext
         return ok;
     }
 
+    /// <summary>Executa a transição de configurações com commit condicionado à persistência e rollback de atalhos em falha.</summary>
+    internal static string? ChangeSettingsCore(
+        Settings previous,
+        Func<Settings, Settings> edit,
+        Func<HotkeyAction, string?, bool> registerHotkey,
+        Func<HotkeyAction, bool> isHotkeyRegistered,
+        IDictionary<HotkeyAction, HotkeySlotState> hotkeyStates,
+        bool installing,
+        UpdateInfo? currentUpdate,
+        UpdateUiState currentUpdateState,
+        Func<Settings, bool> trySave,
+        Action<Settings, UpdateInfo?, UpdateUiState, bool> commitRuntime,
+        Action<Settings, bool> applyPostSave,
+        Action syncViews,
+        HotkeyAction? retryHotkey = null)
+    {
+        var next = edit(previous);
+        var (resolved, error) = ReconcileHotkeys(previous, next, registerHotkey, isHotkeyRegistered, retryHotkey, hotkeyStates);
+        next = resolved;
+        var updateChange = PrepareUpdateSettingsChange(previous, next, installing, currentUpdate, currentUpdateState);
+        next = updateChange.AdjustedNext;
+
+        if (!trySave(next))
+        {
+            RollbackHotkeys(previous, resolved, registerHotkey, isHotkeyRegistered, hotkeyStates);
+            syncViews();
+            const string saveFailed = "Não consegui salvar as configurações.";
+            return string.IsNullOrWhiteSpace(error) ? saveFailed : $"{error} {saveFailed}";
+        }
+
+        bool invalidateUpdate = next.CheckUpdates != previous.CheckUpdates || next.UpdateBeta != previous.UpdateBeta;
+        commitRuntime(next, updateChange.NextUpdate, updateChange.NextUiState, invalidateUpdate);
+        syncViews();
+        applyPostSave(next, updateChange.TriggerCheck);
+        return error;
+    }
+
     /// <summary>Única porta para mudar configurações (aba Configurações e menu da bandeja). Devolve o erro para mostrar, ou null.</summary>
     private string? ChangeSettings(Func<Settings, Settings> edit, HotkeyAction? retryHotkey = null)
     {
         var previous = _settings;
-        var next = edit(previous);
-        var (resolved, error) = ReconcileHotkeys(previous, next, _hotkeyWindow.Register, _hotkeyWindow.IsRegistered, retryHotkey, _hotkeyStates);
-        next = resolved;
-        if (next.AlertCelsius != previous.AlertCelsius || next.AlertSeconds != previous.AlertSeconds)
-            _alert = new TempAlert(next.AlertCelsius, TimeSpan.FromSeconds(next.AlertSeconds));
-        if (next.CheckUpdates != previous.CheckUpdates || next.UpdateBeta != previous.UpdateBeta)
-            InvalidateUpdateCheck();
-        var updateChange = PrepareUpdateSettingsChange(previous, next, _installing, _update, _updateState);
-        next = updateChange.AdjustedNext;
-        _update = updateChange.NextUpdate;
-        _updateState = updateChange.NextUiState;
-        TrySaveSettings(next);
-        if (!next.ShowModeOsd)
+        return ChangeSettingsCore(
+            previous,
+            edit,
+            _hotkeyWindow.Register,
+            _hotkeyWindow.IsRegistered,
+            _hotkeyStates,
+            _installing,
+            _update,
+            _updateState,
+            TrySaveSettings,
+            commitRuntime: (committed, nextUpdate, nextUpdateState, invalidateUpdate) =>
+            {
+                if (committed.AlertCelsius != previous.AlertCelsius || committed.AlertSeconds != previous.AlertSeconds)
+                    _alert = new TempAlert(committed.AlertCelsius, TimeSpan.FromSeconds(committed.AlertSeconds));
+                if (invalidateUpdate)
+                    InvalidateUpdateCheck();
+                _update = nextUpdate;
+                _updateState = nextUpdateState;
+            },
+            applyPostSave: (committed, triggerUpdateCheck) =>
+            {
+                if (!committed.ShowModeOsd)
+                    _modeToast.HideToast();
+                SyncBackgroundTimers();
+                UpdatePillVisibility();
+                SyncSensorPolling();
+                if (committed.AutoRefreshRate != previous.AutoRefreshRate)
+                {
+                    if (ActivityMode == SystemActivityMode.Active) SyncDisplayState();
+                    else if (!committed.AutoRefreshRate) _auto.ResetRefreshRate();
+                }
+                if (committed.AutoClamshell != previous.AutoClamshell)
+                    EvaluateClamshell(notifyOsd: true, reportError: true);
+                if (triggerUpdateCheck) StartUpdateCheck(manual: false, supersede: true);
+            },
+            syncViews: SyncSettingsViews,
+            retryHotkey: retryHotkey);
+    }
+
+    private void OnHotkeyCaptureChanged(bool capturing)
+    {
+        if (_hotkeyWindow is null) return;
+        var failed = _hotkeyWindow.SetCaptureSuspended(capturing);
+        if (ApplyCaptureResumeFailures(failed, _hotkeyStates))
+            SyncSettingsViews();
+    }
+
+    /// <summary>Marca como conflito os atalhos que falharam ao ser re-registrados após encerrar a captura.</summary>
+    internal static bool ApplyCaptureResumeFailures(
+        IReadOnlyList<(HotkeyAction Action, string Text)> failed,
+        IDictionary<HotkeyAction, HotkeySlotState> slotStates)
+    {
+        if (failed.Count == 0) return false;
+        foreach (var (action, text) in failed)
+            slotStates[action] = HotkeySlotState.Conflict($"Não consegui registrar {text} (já em uso por outro programa).");
+        return true;
+    }
+
+    /// <summary>Restaura os atalhos anteriores no sistema operacional e sincroniza o estado dos slots após falha de gravação.</summary>
+    private static void RollbackHotkeys(
+        Settings previous,
+        Settings resolved,
+        Func<HotkeyAction, string?, bool> register,
+        Func<HotkeyAction, bool> isRegistered,
+        IDictionary<HotkeyAction, HotkeySlotState> slotStates)
+    {
+        var rollbackBase = resolved;
+        foreach (var slot in HotkeySlots)
         {
-            _modeToast.HideToast();
-            _modeHud.HideHud();
+            string prevText = slot.Get(previous) ?? "";
+            string resText = slot.Get(resolved) ?? "";
+            if (prevText != resText)
+            {
+                register(slot.Action, "");
+                rollbackBase = slot.Set(rollbackBase, "");
+            }
         }
-        SyncBackgroundTimers();
-        UpdatePillVisibility();
-        SyncSensorPolling();
-        SyncSettingsViews();
-        if (next.AutoRefreshRate != previous.AutoRefreshRate)
+
+        ReconcileHotkeys(rollbackBase, previous, register, isRegistered, retryAction: null, slotStates);
+
+        foreach (var slot in HotkeySlots)
         {
-            if (ActivityMode == SystemActivityMode.Active) RunAutoRefreshRate();
-            else if (!next.AutoRefreshRate) _auto.ResetRefreshRate();
-            RefreshDisplayState();
+            string prevText = slot.Get(previous) ?? "";
+            if (string.IsNullOrWhiteSpace(prevText))
+            {
+                slotStates[slot.Action] = HotkeySlotState.Disabled();
+            }
+            else if (isRegistered(slot.Action))
+            {
+                slotStates[slot.Action] = HotkeySlotState.Active();
+            }
+            else if (!HotkeyService.TryParse(prevText, out _, out _, out string? parseError))
+            {
+                slotStates[slot.Action] = HotkeySlotState.Invalid(parseError!);
+            }
+            else if (!slotStates.TryGetValue(slot.Action, out var existing) || !existing.IsError)
+            {
+                slotStates[slot.Action] = HotkeySlotState.Conflict($"Não consegui registrar {prevText} (já em uso por outro programa).");
+            }
         }
-        if (updateChange.TriggerCheck) StartUpdateCheck(manual: false, supersede: true);
-        return error;
     }
 
     private void SyncBackgroundTimers()
@@ -723,6 +917,8 @@ internal sealed class TrayApp : ApplicationContext
         _autoCoolItem.Checked = _settings.AutoCool;
         _autoModeItem.Checked = _settings.Auto is { Enabled: true };
         _autoRefreshRateItem.Checked = _settings.AutoRefreshRate;
+        _autoClamshellItem.Checked = _settings.AutoClamshell;
+        UpdateClamshellMenuText();
         if (_updateItem is not null) ShowUpdate(); // ligar/desligar a procura esconde ou mostra o aviso na hora
         _autoCoolItem.Text = $"Trocar para Frio acima de {_settings.AlertCelsius:0} °C";
         _autoCoolItem.ToolTipText = $"Quando passar de {_settings.AlertCelsius:0} °C por {_settings.AlertSeconds} s, desliga o turbo sozinho.";
@@ -789,7 +985,7 @@ internal sealed class TrayApp : ApplicationContext
     {
         _tickScheduler.MarkPowerRefreshed(Environment.TickCount64);
         RefreshPowerStateCore(
-            PowerService.ReadCurrentState,
+            () => PowerService.ReadCurrentState(_settings.CustomProfiles, _settings.Profile),
             power =>
             {
                 bool recovered = _powerReadFailed;
@@ -1251,7 +1447,7 @@ internal sealed class TrayApp : ApplicationContext
             bool onAc = SystemInformation.PowerStatus.PowerLineStatus != PowerLineStatus.Offline;
             bool hot = _settings.AutoCool && _alert.Active;
             var before = _auto.Wanted;
-            var mode = _auto.Decide(_settings.Auto, onAc, hot, _running);
+            var mode = _auto.Decide(_settings.Auto, onAc, hot, _running, _settings.CustomProfiles);
             if (mode is not null && _modeState.State?.Mode != mode)
             {
                 if (ApplyMode(mode)) ShowModeToast(mode, isAuto: true);
@@ -1271,10 +1467,81 @@ internal sealed class TrayApp : ApplicationContext
         return rates.CurrentHz == expectedHz;
     }
 
+    private bool CanSyncDisplay() => !IsExiting && !_panel.IsDisposed && ActivityMode == SystemActivityMode.Active;
+
+    /// <summary>Evento do Windows disparado fora da thread da interface ao conectar/desconectar monitores ou mudar resolução/taxa.</summary>
+    private void OnDisplaySettingsChanged(object? sender, EventArgs e)
+    {
+        if (IsExiting) return;
+        PostToUi(_displaySyncDebouncer.Schedule);
+        ScheduleClamshellEvaluation();
+    }
+
+    /// <summary>Sincroniza o estado do monitor principal após eventos de tela (com debounce) ou retomada da sessão.</summary>
+    private void SyncDisplayState() => SyncDisplayStateCore(
+        canRun: CanSyncDisplay(),
+        autoEnabled: _settings.AutoRefreshRate,
+        onAc: SystemInformation.PowerStatus.PowerLineStatus != PowerLineStatus.Offline,
+        auto: _auto,
+        queryPrimary: DisplayService.QueryPrimary,
+        setRefreshRate: DisplayService.SetRefreshRate,
+        updateViews: ApplyDisplayViews,
+        onError: ShowError,
+        onTopologyObserved: key => { if (key is not null) _lastDisplayTopology = key; });
+
+    /// <summary>
+    /// Núcleo testável da sincronização de tela: lê o monitor principal, reavalia <see cref="AutoMode.DecideRefreshRate"/>
+    /// com a topologia atual, aplica a taxa quando necessário e sempre atualiza as views abertas.
+    /// </summary>
+    internal static void SyncDisplayStateCore(
+        bool canRun,
+        bool autoEnabled,
+        bool onAc,
+        AutoMode auto,
+        Func<RefreshRateInfo?> queryPrimary,
+        Func<int, RefreshRateChangeResult> setRefreshRate,
+        Action<RefreshRateInfo?, bool> updateViews,
+        Action<string>? onError = null,
+        Action<string?>? onTopologyObserved = null)
+    {
+        if (!canRun) return;
+
+        var info = queryPrimary();
+        if (info is null)
+        {
+            if (!autoEnabled) auto.ResetRefreshRate();
+            updateViews(null, false);
+            return;
+        }
+
+        onTopologyObserved?.Invoke(info.Value.TopologyKey);
+
+        if (!autoEnabled)
+        {
+            auto.ResetRefreshRate();
+            updateViews(info, false);
+            return;
+        }
+
+        var target = auto.DecideRefreshRate(enabled: true, onAc, info.Value.TopologyKey);
+        if (target is not null && AutoMode.ResolveRefreshRate(target.Value, info) is { } targetHz)
+        {
+            var result = setRefreshRate(targetHz);
+            if (!result.Succeeded && result.Error is not null)
+                onError?.Invoke(result.Error);
+            info = queryPrimary();
+            if (info is { TopologyKey: not null })
+                onTopologyObserved?.Invoke(info.Value.TopologyKey);
+        }
+
+        bool autoActive = ShouldShowRefreshRateAuto(autoEnabled: true, auto.WantedRefreshRate, info);
+        updateViews(info, autoActive);
+    }
+
     /// <summary>Aplica a troca automática de taxa de atualização (60 Hz na bateria, máxima na tomada) apenas com a tela ativa.</summary>
     private void RunAutoRefreshRate()
     {
-        if (ActivityMode != SystemActivityMode.Active) return;
+        if (!CanSyncDisplay()) return;
         if (!_settings.AutoRefreshRate)
         {
             if (_auto.ResetRefreshRate()) RefreshDisplayState();
@@ -1283,7 +1550,7 @@ internal sealed class TrayApp : ApplicationContext
 
         bool onAc = SystemInformation.PowerStatus.PowerLineStatus != PowerLineStatus.Offline;
         var before = _auto.WantedRefreshRate;
-        var target = _auto.DecideRefreshRate(enabled: true, onAc);
+        var target = _auto.DecideRefreshRate(enabled: true, onAc, _lastDisplayTopology);
         if (target is null)
         {
             if (_auto.WantedRefreshRate != before) RefreshDisplayState();
@@ -1291,6 +1558,11 @@ internal sealed class TrayApp : ApplicationContext
         }
 
         var info = DisplayService.QueryPrimary();
+        if (info is { TopologyKey: { } realKey } && !string.Equals(realKey, _lastDisplayTopology, StringComparison.OrdinalIgnoreCase))
+        {
+            _lastDisplayTopology = realKey;
+            _auto.DecideRefreshRate(enabled: true, onAc, realKey);
+        }
         if (AutoMode.ResolveRefreshRate(target.Value, info) is not { } targetHz)
         {
             UpdateDisplayViews(info);
@@ -1320,13 +1592,118 @@ internal sealed class TrayApp : ApplicationContext
         RefreshDisplayState();
     }
 
-    private void RefreshDisplayState() => UpdateDisplayViews(DisplayService.QueryPrimary());
-
-    private void UpdateDisplayViews(RefreshRateInfo? info)
+    private void RefreshDisplayState()
     {
-        bool autoActive = ShouldShowRefreshRateAuto(_settings.AutoRefreshRate, _auto.WantedRefreshRate, info);
+        var info = DisplayService.QueryPrimary();
+        if (info is { TopologyKey: { } key })
+            _lastDisplayTopology = key;
+        UpdateDisplayViews(info);
+        UpdateClamshellViews();
+    }
+
+    private void UpdateDisplayViews(RefreshRateInfo? info) =>
+        ApplyDisplayViews(info, ShouldShowRefreshRateAuto(_settings.AutoRefreshRate, _auto.WantedRefreshRate, info));
+
+    private void ApplyDisplayViews(RefreshRateInfo? info, bool autoActive)
+    {
         _quick.SetRefreshRate(info, autoActive);
         _settingsPage.ShowRefreshRate(info);
+    }
+
+    private static bool IsOnAcPower() => SystemInformation.PowerStatus.PowerLineStatus != PowerLineStatus.Offline;
+
+    private void OnPowerModeChanged(object? sender, PowerModeChangedEventArgs e)
+    {
+        if (e.Mode is PowerModes.StatusChange or PowerModes.Resume)
+            ScheduleClamshellEvaluation();
+    }
+
+    private void ScheduleClamshellEvaluation()
+    {
+        if (IsExiting) return;
+        try { _clamshellDebounceTimer.Change(ClamshellDebounceMs, Timeout.Infinite); }
+        catch (ObjectDisposedException) { }
+    }
+
+    private void OnClamshellDebounceTimer()
+    {
+        if (IsExiting) return;
+        PostToUi(() =>
+        {
+            if (IsExiting || _panel.IsDisposed) return;
+            EvaluateClamshell(notifyOsd: true);
+            if (ActivityMode == SystemActivityMode.Active)
+            {
+                RunAutoRefreshRate();
+                RefreshDisplayState();
+            }
+        });
+    }
+
+    /// <summary>Concilia o modo tampa fechada automático com o estado atual de tomada (AC) e monitor externo.</summary>
+    private void EvaluateClamshell(bool notifyOsd, bool reapply = false, bool reportError = false)
+    {
+        if (IsExiting || _panel.IsDisposed) return;
+        bool onAc = IsOnAcPower();
+        bool hasExternal = DisplayService.HasExternalDisplay();
+        ClamshellTransition transition = ClamshellTransition.None;
+
+        if (_settings.AutoClamshell || ClamshellMode.IsActive(_settings))
+        {
+            try
+            {
+                var result = ClamshellMode.Reconcile(
+                    _settings,
+                    onAc,
+                    hasExternal,
+                    PowerService.ActivePlan(),
+                    PowerService.ReadPlanAc,
+                    PowerService.WritePlanAc,
+                    PersistSettings,
+                    PowerService.Commit,
+                    reapply: reapply);
+                _settings = result.Settings;
+                transition = result.Transition;
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine(ex);
+                if (reportError)
+                    ShowError($"Não consegui ajustar o modo tampa fechada automático: {ex.Message}");
+            }
+        }
+
+        UpdateClamshellViews(onAc, hasExternal);
+        if (notifyOsd && transition != ClamshellTransition.None)
+            ShowClamshellToast(transition);
+    }
+
+    private void RestoreClamshellOnExit()
+    {
+        if (!ClamshellMode.IsActive(_settings)) return;
+        try
+        {
+            var result = ClamshellMode.Deactivate(_settings, PowerService.WritePlanAc, PersistSettings, PowerService.Commit);
+            _settings = result.Settings;
+        }
+        catch (Exception ex) { Debug.WriteLine(ex); }
+    }
+
+    private void UpdateClamshellMenuText()
+    {
+        if (_autoClamshellItem is null) return;
+        _autoClamshellItem.Text = ClamshellMode.IsActive(_settings)
+            ? "Tampa fechada automática (ativo)"
+            : "Tampa fechada automática";
+    }
+
+    private void UpdateClamshellViews(bool? onAc = null, bool? hasExternal = null)
+    {
+        bool ac = onAc ?? IsOnAcPower();
+        bool external = hasExternal ?? DisplayService.HasExternalDisplay();
+        bool active = ClamshellMode.IsActive(_settings);
+        UpdateClamshellMenuText();
+        _settingsPage.ShowClamshellStatus(new ClamshellStatus(_settings.AutoClamshell, ac, external, active));
     }
 
     /// <summary>Pílula visível se o usuário quer e nenhum app em tela cheia (jogo, vídeo, apresentação) está na frente.</summary>
@@ -1635,16 +2012,20 @@ internal sealed class TrayApp : ApplicationContext
         }
 
         _shutdown.Cancel();
+        SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
+        SystemEvents.PowerModeChanged -= OnPowerModeChanged;
         InvalidateUpdateCheck();
+        _displaySyncDebouncer.Dispose();
         _timer.Stop();
         _timer.Dispose();
         _sensors.SnapshotUpdated -= OnSensorSnapshot;
         _sensors.Dispose(); // encerra a thread de sensores antes de dar Flush no histórico
         var drainSw = Stopwatch.StartNew();
         bool timersDrained = BackgroundTimers.DrainAll(
-            timers: [_processTimer, _updateTimer, _backgroundExpiryTimer],
+            timers: [_processTimer, _updateTimer, _backgroundExpiryTimer, _clamshellDebounceTimer],
             waitHandles: [_openPanelWait],
             totalTimeoutMs: BackgroundTimers.ShutdownDrainTimeoutMs);
+        RestoreClamshellOnExit();
         int remainingMs = (int)Math.Max(0, BackgroundTimers.ShutdownDrainTimeoutMs - drainSw.ElapsedMilliseconds);
         bool updateCheckDrained = WaitTask(Volatile.Read(ref _updateCheckTask), remainingMs);
         remainingMs = (int)Math.Max(0, BackgroundTimers.ShutdownDrainTimeoutMs - drainSw.ElapsedMilliseconds);
@@ -1660,7 +2041,6 @@ internal sealed class TrayApp : ApplicationContext
         _panel.Dispose();
         _quick.VisibleChanged -= OnQuickVisibilityChanged;
         _quick.Dispose();
-        _modeHud.Dispose();
         _modeToast.Dispose();
         _flyout.ActivityChanged -= SyncSensorPolling;
         _flyout.Dispose();
@@ -1926,12 +2306,19 @@ internal sealed class TrayApp : ApplicationContext
     {
         private const int WM_HOTKEY = 0x0312;
         private readonly IReadOnlyDictionary<HotkeyAction, Action> _handlers;
+        private readonly Func<IntPtr, int, string?, bool> _osRegister;
+        private readonly Action<IntPtr, int> _osUnregister;
         private readonly Dictionary<HotkeyAction, string> _registered = [];
         private bool _captureSuspended;
 
-        public HotkeyWindow(IReadOnlyDictionary<HotkeyAction, Action> handlers)
+        public HotkeyWindow(
+            IReadOnlyDictionary<HotkeyAction, Action> handlers,
+            Func<IntPtr, int, string?, bool>? osRegister = null,
+            Action<IntPtr, int>? osUnregister = null)
         {
             _handlers = handlers;
+            _osRegister = osRegister ?? HotkeyService.Register;
+            _osUnregister = osUnregister ?? HotkeyService.Unregister;
             CreateHandle(new CreateParams());
         }
 
@@ -1941,36 +2328,40 @@ internal sealed class TrayApp : ApplicationContext
         /// <summary>Indica se os atalhos globais estão temporariamente suspensos durante a captura de teclas.</summary>
         public bool IsCaptureSuspended => _captureSuspended;
 
-        /// <summary>Suspende ou retoma os atalhos globais no sistema operacional durante a captura em Configurações.</summary>
-        public void SetCaptureSuspended(bool suspended)
+        /// <summary>Suspende ou retoma os atalhos globais no sistema operacional durante a captura em Configurações. Retorna os atalhos que falharam ao retomar.</summary>
+        public IReadOnlyList<(HotkeyAction Action, string Text)> SetCaptureSuspended(bool suspended)
         {
-            if (_captureSuspended == suspended) return;
+            if (_captureSuspended == suspended) return [];
             _captureSuspended = suspended;
             if (suspended)
             {
                 foreach (var action in _registered.Keys)
-                    HotkeyService.Unregister(Handle, (int)action);
+                    _osUnregister(Handle, (int)action);
+                return [];
             }
-            else
+
+            List<(HotkeyAction Action, string Text)> failed = [];
+            foreach (var (action, text) in _registered.ToArray())
             {
-                foreach (var (action, text) in _registered.ToArray())
+                if (!_osRegister(Handle, (int)action, text))
                 {
-                    if (!HotkeyService.Register(Handle, (int)action, text))
-                        _registered.Remove(action);
+                    _registered.Remove(action);
+                    failed.Add((action, text));
                 }
             }
+            return failed;
         }
 
         /// <summary>Troca o atalho de uma ação (solta o anterior). Vazio só solta e conta como sucesso.</summary>
         public bool Register(HotkeyAction action, string? text)
         {
             if (_registered.Remove(action) && !_captureSuspended)
-                HotkeyService.Unregister(Handle, (int)action);
+                _osUnregister(Handle, (int)action);
             if (string.IsNullOrWhiteSpace(text)) return true;
-            if (!HotkeyService.Register(Handle, (int)action, text)) return false;
+            if (!_osRegister(Handle, (int)action, text)) return false;
             _registered[action] = text;
             if (_captureSuspended)
-                HotkeyService.Unregister(Handle, (int)action);
+                _osUnregister(Handle, (int)action);
             return true;
         }
 
@@ -1986,10 +2377,66 @@ internal sealed class TrayApp : ApplicationContext
             if (!_captureSuspended)
             {
                 foreach (var action in _registered.Keys)
-                    HotkeyService.Unregister(Handle, (int)action);
+                    _osUnregister(Handle, (int)action);
             }
             _registered.Clear();
             DestroyHandle();
         }
+    }
+}
+
+/// <summary>
+/// Agrupa rajadas de <see cref="SystemEvents.DisplaySettingsChanged"/> numa única sincronização após um pequeno intervalo,
+/// respeitando o estado de atividade/encerramento e descartando o timer com segurança ao sair.
+/// </summary>
+internal sealed class DisplaySyncDebouncer : IDisposable
+{
+    internal const int DefaultDelayMs = 250;
+
+    private readonly System.Windows.Forms.Timer _timer;
+    private readonly Action _onElapsed;
+    private readonly Func<bool> _canRun;
+    private bool _disposed;
+
+    public DisplaySyncDebouncer(Action onElapsed, Func<bool> canRun, int delayMs = DefaultDelayMs)
+    {
+        _onElapsed = onElapsed;
+        _canRun = canRun;
+        _timer = new System.Windows.Forms.Timer { Interval = Math.Max(1, delayMs) };
+        _timer.Tick += OnTick;
+    }
+
+    public bool IsPending => !_disposed && _timer.Enabled;
+
+    public void Schedule()
+    {
+        if (_disposed || !_canRun()) return;
+        _timer.Stop();
+        _timer.Start();
+    }
+
+    public void Cancel()
+    {
+        if (_disposed) return;
+        _timer.Stop();
+    }
+
+    internal void FlushForTest() => OnTick(this, EventArgs.Empty);
+
+    private void OnTick(object? sender, EventArgs e)
+    {
+        if (_disposed) return;
+        _timer.Stop();
+        if (!_canRun()) return;
+        _onElapsed();
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        _timer.Tick -= OnTick;
+        _timer.Stop();
+        _timer.Dispose();
     }
 }

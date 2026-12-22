@@ -1,3 +1,5 @@
+using System.Drawing.Drawing2D;
+
 namespace ThermoBook;
 
 /// <summary>
@@ -14,11 +16,18 @@ internal sealed class ModeToastForm : FloatingForm
     private const int WmNcHitTest = 0x84;
     private const nint HtTransparent = -1;
     private const string AutoSubtitle = "Automático";
+    private const int MaxWidthLogical = 360;
+    private const int MinWidthLogical = 160;
+    private const int MarginLogical = 16;
 
     private const TextFormatFlags MeasureFlags =
         TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix;
-    private const TextFormatFlags DrawFlags =
+    private const TextFormatFlags TitleCenteredFlags =
         MeasureFlags | TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter;
+    private const TextFormatFlags SubtitleFlags =
+        TextFormatFlags.NoPadding | TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix;
+    private const TextFormatFlags SubtitleDrawFlags =
+        SubtitleFlags | TextFormatFlags.HorizontalCenter;
 
     private readonly System.Windows.Forms.Timer _hideTimer = new();
     private float _scale = 1f;
@@ -26,6 +35,9 @@ internal sealed class ModeToastForm : FloatingForm
     private Font? _subtitleFont;
     private string _modeName = "";
     private bool _isAuto;
+    private string? _detail;
+    private Color? _accentColor;
+    private Rectangle _lastWorkArea;
 
     public ModeToastForm() : this(DefaultDurationMs) { }
 
@@ -47,7 +59,10 @@ internal sealed class ModeToastForm : FloatingForm
     protected override Color? BorderColor => Theme.Border;
 
     internal string ModeName => _modeName;
+    internal string? Subtitle => CurrentSubtitle();
     internal bool IsAuto => _isAuto;
+    internal string? Detail => _detail;
+    internal Color? AccentColor => _accentColor;
     internal int DismissIntervalMs => _hideTimer.Interval;
     internal bool IsDismissTimerRunning => _hideTimer.Enabled;
     internal int TimerRestartCount { get; private set; }
@@ -64,28 +79,56 @@ internal sealed class ModeToastForm : FloatingForm
     }
 
     /// <summary>Exibe ou atualiza o aviso com o modo ativo no monitor atual e reinicia o temporizador de 2 s.</summary>
-    public void ShowMode(string modeName, bool isAuto = false)
+    public void ShowMode(string modeName, bool isAuto = false, string? detail = null, Color? accentColor = null) =>
+        ShowMode(modeName, isAuto, detail, accentColor, workArea: null);
+
+    internal void ShowMode(string modeName, bool isAuto, string? detail, Color? accentColor, Rectangle? workArea)
     {
         if (IsDisposed || Disposing || string.IsNullOrWhiteSpace(modeName)) return;
 
-        _modeName = modeName.Trim();
-        _isAuto = isAuto;
-        string label = isAuto ? $"Modo {_modeName}, automático" : $"Modo {_modeName}";
-        Text = label;
-        AccessibleName = label;
+        string trimmed = modeName.Trim();
+        string? trimmedDetail = string.IsNullOrWhiteSpace(detail) ? null : detail.Trim();
+        string label = isAuto ? $"Modo {trimmed}, automático" : $"Modo {trimmed}";
+        if (!string.IsNullOrEmpty(trimmedDetail))
+            label = $"{label}. {trimmedDetail}";
+        ShowCore(trimmed, isAuto, trimmedDetail, accentColor, label, workArea);
+    }
 
-        var area = Screen.FromPoint(Cursor.Position).WorkingArea;
-        UpdateLayout(DeviceDpi / 96f);
+    /// <summary>Exibe ou atualiza um aviso temporário com título e subtítulo opcional (ex.: modo tampa fechada).</summary>
+    public void ShowMessage(string title, string? subtitle = null) =>
+        ShowMessage(title, subtitle, workArea: null);
+
+    internal void ShowMessage(string title, string? subtitle, Rectangle? workArea)
+    {
+        if (IsDisposed || Disposing || string.IsNullOrWhiteSpace(title)) return;
+
+        string trimmedTitle = title.Trim();
+        string? trimmedSubtitle = string.IsNullOrWhiteSpace(subtitle) ? null : subtitle.Trim();
+        string label = trimmedSubtitle is not null ? $"{trimmedTitle}, {trimmedSubtitle}" : trimmedTitle;
+        ShowCore(trimmedTitle, isAuto: false, detail: trimmedSubtitle, accentColor: null, label, workArea);
+    }
+
+    private void ShowCore(string title, bool isAuto, string? detail, Color? accentColor, string accessibleLabel, Rectangle? workArea)
+    {
+        _modeName = title;
+        _isAuto = isAuto;
+        _detail = detail;
+        _accentColor = accentColor;
+        Text = accessibleLabel;
+        AccessibleName = accessibleLabel;
+
+        var area = workArea ?? Screen.FromPoint(Cursor.Position).WorkingArea;
+        _lastWorkArea = area;
+        UpdateLayout(DeviceDpi / 96f, area);
         Location = FlyoutPlacement.PlaceCentered(Size, area);
 
         if (!Visible)
-        {
             Show();
-            float shownScale = DeviceDpi / 96f;
-            if (shownScale != _scale)
-                UpdateLayout(shownScale);
-            Location = FlyoutPlacement.PlaceCentered(Size, area);
-        }
+
+        float shownScale = DeviceDpi / 96f;
+        if (shownScale != _scale)
+            UpdateLayout(shownScale, area);
+        Location = FlyoutPlacement.PlaceCentered(Size, area);
 
         Invalidate();
         _hideTimer.Stop();
@@ -110,6 +153,10 @@ internal sealed class ModeToastForm : FloatingForm
         if (Visible) Hide();
     }
 
+    private string? CurrentSubtitle() => _isAuto
+        ? (string.IsNullOrEmpty(_detail) ? AutoSubtitle : $"{AutoSubtitle} · {_detail}")
+        : _detail;
+
     private void EnsureFonts(float scale)
     {
         if (_titleFont is not null && _subtitleFont is not null && _scale == scale) return;
@@ -128,28 +175,40 @@ internal sealed class ModeToastForm : FloatingForm
         prevSubtitle?.Dispose();
     }
 
-    private void UpdateLayout(float scale)
+    private void UpdateLayout(float scale, Rectangle workArea)
     {
         EnsureFonts(scale);
 
         int padX = (int)Math.Round(24 * _scale);
         int padY = (int)Math.Round(14 * _scale);
-        int minWidth = (int)Math.Round(160 * _scale);
         int gap = (int)Math.Round(4 * _scale);
+        int sideMargin = (int)Math.Round(MarginLogical * _scale);
+        int dotSize = (int)Math.Round(10 * _scale);
+        int dotGap = (int)Math.Round(8 * _scale);
+        bool hasDot = _accentColor.HasValue;
+        int dotPrefix = hasDot ? dotSize + dotGap : 0;
 
-        var titleSize = TextRenderer.MeasureText(_modeName, _titleFont!, Size.Empty, MeasureFlags);
-        int contentWidth = titleSize.Width;
-        int contentHeight = titleSize.Height;
+        int maxWidth = workArea.Width > 0
+            ? Math.Max(120, Math.Min((int)Math.Round(MaxWidthLogical * _scale), workArea.Width - 2 * sideMargin))
+            : (int)Math.Round(MaxWidthLogical * _scale);
+        int minWidth = Math.Min(maxWidth, (int)Math.Round(MinWidthLogical * _scale));
+        int maxContentWidth = Math.Max(60, maxWidth - 2 * padX);
+        int maxTitleWidth = Math.Max(40, maxContentWidth - dotPrefix);
 
-        if (_isAuto)
+        var titleSize = TextRenderer.MeasureText(_modeName, _titleFont!, new Size(maxTitleWidth, int.MaxValue), MeasureFlags);
+        int contentWidth = dotPrefix + Math.Min(titleSize.Width, maxTitleWidth);
+        int contentHeight = Math.Max(titleSize.Height, hasDot ? dotSize : 0);
+
+        string? subtitle = CurrentSubtitle();
+        if (!string.IsNullOrEmpty(subtitle))
         {
-            var subSize = TextRenderer.MeasureText(AutoSubtitle, _subtitleFont!, Size.Empty, MeasureFlags);
-            contentWidth = Math.Max(contentWidth, subSize.Width);
+            var subSize = TextRenderer.MeasureText(subtitle, _subtitleFont!, new Size(maxContentWidth, int.MaxValue), SubtitleFlags);
+            contentWidth = Math.Max(contentWidth, Math.Min(subSize.Width, maxContentWidth));
             contentHeight += gap + subSize.Height;
         }
 
         ClientSize = new Size(
-            Math.Max(minWidth, contentWidth + 2 * padX),
+            Math.Clamp(contentWidth + 2 * padX, minWidth, maxWidth),
             contentHeight + 2 * padY);
     }
 
@@ -157,12 +216,13 @@ internal sealed class ModeToastForm : FloatingForm
     {
         base.OnDpiChanged(e);
         if (IsDisposed || Disposing) return;
-        UpdateLayout(e.DeviceDpiNew / 96f);
+        var area = Visible
+            ? Screen.FromPoint(Cursor.Position).WorkingArea
+            : (_lastWorkArea.Width > 0 && _lastWorkArea.Height > 0 ? _lastWorkArea : Screen.FromPoint(Cursor.Position).WorkingArea);
+        _lastWorkArea = area;
+        UpdateLayout(e.DeviceDpiNew / 96f, area);
         if (Visible)
-        {
-            var area = Screen.FromPoint(Cursor.Position).WorkingArea;
             Location = FlyoutPlacement.PlaceCentered(Size, area);
-        }
         Invalidate();
     }
 
@@ -183,23 +243,63 @@ internal sealed class ModeToastForm : FloatingForm
         int padY = (int)Math.Round(14 * _scale);
         int gap = (int)Math.Round(4 * _scale);
         int innerWidth = Math.Max(0, ClientSize.Width - 2 * padX);
+        int dotSize = (int)Math.Round(10 * _scale);
+        int dotGap = (int)Math.Round(8 * _scale);
+        bool hasDot = _accentColor.HasValue;
+        int dotPrefix = hasDot ? dotSize + dotGap : 0;
+
         int titleHeight = _titleFont!.Height;
+        int titleRowHeight = Math.Max(titleHeight, hasDot ? dotSize : 0);
+        string? subtitle = CurrentSubtitle();
 
-        if (_isAuto)
+        int top;
+        if (!string.IsNullOrEmpty(subtitle))
         {
-            int subHeight = _subtitleFont!.Height;
-            int totalHeight = titleHeight + gap + subHeight;
-            int top = Math.Max(padY, (ClientSize.Height - totalHeight) / 2);
+            var subSize = TextRenderer.MeasureText(subtitle, _subtitleFont!, new Size(Math.Max(1, innerWidth), int.MaxValue), SubtitleFlags);
+            int totalHeight = titleRowHeight + gap + subSize.Height;
+            top = Math.Max(padY, (ClientSize.Height - totalHeight) / 2);
 
-            var titleRect = new Rectangle(padX, top, innerWidth, titleHeight);
-            var subRect = new Rectangle(padX, top + titleHeight + gap, innerWidth, subHeight);
-            TextRenderer.DrawText(e.Graphics, _modeName, _titleFont, titleRect, Theme.Fg, DrawFlags);
-            TextRenderer.DrawText(e.Graphics, AutoSubtitle, _subtitleFont, subRect, Theme.Muted, DrawFlags);
+            DrawTitleRow(e.Graphics, padX, top, innerWidth, titleRowHeight, titleHeight, dotSize, dotPrefix);
+
+            int subTop = top + titleRowHeight + gap;
+            var subRect = new Rectangle(padX, subTop, innerWidth, Math.Max(0, ClientSize.Height - subTop - padY));
+            TextRenderer.DrawText(e.Graphics, subtitle, _subtitleFont, subRect, Theme.Muted, SubtitleDrawFlags);
         }
         else
         {
-            var titleRect = new Rectangle(padX, padY, innerWidth, Math.Max(titleHeight, ClientSize.Height - 2 * padY));
-            TextRenderer.DrawText(e.Graphics, _modeName, _titleFont, titleRect, Theme.Fg, DrawFlags);
+            top = Math.Max(padY, (ClientSize.Height - titleRowHeight) / 2);
+            DrawTitleRow(e.Graphics, padX, top, innerWidth, titleRowHeight, titleHeight, dotSize, dotPrefix);
+        }
+    }
+
+    private void DrawTitleRow(Graphics g, int padX, int top, int innerWidth, int titleRowHeight, int titleHeight, int dotSize, int dotPrefix)
+    {
+        int maxTitleWidth = Math.Max(0, innerWidth - dotPrefix);
+        var measuredTitle = TextRenderer.MeasureText(_modeName, _titleFont!, new Size(Math.Max(1, maxTitleWidth), int.MaxValue), MeasureFlags);
+        bool needsEllipsis = measuredTitle.Width > maxTitleWidth;
+
+        if (_accentColor is { } dotColor)
+        {
+            int titleWidth = needsEllipsis ? maxTitleWidth : measuredTitle.Width;
+            int groupWidth = dotPrefix + titleWidth;
+            int groupX = padX + Math.Max(0, (innerWidth - groupWidth) / 2);
+            int dotY = top + (titleRowHeight - dotSize) / 2;
+
+            var prevSmoothing = g.SmoothingMode;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            using (var dotBrush = new SolidBrush(dotColor))
+                g.FillEllipse(dotBrush, groupX, dotY, dotSize, dotSize);
+            g.SmoothingMode = prevSmoothing;
+
+            var titleRect = new Rectangle(groupX + dotPrefix, top + (titleRowHeight - titleHeight) / 2, titleWidth, titleHeight);
+            var titleFlags = MeasureFlags | TextFormatFlags.VerticalCenter | (needsEllipsis ? TextFormatFlags.EndEllipsis : TextFormatFlags.Default);
+            TextRenderer.DrawText(g, _modeName, _titleFont, titleRect, Theme.Fg, titleFlags);
+        }
+        else
+        {
+            var titleRect = new Rectangle(padX, top, innerWidth, titleRowHeight);
+            var titleFlags = TitleCenteredFlags | (needsEllipsis ? TextFormatFlags.EndEllipsis : TextFormatFlags.Default);
+            TextRenderer.DrawText(g, _modeName, _titleFont, titleRect, Theme.Fg, titleFlags);
         }
     }
 

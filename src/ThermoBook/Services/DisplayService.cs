@@ -3,7 +3,12 @@ using System.Runtime.InteropServices;
 namespace ThermoBook.Services;
 
 /// <summary>Informações de taxa de atualização suportadas no monitor principal para a resolução atual.</summary>
-internal readonly record struct RefreshRateInfo(int CurrentHz, int LowHz, int HighHz, IReadOnlyList<int> SupportedRates)
+internal readonly record struct RefreshRateInfo(
+    int CurrentHz,
+    int LowHz,
+    int HighHz,
+    IReadOnlyList<int> SupportedRates,
+    string? TopologyKey = null)
 {
     /// <summary>Indica se o monitor suporta ao menos duas taxas distintas (baixa e alta) na resolução atual.</summary>
     public bool CanToggle => HighHz > LowHz;
@@ -15,11 +20,47 @@ internal readonly record struct RefreshRateInfo(int CurrentHz, int LowHz, int Hi
 /// <summary>Resultado de uma tentativa de troca de taxa de atualização.</summary>
 internal readonly record struct RefreshRateChangeResult(bool Succeeded, bool Changed, int AppliedHz, string? Error = null);
 
-/// <summary>Controle da tela: desligar o monitor e ler/alternar a taxa de atualização do monitor principal.</summary>
+/// <summary>Tecnologia de saída de vídeo reportada por <c>QueryDisplayConfig</c> (<c>DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY</c>).</summary>
+internal enum DisplayOutputTechnology : uint
+{
+    Other = 0xFFFFFFFF,
+    Hd15 = 0,
+    SVideo = 1,
+    CompositeVideo = 2,
+    ComponentVideo = 3,
+    Dvi = 4,
+    Hdmi = 5,
+    Lvds = 6,
+    DJpn = 8,
+    Sdi = 9,
+    DisplayPortExternal = 10,
+    DisplayPortEmbedded = 11,
+    UdiExternal = 12,
+    UdiEmbedded = 13,
+    SdtvDongle = 14,
+    Miracast = 15,
+    IndirectWired = 16,
+    IndirectVirtual = 17,
+    Internal = 0x80000000,
+}
+
+/// <summary>Resumo de um alvo de vídeo retornado por <c>QueryDisplayConfig</c> para classificação de monitor externo.</summary>
+internal readonly record struct DisplayTargetInfo(
+    bool IsActive,
+    bool TargetAvailable,
+    DisplayOutputTechnology OutputTechnology,
+    string? FriendlyName = null);
+
+/// <summary>Controle da tela: desligar o monitor, detectar monitor externo e ler/alternar a taxa de atualização do monitor principal.</summary>
 internal static partial class DisplayService
 {
     internal const int DelayMs = 500; // o soltar do clique/tecla não pode religar a tela na hora
     internal const int PreferredLowHz = 60;
+    private const uint QDC_ONLY_ACTIVE_PATHS = 0x00000002;
+    private const uint DISPLAYCONFIG_PATH_ACTIVE = 0x00000001;
+    private const uint DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME = 2;
+    private const int ERROR_SUCCESS = 0;
+    private const int ERROR_INSUFFICIENT_BUFFER = 122;
     private static readonly IntPtr HwndBroadcast = new(0xFFFF);
     private const uint WM_SYSCOMMAND = 0x0112;
     private static readonly IntPtr SC_MONITORPOWER = new(0xF170), MonitorOff = new(2);
@@ -31,6 +72,8 @@ internal static partial class DisplayService
     private const uint DM_PELSHEIGHT = 0x00100000;
     private const uint DM_DISPLAYFREQUENCY = 0x00400000;
     private const uint CDS_TEST = 0x00000002;
+    private const uint DISPLAY_DEVICE_ACTIVE = 0x00000001;
+    private const uint DISPLAY_DEVICE_PRIMARY_DEVICE = 0x00000004;
     internal const int DISP_CHANGE_SUCCESSFUL = 0;
     internal const int DISP_CHANGE_RESTART = 1;
     internal const int DISP_CHANGE_FAILED = -1;
@@ -81,6 +124,32 @@ internal static partial class DisplayService
         return new RefreshRateInfo(effectiveCurrent, lowHz, highHz, sorted);
     }
 
+    /// <summary>
+    /// Monta a chave de topologia do monitor principal (identidade do dispositivo, resolução ativa e taxas suportadas).
+    /// Não inclui a taxa atual para que trocas manuais no mesmo monitor não pareçam troca de topologia.
+    /// </summary>
+    internal static string BuildTopologyKey(string? deviceIdentity, int width, int height, IEnumerable<int> supportedRates)
+    {
+        SortedSet<int> unique = [];
+        foreach (int rate in supportedRates)
+        {
+            if (rate > 1) unique.Add(rate);
+        }
+        string device = string.IsNullOrWhiteSpace(deviceIdentity) ? "primary" : deviceIdentity.Trim();
+        return $"{device}|{width}x{height}|{string.Join(',', unique)}";
+    }
+
+    /// <summary>Combina o nome do adaptador primário e o identificador do monitor ativo em uma identidade estável.</summary>
+    internal static string FormatPrimaryDeviceIdentity(string? adapterName, string? monitorId)
+    {
+        string adapter = adapterName?.Trim() ?? "";
+        string monitor = monitorId?.Trim() ?? "";
+        if (adapter.Length > 0 && monitor.Length > 0) return $"{adapter}|{monitor}";
+        if (monitor.Length > 0) return monitor;
+        if (adapter.Length > 0) return adapter;
+        return "primary";
+    }
+
     /// <summary>Lê o modo atual e enumera todas as taxas suportadas na mesma resolução e profundidade de cor do monitor principal.</summary>
     public static RefreshRateInfo? QueryPrimary()
     {
@@ -110,7 +179,67 @@ internal static partial class DisplayService
                 rates.Add((int)mode.dmDisplayFrequency);
         }
 
-        return SelectRates((int)current.dmDisplayFrequency, rates);
+        if (SelectRates((int)current.dmDisplayFrequency, rates) is not { } selected)
+            return null;
+
+        string deviceIdentity = QueryPrimaryDeviceIdentity();
+        string topologyKey = BuildTopologyKey(
+            deviceIdentity,
+            (int)current.dmPelsWidth,
+            (int)current.dmPelsHeight,
+            selected.SupportedRates);
+        return selected with { TopologyKey = topologyKey };
+    }
+
+    private static unsafe string QueryPrimaryDeviceIdentity()
+    {
+        string? adapterName = null;
+        for (uint i = 0; ; i++)
+        {
+            var adapter = CreateDisplayDevice();
+            if (!EnumDisplayDevicesW(null, i, ref adapter, 0))
+                break;
+            if ((adapter.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE) == 0)
+                continue;
+            adapterName = ReadFixedString(adapter.DeviceName, 32);
+            break;
+        }
+
+        string? monitorId = null;
+        if (!string.IsNullOrWhiteSpace(adapterName))
+        {
+            string? fallbackMonitor = null;
+            for (uint i = 0; ; i++)
+            {
+                var monitor = CreateDisplayDevice();
+                if (!EnumDisplayDevicesW(adapterName, i, ref monitor, 0))
+                    break;
+                string id = ReadFixedString(monitor.DeviceID, 128);
+                if (id.Length == 0) id = ReadFixedString(monitor.DeviceName, 32);
+                if (id.Length == 0) continue;
+
+                if ((monitor.StateFlags & DISPLAY_DEVICE_ACTIVE) != 0)
+                {
+                    monitorId = id;
+                    break;
+                }
+                fallbackMonitor ??= id;
+            }
+            monitorId ??= fallbackMonitor;
+        }
+
+        if (string.IsNullOrWhiteSpace(adapterName))
+            adapterName = Screen.PrimaryScreen?.DeviceName;
+
+        return FormatPrimaryDeviceIdentity(adapterName, monitorId);
+    }
+
+    private static unsafe string ReadFixedString(ushort* buffer, int maxLength)
+    {
+        int length = 0;
+        while (length < maxLength && buffer[length] != 0)
+            length++;
+        return length == 0 ? "" : new string((char*)buffer, 0, length).Trim();
     }
 
     /// <summary>Altera a taxa de atualização do monitor principal preservando resolução, orientação e profundidade de cor.</summary>
@@ -180,7 +309,188 @@ internal static partial class DisplayService
         _ => $"código {code}",
     };
 
+    /// <summary>Indica se a tecnologia de saída corresponde ao painel interno embutido do notebook.</summary>
+    internal static bool IsInternalTechnology(DisplayOutputTechnology technology) => technology is
+        DisplayOutputTechnology.Internal
+        or DisplayOutputTechnology.Lvds
+        or DisplayOutputTechnology.DisplayPortEmbedded
+        or DisplayOutputTechnology.UdiEmbedded;
+
+    /// <summary>Indica se um alvo de vídeo representa um monitor externo físico ativo e disponível.</summary>
+    internal static bool IsExternalTarget(DisplayTargetInfo target) =>
+        target.IsActive
+        && target.TargetAvailable
+        && !IsInternalTechnology(target.OutputTechnology)
+        && target.OutputTechnology is not (DisplayOutputTechnology.Other or DisplayOutputTechnology.IndirectVirtual);
+
+    /// <summary>Lógica pura: retorna true somente se houver ao menos um monitor externo ativo na lista de alvos.</summary>
+    internal static bool HasExternalDisplay(IEnumerable<DisplayTargetInfo> targets)
+    {
+        foreach (var target in targets)
+        {
+            if (IsExternalTarget(target)) return true;
+        }
+        return false;
+    }
+
+    /// <summary>Detecta se há ao menos um monitor externo ativo usando <c>QueryDisplayConfig</c> e <c>DisplayConfigGetDeviceInfo</c> (sem administrador).</summary>
+    public static bool HasExternalDisplay() => HasExternalDisplay(QueryActiveDisplayTargets());
+
+    /// <summary>Enumera os alvos de vídeo ativos via <c>QueryDisplayConfig</c> (<c>QDC_ONLY_ACTIVE_PATHS</c>).</summary>
+    internal static unsafe List<DisplayTargetInfo> QueryActiveDisplayTargets()
+    {
+        List<DisplayTargetInfo> result = [];
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            int sizeErr = GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, out uint pathCount, out uint modeCount);
+            if (sizeErr != ERROR_SUCCESS || pathCount == 0)
+                return result;
+
+            var paths = new DisplayConfigPathInfo[pathCount];
+            var modes = new DisplayConfigModeInfo[Math.Max(1u, modeCount)];
+            int queryErr;
+            fixed (DisplayConfigPathInfo* pPaths = paths)
+            fixed (DisplayConfigModeInfo* pModes = modes)
+            {
+                queryErr = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, ref pathCount, pPaths, ref modeCount, pModes, IntPtr.Zero);
+            }
+
+            if (queryErr == ERROR_INSUFFICIENT_BUFFER)
+                continue;
+            if (queryErr != ERROR_SUCCESS)
+                return result;
+
+            int count = (int)Math.Min(pathCount, (uint)paths.Length);
+            for (int i = 0; i < count; i++)
+            {
+                var path = paths[i];
+                bool active = (path.Flags & DISPLAYCONFIG_PATH_ACTIVE) != 0;
+                bool available = path.TargetInfo.TargetAvailable != 0;
+                var tech = (DisplayOutputTechnology)path.TargetInfo.OutputTechnology;
+                string? friendlyName = null;
+
+                var deviceName = new DisplayConfigTargetDeviceName
+                {
+                    Header = new DisplayConfigDeviceInfoHeader
+                    {
+                        Type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+                        Size = (uint)Marshal.SizeOf<DisplayConfigTargetDeviceName>(),
+                        AdapterId = path.TargetInfo.AdapterId,
+                        Id = path.TargetInfo.Id,
+                    },
+                };
+
+                if (DisplayConfigGetDeviceInfo(ref deviceName) == ERROR_SUCCESS)
+                {
+                    tech = (DisplayOutputTechnology)deviceName.OutputTechnology;
+                    friendlyName = ReadFixedUtf16(deviceName.MonitorFriendlyDeviceName, 64);
+                }
+
+                result.Add(new DisplayTargetInfo(active, available, tech, friendlyName));
+            }
+            return result;
+        }
+        return result;
+    }
+
+    private static unsafe string? ReadFixedUtf16(ushort* buffer, int maxChars)
+    {
+        int len = 0;
+        while (len < maxChars && buffer[len] != 0) len++;
+        return len == 0 ? null : new string((char*)buffer, 0, len);
+    }
+
     private static DevModeW CreateDevMode() => new() { dmSize = (ushort)Marshal.SizeOf<DevModeW>() };
+
+    private static DisplayDeviceW CreateDisplayDevice() => new() { cb = (uint)Marshal.SizeOf<DisplayDeviceW>() };
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe struct DisplayDeviceW
+    {
+        public uint cb;
+        public fixed ushort DeviceName[32];
+        public fixed ushort DeviceString[128];
+        public uint StateFlags;
+        public fixed ushort DeviceID[128];
+        public fixed ushort DeviceKey[128];
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct Luid
+    {
+        public uint LowPart;
+        public int HighPart;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct DisplayConfigRational
+    {
+        public uint Numerator;
+        public uint Denominator;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct DisplayConfigPathSourceInfo
+    {
+        public Luid AdapterId;
+        public uint Id;
+        public uint ModeInfoIdx;
+        public uint StatusFlags;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct DisplayConfigPathTargetInfo
+    {
+        public Luid AdapterId;
+        public uint Id;
+        public uint ModeInfoIdx;
+        public uint OutputTechnology;
+        public uint Rotation;
+        public uint Scaling;
+        public DisplayConfigRational RefreshRate;
+        public uint ScanLineOrdering;
+        public int TargetAvailable;
+        public uint StatusFlags;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct DisplayConfigPathInfo
+    {
+        public DisplayConfigPathSourceInfo SourceInfo;
+        public DisplayConfigPathTargetInfo TargetInfo;
+        public uint Flags;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe struct DisplayConfigModeInfo
+    {
+        public uint InfoType;
+        public uint Id;
+        public Luid AdapterId;
+        public fixed byte ModeData[48];
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct DisplayConfigDeviceInfoHeader
+    {
+        public uint Type;
+        public uint Size;
+        public Luid AdapterId;
+        public uint Id;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe struct DisplayConfigTargetDeviceName
+    {
+        public DisplayConfigDeviceInfoHeader Header;
+        public uint Flags;
+        public uint OutputTechnology;
+        public ushort EdidManufactureId;
+        public ushort EdidProductCodeId;
+        public uint ConnectorInstance;
+        public fixed ushort MonitorFriendlyDeviceName[64];
+        public fixed ushort MonitorDevicePath[128];
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct DevModeW
@@ -225,6 +535,25 @@ internal static partial class DisplayService
     [return: MarshalAs(UnmanagedType.Bool)]
     private static partial bool EnumDisplaySettingsW(string? lpszDeviceName, uint iModeNum, ref DevModeW lpDevMode);
 
+    [LibraryImport("user32.dll", EntryPoint = "EnumDisplayDevicesW", StringMarshalling = StringMarshalling.Utf16)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool EnumDisplayDevicesW(string? lpDevice, uint iDevNum, ref DisplayDeviceW lpDisplayDevice, uint dwFlags);
+
     [LibraryImport("user32.dll", EntryPoint = "ChangeDisplaySettingsW")]
     private static partial int ChangeDisplaySettingsW(ref DevModeW lpDevMode, uint dwFlags);
+
+    [LibraryImport("user32.dll")]
+    private static partial int GetDisplayConfigBufferSizes(uint flags, out uint numPathArrayElements, out uint numModeInfoArrayElements);
+
+    [LibraryImport("user32.dll")]
+    private static unsafe partial int QueryDisplayConfig(
+        uint flags,
+        ref uint numPathArrayElements,
+        DisplayConfigPathInfo* pathArray,
+        ref uint numModeInfoArrayElements,
+        DisplayConfigModeInfo* modeInfoArray,
+        IntPtr currentTopologyId);
+
+    [LibraryImport("user32.dll")]
+    private static partial int DisplayConfigGetDeviceInfo(ref DisplayConfigTargetDeviceName requestPacket);
 }
