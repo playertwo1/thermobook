@@ -678,23 +678,33 @@ internal sealed class TrayApp : ApplicationContext
         bool keepScreenOn = background ? EffectiveKeepScreenOn : _settings.BackgroundKeepScreenOn;
         bool autoLease = background && _backgroundLease.IsAutoLeaseActive;
         string? autoProc = autoLease ? _backgroundLease.AutoProcessName : null;
-        _background.Checked = background;
+        if (_background.Checked != background)
+            _background.Checked = background;
         _backgroundMenuItems.Sync(background, untilUtc, keepScreenOn: keepScreenOn, isAutoProcessLease: autoLease, autoProcessName: autoProc);
+
+        string nextText;
         if (!background)
         {
-            _background.Text = "Modo segundo plano";
-            return;
+            nextText = "Modo segundo plano";
         }
-        string screenSuffix = keepScreenOn ? " · tela ligada" : "";
-        if (untilUtc is not { } until)
+        else
         {
-            _background.Text = autoLease
-                ? $"Modo segundo plano (automático{screenSuffix})"
-                : $"Modo segundo plano (indefinido{screenSuffix})";
-            return;
+            string screenSuffix = keepScreenOn ? " · tela ligada" : "";
+            if (untilUtc is not { } until)
+            {
+                nextText = autoLease
+                    ? $"Modo segundo plano (automático{screenSuffix})"
+                    : $"Modo segundo plano (indefinido{screenSuffix})";
+            }
+            else
+            {
+                var rem = BackgroundMode.Remaining(until) ?? TimeSpan.Zero;
+                nextText = $"Modo segundo plano ({BackgroundMode.FormatRemaining(rem)}{screenSuffix})";
+            }
         }
-        var rem = BackgroundMode.Remaining(until) ?? TimeSpan.Zero;
-        _background.Text = $"Modo segundo plano ({BackgroundMode.FormatRemaining(rem)}{screenSuffix})";
+
+        if (!string.Equals(_background.Text, nextText, StringComparison.Ordinal))
+            _background.Text = nextText;
     }
 
     private void RebuildProfileMenu()

@@ -137,6 +137,20 @@ internal static class BackgroundMode
         return " · tela ligada";
     }
 
+    /// <summary>Formata a linha de status do menu de segundo plano quando há prazo definido.</summary>
+    internal static string FormatMenuStatusText(DateTime untilUtc, DateTime? nowUtc = null, TimeZoneInfo? timeZone = null, bool keepScreenOn = false)
+    {
+        var rem = Remaining(untilUtc, nowUtc) ?? TimeSpan.Zero;
+        string screenSuffix = keepScreenOn ? " · tela ligada" : "";
+        return $"Ativo até {FormatLocalEndTime(untilUtc, timeZone)} ({FormatRemaining(rem)}){screenSuffix}";
+    }
+
+    internal static string FormatAutoLeaseStatusText(string? autoProcessName, bool keepScreenOn = false) =>
+        $"Ativo · {FormatAutoLeaseLabel(autoProcessName)}{(keepScreenOn ? " · tela ligada" : "")}";
+
+    internal static string FormatIndefiniteStatusText(bool keepScreenOn = false) =>
+        $"Ativo · Indefinido{(keepScreenOn ? " · tela ligada" : "")}";
+
     /// <summary>Monta a lista coerente de itens do menu de segundo plano para a bandeja e o painel rápido.</summary>
     public static IReadOnlyList<BackgroundMenuEntry> BuildMenuEntries(
         bool isOn,
@@ -171,21 +185,17 @@ internal static class BackgroundMode
         }
 
         bool isTimed = untilUtc is not null;
-        string screenSuffix = keepScreenOn ? " · tela ligada" : "";
         if (untilUtc is { } until)
         {
-            var rem = Remaining(until, nowUtc) ?? TimeSpan.Zero;
-            string statusText = $"Ativo até {FormatLocalEndTime(until, timeZone)} ({FormatRemaining(rem)}){screenSuffix}";
-            entries.Add(new BackgroundMenuEntry(BackgroundMenuItemKind.Status, statusText, Enabled: false, Checked: true));
+            entries.Add(new BackgroundMenuEntry(BackgroundMenuItemKind.Status, FormatMenuStatusText(until, nowUtc, timeZone, keepScreenOn), Enabled: false, Checked: true));
         }
         else if (isAutoProcessLease)
         {
-            string statusText = $"Ativo · {FormatAutoLeaseLabel(autoProcessName)}{screenSuffix}";
-            entries.Add(new BackgroundMenuEntry(BackgroundMenuItemKind.Status, statusText, Enabled: false, Checked: true));
+            entries.Add(new BackgroundMenuEntry(BackgroundMenuItemKind.Status, FormatAutoLeaseStatusText(autoProcessName, keepScreenOn), Enabled: false, Checked: true));
         }
         else
         {
-            entries.Add(new BackgroundMenuEntry(BackgroundMenuItemKind.Status, $"Ativo · Indefinido{screenSuffix}", Enabled: false, Checked: false));
+            entries.Add(new BackgroundMenuEntry(BackgroundMenuItemKind.Status, FormatIndefiniteStatusText(keepScreenOn), Enabled: false, Checked: false));
         }
 
         entries.Add(new BackgroundMenuEntry(BackgroundMenuItemKind.Separator));

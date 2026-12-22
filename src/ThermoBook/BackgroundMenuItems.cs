@@ -14,6 +14,7 @@ internal sealed class BackgroundMenuItems : IDisposable
         Inactive,
         ActiveTimed,
         ActiveIndefinite,
+        ActiveAutoLease,
     }
 
     private readonly ToolStripItemCollection _items;
@@ -26,11 +27,10 @@ internal sealed class BackgroundMenuItems : IDisposable
     private readonly ToolStripMenuItem _keepScreenOnItem;
     private readonly ToolStripMenuItem[] _extendItems;
     private readonly ToolStripMenuItem[] _presetItems;
-    private readonly ToolStripSeparator _sep1 = new();
-    private readonly ToolStripSeparator _sep2 = new();
-    private readonly ToolStripSeparator _sep3 = new();
-    private readonly ToolStripSeparator _sep4 = new();
+    private readonly ToolStripSeparator[] _separators = [new(), new(), new(), new()];
     private LayoutKind _layout = LayoutKind.None;
+
+    internal int MenuBuildCount { get; private set; }
 
     public BackgroundMenuItems(
         ToolStripItemCollection items,
@@ -76,6 +76,38 @@ internal sealed class BackgroundMenuItems : IDisposable
         bool isAutoProcessLease = false,
         string? autoProcessName = null)
     {
+        LayoutKind targetLayout = !isOn
+            ? LayoutKind.Inactive
+            : untilUtc is not null
+                ? LayoutKind.ActiveTimed
+                : isAutoProcessLease ? LayoutKind.ActiveAutoLease : LayoutKind.ActiveIndefinite;
+
+        if (_layout == targetLayout)
+        {
+            if (targetLayout == LayoutKind.ActiveTimed && untilUtc is { } until)
+            {
+                string statusText = BackgroundMode.FormatMenuStatusText(until, nowUtc, timeZone, keepScreenOn);
+                if (!string.Equals(_statusItem.Text, statusText, StringComparison.Ordinal))
+                    _statusItem.Text = statusText;
+            }
+            else if (targetLayout == LayoutKind.ActiveAutoLease)
+            {
+                string statusText = BackgroundMode.FormatAutoLeaseStatusText(autoProcessName, keepScreenOn);
+                if (!string.Equals(_statusItem.Text, statusText, StringComparison.Ordinal))
+                    _statusItem.Text = statusText;
+            }
+            else if (targetLayout == LayoutKind.ActiveIndefinite)
+            {
+                string statusText = BackgroundMode.FormatIndefiniteStatusText(keepScreenOn);
+                if (!string.Equals(_statusItem.Text, statusText, StringComparison.Ordinal))
+                    _statusItem.Text = statusText;
+            }
+
+            if (_includeKeepScreenOn && _keepScreenOnItem.Checked != keepScreenOn)
+                _keepScreenOnItem.Checked = keepScreenOn;
+            return;
+        }
+
         var entries = BackgroundMode.BuildMenuEntries(
             isOn,
             untilUtc,
@@ -87,21 +119,14 @@ internal sealed class BackgroundMenuItems : IDisposable
             _includeCustomTimer,
             isAutoProcessLease,
             autoProcessName);
-        LayoutKind targetLayout = !isOn
-            ? LayoutKind.Inactive
-            : untilUtc is not null ? LayoutKind.ActiveTimed : LayoutKind.ActiveIndefinite;
+        MenuBuildCount++;
 
         int extendIndex = 0;
         int presetIndex = 0;
         int sepIndex = 0;
-        ToolStripSeparator[] seps = [_sep1, _sep2, _sep3, _sep4];
 
-        bool rebuild = _layout != targetLayout;
-        if (rebuild)
-        {
-            _items.Clear();
-            _layout = targetLayout;
-        }
+        _items.Clear();
+        _layout = targetLayout;
 
         foreach (var entry in entries)
         {
@@ -113,11 +138,11 @@ internal sealed class BackgroundMenuItems : IDisposable
                 BackgroundMenuItemKind.Preset => Apply(_presetItems[presetIndex++], entry),
                 BackgroundMenuItemKind.CustomTimer => Apply(_customTimerItem, entry),
                 BackgroundMenuItemKind.KeepScreenOn => Apply(_keepScreenOnItem, entry),
-                BackgroundMenuItemKind.Separator => seps[sepIndex++],
+                BackgroundMenuItemKind.Separator => _separators[sepIndex++],
                 _ => throw new InvalidOperationException($"Tipo de item desconhecido: {entry.Kind}"),
             };
 
-            if (rebuild) _items.Add(item);
+            _items.Add(item);
         }
     }
 
@@ -140,9 +165,6 @@ internal sealed class BackgroundMenuItems : IDisposable
         _keepScreenOnItem.Dispose();
         foreach (var item in _extendItems) item.Dispose();
         foreach (var item in _presetItems) item.Dispose();
-        _sep1.Dispose();
-        _sep2.Dispose();
-        _sep3.Dispose();
-        _sep4.Dispose();
+        foreach (var sep in _separators) sep.Dispose();
     }
 }
