@@ -29,6 +29,7 @@ internal sealed class AutoMode
     private PowerMode? _last;
     private bool _active;
     private RefreshRateTarget? _lastRefreshRate;
+    private string? _lastRefreshRateTopology;
     private bool _refreshRateActive;
 
     /// <summary>O modo que as regras querem desde a última <see cref="Decide"/>; null se desligado ou sem regra.</summary>
@@ -50,6 +51,7 @@ internal sealed class AutoMode
     {
         bool hadWanted = WantedRefreshRate is not null;
         _refreshRateActive = false;
+        _lastRefreshRateTopology = null;
         return hadWanted;
     }
 
@@ -63,18 +65,21 @@ internal sealed class AutoMode
         return target == RefreshRateTarget.High ? rates.HighHz : rates.LowHz;
     }
 
-    /// <returns>O alvo de taxa de atualização a aplicar agora, ou null se desligado ou sem mudança na fonte de energia.</returns>
-    public RefreshRateTarget? DecideRefreshRate(bool enabled, bool onAc)
+    /// <returns>O alvo de taxa de atualização a aplicar agora, ou null se desligado ou sem mudança na fonte de energia nem na topologia do monitor principal.</returns>
+    public RefreshRateTarget? DecideRefreshRate(bool enabled, bool onAc, string? topologyKey = null)
     {
         if (!enabled)
         {
             _refreshRateActive = false; // ao religar, aplica de novo o alvo da fonte de energia atual
+            _lastRefreshRateTopology = null;
             return null;
         }
         var target = RefreshRateForPower(onAc);
-        bool changed = !_refreshRateActive || target != _lastRefreshRate;
+        bool topologyChanged = !string.Equals(topologyKey, _lastRefreshRateTopology, StringComparison.OrdinalIgnoreCase);
+        bool changed = !_refreshRateActive || target != _lastRefreshRate || topologyChanged;
         _refreshRateActive = true;
         _lastRefreshRate = target;
+        _lastRefreshRateTopology = topologyKey;
         return changed ? target : null;
     }
 

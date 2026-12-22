@@ -36,7 +36,12 @@ internal sealed class ToolsPage : UserControl, IDpiScalable
     internal readonly Dictionary<Tweak, CheckBox> TweakBoxes = [];
     internal readonly CheckBox Trim;
     internal readonly List<(BloatApp App, CheckBox Box)> AppBoxes = [];
-    private readonly FlowLayoutPanel _list, _appsList, _bottom;
+    private readonly FlowLayoutPanel _list, _appsList, _bottom, _scheduleRow;
+    private readonly List<Label> _wrapLabels = [];
+    private readonly List<FlowLayoutPanel> _wrapRows = [];
+    private readonly List<CheckBox> _wrapChecks = [];
+    private readonly List<Panel> _separators = [];
+    private int _lastViewportWidth = -1, _lastBottomWidth = -1;
     private readonly Theme.DpiFontSet _fonts = new();
     private readonly Label _scheduleAt, _scheduleColon, _appsNote, _defender;
     private readonly Label _cleanStatus, _scheduleStatus, _tweaksStatus, _appsStatus;
@@ -49,6 +54,12 @@ internal sealed class ToolsPage : UserControl, IDpiScalable
     internal Label AppsNote => _appsNote;
     internal Label DefenderLabel => _defender;
     internal Control BottomBar => _bottom;
+    internal FlowLayoutPanel ListPanel => _list;
+    internal FlowLayoutPanel ScheduleRow => _scheduleRow;
+    internal IReadOnlyList<Label> WrapLabels => _wrapLabels;
+    internal IReadOnlyList<FlowLayoutPanel> WrapRows => _wrapRows;
+    internal IReadOnlyList<CheckBox> WrapChecks => _wrapChecks;
+    internal IReadOnlyList<Panel> Separators => _separators;
     internal Button CleanButton => _clean;
     internal Button ApplyTweaksButton => _applyTweaks;
     internal Button UndoTweaksButton => _undoTweaks;
@@ -88,10 +99,24 @@ internal sealed class ToolsPage : UserControl, IDpiScalable
         _list = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoScroll = true, Padding = new Padding(12) };
         Theme.ApplyDarkExplorer(_list);
 
+        Label AddNote(string text)
+        {
+            var note = Theme.Note(text);
+            _wrapLabels.Add(note);
+            return note;
+        }
+
+        CheckBox AddCheck(string text, bool @checked = false)
+        {
+            var check = Theme.Check(text, @checked);
+            _wrapChecks.Add(check);
+            return check;
+        }
+
         // Seção 1: Limpeza
         _list.Controls.Add(Theme.Header("Limpeza", _fonts));
-        _list.Controls.Add(Theme.Note("Temporários, relatórios de erro, cache do Windows Update e cache DNS. Itens em uso são pulados. Pede permissão de administrador."));
-        Recycle = Theme.Check("Também esvaziar a Lixeira (não tem volta)", @checked: false);
+        _list.Controls.Add(AddNote("Temporários, relatórios de erro, cache do Windows Update e cache DNS. Itens em uso são pulados. Pede permissão de administrador."));
+        Recycle = AddCheck("Também esvaziar a Lixeira (não tem volta)", @checked: false);
         _list.Controls.Add(Recycle);
         _clean = Theme.Button("Limpar agora (administrador)");
         _clean.Click += async (_, _) => await CleanAsync();
@@ -101,7 +126,7 @@ internal sealed class ToolsPage : UserControl, IDpiScalable
 
         // Seção 2: Limpeza automática
         _list.Controls.Add(Theme.Header("Limpeza automática", _fonts));
-        _list.Controls.Add(Theme.Note("Roda sozinha pelo Agendador de Tarefas, só na tomada, sem esvaziar a Lixeira. Ligar e desligar pedem administrador (uma vez). Guarda uma cópia do app em Arquivos de Programas."));
+        _list.Controls.Add(AddNote("Roda sozinha pelo Agendador de Tarefas, só na tomada, sem esvaziar a Lixeira. Ligar e desligar pedem administrador (uma vez). Guarda uma cópia do app em Arquivos de Programas."));
         ScheduleKind = Theme.Combo(130, "Desligada", "Toda semana", "Todo mês");
         ScheduleKind.AccessibleName = "Frequência da limpeza automática";
         ScheduleDay = Theme.Combo(130);
@@ -115,10 +140,13 @@ internal sealed class ToolsPage : UserControl, IDpiScalable
         ScheduleApply.Click += async (_, _) => await ApplyScheduleAsync();
         _scheduleAt = Theme.Caption("às");
         _scheduleColon = Theme.Caption(":");
-        _list.Controls.Add(Theme.Row(ScheduleKind, ScheduleDay, _scheduleAt, ScheduleHour, _scheduleColon, ScheduleMinute));
+        _scheduleRow = Theme.WrapRow(ScheduleKind, ScheduleDay, _scheduleAt, ScheduleHour, _scheduleColon, ScheduleMinute);
+        _wrapRows.Add(_scheduleRow);
+        _list.Controls.Add(_scheduleRow);
         _scheduleStatus = InlineStatus();
         _list.Controls.Add(ActionRow(ScheduleApply, _scheduleStatus));
         ScheduleLast = new Label { AutoSize = true, MaximumSize = new Size(640, 0), ForeColor = Theme.Muted, Margin = new Padding(12, 2, 3, 6) };
+        _wrapLabels.Add(ScheduleLast);
         _list.Controls.Add(ScheduleLast);
         ShowSchedule();
         _list.Controls.Add(Separator());
@@ -130,13 +158,13 @@ internal sealed class ToolsPage : UserControl, IDpiScalable
             _list.Controls.Add(SubHeader(group.Key));
             foreach (var t in group)
             {
-                var box = Theme.Check(t.Label, @checked: false);
+                var box = AddCheck(t.Label, @checked: false);
                 TweakBoxes[t] = box;
                 _list.Controls.Add(box);
             }
         }
         _list.Controls.Add(SubHeader("Disco"));
-        Trim = Theme.Check("TRIM nos SSDs (administrador)", @checked: false);
+        Trim = AddCheck("TRIM nos SSDs (administrador)", @checked: false);
         _list.Controls.Add(Trim);
         _applyTweaks = Theme.Button("Aplicar ajustes");
         _undoTweaks = Theme.Button("Desfazer ajustes");
@@ -150,16 +178,17 @@ internal sealed class ToolsPage : UserControl, IDpiScalable
 
         // Seção 4: Apps pré-instalados
         _list.Controls.Add(Theme.Header("Apps pré-instalados", _fonts));
-        _appsNote = Theme.Note("Procurando apps...");
+        _appsNote = AddNote("Procurando apps...");
         _retryApps = Theme.Button("Tentar novamente");
         _retryApps.Visible = false;
         _retryApps.Enabled = false;
         _retryApps.Click += (_, _) => _ = LoadAppsAsync();
-        var appsNoteRow = new FlowLayoutPanel { AutoSize = true, WrapContents = true, MaximumSize = new Size(640, 0), Margin = Padding.Empty };
+        var appsNoteRow = new FlowLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, WrapContents = true, MaximumSize = new Size(640, 0), Margin = Padding.Empty };
         appsNoteRow.Controls.Add(_appsNote);
         appsNoteRow.Controls.Add(_retryApps);
+        _wrapRows.Add(appsNoteRow);
         _list.Controls.Add(appsNoteRow);
-        _appsList = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.TopDown, WrapContents = false, Margin = Padding.Empty };
+        _appsList = new FlowLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, FlowDirection = FlowDirection.TopDown, WrapContents = false, Margin = Padding.Empty };
         _list.Controls.Add(_appsList);
         _removeApps = Theme.Button("Remover apps selecionados");
         _removeApps.Click += async (_, _) => await RemoveAppsAsync();
@@ -172,17 +201,67 @@ internal sealed class ToolsPage : UserControl, IDpiScalable
         _retryDefender.Visible = false;
         _retryDefender.Enabled = false;
         _retryDefender.Click += (_, _) => _ = LoadDefenderAsync();
-        _bottom = new FlowLayoutPanel { Dock = DockStyle.Bottom, AutoSize = true, FlowDirection = FlowDirection.LeftToRight, Padding = new Padding(12, 6, 12, 12) };
+        _bottom = new FlowLayoutPanel { Dock = DockStyle.Bottom, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, FlowDirection = FlowDirection.LeftToRight, WrapContents = true, Padding = new Padding(12, 6, 12, 12) };
         _bottom.Controls.Add(_defender);
+
+        _list.SizeChanged += (_, _) => UpdateWrap();
+        _bottom.SizeChanged += (_, _) => UpdateWrap();
 
         Controls.Add(_list);
         Controls.Add(_bottom);
         RefreshApplied();
         UpdateActionStates();
         ResumeLayout();
+        UpdateWrap();
     }
 
-    public void RescaleDpi(int oldDpi, int newDpi) => _fonts.Rescale(oldDpi, newDpi);
+    /// <summary>Calcula a largura máxima de quebra de um controle dentro do viewport sem ativar rolagem horizontal.</summary>
+    internal static int ComputeWrapWidth(int viewportWidth, int paddingHorizontal, int marginHorizontal) =>
+        Math.Max(120, viewportWidth - paddingHorizontal - marginHorizontal);
+
+    internal void UpdateWrap(bool force = false)
+    {
+        if (IsDisposed || Disposing) return;
+
+        int viewportW = _list.ClientSize.Width > 0 ? _list.ClientSize.Width : ClientSize.Width;
+        if (viewportW > 0 && (force || viewportW != _lastViewportWidth))
+        {
+            _lastViewportWidth = viewportW;
+            int padH = _list.Padding.Horizontal;
+            _list.SuspendLayout();
+            foreach (var label in _wrapLabels)
+            {
+                int extraH = label.Parent is FlowLayoutPanel parent && parent != _list
+                    ? parent.Margin.Horizontal + parent.Padding.Horizontal
+                    : 0;
+                label.MaximumSize = new Size(ComputeWrapWidth(viewportW, padH, label.Margin.Horizontal + extraH), 0);
+            }
+            foreach (var check in _wrapChecks)
+                check.MaximumSize = new Size(ComputeWrapWidth(viewportW, padH, check.Margin.Horizontal), 0);
+            foreach (var (_, box) in AppBoxes)
+                box.MaximumSize = new Size(ComputeWrapWidth(viewportW, padH, box.Margin.Horizontal), 0);
+            foreach (var row in _wrapRows)
+                row.MaximumSize = new Size(ComputeWrapWidth(viewportW, padH, row.Margin.Horizontal), 0);
+            foreach (var sep in _separators)
+                sep.Width = ComputeWrapWidth(viewportW, padH, sep.Margin.Horizontal);
+            _list.ResumeLayout(true);
+        }
+
+        int bottomW = _bottom.ClientSize.Width > 0 ? _bottom.ClientSize.Width : ClientSize.Width;
+        if (bottomW > 0 && (force || bottomW != _lastBottomWidth))
+        {
+            _lastBottomWidth = bottomW;
+            _bottom.SuspendLayout();
+            _defender.MaximumSize = new Size(ComputeWrapWidth(bottomW, _bottom.Padding.Horizontal, _defender.Margin.Horizontal), 0);
+            _bottom.ResumeLayout(true);
+        }
+    }
+
+    public void RescaleDpi(int oldDpi, int newDpi)
+    {
+        if (!_fonts.Rescale(oldDpi, newDpi)) return;
+        UpdateWrap(force: true);
+    }
 
     protected override void Dispose(bool disposing)
     {
@@ -218,18 +297,27 @@ internal sealed class ToolsPage : UserControl, IDpiScalable
     private Label SubHeader(string text) =>
         _fonts.Bind(new Label { Text = text, AutoSize = true, ForeColor = Theme.Fg, Margin = new Padding(8, 8, 0, 2) }, Theme.FontRole.SubHeader);
 
-    private static Label InlineStatus() =>
-        new() { AutoSize = true, MaximumSize = new Size(420, 0), ForeColor = Theme.Muted, Margin = new Padding(8, 9, 3, 3) };
-
-    private static FlowLayoutPanel ActionRow(params Control[] controls)
+    private Label InlineStatus()
     {
-        var row = new FlowLayoutPanel { AutoSize = true, WrapContents = true, MaximumSize = new Size(640, 0), Margin = new Padding(8, 6, 0, 6) };
+        var label = new Label { AutoSize = true, MaximumSize = new Size(420, 0), ForeColor = Theme.Muted, Margin = new Padding(8, 9, 3, 3) };
+        _wrapLabels.Add(label);
+        return label;
+    }
+
+    private FlowLayoutPanel ActionRow(params Control[] controls)
+    {
+        var row = new FlowLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, WrapContents = true, MaximumSize = new Size(640, 0), Margin = new Padding(8, 6, 0, 6) };
         row.Controls.AddRange(controls);
+        _wrapRows.Add(row);
         return row;
     }
 
-    private static Panel Separator() =>
-        new() { Height = 1, Width = 620, BackColor = Theme.Border, Margin = new Padding(0, 8, 0, 2) };
+    private Panel Separator()
+    {
+        var sep = new Panel { Height = 1, Width = 620, BackColor = Theme.Border, Margin = new Padding(0, 8, 0, 2) };
+        _separators.Add(sep);
+        return sep;
+    }
 
     /// <summary>Dias da lista conforme a frequência: dias da semana (semanal) ou 1–28 (mensal); vazia e desligada se "Desligada".</summary>
     private void FillDays()
@@ -289,7 +377,11 @@ internal sealed class ToolsPage : UserControl, IDpiScalable
     protected override void OnVisibleChanged(EventArgs e)
     {
         base.OnVisibleChanged(e);
-        if (Visible) ShowLast(); // o resultado muda sem o app: lê o arquivo de novo ao mostrar a aba
+        if (Visible)
+        {
+            ShowLast(); // o resultado muda sem o app: lê o arquivo de novo ao mostrar a aba
+            UpdateWrap();
+        }
     }
 
     /// <summary>Liga, troca ou desliga a tarefa no Agendador (UAC). Só guarda o horário se deu certo.</summary>
@@ -406,17 +498,21 @@ internal sealed class ToolsPage : UserControl, IDpiScalable
         _appsLoadFailed = false;
         _retryApps.Visible = false;
         _retryApps.Enabled = false;
+        int viewportW = _list.ClientSize.Width > 0 ? _list.ClientSize.Width : ClientSize.Width;
         _appsList.SuspendLayout();
         foreach (var (_, box) in AppBoxes) { _appsList.Controls.Remove(box); box.Dispose(); }
         AppBoxes.Clear();
         foreach (var app in apps)
         {
             var box = Theme.Check(app.DisplayName, @checked: false);
+            if (viewportW > 0)
+                box.MaximumSize = new Size(ComputeWrapWidth(viewportW, _list.Padding.Horizontal, box.Margin.Horizontal), 0);
             AppBoxes.Add((app, box));
             _appsList.Controls.Add(box);
         }
         SetStatus(_appsNote, apps.Count == 0 ? "Nenhum dos apps da lista está instalado." : $"Marque só o que quiser remover. {RemoveWarning}", StatusTone.Neutral);
-        _appsList.ResumeLayout();
+        _appsList.ResumeLayout(true);
+        UpdateWrap(force: true);
         UpdateActionStates();
     }
 
@@ -424,8 +520,11 @@ internal sealed class ToolsPage : UserControl, IDpiScalable
     private void RefreshApplied()
     {
         var machine = Tweaks.LoadMachineBackup(_machineRoot);
+        _list.SuspendLayout();
         foreach (var (t, box) in TweakBoxes)
             box.Text = (t.Machine ? machine : _backup).ContainsKey(t.Key) ? $"{t.Label} (aplicado)" : t.Label;
+        _list.ResumeLayout(true);
+        UpdateWrap(force: true);
     }
 
     private void Persist() => _persist(new(_backup));
