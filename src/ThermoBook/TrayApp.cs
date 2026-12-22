@@ -584,20 +584,27 @@ internal sealed class TrayApp : ApplicationContext
 
     private void UpdateBackgroundMenu(bool background, DateTime? untilUtc)
     {
-        _background.Checked = background;
+        if (_background.Checked != background)
+            _background.Checked = background;
         _backgroundMenuItems.Sync(background, untilUtc);
+
+        string nextText;
         if (!background)
         {
-            _background.Text = "Modo segundo plano";
-            return;
+            nextText = "Modo segundo plano";
         }
-        if (untilUtc is not { } until)
+        else if (untilUtc is not { } until)
         {
-            _background.Text = "Modo segundo plano (indefinido)";
-            return;
+            nextText = "Modo segundo plano (indefinido)";
         }
-        var rem = BackgroundMode.Remaining(until) ?? TimeSpan.Zero;
-        _background.Text = $"Modo segundo plano ({BackgroundMode.FormatRemaining(rem)})";
+        else
+        {
+            var rem = BackgroundMode.Remaining(until) ?? TimeSpan.Zero;
+            nextText = $"Modo segundo plano ({BackgroundMode.FormatRemaining(rem)})";
+        }
+
+        if (!string.Equals(_background.Text, nextText, StringComparison.Ordinal))
+            _background.Text = nextText;
     }
 
     private void RebuildProfileMenu()
