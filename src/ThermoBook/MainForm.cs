@@ -36,6 +36,14 @@ internal sealed class MainForm : Form
     private const int HistoryLength = 60; // um ponto por segundo: o último minuto
     private const int LimitLabelLogicalWidth = 48;
     private const int LimitLabelLogicalHeight = 23;
+    private const int CustomSelectLogicalMinWidth = 130;
+    private const int CustomSelectLogicalMaxWidth = 220;
+    private const int CustomSelectLogicalHeight = 34;
+    private const int CustomEditLogicalWidth = 72;
+    private const int CustomDeleteLogicalWidth = 76;
+    private const int CustomActionLogicalHeight = 30;
+
+    internal readonly record struct CustomProfileRow(PowerMode Mode, Button SelectButton, Label DescriptionLabel, Button EditButton, Button DeleteButton);
 
     internal readonly record struct BatteryReading(bool HasBattery, double Percent, bool Plugged, bool Charging, int SecondsLeft)
     {
@@ -61,11 +69,15 @@ internal sealed class MainForm : Form
     private readonly Action<PowerMode> _applyMode;
     private readonly Func<string, uint, uint, string?, string?>? _saveCustomProfile;
     private readonly Action<string>? _deleteCustomProfile;
+    private readonly Func<string, CustomProfileAutoImpact>? _getCustomProfileAutoImpact;
+    private readonly Func<string, bool> _confirm;
     private readonly Card _temp = new("Temperatura", Theme.TempOk, 30, 100), _cpu = new("Processador", Theme.Cpu), _gpu = new("GPU", Theme.Gpu),
         _ram = new("Memória RAM", Theme.Ram), _disk = new("Disco (SSD)", Theme.Disk), _bat = new("Bateria", Theme.Fg);
     private readonly Dictionary<PowerMode, Button> _profileButtons = [];
     private readonly Dictionary<PowerMode, Button> _customProfileButtons = [];
     private readonly List<Label> _customDescriptions = [];
+    private readonly List<CustomProfileRow> _customRows = [];
+    private int? _scaledDpi;
     private readonly Label _customHeader;
     private readonly TableLayoutPanel _customTable;
     private readonly ComboBox _turbo;
@@ -181,6 +193,9 @@ internal sealed class MainForm : Form
     internal Button SaveProfileButton => _saveProfile;
     internal string CustomProfileStatusText => _customProfileStatus.Text;
     internal IReadOnlyDictionary<PowerMode, Button> CustomProfileButtons => _customProfileButtons;
+    internal IReadOnlyList<CustomProfileRow> CustomProfileRows => _customRows;
+    internal TableLayoutPanel CustomProfilesTable => _customTable;
+    private int EffectiveDpi => Math.Max(96, _scaledDpi ?? DeviceDpi);
     internal int TotalGraphSummaryFormats => _temp.SummaryFormatCount + _cpu.SummaryFormatCount +
         _gpu.SummaryFormatCount + _ram.SummaryFormatCount + _disk.SummaryFormatCount + _bat.SummaryFormatCount;
     internal int TotalGraphInvalidations => _temp.GraphInvalidationCount + _cpu.GraphInvalidationCount +
@@ -364,11 +379,16 @@ internal sealed class MainForm : Form
         Action<TimeSpan?>? enableBackground = null, Action? disableBackground = null, Action? turnOffDisplay = null,
         Func<string, uint, uint, string?, string?>? saveCustomProfile = null,
         Action<string>? deleteCustomProfile = null,
-        Action<TimeSpan>? extendBackground = null)
+        Action<TimeSpan>? extendBackground = null,
+        Func<string, CustomProfileAutoImpact>? getCustomProfileAutoImpact = null,
+        Func<string, bool>? confirm = null)
     {
         _applyMode = applyMode;
         _saveCustomProfile = saveCustomProfile;
         _deleteCustomProfile = deleteCustomProfile;
+        _getCustomProfileAutoImpact = getCustomProfileAutoImpact;
+        _confirm = confirm ?? (text => MessageBox.Show(this, text, "ThermoBook", MessageBoxButtons.OKCancel,
+            MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) == DialogResult.OK);
         if (readHistoryResult is not null)
         {
             _readHistory = readHistoryResult;
@@ -655,7 +675,17 @@ internal sealed class MainForm : Form
             int innerW = Math.Max(120, viewportW - modes.Padding.Horizontal);
             int statusMaxW = Math.Max(120, innerW - statusContainer.Margin.Horizontal);
             int actionsMaxW = Math.Max(120, innerW - actionsContainer.Margin.Horizontal);
-            int customDescMaxW = Math.Max(120, descMaxW - 180);
+            int customDescMaxW = descMaxW;
+            if (_customRows.Count > 0)
+            {
+                int selectColW = _customRows.Max(r => r.SelectButton.Width + r.SelectButton.Margin.Horizontal);
+                int customDescMarginH = _customRows.Max(r => r.DescriptionLabel.Margin.Horizontal);
+                int editColW = _customRows.Max(r => r.EditButton.Width + r.EditButton.Margin.Horizontal);
+                int deleteColW = _customRows.Max(r => r.DeleteButton.Width + r.DeleteButton.Margin.Horizontal);
+                customDescMaxW = ComputeCustomDescriptionMaxWidth(
+                    viewportW, modes.Padding.Horizontal, _customTable.Margin.Horizontal,
+                    selectColW, customDescMarginH, editColW, deleteColW);
+            }
 
             modes.SuspendLayout();
             foreach (var desc in modeDescriptions) desc.MaximumSize = new Size(descMaxW, 0);
@@ -870,6 +900,7 @@ internal sealed class MainForm : Form
         float factor = Theme.DpiFontSet.ScaleFactor(oldDpi, newDpi);
         if (factor == 1f) return;
 
+        _scaledDpi = newDpi;
         _fonts.Rescale(oldDpi, newDpi);
 
         var prevBold = _bold;
@@ -888,6 +919,7 @@ internal sealed class MainForm : Form
                 scalable.RescaleDpi(oldDpi, newDpi);
 
         UpdateLimitLabelSize(newDpi);
+        RescaleCustomProfileRows(newDpi);
         _updateModesWrap(true);
     }
 
@@ -1223,22 +1255,31 @@ internal sealed class MainForm : Form
     public void SetCustomProfiles(IEnumerable<CustomPowerProfile>? customProfiles)
     {
         var list = PowerService.NormalizeCustomProfiles(customProfiles);
+        int dpi = EffectiveDpi;
         _customTable.SuspendLayout();
         try
         {
-            foreach (Control c in _customTable.Controls) c.Dispose();
+            var previous = new Control[_customTable.Controls.Count];
+            _customTable.Controls.CopyTo(previous, 0);
             _customTable.Controls.Clear();
+            foreach (var c in previous)
+            {
+                _tip.SetToolTip(c, null);
+                c.Dispose();
+            }
             _customTable.RowStyles.Clear();
             _customProfileButtons.Clear();
             _customDescriptions.Clear();
+            _customRows.Clear();
 
             foreach (var profile in list)
             {
                 var mode = PowerService.ToPowerMode(profile);
-                var selectButton = Theme.Button(mode.Name, 130);
-                selectButton.Height = 34;
+                var selectButton = Theme.Button(mode.Name, CustomSelectLogicalMinWidth);
+                selectButton.AutoEllipsis = true;
                 selectButton.AccessibleDescription = mode.Description;
                 selectButton.Click += (_, _) => _applyMode(mode);
+                _tip.SetToolTip(selectButton, $"{mode.Name}\n{mode.Description}");
                 Theme.Highlight(selectButton, mode == _lastShownMode);
                 _customProfileButtons[mode] = selectButton;
 
@@ -1248,20 +1289,21 @@ internal sealed class MainForm : Form
                     AutoSize = true,
                     ForeColor = Dim,
                     Anchor = AnchorStyles.Left,
-                    Margin = new Padding(8, 0, 8, 0),
                 };
                 _customDescriptions.Add(desc);
 
-                var editButton = Theme.Button("Editar", 72);
-                editButton.Height = 30;
+                var editButton = Theme.Button("Editar", CustomEditLogicalWidth);
                 editButton.AccessibleName = $"Editar perfil {mode.Name}";
                 editButton.Click += (_, _) => BeginEditCustomProfile(mode);
 
-                var deleteButton = Theme.Button("Excluir", 76);
-                deleteButton.Height = 30;
+                var deleteButton = Theme.Button("Excluir", CustomDeleteLogicalWidth);
                 deleteButton.AccessibleName = $"Excluir perfil {mode.Name}";
                 deleteButton.Enabled = _deleteCustomProfile is not null;
-                deleteButton.Click += (_, _) => _deleteCustomProfile?.Invoke(mode.Name);
+                deleteButton.Click += (_, _) => ConfirmAndDeleteCustomProfile(mode.Name);
+
+                var row = new CustomProfileRow(mode, selectButton, desc, editButton, deleteButton);
+                ApplyCustomProfileRowLayout(row, dpi);
+                _customRows.Add(row);
 
                 _customTable.Controls.Add(selectButton);
                 _customTable.Controls.Add(desc);
@@ -1284,6 +1326,58 @@ internal sealed class MainForm : Form
             _customTable.ResumeLayout(true);
         }
         _updateModesWrap(true);
+    }
+
+    private void RescaleCustomProfileRows(int dpi)
+    {
+        if (_customRows.Count == 0) return;
+        _customTable.SuspendLayout();
+        try
+        {
+            foreach (var row in _customRows)
+                ApplyCustomProfileRowLayout(row, dpi);
+        }
+        finally
+        {
+            _customTable.ResumeLayout(true);
+        }
+    }
+
+    private static void ApplyCustomProfileRowLayout(CustomProfileRow row, int dpi)
+    {
+        var buttonMargin = new Padding(Theme.Scale(4, dpi), Theme.Scale(3, dpi), Theme.Scale(4, dpi), Theme.Scale(3, dpi));
+
+        var selectMeasured = TextRenderer.MeasureText(row.SelectButton.Text, row.SelectButton.Font);
+        int selectWidth = Math.Clamp(
+            selectMeasured.Width + Theme.Scale(20, dpi),
+            Theme.Scale(CustomSelectLogicalMinWidth, dpi),
+            Theme.Scale(CustomSelectLogicalMaxWidth, dpi));
+        int selectHeight = Math.Max(Theme.Scale(CustomSelectLogicalHeight, dpi), selectMeasured.Height + Theme.Scale(10, dpi));
+        row.SelectButton.Size = new Size(selectWidth, selectHeight);
+        row.SelectButton.Margin = buttonMargin;
+
+        row.DescriptionLabel.Margin = new Padding(Theme.Scale(8, dpi), 0, Theme.Scale(8, dpi), 0);
+
+        var editMeasured = TextRenderer.MeasureText(row.EditButton.Text, row.EditButton.Font);
+        int editWidth = Math.Max(Theme.Scale(CustomEditLogicalWidth, dpi), editMeasured.Width + Theme.Scale(16, dpi));
+        int editHeight = Math.Max(Theme.Scale(CustomActionLogicalHeight, dpi), editMeasured.Height + Theme.Scale(10, dpi));
+        row.EditButton.Size = new Size(editWidth, editHeight);
+        row.EditButton.Margin = buttonMargin;
+
+        var deleteMeasured = TextRenderer.MeasureText(row.DeleteButton.Text, row.DeleteButton.Font);
+        int deleteWidth = Math.Max(Theme.Scale(CustomDeleteLogicalWidth, dpi), deleteMeasured.Width + Theme.Scale(16, dpi));
+        int deleteHeight = Math.Max(Theme.Scale(CustomActionLogicalHeight, dpi), deleteMeasured.Height + Theme.Scale(10, dpi));
+        row.DeleteButton.Size = new Size(deleteWidth, deleteHeight);
+        row.DeleteButton.Margin = buttonMargin;
+    }
+
+    private void ConfirmAndDeleteCustomProfile(string name)
+    {
+        if (_deleteCustomProfile is null) return;
+        var impact = _getCustomProfileAutoImpact?.Invoke(name) ?? new CustomProfileAutoImpact(false, false, []);
+        string prompt = PowerService.FormatDeleteCustomProfileConfirmation(name, impact);
+        if (!_confirm(prompt)) return;
+        _deleteCustomProfile(name);
     }
 
     private void BeginEditCustomProfile(PowerMode mode)
@@ -1452,6 +1546,20 @@ internal sealed class MainForm : Form
         int descMax = Math.Max(120, available - tableMarginHorizontal - buttonColWidth - descMarginHorizontal);
         int advancedMax = Math.Max(120, available - advancedMarginHorizontal);
         return (descMax, advancedMax);
+    }
+
+    /// <summary>Calcula a largura máxima das descrições dos perfis personalizados a partir das larguras e margens reais dos botões escalados.</summary>
+    internal static int ComputeCustomDescriptionMaxWidth(
+        int viewportWidth,
+        int paddingHorizontal,
+        int customTableMarginHorizontal,
+        int selectColWidth,
+        int descMarginHorizontal,
+        int editColWidth,
+        int deleteColWidth)
+    {
+        int available = Math.Max(120, viewportWidth - paddingHorizontal);
+        return Math.Max(120, available - customTableMarginHorizontal - selectColWidth - descMarginHorizontal - editColWidth - deleteColWidth);
     }
 
     private static Label Lbl(string text, Color? color = null) =>

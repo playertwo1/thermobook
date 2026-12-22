@@ -187,7 +187,8 @@ internal sealed class TrayApp : ApplicationContext
             turnOffDisplay: DisplayService.TurnOff,
             saveCustomProfile: SaveCustomProfile,
             deleteCustomProfile: DeleteCustomProfile,
-            extendBackground: extra => ExtendBackground(extra));
+            extendBackground: extra => ExtendBackground(extra),
+            getCustomProfileAutoImpact: name => PowerService.GetCustomProfileAutoImpact(_settings, name));
         _panel.MonitorVisibilityChanged += SyncSensorPolling;
         _panel.SettingsVisibilityChanged += OnSettingsVisibilityChanged;
         _history.WriteStatusChanged += OnHistoryWriteStatusChanged;

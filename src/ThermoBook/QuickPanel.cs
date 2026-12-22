@@ -35,7 +35,17 @@ internal sealed class QuickPanel : FloatingForm
     private string? _cycleModeShortcut;
     private string? _quickPanelShortcut;
 
+    private const int LogicalMinWidth = 280;
+    private const int LogicalMaxWidth = 360;
+    private const int ModeButtonLogicalMinWidth = 84;
+    private const int ModeButtonLogicalMaxWidth = 108;
+    private const int ModeButtonLogicalHeight = 36;
+    private const int ModeButtonLogicalMargin = 2;
+    private const int ModeButtonLogicalPadding = 4;
     private const string ScreenTip = "Desliga o monitor sem suspender o PC. Mexer o mouse religa.";
+
+    private int? _scaledDpi;
+    private int EffectiveDpi => Math.Max(96, _scaledDpi ?? DeviceDpi);
 
     protected override bool CanActivate => true;
     protected override int RegionRadius => (int)Math.Round(14 * DeviceDpi / 96f);
@@ -66,7 +76,8 @@ internal sealed class QuickPanel : FloatingForm
         AutoSize = true;
         AutoSizeMode = AutoSizeMode.GrowAndShrink;
         Padding = new Padding(10); // mantém o TableLayoutPanel longe da borda de 1 px e dos cantos de 14 px
-        MinimumSize = new Size(280, 0);
+        MinimumSize = new Size(LogicalMinWidth, 0);
+        MaximumSize = new Size(LogicalMaxWidth, 0);
 
         _baseFont = Theme.UiFont(9.75f);
         _smallFont = new Font(_baseFont.FontFamily, 9f, FontStyle.Regular, GraphicsUnit.Point);
@@ -185,14 +196,27 @@ internal sealed class QuickPanel : FloatingForm
         ResumeLayout(true);
     }
 
+    /// <summary>Formata o tooltip de um botão de modo com nome completo, descrição e atalho global quando houver.</summary>
+    internal static string FormatModeToolTip(PowerMode mode, string? cycleModeShortcut)
+    {
+        string baseTip = $"{mode.Name}\n{mode.Description}";
+        return string.IsNullOrWhiteSpace(cycleModeShortcut)
+            ? baseTip
+            : $"{baseTip}\nAlternar modo: {cycleModeShortcut}";
+    }
+
     /// <summary>Reconstrói a grade de modos e as linhas de navegação por teclado ao alterar perfis personalizados.</summary>
     public void SetCustomProfiles(IEnumerable<CustomPowerProfile>? customProfiles)
     {
         var modes = PowerService.AllModes(customProfiles);
+        int dpi = EffectiveDpi;
+        var (modeMinSize, modeMaxSize, modeMargin, modePadding) = ComputeModeButtonMetrics(dpi);
         SuspendLayout();
         _modeGridPanel.SuspendLayout();
         try
         {
+            ApplyPanelWidthBounds(dpi);
+
             foreach (var old in _modeButtons.Values)
             {
                 _tip.SetToolTip(old, null);
@@ -213,14 +237,12 @@ internal sealed class QuickPanel : FloatingForm
             for (int i = 0; i < modes.Length; i++)
             {
                 var m = modes[i];
-                var b = MakeButton(m.Name, new Size(84, 36), new Padding(2), tabIndex++);
+                var b = MakeButton(m.Name, modeMinSize, modeMargin, tabIndex++, maxSize: modeMaxSize, padding: modePadding, autoEllipsis: true);
                 b.Click += (_, _) => _applyMode(m);
                 b.AccessibleDescription = _cycleModeShortcut is not null
                     ? $"{m.Description} Atalho para alternar modo: {_cycleModeShortcut}."
                     : m.Description;
-                _tip.SetToolTip(b, _cycleModeShortcut is not null
-                    ? $"{m.Description}\nAlternar modo: {_cycleModeShortcut}"
-                    : m.Description);
+                _tip.SetToolTip(b, FormatModeToolTip(m, _cycleModeShortcut));
                 Theme.Highlight(b, m == _currentMode);
                 _modeButtons[m] = b;
                 modeGrid[i] = b;
@@ -254,11 +276,56 @@ internal sealed class QuickPanel : FloatingForm
     protected override void OnDpiChanged(DpiChangedEventArgs e)
     {
         base.OnDpiChanged(e);
+        RescaleDpi(e.DeviceDpiOld, e.DeviceDpiNew);
+    }
+
+    /// <summary>Reescala fontes não herdadas, limites de largura do painel e botões de modo ao trocar de DPI.</summary>
+    internal void RescaleDpi(int oldDpi, int newDpi)
+    {
         // Na troca de monitor o WinForms reescala só a fonte herdada; as definidas à parte têm de acompanhar.
-        if (e.DeviceDpiNew == e.DeviceDpiOld) return; // fonte igual em valor não é trocada, e a antiga seria descartada em uso
-        float k = (float)e.DeviceDpiNew / e.DeviceDpiOld;
-        _smallFont = Rescale(_smallFont, k);
-        _captionFont = Rescale(_captionFont, k);
+        float k = Theme.DpiFontSet.ScaleFactor(oldDpi, newDpi);
+        if (k == 1f) return; // fonte igual em valor não é trocada, e a antiga seria descartada em uso
+
+        _scaledDpi = newDpi;
+        SuspendLayout();
+        _modeGridPanel.SuspendLayout();
+        try
+        {
+            _smallFont = Rescale(_smallFont, k);
+            _captionFont = Rescale(_captionFont, k);
+            ApplyPanelWidthBounds(newDpi);
+
+            var (modeMinSize, modeMaxSize, modeMargin, modePadding) = ComputeModeButtonMetrics(newDpi);
+            foreach (var b in _modeButtons.Values)
+            {
+                b.MinimumSize = modeMinSize;
+                b.MaximumSize = modeMaxSize;
+                b.Margin = modeMargin;
+                b.Padding = modePadding;
+            }
+        }
+        finally
+        {
+            _modeGridPanel.ResumeLayout(true);
+            ResumeLayout(true);
+        }
+    }
+
+    private void ApplyPanelWidthBounds(int dpi)
+    {
+        MinimumSize = new Size(Theme.Scale(LogicalMinWidth, dpi), 0);
+        MaximumSize = new Size(Theme.Scale(LogicalMaxWidth, dpi), 0);
+    }
+
+    private (Size MinSize, Size MaxSize, Padding Margin, Padding Padding) ComputeModeButtonMetrics(int dpi)
+    {
+        var margin = new Padding(Theme.Scale(ModeButtonLogicalMargin, dpi));
+        var padding = new Padding(Theme.Scale(ModeButtonLogicalPadding, dpi));
+        int textH = TextRenderer.MeasureText("Ag", Font).Height;
+        int height = Math.Max(Theme.Scale(ModeButtonLogicalHeight, dpi), textH + padding.Vertical + Theme.Scale(4, dpi));
+        var minSize = new Size(Theme.Scale(ModeButtonLogicalMinWidth, dpi), height);
+        var maxSize = new Size(Theme.Scale(ModeButtonLogicalMaxWidth, dpi), height);
+        return (minSize, maxSize, margin, padding);
     }
 
     private Font Rescale(Font old, float k)
@@ -273,14 +340,17 @@ internal sealed class QuickPanel : FloatingForm
     private Label Caption(string text, Padding margin) =>
         new() { Text = text, AutoSize = true, ForeColor = Muted, Font = _captionFont, BackColor = Bg, Margin = margin };
 
-    private static Button MakeButton(string text, Size minSize, Padding margin, int tabIndex, Font? font = null)
+    private Button MakeButton(string text, Size minSize, Padding margin, int tabIndex, Font? font = null,
+        Size? maxSize = null, Padding? padding = null, bool autoEllipsis = false)
     {
         var b = Theme.Button(text);
         b.Dock = DockStyle.Fill;
         b.AutoSizeMode = AutoSizeMode.GrowAndShrink;
         b.MinimumSize = minSize;
+        if (maxSize is { } max) b.MaximumSize = max;
         b.Margin = margin;
-        b.Padding = new Padding(4);
+        b.Padding = padding ?? new Padding(Theme.Scale(ModeButtonLogicalPadding, EffectiveDpi));
+        b.AutoEllipsis = autoEllipsis;
         b.TabStop = true;
         b.TabIndex = tabIndex;
         if (font is not null) b.Font = font;
@@ -319,10 +389,7 @@ internal sealed class QuickPanel : FloatingForm
 
         foreach (var (m, b) in _modeButtons)
         {
-            string tip = _cycleModeShortcut is not null
-                ? $"{m.Description}\nAlternar modo: {_cycleModeShortcut}"
-                : m.Description;
-            _tip.SetToolTip(b, tip);
+            _tip.SetToolTip(b, FormatModeToolTip(m, _cycleModeShortcut));
             b.AccessibleDescription = _cycleModeShortcut is not null
                 ? $"{m.Description} Atalho para alternar modo: {_cycleModeShortcut}."
                 : m.Description;
