@@ -21,6 +21,12 @@ dotnet test -c Release
 dotnet run --project src/ThermoBook -- --diagnostico
 ```
 
+Higiene de tamanho de arquivos rastreados (mesmo limite de 500 KB / 512.000 bytes do `.github/workflows/hygiene.yml`):
+
+```
+git ls-files -z | xargs -0 wc -c | sort -nr | head -n 20
+```
+
 Instalador (precisa do Inno Setup 6):
 
 ```
@@ -34,7 +40,8 @@ ISCC installer\ThermoBook.iss
 - **Ao terminar uma subfase:** marque `[x]` no ROADMAP, atualize o STATE (o que foi feito, próximo passo, decisões novas) no mesmo PR.
 - **Pronto = critério da subfase verificado**, não "compila". Se o critério pede o notebook real (tampa, `powercfg /qh`, UAC), diga no PR que não foi verificado e o que falta; não marque `[x]`.
 - **Nunca suba a versão nem crie tag por conta própria.** Proponha o número e espere aprovação do dono.
-- **Teste** toda lógica nova não trivial (encaixe da pílula, snapshot do segundo plano, migração de settings, parser de argumentos) em `tests/ThermoBook.Tests` (xUnit). Interface e P/Invoke se verificam rodando o app.
+- **Teste** toda lógica nova não trivial (encaixe da pílula, snapshot do segundo plano, migração de settings, parser de argumentos) em `tests/ThermoBook.Tests` (xUnit). Coloque testes novos em arquivos específicos por domínio sob `tests/ThermoBook.Tests/` (ex.: `BatterySensorTests.cs`, `ClamshellModeTests.cs`) em vez de crescer `CoreTests.cs`. Interface e P/Invoke se verificam rodando o app.
+- **Higiene do repositório (`.github/workflows/hygiene.yml`):** todo arquivo rastreado pelo Git deve ficar abaixo de **500 KB (512.000 bytes)** — exceto caminhos explicitamente listados em `.github/hygiene-allowlist.txt` — e arquivos binários com extensão `.exe`, `.zip`, `.dll` ou `.docx` não podem ser rastreados no Git (publique artefatos via GitHub Releases).
 - Interface, comentários, mensagens de commit e documentos em **português do Brasil**.
 
 ## Regras de arquitetura
