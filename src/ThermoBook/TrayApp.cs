@@ -160,7 +160,15 @@ internal sealed class TrayApp : ApplicationContext
             applyHotkey: (action, edit) => ChangeSettings(edit, action),
             onHotkeyCaptureChanged: capturing => _hotkeyWindow?.SetCaptureSuspended(capturing));
         _updateState = InitialUpdateState(_settings, DateTime.Now, Application.ProductVersion);
-        _panel = new MainForm(m => ApplyMode(m), (turbo, limit) => ApplyPower(turbo, limit), openFan, tools, _settingsPage);
+        _panel = new MainForm(
+            m => ApplyMode(m),
+            (turbo, limit) => ApplyPower(turbo, limit),
+            openFan,
+            tools,
+            _settingsPage,
+            enableBackground: duration => SetBackground(enable: true, duration),
+            disableBackground: () => SetBackground(enable: false),
+            turnOffDisplay: DisplayService.TurnOff);
         _panel.MonitorVisibilityChanged += SyncSensorPolling;
         _history.WriteStatusChanged += OnHistoryWriteStatusChanged;
         _ = _panel.Handle; // cria a janela (escondida) para o BeginInvoke do sinal de outra instância
@@ -759,10 +767,13 @@ internal sealed class TrayApp : ApplicationContext
             {
                 bool recovered = _powerReadFailed;
                 _powerReadFailed = false;
-                _modeState.Set(new ModeState(power.Mode, power.Turbo, power.Limit, BackgroundMode.IsOn(_settings),
-                    power.Mode is not null && power.Mode == _auto.Wanted, _settings.BackgroundUntilUtc));
+                bool background = BackgroundMode.IsOn(_settings);
+                bool auto = power.Mode is not null && power.Mode == _auto.Wanted;
+                DateTime? backgroundUntilUtc = _settings.BackgroundUntilUtc;
+                _modeState.Set(new ModeState(power.Mode, power.Turbo, power.Limit, background, auto, backgroundUntilUtc));
                 // Sem mudança o evento não dispara; ao abrir o painel, depois de aplicar ou ao recuperar de erro, o painel precisa acompanhar mesmo assim.
-                if (syncControls || recovered) _panel.ShowPower(power.Turbo, power.Limit, power.Mode, syncControls);
+                if (syncControls || recovered)
+                    _panel.ShowPower(power.Turbo, power.Limit, power.Mode, syncControls, auto, background, backgroundUntilUtc);
             },
             error =>
             {
@@ -782,7 +793,7 @@ internal sealed class TrayApp : ApplicationContext
             + (s.Auto ? " · automático" : "");
         _turbo = s.Turbo;
         _modeName = s.Mode?.Name ?? "Personalizado";
-        _panel.ShowPower(s.Turbo, s.Limit, s.Mode, syncControls: false);
+        _panel.ShowPower(s.Turbo, s.Limit, s.Mode, syncControls: false, s.Auto, s.Background, s.BackgroundUntilUtc);
         _pill.SetMode(s.Mode, s.Background, s.Auto, s.BackgroundUntilUtc);
         _quick.SetState(s.Mode, s.Background, s.Auto, s.BackgroundUntilUtc);
         _flyout.RefreshCountdown();
@@ -1364,6 +1375,7 @@ internal sealed class TrayApp : ApplicationContext
         ExpireBackgroundIfDue();
         if (BackgroundMode.IsOn(_settings) && _settings.BackgroundUntilUtc is { } untilUtc)
         {
+            if (_panel.Visible) _panel.RefreshBackgroundCountdown();
             if (_quick.Visible) _quick.RefreshBackgroundCountdown();
             if (_flyout.IsVisible) _flyout.RefreshCountdown();
             if (_menuOpen) UpdateBackgroundMenu(true, untilUtc);
