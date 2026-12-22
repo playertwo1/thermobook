@@ -77,6 +77,12 @@ internal sealed class MainForm : Form
     private readonly Button _cancelEditProfile;
     private readonly Label _customProfileStatus;
     private readonly Label _current, _status;
+    private readonly Label _autoBadge, _backgroundBadge;
+    private readonly Button _backgroundButton, _displayOffButton;
+    private readonly ContextMenuStrip _backgroundMenu;
+    private readonly FlowLayoutPanel _modesStatusFlow, _modesActionsFlow;
+    private bool _backgroundActive;
+    private DateTime? _backgroundUntilUtc;
     private string? _editingCustomProfileName;
     private PowerMode? _lastShownMode;
     private readonly Button[] _tabButtons = new Button[TabNames.Length];
@@ -146,8 +152,21 @@ internal sealed class MainForm : Form
     internal Font LimitLabelFont => _limitLabel.Font;
     internal string CurrentPowerText => _current.Text;
     internal Color CurrentPowerColor => _current.ForeColor;
+    internal bool AutoModeBadgeVisible => _autoBadge.Visible;
+    internal string AutoModeBadgeText => _autoBadge.Text;
+    internal Label AutoModeBadge => _autoBadge;
+    internal bool BackgroundBadgeVisible => _backgroundBadge.Visible;
+    internal string BackgroundBadgeText => _backgroundBadge.Text;
+    internal Label BackgroundBadge => _backgroundBadge;
+    internal Button BackgroundButton => _backgroundButton;
+    internal Button DisplayOffButton => _displayOffButton;
+    internal ContextMenuStrip BackgroundMenu => _backgroundMenu;
+    internal FlowLayoutPanel ModesStatusFlow => _modesStatusFlow;
+    internal FlowLayoutPanel ModesActionsFlow => _modesActionsFlow;
+    internal string? GetToolTip(Control control) => _tip.GetToolTip(control);
     internal Button ApplyButton => _apply;
     internal ComboBox TurboCombo => _turbo;
+    internal TrackBar LimitTrackBar => _limit;
     internal TextBox CustomProfileNameBox => _profileName;
     internal Button SaveProfileButton => _saveProfile;
     internal string CustomProfileStatusText => _customProfileStatus.Text;
@@ -334,6 +353,7 @@ internal sealed class MainForm : Form
         Func<DateTime, IReadOnlyList<HistoryPoint>>? readHistory = null, Action? openHistoryFolder = null,
         Func<DateTime, HistoryReadResult>? readHistoryResult = null,
         Func<BatteryReading>? readBattery = null,
+        Action<TimeSpan?>? enableBackground = null, Action? disableBackground = null, Action? turnOffDisplay = null,
         Func<string, uint, uint, string?, string?>? saveCustomProfile = null,
         Action<string>? deleteCustomProfile = null)
     {
@@ -400,8 +420,114 @@ internal sealed class MainForm : Form
         modes.Controls.Add(_customHeader);
         _customTable = new TableLayoutPanel { AutoSize = true, ColumnCount = 4, Margin = new Padding(8, 0, 0, 0), Visible = false };
         modes.Controls.Add(_customTable);
-        _current = new Label { AutoSize = true, ForeColor = Fg, Margin = new Padding(12, 8, 3, 0) };
-        modes.Controls.Add(_current);
+
+        _current = new Label { AutoSize = true, ForeColor = Fg, Margin = new Padding(0, 3, 8, 3) };
+        const string autoBadgeTip = "O modo atual está sendo controlado pelas regras do modo automático.";
+        _autoBadge = new Label
+        {
+            AutoSize = true,
+            BackColor = Theme.Border,
+            ForeColor = Theme.Accent,
+            Padding = new Padding(8, 2, 8, 2),
+            Margin = new Padding(0, 1, 6, 2),
+            Text = "Modo automático",
+            TextAlign = ContentAlignment.MiddleCenter,
+            Visible = false,
+            AccessibleName = "Modo automático",
+            AccessibleDescription = autoBadgeTip,
+        };
+        _tip.SetToolTip(_autoBadge, autoBadgeTip);
+
+        const string backgroundBadgeTip = "Tampa fechada e inatividade não suspendem o PC.";
+        _backgroundBadge = new Label
+        {
+            AutoSize = true,
+            BackColor = Theme.Border,
+            ForeColor = Fg,
+            Padding = new Padding(8, 2, 8, 2),
+            Margin = new Padding(0, 1, 6, 2),
+            Text = "Segundo plano ativo",
+            TextAlign = ContentAlignment.MiddleCenter,
+            Visible = false,
+            AccessibleName = "Segundo plano ativo",
+            AccessibleDescription = backgroundBadgeTip,
+        };
+        _tip.SetToolTip(_backgroundBadge, backgroundBadgeTip);
+
+        _modesStatusFlow = new FlowLayoutPanel
+        {
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            WrapContents = true,
+            BackColor = Bg,
+            Margin = Padding.Empty,
+            Padding = Padding.Empty,
+        };
+        _modesStatusFlow.Controls.AddRange([_current, _autoBadge, _backgroundBadge]);
+        var statusContainer = new Panel
+        {
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            BackColor = Bg,
+            Margin = new Padding(12, 8, 3, 0),
+            Padding = Padding.Empty,
+        };
+        statusContainer.Controls.Add(_modesStatusFlow);
+        modes.Controls.Add(statusContainer);
+
+        modes.Controls.Add(Theme.Header("Ações diárias", _fonts));
+        _backgroundMenu = new ContextMenuStrip();
+        Theme.StyleMenu(_backgroundMenu);
+        foreach (var (label, duration) in BackgroundMode.Presets)
+        {
+            var captured = duration;
+            _backgroundMenu.Items.Add(new ToolStripMenuItem(label, null, (_, _) => enableBackground?.Invoke(captured)));
+        }
+
+        const string backgroundInactiveTip = "Tampa fechada e inatividade não suspendem o PC. Clique para escolher a duração.";
+        _backgroundButton = Theme.Button("Modo segundo plano");
+        _backgroundButton.Height = 34;
+        _backgroundButton.AccessibleName = "Modo segundo plano";
+        _backgroundButton.AccessibleDescription = backgroundInactiveTip;
+        _tip.SetToolTip(_backgroundButton, backgroundInactiveTip);
+        _backgroundButton.Click += (_, _) =>
+        {
+            if (_backgroundActive)
+            {
+                disableBackground?.Invoke();
+                return;
+            }
+            _backgroundMenu.Show(_backgroundButton, new Point(0, _backgroundButton.Height));
+        };
+
+        const string displayOffTip = "Desliga o monitor sem suspender o PC. Mexer o mouse religa.";
+        _displayOffButton = Theme.Button("Desligar a tela");
+        _displayOffButton.Height = 34;
+        _displayOffButton.AccessibleName = "Desligar a tela";
+        _displayOffButton.AccessibleDescription = displayOffTip;
+        _tip.SetToolTip(_displayOffButton, displayOffTip);
+        _displayOffButton.Click += (_, _) => turnOffDisplay?.Invoke();
+
+        _modesActionsFlow = new FlowLayoutPanel
+        {
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            WrapContents = true,
+            BackColor = Bg,
+            Margin = Padding.Empty,
+            Padding = Padding.Empty,
+        };
+        _modesActionsFlow.Controls.AddRange([_backgroundButton, _displayOffButton]);
+        var actionsContainer = new Panel
+        {
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            BackColor = Bg,
+            Margin = new Padding(8, 0, 0, 0),
+            Padding = Padding.Empty,
+        };
+        actionsContainer.Controls.Add(_modesActionsFlow);
+        modes.Controls.Add(actionsContainer);
 
         modes.Controls.Add(Theme.Header("Avançado", _fonts));
         var advancedNote = Theme.Note("Turbo e limite da CPU à mão. \"Aplicar\" usa a combinação como \"Personalizado\" (não reaplicada ao abrir); salvar como perfil personalizado reaplica ao abrir o app.");
@@ -522,12 +648,18 @@ internal sealed class MainForm : Form
             var (descMaxW, advancedMaxW) = ComputeModesWrapWidths(
                 viewportW, modes.Padding.Horizontal, table.Margin.Horizontal, buttonColW, descMarginH, advanced.Margin.Horizontal);
             int innerW = Math.Max(120, viewportW - modes.Padding.Horizontal);
+            int statusMaxW = Math.Max(120, innerW - statusContainer.Margin.Horizontal);
+            int actionsMaxW = Math.Max(120, innerW - actionsContainer.Margin.Horizontal);
             int customDescMaxW = Math.Max(120, descMaxW - 180);
 
             modes.SuspendLayout();
             foreach (var desc in modeDescriptions) desc.MaximumSize = new Size(descMaxW, 0);
             foreach (var desc in _customDescriptions) desc.MaximumSize = new Size(customDescMaxW, 0);
-            _current.MaximumSize = new Size(Math.Max(120, innerW - _current.Margin.Horizontal), 0);
+            statusContainer.MaximumSize = new Size(statusMaxW, 0);
+            _modesStatusFlow.MaximumSize = new Size(statusMaxW, 0);
+            _current.MaximumSize = new Size(Math.Max(120, statusMaxW - _current.Margin.Horizontal), 0);
+            actionsContainer.MaximumSize = new Size(actionsMaxW, 0);
+            _modesActionsFlow.MaximumSize = new Size(actionsMaxW, 0);
             advancedNote.MaximumSize = new Size(Math.Max(120, innerW - advancedNote.Margin.Horizontal), 0);
             advanced.MaximumSize = new Size(advancedMaxW, 0);
             saveRow.MaximumSize = new Size(Math.Max(120, innerW - saveRow.Margin.Horizontal), 0);
@@ -758,6 +890,7 @@ internal sealed class MainForm : Form
     {
         base.Dispose(disposing);
         if (!disposing) return;
+        _backgroundMenu.Dispose();
         _tip.Dispose();
         _fonts.Dispose();
         _bold.Dispose();
@@ -1051,6 +1184,24 @@ internal sealed class MainForm : Form
         return true;
     }
 
+    /// <summary>Formata o rótulo do botão de modo segundo plano na aba Modos.</summary>
+    internal static string FormatBackgroundButtonText(bool background, DateTime? backgroundUntilUtc, DateTime? nowUtc = null)
+    {
+        if (!background) return "Modo segundo plano";
+        if (backgroundUntilUtc is not { } until) return "Modo segundo plano: ligado";
+        var rem = BackgroundMode.Remaining(until, nowUtc) ?? TimeSpan.Zero;
+        return $"Modo segundo plano: {BackgroundMode.FormatRemaining(rem)}";
+    }
+
+    /// <summary>Formata o indicador de estado do modo segundo plano na barra de status da aba Modos.</summary>
+    internal static string FormatBackgroundBadgeText(bool background, DateTime? backgroundUntilUtc, DateTime? nowUtc = null)
+    {
+        if (!background) return "";
+        if (backgroundUntilUtc is not { } until) return "Segundo plano ativo";
+        var rem = BackgroundMode.Remaining(until, nowUtc) ?? TimeSpan.Zero;
+        return $"Segundo plano · {BackgroundMode.FormatRemaining(rem)}";
+    }
+
     /// <summary>Atualiza a lista de perfis personalizados na aba Modos.</summary>
     public void SetCustomProfiles(IEnumerable<CustomPowerProfile>? customProfiles)
     {
@@ -1176,6 +1327,7 @@ internal sealed class MainForm : Form
         _lastShownMode = null;
         foreach (var (_, b) in _profileButtons) Theme.Highlight(b, false);
         foreach (var (_, b) in _customProfileButtons) Theme.Highlight(b, false);
+        _autoBadge.Visible = false;
         _current.ForeColor = Theme.TempWarm;
         _current.Text = $"Aviso: erro ao ler plano de energia ({normalized}).";
         _apply.Enabled = _turbo.SelectedIndex >= 0;
@@ -1183,7 +1335,8 @@ internal sealed class MainForm : Form
     }
 
     /// <param name="syncControls">false durante a leitura periódica, para não desfazer o que o usuário está escolhendo.</param>
-    public void ShowPower(uint turbo, uint limit, PowerMode? current, bool syncControls)
+    public void ShowPower(uint turbo, uint limit, PowerMode? current, bool syncControls,
+        bool auto = false, bool background = false, DateTime? backgroundUntilUtc = null, DateTime? nowUtc = null)
     {
         _lastShownMode = current;
         foreach (var (p, b) in _profileButtons) Theme.Highlight(b, p == current);
@@ -1191,6 +1344,12 @@ internal sealed class MainForm : Form
         _current.ForeColor = Fg;
         _current.Text = $"Ativo agora: turbo {PowerService.TurboNames.GetValueOrDefault(turbo, turbo.ToString())}, limite {limit}%"
             + $" ({current?.Name ?? "Personalizado"})";
+        _autoBadge.Visible = auto;
+
+        _backgroundActive = background;
+        _backgroundUntilUtc = background ? backgroundUntilUtc : null;
+        ApplyBackgroundVisuals(background, _backgroundUntilUtc, nowUtc);
+
         if (syncControls || _turbo.SelectedIndex < 0)
         {
             _turbo.SelectedIndex = Array.IndexOf(TurboOrder, turbo);
@@ -1198,6 +1357,43 @@ internal sealed class MainForm : Form
         }
         _apply.Enabled = _turbo.SelectedIndex >= 0;
         SyncCustomProfileButtons();
+    }
+
+    /// <summary>Atualiza a contagem regressiva do modo segundo plano na aba Modos sem alterar seleções manuais.</summary>
+    public void RefreshBackgroundCountdown(DateTime? nowUtc = null)
+    {
+        if (!_backgroundActive || _backgroundUntilUtc is null) return;
+        string nextButton = FormatBackgroundButtonText(true, _backgroundUntilUtc, nowUtc);
+        if (!string.Equals(_backgroundButton.Text, nextButton, StringComparison.Ordinal))
+        {
+            _backgroundButton.Text = nextButton;
+            Theme.Highlight(_backgroundButton, true);
+        }
+        string nextBadge = FormatBackgroundBadgeText(true, _backgroundUntilUtc, nowUtc);
+        if (!string.Equals(_backgroundBadge.Text, nextBadge, StringComparison.Ordinal))
+        {
+            _backgroundBadge.Text = nextBadge;
+            _backgroundBadge.AccessibleName = nextBadge;
+        }
+    }
+
+    private void ApplyBackgroundVisuals(bool background, DateTime? backgroundUntilUtc, DateTime? nowUtc)
+    {
+        _backgroundButton.Text = FormatBackgroundButtonText(background, backgroundUntilUtc, nowUtc);
+        Theme.Highlight(_backgroundButton, background);
+        string tip = background
+            ? "Tampa fechada e inatividade não suspendem o PC. Clique para desligar."
+            : "Tampa fechada e inatividade não suspendem o PC. Clique para escolher a duração.";
+        _backgroundButton.AccessibleDescription = tip;
+        _tip.SetToolTip(_backgroundButton, tip);
+
+        string badgeText = FormatBackgroundBadgeText(background, backgroundUntilUtc, nowUtc);
+        _backgroundBadge.Visible = background;
+        if (background)
+        {
+            _backgroundBadge.Text = badgeText;
+            _backgroundBadge.AccessibleName = badgeText;
+        }
     }
 
     public static string Bytes(double b) => !double.IsFinite(b) ? "–" : b switch
