@@ -1,0 +1,4 @@
+# Mantém finais de linha LF consistentes entre Linux e Windows (alinhado ao .editorconfig).
+* text=auto eol=lf
+*.ico binary
+*.png binary
