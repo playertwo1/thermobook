@@ -3,7 +3,12 @@ using System.Runtime.InteropServices;
 namespace ThermoBook.Services;
 
 /// <summary>Informações de taxa de atualização suportadas no monitor principal para a resolução atual.</summary>
-internal readonly record struct RefreshRateInfo(int CurrentHz, int LowHz, int HighHz, IReadOnlyList<int> SupportedRates)
+internal readonly record struct RefreshRateInfo(
+    int CurrentHz,
+    int LowHz,
+    int HighHz,
+    IReadOnlyList<int> SupportedRates,
+    string? TopologyKey = null)
 {
     /// <summary>Indica se o monitor suporta ao menos duas taxas distintas (baixa e alta) na resolução atual.</summary>
     public bool CanToggle => HighHz > LowHz;
@@ -67,6 +72,8 @@ internal static partial class DisplayService
     private const uint DM_PELSHEIGHT = 0x00100000;
     private const uint DM_DISPLAYFREQUENCY = 0x00400000;
     private const uint CDS_TEST = 0x00000002;
+    private const uint DISPLAY_DEVICE_ACTIVE = 0x00000001;
+    private const uint DISPLAY_DEVICE_PRIMARY_DEVICE = 0x00000004;
     internal const int DISP_CHANGE_SUCCESSFUL = 0;
     internal const int DISP_CHANGE_RESTART = 1;
     internal const int DISP_CHANGE_FAILED = -1;
@@ -117,6 +124,32 @@ internal static partial class DisplayService
         return new RefreshRateInfo(effectiveCurrent, lowHz, highHz, sorted);
     }
 
+    /// <summary>
+    /// Monta a chave de topologia do monitor principal (identidade do dispositivo, resolução ativa e taxas suportadas).
+    /// Não inclui a taxa atual para que trocas manuais no mesmo monitor não pareçam troca de topologia.
+    /// </summary>
+    internal static string BuildTopologyKey(string? deviceIdentity, int width, int height, IEnumerable<int> supportedRates)
+    {
+        SortedSet<int> unique = [];
+        foreach (int rate in supportedRates)
+        {
+            if (rate > 1) unique.Add(rate);
+        }
+        string device = string.IsNullOrWhiteSpace(deviceIdentity) ? "primary" : deviceIdentity.Trim();
+        return $"{device}|{width}x{height}|{string.Join(',', unique)}";
+    }
+
+    /// <summary>Combina o nome do adaptador primário e o identificador do monitor ativo em uma identidade estável.</summary>
+    internal static string FormatPrimaryDeviceIdentity(string? adapterName, string? monitorId)
+    {
+        string adapter = adapterName?.Trim() ?? "";
+        string monitor = monitorId?.Trim() ?? "";
+        if (adapter.Length > 0 && monitor.Length > 0) return $"{adapter}|{monitor}";
+        if (monitor.Length > 0) return monitor;
+        if (adapter.Length > 0) return adapter;
+        return "primary";
+    }
+
     /// <summary>Lê o modo atual e enumera todas as taxas suportadas na mesma resolução e profundidade de cor do monitor principal.</summary>
     public static RefreshRateInfo? QueryPrimary()
     {
@@ -146,7 +179,67 @@ internal static partial class DisplayService
                 rates.Add((int)mode.dmDisplayFrequency);
         }
 
-        return SelectRates((int)current.dmDisplayFrequency, rates);
+        if (SelectRates((int)current.dmDisplayFrequency, rates) is not { } selected)
+            return null;
+
+        string deviceIdentity = QueryPrimaryDeviceIdentity();
+        string topologyKey = BuildTopologyKey(
+            deviceIdentity,
+            (int)current.dmPelsWidth,
+            (int)current.dmPelsHeight,
+            selected.SupportedRates);
+        return selected with { TopologyKey = topologyKey };
+    }
+
+    private static unsafe string QueryPrimaryDeviceIdentity()
+    {
+        string? adapterName = null;
+        for (uint i = 0; ; i++)
+        {
+            var adapter = CreateDisplayDevice();
+            if (!EnumDisplayDevicesW(null, i, ref adapter, 0))
+                break;
+            if ((adapter.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE) == 0)
+                continue;
+            adapterName = ReadFixedString(adapter.DeviceName, 32);
+            break;
+        }
+
+        string? monitorId = null;
+        if (!string.IsNullOrWhiteSpace(adapterName))
+        {
+            string? fallbackMonitor = null;
+            for (uint i = 0; ; i++)
+            {
+                var monitor = CreateDisplayDevice();
+                if (!EnumDisplayDevicesW(adapterName, i, ref monitor, 0))
+                    break;
+                string id = ReadFixedString(monitor.DeviceID, 128);
+                if (id.Length == 0) id = ReadFixedString(monitor.DeviceName, 32);
+                if (id.Length == 0) continue;
+
+                if ((monitor.StateFlags & DISPLAY_DEVICE_ACTIVE) != 0)
+                {
+                    monitorId = id;
+                    break;
+                }
+                fallbackMonitor ??= id;
+            }
+            monitorId ??= fallbackMonitor;
+        }
+
+        if (string.IsNullOrWhiteSpace(adapterName))
+            adapterName = Screen.PrimaryScreen?.DeviceName;
+
+        return FormatPrimaryDeviceIdentity(adapterName, monitorId);
+    }
+
+    private static unsafe string ReadFixedString(ushort* buffer, int maxLength)
+    {
+        int length = 0;
+        while (length < maxLength && buffer[length] != 0)
+            length++;
+        return length == 0 ? "" : new string((char*)buffer, 0, length).Trim();
     }
 
     /// <summary>Altera a taxa de atualização do monitor principal preservando resolução, orientação e profundidade de cor.</summary>
@@ -309,6 +402,19 @@ internal static partial class DisplayService
 
     private static DevModeW CreateDevMode() => new() { dmSize = (ushort)Marshal.SizeOf<DevModeW>() };
 
+    private static DisplayDeviceW CreateDisplayDevice() => new() { cb = (uint)Marshal.SizeOf<DisplayDeviceW>() };
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe struct DisplayDeviceW
+    {
+        public uint cb;
+        public fixed ushort DeviceName[32];
+        public fixed ushort DeviceString[128];
+        public uint StateFlags;
+        public fixed ushort DeviceID[128];
+        public fixed ushort DeviceKey[128];
+    }
+
     [StructLayout(LayoutKind.Sequential)]
     internal struct Luid
     {
@@ -428,6 +534,10 @@ internal static partial class DisplayService
     [LibraryImport("user32.dll", EntryPoint = "EnumDisplaySettingsW", StringMarshalling = StringMarshalling.Utf16)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static partial bool EnumDisplaySettingsW(string? lpszDeviceName, uint iModeNum, ref DevModeW lpDevMode);
+
+    [LibraryImport("user32.dll", EntryPoint = "EnumDisplayDevicesW", StringMarshalling = StringMarshalling.Utf16)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool EnumDisplayDevicesW(string? lpDevice, uint iDevNum, ref DisplayDeviceW lpDisplayDevice, uint dwFlags);
 
     [LibraryImport("user32.dll", EntryPoint = "ChangeDisplaySettingsW")]
     private static partial int ChangeDisplaySettingsW(ref DevModeW lpDevMode, uint dwFlags);
