@@ -3,7 +3,10 @@ using System.Text.Json;
 
 namespace ThermoBook.Services;
 
-/// <param name="Profile">Perfil reaplicado ao iniciar; null quando a última escolha foi uma combinação personalizada.</param>
+/// <summary>Perfil personalizado salvo pelo usuário com nome único, Turbo Boost (0..4) e limite máximo da CPU (50..100).</summary>
+internal sealed record CustomPowerProfile(string Name, uint Turbo, uint CpuMax);
+
+/// <param name="Profile">Perfil reaplicado ao iniciar; null quando a última escolha foi uma combinação personalizada não salva.</param>
 /// <param name="AlertCelsius">Avisa quando a temperatura passar disto...</param>
 /// <param name="AlertSeconds">...por este tempo seguido.</param>
 /// <param name="AutoCool">No aviso, troca sozinho para o perfil Frio.</param>
@@ -25,6 +28,7 @@ namespace ThermoBook.Services;
 /// <param name="BackgroundUntilUtc">Horário limite (UTC) do modo segundo plano; null = indefinido (sem prazo).</param>
 /// <param name="ShowModeOsd">Mostra o aviso temporário na tela ao trocar de modo por atalho ou modo automático (ligado por padrão).</param>
 /// <param name="AutoRefreshRate">Alterna automaticamente a taxa de atualização da tela (60 Hz na bateria, máxima na tomada).</param>
+/// <param name="CustomProfiles">Perfis personalizados salvos pelo usuário (nome, Turbo Boost e limite máximo da CPU).</param>
 internal sealed record Settings(string? Profile = null, double AlertCelsius = 90, int AlertSeconds = 30, bool AutoCool = false, string Hotkey = HotkeyService.Default,
     Dictionary<string, Dictionary<string, PairValue>>? BackgroundPlans = null,
     string? PillMonitor = null, Dictionary<string, PillPosition>? PillPositions = null,
@@ -32,7 +36,8 @@ internal sealed record Settings(string? Profile = null, double AlertCelsius = 90
     CleanupSchedule? CleanupAuto = null, bool History = true,
     bool CheckUpdates = true, bool UpdateBeta = false, DateTime? LastUpdateCheck = null, string? NotifiedVersion = null,
     string CycleModeHotkey = HotkeyService.DefaultCycleMode, string QuickPanelHotkey = HotkeyService.DefaultQuickPanel,
-    DateTime? BackgroundUntilUtc = null, bool ShowModeOsd = true, bool AutoRefreshRate = false);
+    DateTime? BackgroundUntilUtc = null, bool ShowModeOsd = true, bool AutoRefreshRate = false,
+    List<CustomPowerProfile>? CustomProfiles = null);
 
 /// <summary>Guarda as configurações em %AppData%\ThermoBook\settings.json.</summary>
 internal sealed class SettingsStore(string path)
