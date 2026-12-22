@@ -112,4 +112,58 @@ public class DisplayTopologySyncTests
         Assert.Equal(0, consultas);
         Assert.Equal(viewsAntes, views.Count);
     }
+
+    [Fact]
+    public void AutoMode_DecideRefreshRate_reavalia_ao_mudar_topologia_e_preserva_override_na_mesma_topologia()
+    {
+        var auto = new AutoMode();
+        string topoInterno = DisplayService.BuildTopologyKey(@"\\.\DISPLAY1|INT", 1920, 1080, [60, 120]);
+        string topoExterno = DisplayService.BuildTopologyKey(@"\\.\DISPLAY2|EXT", 2560, 1440, [60, 144]);
+
+        Assert.Equal(RefreshRateTarget.High, auto.DecideRefreshRate(enabled: true, onAc: true, topologyKey: topoInterno));
+        Assert.Null(auto.DecideRefreshRate(enabled: true, onAc: true, topologyKey: topoInterno));
+        Assert.Equal(RefreshRateTarget.High, auto.DecideRefreshRate(enabled: true, onAc: true, topologyKey: topoExterno));
+        Assert.Null(auto.DecideRefreshRate(enabled: true, onAc: true, topologyKey: topoExterno));
+        Assert.Equal(RefreshRateTarget.Low, auto.DecideRefreshRate(enabled: true, onAc: false, topologyKey: topoExterno));
+        Assert.Null(auto.DecideRefreshRate(enabled: true, onAc: false, topologyKey: topoExterno));
+        Assert.Equal(RefreshRateTarget.Low, auto.DecideRefreshRate(enabled: true, onAc: false, topologyKey: topoInterno));
+        Assert.True(auto.ResetRefreshRate());
+        Assert.Equal(RefreshRateTarget.Low, auto.DecideRefreshRate(enabled: true, onAc: false, topologyKey: topoInterno));
+    }
+
+    [Fact]
+    public void DisplaySyncDebouncer_aglutina_rajadas_respeita_guarda_e_bloqueia_apos_dispose()
+    {
+        bool ativo = true;
+        int execucoes = 0;
+        using var debouncer = new DisplaySyncDebouncer(() => execucoes++, () => ativo, delayMs: 250);
+
+        debouncer.Schedule();
+        debouncer.Schedule();
+        debouncer.Schedule();
+        Assert.True(debouncer.IsPending);
+        Assert.Equal(0, execucoes);
+
+        debouncer.FlushForTest();
+        Assert.False(debouncer.IsPending);
+        Assert.Equal(1, execucoes);
+
+        debouncer.Schedule();
+        debouncer.Cancel();
+        Assert.False(debouncer.IsPending);
+
+        ativo = false;
+        debouncer.Schedule();
+        Assert.False(debouncer.IsPending);
+        debouncer.FlushForTest();
+        Assert.Equal(1, execucoes);
+
+        ativo = true;
+        debouncer.Schedule();
+        debouncer.Dispose();
+        Assert.False(debouncer.IsPending);
+        debouncer.Schedule();
+        debouncer.FlushForTest();
+        Assert.Equal(1, execucoes);
+    }
 }
