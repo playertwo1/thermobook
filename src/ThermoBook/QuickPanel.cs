@@ -10,15 +10,19 @@ internal sealed class QuickPanel : FloatingForm
 {
     private static readonly Color Bg = Theme.Bg, Fg = Theme.Fg, Muted = Theme.Muted;
 
+    private readonly Action<PowerMode> _applyMode;
     private readonly Dictionary<PowerMode, Button> _modeButtons = [];
-    private readonly Button[][] _navRows;
+    private readonly TableLayoutPanel _modeGridPanel;
+    private Button[][] _navRows = [];
     private readonly Button _background;
     private readonly Button _screen;
-    private readonly Button _full;
+    private readonly Button _tools;
     private readonly Button _refreshRate;
+    private readonly Button _full;
     private readonly Label _modeCaption;
     private readonly ToolTip _tip = new();
     private readonly ContextMenuStrip? _backgroundMenu;
+    private readonly BackgroundMenuItems? _backgroundMenuItems;
     private readonly Font _baseFont;
     private Font _smallFont, _captionFont;
     private PowerMode? _currentMode;
@@ -36,16 +40,20 @@ internal sealed class QuickPanel : FloatingForm
     protected override int RegionRadius => (int)Math.Round(14 * DeviceDpi / 96f);
     protected override Color? BorderColor => Theme.Border;
     internal ContextMenuStrip? BackgroundMenu => _backgroundMenu;
+    internal Button BackgroundButton => _background;
     internal Button RefreshRateButton => _refreshRate;
+    internal IReadOnlyDictionary<PowerMode, Button> ModeButtons => _modeButtons;
+    internal Button[][] NavRows => _navRows;
 
     public QuickPanel(Action<PowerMode> applyMode, Action toggleBackground, Action turnOffDisplay, Action openFull, Action openTools, Action? toggleRefreshRate = null)
-        : this(applyMode, toggleBackground, enableBackground: null, disableBackground: null, turnOffDisplay, openFull, openTools, toggleRefreshRate) { }
+        : this(applyMode, toggleBackground, enableBackground: null, disableBackground: null, extendBackground: null, turnOffDisplay, openFull, openTools, toggleRefreshRate) { }
 
-    public QuickPanel(Action<PowerMode> applyMode, Action<TimeSpan?> enableBackground, Action disableBackground, Action turnOffDisplay, Action openFull, Action openTools, Action? toggleRefreshRate = null)
-        : this(applyMode, toggleBackground: null, enableBackground, disableBackground, turnOffDisplay, openFull, openTools, toggleRefreshRate) { }
+    public QuickPanel(Action<PowerMode> applyMode, Action<TimeSpan?> enableBackground, Action disableBackground, Action turnOffDisplay, Action openFull, Action openTools, Action? toggleRefreshRate = null, Action<TimeSpan>? extendBackground = null)
+        : this(applyMode, toggleBackground: null, enableBackground, disableBackground, extendBackground, turnOffDisplay, openFull, openTools, toggleRefreshRate) { }
 
-    private QuickPanel(Action<PowerMode> applyMode, Action? toggleBackground, Action<TimeSpan?>? enableBackground, Action? disableBackground, Action turnOffDisplay, Action openFull, Action openTools, Action? toggleRefreshRate)
+    private QuickPanel(Action<PowerMode> applyMode, Action? toggleBackground, Action<TimeSpan?>? enableBackground, Action? disableBackground, Action<TimeSpan>? extendBackground, Action turnOffDisplay, Action openFull, Action openTools, Action? toggleRefreshRate)
     {
+        _applyMode = applyMode;
         SuspendLayout();
         Text = "Painel rápido do ThermoBook";
         AccessibleName = "Painel rápido do ThermoBook";
@@ -72,109 +80,172 @@ internal sealed class QuickPanel : FloatingForm
             Dock = DockStyle.Fill,
             BackColor = Bg,
             ColumnCount = 3,
-            RowCount = 7,
+            RowCount = 6,
             Margin = Padding.Empty,
             Padding = Padding.Empty,
         };
         for (int c = 0; c < 3; c++) layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 33.3333f));
-        for (int r = 0; r < 7; r++) layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        for (int r = 0; r < 6; r++) layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
-        int tabIndex = 0;
         _modeCaption = Caption("Modo de energia", new Padding(2, 0, 2, 4));
         layout.Controls.Add(_modeCaption, 0, 0);
         layout.SetColumnSpan(_modeCaption, 3);
 
-        var modeGrid = new Button[PowerService.Modes.Length];
-        for (int i = 0; i < PowerService.Modes.Length; i++)
+        _modeGridPanel = new TableLayoutPanel
         {
-            var m = PowerService.Modes[i];
-            var b = MakeButton(m.Name, new Size(84, 36), new Padding(2), tabIndex++);
-            b.Click += (_, _) => applyMode(m);
-            b.AccessibleDescription = m.Description;
-            _tip.SetToolTip(b, m.Description);
-            _modeButtons[m] = b;
-            modeGrid[i] = b;
-            layout.Controls.Add(b, i % 3, 1 + i / 3);
-        }
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            Dock = DockStyle.Fill,
+            BackColor = Bg,
+            ColumnCount = 3,
+            Margin = Padding.Empty,
+            Padding = Padding.Empty,
+        };
+        for (int c = 0; c < 3; c++) _modeGridPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 33.3333f));
+        layout.Controls.Add(_modeGridPanel, 0, 1);
+        layout.SetColumnSpan(_modeGridPanel, 3);
 
         var actionsCaption = Caption("Ações", new Padding(2, 8, 2, 4));
-        layout.Controls.Add(actionsCaption, 0, 3);
+        layout.Controls.Add(actionsCaption, 0, 2);
         layout.SetColumnSpan(actionsCaption, 3);
 
         var actionMinSize = new Size(84, 52);
         var actionMargin = new Padding(2);
         const string backgroundTip = "Tampa fechada e inatividade não suspendem o PC.";
-        _background = MakeButton("Segundo plano", actionMinSize, actionMargin, tabIndex++, _smallFont);
+        _background = MakeButton("Segundo plano", actionMinSize, actionMargin, 0, _smallFont);
         if (enableBackground is not null && disableBackground is not null)
         {
             _backgroundMenu = new ContextMenuStrip();
             Theme.StyleMenu(_backgroundMenu);
-            foreach (var (label, duration) in BackgroundMode.Presets)
-            {
-                var captured = duration;
-                _backgroundMenu.Items.Add(new ToolStripMenuItem(label, null, (_, _) => enableBackground(captured)));
-            }
+            _backgroundMenuItems = new BackgroundMenuItems(
+                _backgroundMenu.Items,
+                enableBackground,
+                extendBackground ?? (extra => enableBackground(extra)),
+                disableBackground,
+                includeOffWhenInactive: false);
+            _backgroundMenuItems.Sync(isOn: false, untilUtc: null);
             _backgroundMenu.Closed += (_, e) =>
                 HandleBackgroundMenuClosed(e.CloseReason, ContainsFocus, DesktopBounds.Contains(Control.MousePosition));
             _background.Click += (_, _) =>
             {
-                if (_backgroundActive)
-                {
-                    disableBackground();
-                    return;
-                }
+                _backgroundMenuItems.Sync(_backgroundActive, _backgroundUntilUtc);
                 _backgroundMenuOpen = true;
                 _backgroundMenu.Show(_background, new Point(0, _background.Height));
             };
+            UpdateBackgroundToolTip(background: false, backgroundUntilUtc: null, nowUtc: null);
         }
         else if (toggleBackground is not null)
         {
             _background.Click += (_, _) => toggleBackground();
+            _background.AccessibleDescription = backgroundTip;
+            _tip.SetToolTip(_background, backgroundTip);
         }
-        _background.AccessibleDescription = backgroundTip;
-        _tip.SetToolTip(_background, backgroundTip);
+        else
+        {
+            _background.AccessibleDescription = backgroundTip;
+            _tip.SetToolTip(_background, backgroundTip);
+        }
 
-        _screen = MakeButton("Desligar tela", actionMinSize, actionMargin, tabIndex++, _smallFont);
+        _screen = MakeButton("Desligar tela", actionMinSize, actionMargin, 0, _smallFont);
         _screen.AccessibleDescription = ScreenTip;
         _tip.SetToolTip(_screen, ScreenTip);
         _screen.Click += (_, _) => { Hide(); turnOffDisplay(); };
 
         const string toolsTip = "Limpeza e otimização (abre o painel completo na aba Ferramentas)";
-        var tools = MakeButton("Ferramentas", actionMinSize, actionMargin, tabIndex++, _smallFont);
-        tools.AccessibleDescription = toolsTip;
-        _tip.SetToolTip(tools, toolsTip);
-        tools.Click += (_, _) => { Hide(); openTools(); };
+        _tools = MakeButton("Ferramentas", actionMinSize, actionMargin, 0, _smallFont);
+        _tools.AccessibleDescription = toolsTip;
+        _tip.SetToolTip(_tools, toolsTip);
+        _tools.Click += (_, _) => { Hide(); openTools(); };
 
-        layout.Controls.Add(_background, 0, 4);
-        layout.Controls.Add(_screen, 1, 4);
-        layout.Controls.Add(tools, 2, 4);
+        layout.Controls.Add(_background, 0, 3);
+        layout.Controls.Add(_screen, 1, 3);
+        layout.Controls.Add(_tools, 2, 3);
 
         const string refreshUnavailableTip = "Não foi possível ler a taxa de atualização do monitor.";
-        _refreshRate = MakeButton("Tela: -- Hz", new Size(0, 34), new Padding(2, 4, 2, 0), tabIndex++, _smallFont);
+        _refreshRate = MakeButton("Tela: -- Hz", new Size(0, 34), new Padding(2, 4, 2, 0), 0, _smallFont);
         _refreshRate.Enabled = false;
         _refreshRate.AccessibleDescription = refreshUnavailableTip;
         _tip.SetToolTip(_refreshRate, refreshUnavailableTip);
         if (toggleRefreshRate is not null)
             _refreshRate.Click += (_, _) => toggleRefreshRate();
-        layout.Controls.Add(_refreshRate, 0, 5);
+        layout.Controls.Add(_refreshRate, 0, 4);
         layout.SetColumnSpan(_refreshRate, 3);
 
-        _full = MakeButton("Abrir painel completo", new Size(0, 36), new Padding(2, 6, 2, 0), tabIndex++);
+        _full = MakeButton("Abrir painel completo", new Size(0, 36), new Padding(2, 6, 2, 0), 0);
         _full.Click += (_, _) => { Hide(); openFull(); };
-        layout.Controls.Add(_full, 0, 6);
+        layout.Controls.Add(_full, 0, 5);
         layout.SetColumnSpan(_full, 3);
 
         Controls.Add(layout);
 
-        _navRows =
-        [
-            modeGrid[0..3],
-            modeGrid[3..6],
-            [_background, _screen, tools],
-            [_refreshRate],
-            [_full],
-        ];
+        SetCustomProfiles(null);
         ResumeLayout(true);
+    }
+
+    /// <summary>Reconstrói a grade de modos e as linhas de navegação por teclado ao alterar perfis personalizados.</summary>
+    public void SetCustomProfiles(IEnumerable<CustomPowerProfile>? customProfiles)
+    {
+        var modes = PowerService.AllModes(customProfiles);
+        SuspendLayout();
+        _modeGridPanel.SuspendLayout();
+        try
+        {
+            foreach (var old in _modeButtons.Values)
+            {
+                _tip.SetToolTip(old, null);
+                _modeGridPanel.Controls.Remove(old);
+                old.Dispose();
+            }
+            _modeButtons.Clear();
+            _modeGridPanel.Controls.Clear();
+            _modeGridPanel.RowStyles.Clear();
+
+            int rows = (modes.Length + 2) / 3;
+            _modeGridPanel.RowCount = rows;
+            for (int r = 0; r < rows; r++)
+                _modeGridPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+            var modeGrid = new Button[modes.Length];
+            int tabIndex = 0;
+            for (int i = 0; i < modes.Length; i++)
+            {
+                var m = modes[i];
+                var b = MakeButton(m.Name, new Size(84, 36), new Padding(2), tabIndex++);
+                b.Click += (_, _) => _applyMode(m);
+                b.AccessibleDescription = _cycleModeShortcut is not null
+                    ? $"{m.Description} Atalho para alternar modo: {_cycleModeShortcut}."
+                    : m.Description;
+                _tip.SetToolTip(b, _cycleModeShortcut is not null
+                    ? $"{m.Description}\nAlternar modo: {_cycleModeShortcut}"
+                    : m.Description);
+                Theme.Highlight(b, m == _currentMode);
+                _modeButtons[m] = b;
+                modeGrid[i] = b;
+                _modeGridPanel.Controls.Add(b, i % 3, i / 3);
+            }
+
+            _background.TabIndex = tabIndex++;
+            _screen.TabIndex = tabIndex++;
+            _tools.TabIndex = tabIndex++;
+            _refreshRate.TabIndex = tabIndex++;
+            _full.TabIndex = tabIndex;
+
+            List<Button[]> nav = [];
+            for (int i = 0; i < modeGrid.Length; i += 3)
+            {
+                int len = Math.Min(3, modeGrid.Length - i);
+                nav.Add(modeGrid[i..(i + len)]);
+            }
+            nav.Add([_background, _screen, _tools]);
+            nav.Add([_refreshRate]);
+            nav.Add([_full]);
+            _navRows = [.. nav];
+        }
+        finally
+        {
+            _modeGridPanel.ResumeLayout(true);
+            ResumeLayout(true);
+        }
     }
 
     protected override void OnDpiChanged(DpiChangedEventArgs e)
@@ -217,7 +288,6 @@ internal sealed class QuickPanel : FloatingForm
 
     internal Label ModeCaptionLabel => _modeCaption;
     internal Button ScreenButton => _screen;
-    internal Button FullPanelButton => _full;
 
     /// <summary>Formata o cabeçalho da seção de modos incluindo o atalho global ativo de alternância, quando houver.</summary>
     internal static string FormatModeCaption(PowerMode? current, bool auto, string? cycleModeShortcut)
@@ -282,6 +352,18 @@ internal sealed class QuickPanel : FloatingForm
         return $"Segundo plano\n{BackgroundMode.FormatRemaining(rem)}";
     }
 
+    /// <summary>Formata o tooltip dinâmico do botão de segundo plano com estado, horário local de término e dica do menu.</summary>
+    internal static string FormatBackgroundToolTip(bool background, DateTime? backgroundUntilUtc, DateTime? nowUtc = null, TimeZoneInfo? timeZone = null) =>
+        BackgroundMode.FormatToolTip(background, backgroundUntilUtc, nowUtc, timeZone);
+
+    private void UpdateBackgroundToolTip(bool background, DateTime? backgroundUntilUtc, DateTime? nowUtc)
+    {
+        if (_backgroundMenu is null) return;
+        string tip = BackgroundMode.FormatToolTip(background, backgroundUntilUtc, nowUtc);
+        _tip.SetToolTip(_background, tip);
+        _background.AccessibleDescription = tip.Replace('\n', ' ');
+    }
+
     /// <summary>Marca o modo atual (null = Personalizado), o estado do segundo plano e se o modo veio do modo automático.</summary>
     public void SetState(PowerMode? current, bool background, bool auto = false, DateTime? backgroundUntilUtc = null, DateTime? nowUtc = null)
     {
@@ -293,6 +375,8 @@ internal sealed class QuickPanel : FloatingForm
         foreach (var (m, b) in _modeButtons) Theme.Highlight(b, m == current);
         _background.Text = FormatBackgroundButtonText(background, _backgroundUntilUtc, nowUtc);
         Theme.Highlight(_background, background);
+        _backgroundMenuItems?.Sync(background, _backgroundUntilUtc, nowUtc);
+        UpdateBackgroundToolTip(background, _backgroundUntilUtc, nowUtc);
     }
 
     /// <summary>Formata o texto do botão de taxa de atualização no painel rápido.</summary>
@@ -341,9 +425,13 @@ internal sealed class QuickPanel : FloatingForm
     {
         if (!_backgroundActive || _backgroundUntilUtc is null) return;
         string next = FormatBackgroundButtonText(true, _backgroundUntilUtc, nowUtc);
-        if (string.Equals(_background.Text, next, StringComparison.Ordinal)) return;
-        _background.Text = next;
-        Theme.Highlight(_background, true);
+        if (!string.Equals(_background.Text, next, StringComparison.Ordinal))
+        {
+            _background.Text = next;
+            Theme.Highlight(_background, true);
+        }
+        UpdateBackgroundToolTip(true, _backgroundUntilUtc, nowUtc);
+        _backgroundMenuItems?.Sync(true, _backgroundUntilUtc, nowUtc);
     }
 
     /// <summary>Coloca o foco inicial no botão do modo ativo (ou no primeiro modo quando Personalizado).</summary>
@@ -447,6 +535,7 @@ internal sealed class QuickPanel : FloatingForm
     {
         base.Dispose(disposing);
         if (!disposing) return;
+        _backgroundMenuItems?.Dispose();
         _backgroundMenu?.Dispose();
         _tip.Dispose();
         _smallFont.Dispose();

@@ -59,6 +59,7 @@ internal sealed class ModeToastForm : FloatingForm
     protected override Color? BorderColor => Theme.Border;
 
     internal string ModeName => _modeName;
+    internal string? Subtitle => CurrentSubtitle();
     internal bool IsAuto => _isAuto;
     internal string? Detail => _detail;
     internal Color? AccentColor => _accentColor;
@@ -85,16 +86,36 @@ internal sealed class ModeToastForm : FloatingForm
     {
         if (IsDisposed || Disposing || string.IsNullOrWhiteSpace(modeName)) return;
 
-        _modeName = modeName.Trim();
-        _isAuto = isAuto;
-        _detail = string.IsNullOrWhiteSpace(detail) ? null : detail.Trim();
-        _accentColor = accentColor;
+        string trimmed = modeName.Trim();
+        string? trimmedDetail = string.IsNullOrWhiteSpace(detail) ? null : detail.Trim();
+        string label = isAuto ? $"Modo {trimmed}, automático" : $"Modo {trimmed}";
+        if (!string.IsNullOrEmpty(trimmedDetail))
+            label = $"{label}. {trimmedDetail}";
+        ShowCore(trimmed, isAuto, trimmedDetail, accentColor, label, workArea);
+    }
 
-        string label = isAuto ? $"Modo {_modeName}, automático" : $"Modo {_modeName}";
-        if (!string.IsNullOrEmpty(_detail))
-            label = $"{label}. {_detail}";
-        Text = label;
-        AccessibleName = label;
+    /// <summary>Exibe ou atualiza um aviso temporário com título e subtítulo opcional (ex.: modo tampa fechada).</summary>
+    public void ShowMessage(string title, string? subtitle = null) =>
+        ShowMessage(title, subtitle, workArea: null);
+
+    internal void ShowMessage(string title, string? subtitle, Rectangle? workArea)
+    {
+        if (IsDisposed || Disposing || string.IsNullOrWhiteSpace(title)) return;
+
+        string trimmedTitle = title.Trim();
+        string? trimmedSubtitle = string.IsNullOrWhiteSpace(subtitle) ? null : subtitle.Trim();
+        string label = trimmedSubtitle is not null ? $"{trimmedTitle}, {trimmedSubtitle}" : trimmedTitle;
+        ShowCore(trimmedTitle, isAuto: false, detail: trimmedSubtitle, accentColor: null, label, workArea);
+    }
+
+    private void ShowCore(string title, bool isAuto, string? detail, Color? accentColor, string accessibleLabel, Rectangle? workArea)
+    {
+        _modeName = title;
+        _isAuto = isAuto;
+        _detail = detail;
+        _accentColor = accentColor;
+        Text = accessibleLabel;
+        AccessibleName = accessibleLabel;
 
         var area = workArea ?? Screen.FromPoint(Cursor.Position).WorkingArea;
         _lastWorkArea = area;

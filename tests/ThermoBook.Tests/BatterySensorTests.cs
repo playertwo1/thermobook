@@ -733,3 +733,46 @@ public sealed class BatterySensorTests
         Assert.True(forced.TipChanged);
     }
 }
+
+public partial class SensorServiceTests
+{
+    [Fact]
+    public void ComputeDemand_mapeia_consumidores_para_perfis_de_sensores()
+    {
+        (bool Monitor, bool Pill, bool Flyout, SensorDemand Expected)[] cases =
+        [
+            (false, false, false, SensorDemand.None),
+            (false, true, false, SensorDemand.ActiveCadence | SensorDemand.Disk),
+            (false, true, true, SensorDemand.ActiveCadence | SensorDemand.Disk | SensorDemand.NvidiaTemp | SensorDemand.Battery),
+            (false, false, true, SensorDemand.ActiveCadence | SensorDemand.Disk | SensorDemand.NvidiaTemp | SensorDemand.Battery),
+            (true, false, false, SensorDemand.All),
+            (true, true, false, SensorDemand.All),
+            (true, false, true, SensorDemand.All),
+            (true, true, true, SensorDemand.All),
+        ];
+
+        foreach (var (monitor, pill, flyout, expected) in cases)
+            Assert.Equal(expected, SensorService.ComputeDemand(monitor, pill, flyout));
+    }
+
+    [Fact]
+    public void ShouldWake_acorda_apenas_quando_transicao_adiciona_demanda_ou_cadencia_ativa()
+    {
+        (SensorDemand Previous, SensorDemand Next, bool ExpectedWake)[] cases =
+        [
+            (SensorDemand.None, SensorDemand.None, false),
+            (SensorDemand.None, SensorDemand.ActiveCadence | SensorDemand.Disk, true),
+            (SensorDemand.ActiveCadence | SensorDemand.Disk, SensorDemand.ActiveCadence | SensorDemand.Disk, false),
+            (SensorDemand.ActiveCadence | SensorDemand.Disk, SensorDemand.ActiveCadence | SensorDemand.Disk | SensorDemand.NvidiaTemp, true),
+            (SensorDemand.ActiveCadence | SensorDemand.Disk, SensorDemand.ActiveCadence | SensorDemand.Disk | SensorDemand.Battery, true),
+            (SensorDemand.ActiveCadence | SensorDemand.Disk, SensorDemand.All, true),
+            (SensorDemand.None, SensorDemand.All, true),
+            (SensorDemand.All, SensorDemand.ActiveCadence | SensorDemand.Disk, false),
+            (SensorDemand.All, SensorDemand.None, false),
+            (SensorDemand.ActiveCadence | SensorDemand.Disk | SensorDemand.NvidiaTemp, SensorDemand.ActiveCadence | SensorDemand.Disk, false),
+        ];
+
+        foreach (var (previous, next, expectedWake) in cases)
+            Assert.Equal(expectedWake, SensorService.ShouldWake(previous, next));
+    }
+}

@@ -26,8 +26,8 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
     internal const int ProgramsMaxWidth = 330;
     internal const int UpdateProgressMaxWidth = 420;
 
-    internal readonly CheckBox Pill, ModeOsd, Startup, AutoCool, AutoOn, AutoRefreshRate, History, CheckUpdates, UpdateBeta;
-    internal readonly Label UpdateStatus, RefreshRateStatus;
+    internal readonly CheckBox Pill, ModeOsd, Startup, AutoCool, AutoOn, AutoRefreshRate, AutoClamshell, History, CheckUpdates, UpdateBeta;
+    internal readonly Label UpdateStatus, RefreshRateStatus, ClamshellStatus;
     internal readonly UpdateProgressBar UpdateProgress;
     internal readonly Button CheckNow, UpdateNow;
     internal readonly ComboBox OnBattery, OnAc, ProgramName, ProgramMode;
@@ -231,6 +231,10 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
         AutoRefreshRate.CheckedChanged += (_, _) => Change(s => s with { AutoRefreshRate = AutoRefreshRate.Checked });
         _list.Controls.Add(AutoRefreshRate);
         RefreshRateStatus = AddNote("Usa 60 Hz na bateria e a taxa máxima na tomada. Trocar à mão no painel rápido vale até a energia mudar.");
+        AutoClamshell = Theme.Check("Modo tampa fechada automático (monitor externo na tomada)");
+        AutoClamshell.CheckedChanged += (_, _) => Change(s => s with { AutoClamshell = AutoClamshell.Checked });
+        _list.Controls.Add(AutoClamshell);
+        ClamshellStatus = AddNote("Quando há monitor externo ativo e o notebook está na tomada, fechar a tampa não suspende. Só altera a tomada; na bateria segue o padrão do Windows.");
 
         _list.Controls.Add(Theme.Header("Histórico", _fonts));
         History = Theme.Check("Gravar o histórico (um minuto por linha, 30 dias)");
@@ -334,8 +338,11 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
             var rules = s.Auto ?? AutoRules.Default;
             AutoOn.Checked = rules.Enabled;
             AutoRefreshRate.Checked = s.AutoRefreshRate;
-            Select(OnBattery, rules.OnBattery);
-            Select(OnAc, rules.OnAc);
+            AutoClamshell.Checked = s.AutoClamshell;
+            var allModes = PowerService.AllModes(s.CustomProfiles);
+            SyncModeBox(OnBattery, includeNone: true, allModes, rules.OnBattery);
+            SyncModeBox(OnAc, includeNone: true, allModes, rules.OnAc);
+            SyncModeBox(ProgramMode, includeNone: false, allModes, ProgramMode.SelectedItem as string ?? "Frio");
             Programs.Items.Clear();
             foreach (var p in rules.Programs ?? []) Programs.Items.Add($"{p.Process} → {p.Mode}");
             AlertCelsius.Value = Math.Clamp((decimal)s.AlertCelsius, AlertCelsius.Minimum, AlertCelsius.Maximum);
@@ -377,6 +384,13 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
             return $"O monitor atual só suporta {rates.CurrentHz} Hz nesta resolução; nenhuma troca será feita.";
         return $"Monitor atual: {rates.CurrentHz} Hz (alterna entre {rates.LowHz} Hz na bateria e {rates.HighHz} Hz na tomada). Trocar à mão no painel rápido vale até a energia mudar.";
     }
+
+    /// <summary>Atualiza a nota de status em tempo real do modo tampa fechada automático.</summary>
+    public void ShowClamshellStatus(ClamshellStatus status) =>
+        ClamshellStatus.Text = FormatClamshellStatus(status);
+
+    internal static string FormatClamshellStatus(ClamshellStatus status) =>
+        ClamshellMode.FormatStatus(status);
 
     /// <summary>Mostra o estado atual da verificação/download de atualização e ajusta os botões inline.</summary>
     public void ShowUpdate(UpdateUiState state, bool installing = false)
@@ -543,16 +557,71 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
     /// <summary>Caixa de modos; com <paramref name="none"/>, o primeiro item é "(nenhum)" (sem regra).</summary>
     private static ComboBox ModeBox(bool none)
     {
-        var box = Theme.Combo(110);
+        var box = Theme.Combo(130);
         if (none) box.Items.Add("(nenhum)");
         foreach (var m in PowerService.Modes) box.Items.Add(m.Name);
         return box;
     }
 
+    private static void SyncModeBox(ComboBox box, bool includeNone, IReadOnlyList<PowerMode> modes, string? selectedMode)
+    {
+        int expectedCount = modes.Count + (includeNone ? 1 : 0);
+        bool sameItems = box.Items.Count == expectedCount
+            && (!includeNone || Equals(box.Items[0], "(nenhum)"));
+        if (sameItems)
+        {
+            int offset = includeNone ? 1 : 0;
+            for (int i = 0; i < modes.Count; i++)
+            {
+                if (!string.Equals(box.Items[offset + i] as string, modes[i].Name, StringComparison.Ordinal))
+                {
+                    sameItems = false;
+                    break;
+                }
+            }
+        }
+
+        if (!sameItems)
+        {
+            box.BeginUpdate();
+            try
+            {
+                box.Items.Clear();
+                if (includeNone) box.Items.Add("(nenhum)");
+                foreach (var m in modes) box.Items.Add(m.Name);
+            }
+            finally { box.EndUpdate(); }
+        }
+
+        Select(box, selectedMode, includeNone);
+    }
+
     private static string? ModeOf(ComboBox box) => box.SelectedIndex <= 0 && box.Items[0] is "(nenhum)" ? null : (string?)box.SelectedItem;
 
-    private static void Select(ComboBox box, string? mode) =>
-        box.SelectedIndex = mode is null ? 0 : Math.Max(0, box.Items.IndexOf(mode));
+    private static void Select(ComboBox box, string? mode, bool includeNone)
+    {
+        if (string.IsNullOrWhiteSpace(mode))
+        {
+            if (box.Items.Count > 0) box.SelectedIndex = 0;
+            return;
+        }
+        int start = includeNone ? 1 : 0;
+        for (int i = start; i < box.Items.Count; i++)
+        {
+            if (string.Equals(box.Items[i] as string, mode.Trim(), StringComparison.OrdinalIgnoreCase))
+            {
+                box.SelectedIndex = i;
+                return;
+            }
+        }
+        if (includeNone && box.Items.Count > 0)
+            box.SelectedIndex = 0;
+        else if (box.Items.Count > 0)
+        {
+            int fallback = box.Items.IndexOf("Frio");
+            box.SelectedIndex = fallback >= 0 ? fallback : 0;
+        }
+    }
 
     internal void SyncProgramButtons()
     {
@@ -832,13 +901,5 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
 
     internal void ClearHotkey() => ClearHotkeyBinding(_displayHotkey);
 
-    internal void ClearCycleModeHotkey() => ClearHotkeyBinding(_cycleModeHotkey);
-
-    internal void ClearQuickPanelHotkey() => ClearHotkeyBinding(_quickPanelHotkey);
-
     internal void ResetHotkey() => ResetHotkeyBinding(_displayHotkey);
-
-    internal void ResetCycleModeHotkey() => ResetHotkeyBinding(_cycleModeHotkey);
-
-    internal void ResetQuickPanelHotkey() => ResetHotkeyBinding(_quickPanelHotkey);
 }

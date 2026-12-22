@@ -979,11 +979,13 @@ public partial class MainFormTests
 
         var host = form.Controls.OfType<Panel>().Single(p => p.Dock == DockStyle.Fill);
         var modes = host.Controls.OfType<FlowLayoutPanel>().Single(p => p.Visible);
-        var advanced = modes.Controls.OfType<FlowLayoutPanel>().Single();
+        // A aba Modos agora tem outras linhas (salvar perfil personalizado): a do Avançado é a que tem o limite da CPU.
+        var advanced = modes.Controls.OfType<FlowLayoutPanel>().Single(p => p.Controls.OfType<TrackBar>().Any());
         Assert.True(advanced.WrapContents);
         Assert.True(advanced.MaximumSize.Width > 0);
 
-        var table = modes.Controls.OfType<TableLayoutPanel>().Single();
+        // A primeira tabela é a dos modos embutidos; a segunda é a dos perfis personalizados.
+        var table = modes.Controls.OfType<TableLayoutPanel>().First();
         var descriptions = table.Controls.OfType<Label>().ToList();
         Assert.Equal(PowerService.Modes.Length, descriptions.Count);
         Assert.All(descriptions, d => Assert.True(d.MaximumSize.Width > 0));
@@ -1958,7 +1960,7 @@ public class TrayIconRendererTests
     }
 }
 
-public class SensorServiceTests
+public partial class SensorServiceTests
 {
     [Fact]
     public void Reads_real_counters_from_this_machine()
@@ -2551,46 +2553,6 @@ public class SensorServiceTests
         SpinWait.SpinUntil(() => service.Latest is not null && service.LastError is null, TimeSpan.FromSeconds(10));
         Assert.NotNull(service.Latest);
         Assert.Null(service.LastError);
-    }
-
-    [Fact]
-    public void ComputeDemand_mapeia_consumidores_para_perfis_de_sensores()
-    {
-        (bool Monitor, bool Pill, bool Flyout, SensorDemand Expected)[] cases =
-        [
-            (false, false, false, SensorDemand.None),
-            (false, true, false, SensorDemand.ActiveCadence | SensorDemand.Disk),
-            (false, true, true, SensorDemand.ActiveCadence | SensorDemand.Disk | SensorDemand.NvidiaTemp | SensorDemand.Battery),
-            (false, false, true, SensorDemand.ActiveCadence | SensorDemand.Disk | SensorDemand.NvidiaTemp | SensorDemand.Battery),
-            (true, false, false, SensorDemand.All),
-            (true, true, false, SensorDemand.All),
-            (true, false, true, SensorDemand.All),
-            (true, true, true, SensorDemand.All),
-        ];
-
-        foreach (var (monitor, pill, flyout, expected) in cases)
-            Assert.Equal(expected, SensorService.ComputeDemand(monitor, pill, flyout));
-    }
-
-    [Fact]
-    public void ShouldWake_acorda_apenas_quando_transicao_adiciona_demanda_ou_cadencia_ativa()
-    {
-        (SensorDemand Previous, SensorDemand Next, bool ExpectedWake)[] cases =
-        [
-            (SensorDemand.None, SensorDemand.None, false),
-            (SensorDemand.None, SensorDemand.ActiveCadence | SensorDemand.Disk, true),
-            (SensorDemand.ActiveCadence | SensorDemand.Disk, SensorDemand.ActiveCadence | SensorDemand.Disk, false),
-            (SensorDemand.ActiveCadence | SensorDemand.Disk, SensorDemand.ActiveCadence | SensorDemand.Disk | SensorDemand.NvidiaTemp, true),
-            (SensorDemand.ActiveCadence | SensorDemand.Disk, SensorDemand.ActiveCadence | SensorDemand.Disk | SensorDemand.Battery, true),
-            (SensorDemand.ActiveCadence | SensorDemand.Disk, SensorDemand.All, true),
-            (SensorDemand.None, SensorDemand.All, true),
-            (SensorDemand.All, SensorDemand.ActiveCadence | SensorDemand.Disk, false),
-            (SensorDemand.All, SensorDemand.None, false),
-            (SensorDemand.ActiveCadence | SensorDemand.Disk | SensorDemand.NvidiaTemp, SensorDemand.ActiveCadence | SensorDemand.Disk, false),
-        ];
-
-        foreach (var (previous, next, expectedWake) in cases)
-            Assert.Equal(expectedWake, SensorService.ShouldWake(previous, next));
     }
 
     [Fact]

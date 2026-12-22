@@ -10,6 +10,8 @@ internal enum TrayBalloonKind
     None,
     OverheatAlert,
     UpdateAvailable,
+    BackgroundPreExpiry,
+    BackgroundExpired,
 }
 
 /// <summary>Estados visuais da seção de atualizações na aba Configurações.</summary>
@@ -77,6 +79,7 @@ internal sealed class TrayApp : ApplicationContext
     private const string DisplayOffMenuTip = "Desliga o monitor sem suspender o PC. Mexer o mouse religa.";
     private const string QuickPanelMenuTip = "Abre ou fecha o painel rápido de modos e ações.";
     internal const int SuspendFlushTimeoutMs = 500;
+    internal const int ClamshellDebounceMs = 350;
     internal const long TrayTooltipMinIntervalMs = 5_000;
 
     internal struct TrayTooltipThrottleState
@@ -96,16 +99,16 @@ internal sealed class TrayApp : ApplicationContext
     private TempAlert _alert;
     private readonly MainForm _panel;
     private readonly SettingsPage _settingsPage;
-    private readonly ToolStripMenuItem _pillItem, _startupItem, _autoCoolItem, _autoModeItem, _autoRefreshRateItem, _displayOffItem, _quickPanelItem;
+    private readonly ToolStripMenuItem _pillItem, _startupItem, _autoCoolItem, _autoModeItem, _autoRefreshRateItem, _autoClamshellItem, _displayOffItem, _quickPanelItem;
     private readonly RegisteredWaitHandle _openPanelWait;
     private readonly NotifyIcon _tray;
     private readonly ContextMenuStrip _menu = new();
     private readonly Font _menuBoldFont;
     private readonly ToolStripMenuItem _status;
+    private readonly ToolStripSeparator _profileStartSeparator = new();
     private readonly Dictionary<PowerMode, ToolStripMenuItem> _profileItems = [];
     private readonly ToolStripMenuItem _background;
-    private readonly ToolStripMenuItem _backgroundOffItem;
-    private readonly ToolStripMenuItem _backgroundIndefiniteItem;
+    private readonly BackgroundMenuItems _backgroundMenuItems;
     private readonly PillForm _pill = new();
     private readonly PillFlyout _flyout;
     private readonly QuickPanel _quick;
@@ -132,6 +135,8 @@ internal sealed class TrayApp : ApplicationContext
     private readonly System.Threading.Timer _processTimer;
     private bool _processTimerActive;
     private readonly System.Threading.Timer _backgroundExpiryTimer;
+    private readonly BackgroundAlertTracker _backgroundAlerts = new();
+    private readonly System.Threading.Timer _clamshellDebounceTimer;
     private UpdateInfo? _update;
     private UpdateUiState _updateState = UpdateUiState.Idle();
     private ToolStripMenuItem _updateItem = null!;
@@ -173,7 +178,18 @@ internal sealed class TrayApp : ApplicationContext
             applyHotkey: (action, edit) => ChangeSettings(edit, action),
             onHotkeyCaptureChanged: OnHotkeyCaptureChanged);
         _updateState = InitialUpdateState(_settings, DateTime.Now, Application.ProductVersion);
-        _panel = new MainForm(m => ApplyMode(m), (turbo, limit) => ApplyPower(turbo, limit), openFan, tools, _settingsPage);
+        _panel = new MainForm(
+            m => ApplyMode(m),
+            (turbo, limit) => ApplyPower(turbo, limit),
+            openFan,
+            tools,
+            _settingsPage,
+            enableBackground: duration => SetBackground(enable: true, duration),
+            disableBackground: () => SetBackground(enable: false),
+            turnOffDisplay: DisplayService.TurnOff,
+            saveCustomProfile: SaveCustomProfile,
+            deleteCustomProfile: DeleteCustomProfile,
+            extendBackground: extra => ExtendBackground(extra));
         _panel.MonitorVisibilityChanged += SyncSensorPolling;
         _history.WriteStatusChanged += OnHistoryWriteStatusChanged;
         _ = _panel.Handle; // cria a janela (escondida) para o BeginInvoke do sinal de outra instância
@@ -188,13 +204,8 @@ internal sealed class TrayApp : ApplicationContext
         _menu.Items.Add(new ToolStripMenuItem("Abrir painel", null, (_, _) => ShowPanel()) { Font = _menuBoldFont });
         _quickPanelItem = new ToolStripMenuItem("Painel rápido", null, (_, _) => ToggleQuickPanel()) { ToolTipText = QuickPanelMenuTip };
         _menu.Items.Add(_quickPanelItem);
-        _menu.Items.Add(new ToolStripSeparator());
-        foreach (var p in PowerService.Modes)
-        {
-            var item = new ToolStripMenuItem(p.Name, null, (_, _) => ApplyMode(p)) { ToolTipText = p.Description };
-            _profileItems[p] = item;
-            _menu.Items.Add(item);
-        }
+        _menu.Items.Add(_profileStartSeparator);
+        RebuildProfileMenu();
         _menu.Items.Add(new ToolStripSeparator());
         _displayOffItem = new ToolStripMenuItem("Desligar a tela", null, (_, _) => DisplayService.TurnOff())
             { ToolTipText = DisplayOffMenuTip };
@@ -204,7 +215,7 @@ internal sealed class TrayApp : ApplicationContext
         _flyout = new PillFlyout(_pill);
         _flyout.ActivityChanged += SyncSensorPolling;
         _quick = new QuickPanel(m => ApplyMode(m), duration => SetBackground(enable: true, duration), () => SetBackground(enable: false),
-            DisplayService.TurnOff, () => ShowPanel(), () => ShowPanel(PanelTab.Tools), ToggleRefreshRate);
+            DisplayService.TurnOff, () => ShowPanel(), () => ShowPanel(PanelTab.Tools), ToggleRefreshRate, extra => ExtendBackground(extra));
         _quick.DpiChanged += (_, _) => { if (_quick.Visible) PositionQuickPanel(); };
         _quick.VisibleChanged += OnQuickVisibilityChanged;
         _pill.Clicked += ToggleQuickPanel;
@@ -222,18 +233,12 @@ internal sealed class TrayApp : ApplicationContext
         };
         _background.DropDown.BackColor = Theme.Bg;
         _background.DropDown.ForeColor = Theme.Fg;
-        _backgroundOffItem = new ToolStripMenuItem("Desligado", null, (_, _) => SetBackground(enable: false));
-        _background.DropDownItems.Add(_backgroundOffItem);
-        _background.DropDownItems.Add(new ToolStripSeparator());
-        ToolStripMenuItem? indefiniteItem = null;
-        foreach (var (label, duration) in BackgroundMode.Presets)
-        {
-            var captured = duration;
-            var item = new ToolStripMenuItem(label, null, (_, _) => SetBackground(enable: true, captured));
-            if (duration is null) indefiniteItem = item;
-            _background.DropDownItems.Add(item);
-        }
-        _backgroundIndefiniteItem = indefiniteItem!;
+        _backgroundMenuItems = new BackgroundMenuItems(
+            _background.DropDownItems,
+            duration => SetBackground(enable: true, duration),
+            extra => ExtendBackground(extra),
+            () => SetBackground(enable: false),
+            includeOffWhenInactive: true);
         UpdateBackgroundMenu(BackgroundMode.IsOn(_settings), _settings.BackgroundUntilUtc);
         _menu.Items.Add(_background);
         _autoModeItem = new ToolStripMenuItem("Modo automático") { CheckOnClick = true, ToolTipText = "Troca o modo pela tomada/bateria e por programas abertos (regras em Configurações)." };
@@ -246,6 +251,13 @@ internal sealed class TrayApp : ApplicationContext
         };
         _autoRefreshRateItem.Click += (_, _) => ChangeSettings(s => s with { AutoRefreshRate = _autoRefreshRateItem.Checked });
         _menu.Items.Add(_autoRefreshRateItem);
+        _autoClamshellItem = new ToolStripMenuItem("Tampa fechada automática")
+        {
+            CheckOnClick = true,
+            ToolTipText = "Com monitor externo na tomada, fechar a tampa não suspende o PC. Ao desconectar, restaura a ação anterior.",
+        };
+        _autoClamshellItem.Click += (_, _) => ChangeSettings(s => s with { AutoClamshell = _autoClamshellItem.Checked });
+        _menu.Items.Add(_autoClamshellItem);
         _updateItem = new ToolStripMenuItem("Atualizar", null, (_, _) => StartInstallUpdate()) { Visible = false, Font = _menuBoldFont };
         _menu.Items.Add(_updateItem);
         if (openFan is not null)
@@ -266,9 +278,11 @@ internal sealed class TrayApp : ApplicationContext
         {
             if (IsExiting || _panel.IsDisposed) return;
             _menuOpen = true;
-            ExpireBackgroundIfDue();
+            if (!ExpireBackgroundIfDue())
+                CheckBackgroundPreExpiry();
             UpdateBackgroundMenu(BackgroundMode.IsOn(_settings), _settings.BackgroundUntilUtc);
             RefreshPowerState();
+            UpdateClamshellViews();
             SyncSensorPolling();
         };
         _menu.Closed += (_, _) =>
@@ -288,10 +302,13 @@ internal sealed class TrayApp : ApplicationContext
         _tray.BalloonTipClosed += (_, _) => OnBalloonTipClosed();
 
         _backgroundExpiryTimer = new System.Threading.Timer(_ => OnBackgroundExpiryTimer(), null, Timeout.Infinite, Timeout.Infinite);
+        _clamshellDebounceTimer = new System.Threading.Timer(_ => OnClamshellDebounceTimer(), null, Timeout.Infinite, Timeout.Infinite);
         _modeState.Changed += OnModeStateChanged; // antes da primeira leitura: todas as janelas recebem o estado inicial
+        SyncCustomProfiles();
         ReapplySavedProfile();
-        if (BackgroundMode.IsExpired(_settings)) ExpireBackgroundIfDue();
+        if (BackgroundMode.IsExpired(_settings)) ExpireBackgroundIfDue(notify: false);
         else if (BackgroundMode.IsOn(_settings)) ReapplyBackground(); // continua ligado depois de fechar o app ou reiniciar o PC
+        EvaluateClamshell(notifyOsd: false, reapply: true);
         _hotkeyWindow = new HotkeyWindow(new Dictionary<HotkeyAction, Action>
         {
             [HotkeyAction.DisplayOff] = DisplayService.TurnOff,
@@ -313,6 +330,7 @@ internal sealed class TrayApp : ApplicationContext
         _activityMonitor = new SystemActivityMonitor(OnPlanChanged, OnActivityModeChanged, OnPowerStatusChanged);
         _displaySyncDebouncer = new DisplaySyncDebouncer(SyncDisplayState, CanSyncDisplay);
         SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
+        SystemEvents.PowerModeChanged += OnPowerModeChanged;
         _timer.Tick += (_, _) => OnTick();
         if (showPanel) ShowPanel();
         SyncBackgroundTimers();
@@ -403,7 +421,12 @@ internal sealed class TrayApp : ApplicationContext
             return;
         }
         ReapplySavedProfile();
-        if (!ExpireBackgroundIfDue() && BackgroundMode.IsOn(_settings)) ReapplyBackground();
+        if (!ExpireBackgroundIfDue() && BackgroundMode.IsOn(_settings))
+        {
+            CheckBackgroundPreExpiry();
+            ReapplyBackground();
+        }
+        EvaluateClamshell(notifyOsd: true, reapply: true);
         RefreshPowerState(syncControls: true);
     }
 
@@ -443,8 +466,10 @@ internal sealed class TrayApp : ApplicationContext
 
         if (current == SystemActivityMode.Active)
         {
-            ExpireBackgroundIfDue();
+            if (!ExpireBackgroundIfDue())
+                CheckBackgroundPreExpiry();
             SyncBackgroundExpiryTimer();
+            EvaluateClamshell(notifyOsd: true, reapply: true);
             RefreshPowerState(syncControls: true);
             SyncDisplayState();
             _sensors.Wake();
@@ -480,32 +505,68 @@ internal sealed class TrayApp : ApplicationContext
             _settings = BackgroundMode.Disable(_settings, PowerService.WritePlan, PersistSettings, commit: PowerService.Commit);
         }
         catch (Exception ex) { ShowError($"Não consegui mudar o modo segundo plano: {ex.Message}"); }
+        finally
+        {
+            SyncBackgroundExpiryTimer();
+            // Se o modo tampa fechada continuar aplicável após desligar o modo segundo plano manual, reaplica 0 em AC.
+            EvaluateClamshell(notifyOsd: false, reapply: true);
+        }
+    }
+
+    /// <summary>Estende o prazo ativo somando <paramref name="extra"/> sem sobrescrever snapshots salvos.</summary>
+    private void ExtendBackground(TimeSpan extra)
+    {
+        try
+        {
+            _settings = BackgroundMode.Extend(_settings, PowerService.ActivePlan(), PowerService.ReadPlan, PowerService.WritePlan, PersistSettings, extra, commit: PowerService.Commit);
+        }
+        catch (Exception ex) { ShowError($"Não consegui estender o modo segundo plano: {ex.Message}"); }
         finally { SyncBackgroundExpiryTimer(); }
+        if (_activeBalloon is TrayBalloonKind.BackgroundPreExpiry or TrayBalloonKind.BackgroundExpired)
+            ClearBalloon(ref _activeBalloon);
+        RefreshPowerState();
+        UpdateIcon(force: true);
     }
 
     private void SetBackground(bool enable, TimeSpan? duration = null)
     {
         if (enable) ApplyBackground(duration);
         else DisableBackground();
+        if (_activeBalloon is TrayBalloonKind.BackgroundPreExpiry or TrayBalloonKind.BackgroundExpired)
+            ClearBalloon(ref _activeBalloon);
         RefreshPowerState(); // publica o novo estado a todas as janelas na hora, sem esperar a leitura de sensores
         UpdateIcon(force: true);
     }
 
-    private bool ExpireBackgroundIfDue()
+    private bool ExpireBackgroundIfDue(bool notify = true)
     {
         if (!BackgroundMode.IsExpired(_settings)) return false;
+        var expiredUntilUtc = _settings.BackgroundUntilUtc;
         DisableBackground();
         RefreshPowerState();
         UpdateIcon(force: true);
+        if (notify && !BackgroundMode.IsOn(_settings) && _backgroundAlerts.TryMarkExpiredNotified(expiredUntilUtc))
+        {
+            var (kind, title, text) = PrepareBackgroundExpiredBalloon();
+            ShowBalloon(kind, 10_000, title, text, ToolTipIcon.Info);
+        }
         return true;
+    }
+
+    private void CheckBackgroundPreExpiry()
+    {
+        if (!BackgroundMode.IsOn(_settings) || _settings.BackgroundUntilUtc is not { } untilUtc) return;
+        var nowUtc = DateTime.UtcNow;
+        if (!_backgroundAlerts.ShouldNotifyPreExpiry(isOn: true, untilUtc, nowUtc)) return;
+        var (kind, title, text) = PrepareBackgroundPreExpiryBalloon(untilUtc, nowUtc);
+        ShowBalloon(kind, 10_000, title, text, ToolTipIcon.Info);
+        SyncBackgroundExpiryTimer();
     }
 
     private void SyncBackgroundExpiryTimer()
     {
         if (IsExiting || _backgroundExpiryTimer is null) return;
-        int dueMs = BackgroundMode.IsOn(_settings)
-            ? BackgroundTimers.ExpiryDueTimeMs(_settings.BackgroundUntilUtc, DateTime.UtcNow)
-            : Timeout.Infinite;
+        int dueMs = _backgroundAlerts.NextDueTimeMs(BackgroundMode.IsOn(_settings), _settings.BackgroundUntilUtc, DateTime.UtcNow);
         _backgroundExpiryTimer.Change(dueMs, Timeout.Infinite);
     }
 
@@ -516,15 +577,17 @@ internal sealed class TrayApp : ApplicationContext
         {
             if (IsExiting || _panel.IsDisposed) return;
             if (!ExpireBackgroundIfDue())
+            {
+                CheckBackgroundPreExpiry();
                 SyncBackgroundExpiryTimer();
+            }
         });
     }
 
     private void UpdateBackgroundMenu(bool background, DateTime? untilUtc)
     {
         _background.Checked = background;
-        _backgroundOffItem.Checked = !background;
-        _backgroundIndefiniteItem.Checked = background && untilUtc is null;
+        _backgroundMenuItems.Sync(background, untilUtc);
         if (!background)
         {
             _background.Text = "Modo segundo plano";
@@ -539,24 +602,84 @@ internal sealed class TrayApp : ApplicationContext
         _background.Text = $"Modo segundo plano ({BackgroundMode.FormatRemaining(rem)})";
     }
 
+    private void RebuildProfileMenu()
+    {
+        foreach (var old in _profileItems.Values)
+        {
+            _menu.Items.Remove(old);
+            old.Dispose();
+        }
+        _profileItems.Clear();
+
+        int insertAt = _menu.Items.IndexOf(_profileStartSeparator) + 1;
+        if (insertAt <= 0) return;
+
+        var active = _modeState.State?.Mode;
+        foreach (var p in PowerService.AllModes(_settings.CustomProfiles))
+        {
+            var mode = p;
+            var item = new ToolStripMenuItem(mode.Name, null, (_, _) => ApplyMode(mode))
+            {
+                ToolTipText = mode.Description,
+                Checked = mode == active,
+            };
+            _profileItems[mode] = item;
+            _menu.Items.Insert(insertAt++, item);
+        }
+    }
+
+    private void SyncCustomProfiles()
+    {
+        RebuildProfileMenu();
+        _panel.SetCustomProfiles(_settings.CustomProfiles);
+        _quick.SetCustomProfiles(_settings.CustomProfiles);
+        if (_quick.Visible) PositionQuickPanel();
+    }
+
+    private string? SaveCustomProfile(string name, uint turbo, uint limit, string? replaceName)
+    {
+        var (nextSettings, savedMode, error) = PowerService.SaveCustomProfile(_settings, name, turbo, limit, replaceName);
+        if (error is not null || savedMode is null) return error;
+
+        if (!TrySaveSettings(nextSettings)) return "Não consegui salvar as configurações.";
+        SyncCustomProfiles();
+        SyncSettingsViews();
+        ApplyMode(savedMode);
+        return null;
+    }
+
+    private void DeleteCustomProfile(string name)
+    {
+        var (nextSettings, removed) = PowerService.DeleteCustomProfile(_settings, name);
+        if (!removed) return;
+
+        if (!TrySaveSettings(nextSettings)) return;
+        if (_auto.Wanted is { } wanted && string.Equals(wanted.Name, name, StringComparison.OrdinalIgnoreCase))
+            _auto.Reset();
+        SyncCustomProfiles();
+        SyncSettingsViews();
+        RefreshPowerState(syncControls: true);
+        UpdateIcon(force: true);
+    }
+
     private void ReapplySavedProfile()
     {
-        var saved = PowerService.ModeByName(_settings.Profile);
-        if (saved is null || PowerService.Current() == saved) return;
+        var saved = PowerService.ModeByName(_settings.Profile, _settings.CustomProfiles);
+        if (saved is null || PowerService.Current(_settings.CustomProfiles, _settings.Profile) == saved) return;
         try { PowerService.Apply(saved); }
         catch (Exception ex) { ShowError($"Não consegui reaplicar o perfil {saved.Name}: {ex.Message}"); }
     }
 
-    /// <summary>Retorna o próximo modo de energia no catálogo; envolve de Máximo para Economia e começa em Economia quando Personalizado.</summary>
-    internal static PowerMode NextPowerMode(PowerMode? current)
+    /// <summary>Retorna o próximo modo de energia no catálogo (incluindo perfis personalizados); envolve para Economia e começa em Economia quando Personalizado.</summary>
+    internal static PowerMode NextPowerMode(PowerMode? current, IEnumerable<CustomPowerProfile>? customProfiles = null)
     {
-        var modes = PowerService.Modes;
+        var modes = PowerService.AllModes(customProfiles);
         if (current is null) return modes[0];
         int index = Array.IndexOf(modes, current);
         if (index < 0)
         {
             for (int i = 0; i < modes.Length; i++)
-                if (modes[i].Name == current.Name) { index = i; break; }
+                if (string.Equals(modes[i].Name, current.Name, StringComparison.OrdinalIgnoreCase)) { index = i; break; }
         }
         return index < 0 ? modes[0] : modes[(index + 1) % modes.Length];
     }
@@ -564,15 +687,25 @@ internal sealed class TrayApp : ApplicationContext
     private void CyclePowerMode()
     {
         if (IsExiting || _panel.IsDisposed) return;
-        var current = _modeState.State is { } state ? state.Mode : PowerService.Current();
-        var next = NextPowerMode(current);
+        var current = _modeState.State is { } state ? state.Mode : PowerService.Current(_settings.CustomProfiles, _settings.Profile);
+        var next = NextPowerMode(current, _settings.CustomProfiles);
         if (ApplyMode(next)) ShowModeToast(next, isAuto: false);
     }
 
     private void ShowModeToast(PowerMode mode, bool isAuto)
     {
         if (IsExiting || _modeToast.IsDisposed || !_settings.ShowModeOsd) return;
-        _modeToast.ShowMode(mode.Name, isAuto, detail: isAuto ? null : mode.Description, accentColor: PillForm.ModeColor(mode.Name));
+        _modeToast.ShowMode(mode.Name, isAuto, detail: isAuto ? null : mode.Description, accentColor: PillForm.ModeColor(mode));
+    }
+
+    private void ShowClamshellToast(ClamshellTransition transition)
+    {
+        if (IsExiting || _modeToast.IsDisposed || !_settings.ShowModeOsd) return;
+        if (transition == ClamshellTransition.None) return;
+        string subtitle = transition == ClamshellTransition.Activated
+            ? "Automático · ativo"
+            : "Automático · restaurado";
+        _modeToast.ShowMessage("Tampa fechada", subtitle);
     }
 
     private bool ApplyMode(PowerMode mode) => Apply(mode.Name, () => PowerService.Apply(mode), mode.Name);
@@ -670,6 +803,8 @@ internal sealed class TrayApp : ApplicationContext
                     if (ActivityMode == SystemActivityMode.Active) SyncDisplayState();
                     else if (!committed.AutoRefreshRate) _auto.ResetRefreshRate();
                 }
+                if (committed.AutoClamshell != previous.AutoClamshell)
+                    EvaluateClamshell(notifyOsd: true, reportError: true);
                 if (triggerUpdateCheck) StartUpdateCheck(manual: false, supersede: true);
             },
             syncViews: SyncSettingsViews,
@@ -810,6 +945,8 @@ internal sealed class TrayApp : ApplicationContext
         _autoCoolItem.Checked = _settings.AutoCool;
         _autoModeItem.Checked = _settings.Auto is { Enabled: true };
         _autoRefreshRateItem.Checked = _settings.AutoRefreshRate;
+        _autoClamshellItem.Checked = _settings.AutoClamshell;
+        UpdateClamshellMenuText();
         if (_updateItem is not null) ShowUpdate(); // ligar/desligar a procura esconde ou mostra o aviso na hora
         _autoCoolItem.Text = $"Trocar para Frio acima de {_settings.AlertCelsius:0} °C";
         _autoCoolItem.ToolTipText = $"Quando passar de {_settings.AlertCelsius:0} °C por {_settings.AlertSeconds} s, desliga o turbo sozinho.";
@@ -876,15 +1013,18 @@ internal sealed class TrayApp : ApplicationContext
     {
         _tickScheduler.MarkPowerRefreshed(Environment.TickCount64);
         RefreshPowerStateCore(
-            PowerService.ReadCurrentState,
+            () => PowerService.ReadCurrentState(_settings.CustomProfiles, _settings.Profile),
             power =>
             {
                 bool recovered = _powerReadFailed;
                 _powerReadFailed = false;
-                _modeState.Set(new ModeState(power.Mode, power.Turbo, power.Limit, BackgroundMode.IsOn(_settings),
-                    power.Mode is not null && power.Mode == _auto.Wanted, _settings.BackgroundUntilUtc));
+                bool background = BackgroundMode.IsOn(_settings);
+                bool auto = power.Mode is not null && power.Mode == _auto.Wanted;
+                DateTime? backgroundUntilUtc = _settings.BackgroundUntilUtc;
+                _modeState.Set(new ModeState(power.Mode, power.Turbo, power.Limit, background, auto, backgroundUntilUtc));
                 // Sem mudança o evento não dispara; ao abrir o painel, depois de aplicar ou ao recuperar de erro, o painel precisa acompanhar mesmo assim.
-                if (syncControls || recovered) _panel.ShowPower(power.Turbo, power.Limit, power.Mode, syncControls);
+                if (syncControls || recovered)
+                    _panel.ShowPower(power.Turbo, power.Limit, power.Mode, syncControls, auto, background, backgroundUntilUtc);
             },
             error =>
             {
@@ -904,7 +1044,7 @@ internal sealed class TrayApp : ApplicationContext
             + (s.Auto ? " · automático" : "");
         _turbo = s.Turbo;
         _modeName = s.Mode?.Name ?? "Personalizado";
-        _panel.ShowPower(s.Turbo, s.Limit, s.Mode, syncControls: false);
+        _panel.ShowPower(s.Turbo, s.Limit, s.Mode, syncControls: false, s.Auto, s.Background, s.BackgroundUntilUtc);
         _pill.SetMode(s.Mode, s.Background, s.Auto, s.BackgroundUntilUtc);
         _quick.SetState(s.Mode, s.Background, s.Auto, s.BackgroundUntilUtc);
         _flyout.RefreshCountdown();
@@ -1338,7 +1478,7 @@ internal sealed class TrayApp : ApplicationContext
             bool onAc = SystemInformation.PowerStatus.PowerLineStatus != PowerLineStatus.Offline;
             bool hot = _settings.AutoCool && _alert.Active;
             var before = _auto.Wanted;
-            var mode = _auto.Decide(_settings.Auto, onAc, hot, _running);
+            var mode = _auto.Decide(_settings.Auto, onAc, hot, _running, _settings.CustomProfiles);
             if (mode is not null && _modeState.State?.Mode != mode)
             {
                 if (ApplyMode(mode)) ShowModeToast(mode, isAuto: true);
@@ -1365,6 +1505,7 @@ internal sealed class TrayApp : ApplicationContext
     {
         if (IsExiting) return;
         PostToUi(_displaySyncDebouncer.Schedule);
+        ScheduleClamshellEvaluation();
     }
 
     /// <summary>Sincroniza o estado do monitor principal após eventos de tela (com debounce) ou retomada da sessão.</summary>
@@ -1488,6 +1629,7 @@ internal sealed class TrayApp : ApplicationContext
         if (info is { TopologyKey: { } key })
             _lastDisplayTopology = key;
         UpdateDisplayViews(info);
+        UpdateClamshellViews();
     }
 
     private void UpdateDisplayViews(RefreshRateInfo? info) =>
@@ -1497,6 +1639,102 @@ internal sealed class TrayApp : ApplicationContext
     {
         _quick.SetRefreshRate(info, autoActive);
         _settingsPage.ShowRefreshRate(info);
+    }
+
+    private static bool IsOnAcPower() => SystemInformation.PowerStatus.PowerLineStatus != PowerLineStatus.Offline;
+
+    private void OnPowerModeChanged(object? sender, PowerModeChangedEventArgs e)
+    {
+        if (e.Mode is PowerModes.StatusChange or PowerModes.Resume)
+            ScheduleClamshellEvaluation();
+    }
+
+    private void ScheduleClamshellEvaluation()
+    {
+        if (IsExiting) return;
+        try { _clamshellDebounceTimer.Change(ClamshellDebounceMs, Timeout.Infinite); }
+        catch (ObjectDisposedException) { }
+    }
+
+    private void OnClamshellDebounceTimer()
+    {
+        if (IsExiting) return;
+        PostToUi(() =>
+        {
+            if (IsExiting || _panel.IsDisposed) return;
+            EvaluateClamshell(notifyOsd: true);
+            if (ActivityMode == SystemActivityMode.Active)
+            {
+                RunAutoRefreshRate();
+                RefreshDisplayState();
+            }
+        });
+    }
+
+    /// <summary>Concilia o modo tampa fechada automático com o estado atual de tomada (AC) e monitor externo.</summary>
+    private void EvaluateClamshell(bool notifyOsd, bool reapply = false, bool reportError = false)
+    {
+        if (IsExiting || _panel.IsDisposed) return;
+        bool onAc = IsOnAcPower();
+        bool hasExternal = DisplayService.HasExternalDisplay();
+        ClamshellTransition transition = ClamshellTransition.None;
+
+        if (_settings.AutoClamshell || ClamshellMode.IsActive(_settings))
+        {
+            try
+            {
+                var result = ClamshellMode.Reconcile(
+                    _settings,
+                    onAc,
+                    hasExternal,
+                    PowerService.ActivePlan(),
+                    PowerService.ReadPlanAc,
+                    PowerService.WritePlanAc,
+                    PersistSettings,
+                    PowerService.Commit,
+                    reapply: reapply);
+                _settings = result.Settings;
+                transition = result.Transition;
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine(ex);
+                if (reportError)
+                    ShowError($"Não consegui ajustar o modo tampa fechada automático: {ex.Message}");
+            }
+        }
+
+        UpdateClamshellViews(onAc, hasExternal);
+        if (notifyOsd && transition != ClamshellTransition.None)
+            ShowClamshellToast(transition);
+    }
+
+    private void RestoreClamshellOnExit()
+    {
+        if (!ClamshellMode.IsActive(_settings)) return;
+        try
+        {
+            var result = ClamshellMode.Deactivate(_settings, PowerService.WritePlanAc, PersistSettings, PowerService.Commit);
+            _settings = result.Settings;
+        }
+        catch (Exception ex) { Debug.WriteLine(ex); }
+    }
+
+    private void UpdateClamshellMenuText()
+    {
+        if (_autoClamshellItem is null) return;
+        _autoClamshellItem.Text = ClamshellMode.IsActive(_settings)
+            ? "Tampa fechada automática (ativo)"
+            : "Tampa fechada automática";
+    }
+
+    private void UpdateClamshellViews(bool? onAc = null, bool? hasExternal = null)
+    {
+        bool ac = onAc ?? IsOnAcPower();
+        bool external = hasExternal ?? DisplayService.HasExternalDisplay();
+        bool active = ClamshellMode.IsActive(_settings);
+        UpdateClamshellMenuText();
+        _settingsPage.ShowClamshellStatus(new ClamshellStatus(_settings.AutoClamshell, ac, external, active));
     }
 
     /// <summary>Pílula visível se o usuário quer e nenhum app em tela cheia (jogo, vídeo, apresentação) está na frente.</summary>
@@ -1566,9 +1804,11 @@ internal sealed class TrayApp : ApplicationContext
     private void OnTick()
     {
         if (IsExiting || _panel.IsDisposed || ActivityMode != SystemActivityMode.Active) return;
-        ExpireBackgroundIfDue();
+        if (!ExpireBackgroundIfDue())
+            CheckBackgroundPreExpiry();
         if (BackgroundMode.IsOn(_settings) && _settings.BackgroundUntilUtc is { } untilUtc)
         {
+            if (_panel.Visible) _panel.RefreshBackgroundCountdown();
             if (_quick.Visible) _quick.RefreshBackgroundCountdown();
             if (_flyout.IsVisible) _flyout.RefreshCountdown();
             if (_menuOpen) UpdateBackgroundMenu(true, untilUtc);
@@ -1650,6 +1890,27 @@ internal sealed class TrayApp : ApplicationContext
         return (TrayBalloonKind.None, text);
     }
 
+    /// <summary>Define o texto e o tipo acionável do balão de pré-expiração do modo segundo plano (5 min antes).</summary>
+    internal static (TrayBalloonKind Kind, string Title, string Text) PrepareBackgroundPreExpiryBalloon(
+        DateTime untilUtc, DateTime nowUtc, TimeZoneInfo? timeZone = null)
+    {
+        var remaining = BackgroundMode.Remaining(untilUtc, nowUtc) ?? TimeSpan.Zero;
+        string remText = BackgroundMode.FormatRemaining(remaining);
+        string prefix = remText is "1 min" or "< 1 min" ? "Falta" : "Faltam";
+        string endTime = BackgroundMode.FormatLocalEndTime(untilUtc, timeZone);
+        return (
+            TrayBalloonKind.BackgroundPreExpiry,
+            "ThermoBook: modo segundo plano acabando",
+            $"{prefix} {remText} (até {endTime}). Clique aqui para estender por mais 30 min.");
+    }
+
+    /// <summary>Define o texto e o tipo acionável do balão exibido quando o modo segundo plano expira.</summary>
+    internal static (TrayBalloonKind Kind, string Title, string Text) PrepareBackgroundExpiredBalloon() =>
+        (
+            TrayBalloonKind.BackgroundExpired,
+            "ThermoBook: modo segundo plano desligado",
+            "O tempo acabou e a suspensão do Windows voltou ao normal. Clique aqui para ligar por mais 30 min.");
+
     /// <summary>Consome o tipo do balão ativo no clique e o limpa imediatamente para evitar reuso.</summary>
     internal static TrayBalloonKind ConsumeBalloonClick(ref TrayBalloonKind activeBalloon)
     {
@@ -1677,6 +1938,12 @@ internal sealed class TrayApp : ApplicationContext
                 break;
             case TrayBalloonKind.UpdateAvailable:
                 StartInstallUpdate();
+                break;
+            case TrayBalloonKind.BackgroundPreExpiry:
+                ExtendBackground(BackgroundTimers.BalloonExtensionDuration);
+                break;
+            case TrayBalloonKind.BackgroundExpired:
+                SetBackground(enable: true, BackgroundTimers.BalloonExtensionDuration);
                 break;
         }
     }
@@ -1820,8 +2087,9 @@ internal sealed class TrayApp : ApplicationContext
         }
 
         _shutdown.Cancel();
-        InvalidateUpdateCheck();
         SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
+        SystemEvents.PowerModeChanged -= OnPowerModeChanged;
+        InvalidateUpdateCheck();
         _displaySyncDebouncer.Dispose();
         _timer.Stop();
         _timer.Dispose();
@@ -1829,9 +2097,10 @@ internal sealed class TrayApp : ApplicationContext
         _sensors.Dispose(); // encerra a thread de sensores antes de dar Flush no histórico
         var drainSw = Stopwatch.StartNew();
         bool timersDrained = BackgroundTimers.DrainAll(
-            timers: [_processTimer, _updateTimer, _backgroundExpiryTimer],
+            timers: [_processTimer, _updateTimer, _backgroundExpiryTimer, _clamshellDebounceTimer],
             waitHandles: [_openPanelWait],
             totalTimeoutMs: BackgroundTimers.ShutdownDrainTimeoutMs);
+        RestoreClamshellOnExit();
         int remainingMs = (int)Math.Max(0, BackgroundTimers.ShutdownDrainTimeoutMs - drainSw.ElapsedMilliseconds);
         bool updateCheckDrained = WaitTask(Volatile.Read(ref _updateCheckTask), remainingMs);
         remainingMs = (int)Math.Max(0, BackgroundTimers.ShutdownDrainTimeoutMs - drainSw.ElapsedMilliseconds);
@@ -1843,6 +2112,7 @@ internal sealed class TrayApp : ApplicationContext
         _hotkeyWindow.Dispose();
         _tray.Visible = false;
         _tray.Dispose();
+        _backgroundMenuItems.Dispose();
         _panel.Dispose();
         _quick.VisibleChanged -= OnQuickVisibilityChanged;
         _quick.Dispose();
@@ -2129,9 +2399,6 @@ internal sealed class TrayApp : ApplicationContext
 
         /// <summary>Indica se o atalho da ação está registrado no sistema.</summary>
         public bool IsRegistered(HotkeyAction action) => _registered.ContainsKey(action);
-
-        /// <summary>Indica se os atalhos globais estão temporariamente suspensos durante a captura de teclas.</summary>
-        public bool IsCaptureSuspended => _captureSuspended;
 
         /// <summary>Suspende ou retoma os atalhos globais no sistema operacional durante a captura em Configurações. Retorna os atalhos que falharam ao retomar.</summary>
         public IReadOnlyList<(HotkeyAction Action, string Text)> SetCaptureSuspended(bool suspended)

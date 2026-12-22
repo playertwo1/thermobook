@@ -58,14 +58,34 @@ internal sealed class MainForm : Form
     private static readonly uint[] TurboOrder = [0, 3, 1, 2, 4];
     private static readonly string[] TabNames = ["Monitor", "Modos", "Ferramentas", "Configurações"]; // na ordem de PanelTab
 
+    private readonly Action<PowerMode> _applyMode;
+    private readonly Func<string, uint, uint, string?, string?>? _saveCustomProfile;
+    private readonly Action<string>? _deleteCustomProfile;
     private readonly Card _temp = new("Temperatura", Theme.TempOk, 30, 100), _cpu = new("Processador", Theme.Cpu), _gpu = new("GPU", Theme.Gpu),
         _ram = new("Memória RAM", Theme.Ram), _disk = new("Disco (SSD)", Theme.Disk), _bat = new("Bateria", Theme.Fg);
     private readonly Dictionary<PowerMode, Button> _profileButtons = [];
+    private readonly Dictionary<PowerMode, Button> _customProfileButtons = [];
+    private readonly List<Label> _customDescriptions = [];
+    private readonly Label _customHeader;
+    private readonly TableLayoutPanel _customTable;
     private readonly ComboBox _turbo;
     private readonly TrackBar _limit;
     private readonly Label _limitLabel;
     private readonly Button _apply;
+    private readonly TextBox _profileName;
+    private readonly Button _saveProfile;
+    private readonly Button _cancelEditProfile;
+    private readonly Label _customProfileStatus;
     private readonly Label _current, _status;
+    private readonly Label _autoBadge, _backgroundBadge;
+    private readonly Button _backgroundButton, _displayOffButton;
+    private readonly ContextMenuStrip _backgroundMenu;
+    private readonly BackgroundMenuItems _backgroundMenuItems;
+    private readonly FlowLayoutPanel _modesStatusFlow, _modesActionsFlow;
+    private bool _backgroundActive;
+    private DateTime? _backgroundUntilUtc;
+    private string? _editingCustomProfileName;
+    private PowerMode? _lastShownMode;
     private readonly Button[] _tabButtons = new Button[TabNames.Length];
     private readonly Control[] _pages;
     private readonly Icon? _icon;
@@ -133,8 +153,25 @@ internal sealed class MainForm : Form
     internal Font LimitLabelFont => _limitLabel.Font;
     internal string CurrentPowerText => _current.Text;
     internal Color CurrentPowerColor => _current.ForeColor;
+    internal bool AutoModeBadgeVisible => _autoBadge.Visible;
+    internal string AutoModeBadgeText => _autoBadge.Text;
+    internal Label AutoModeBadge => _autoBadge;
+    internal bool BackgroundBadgeVisible => _backgroundBadge.Visible;
+    internal string BackgroundBadgeText => _backgroundBadge.Text;
+    internal Label BackgroundBadge => _backgroundBadge;
+    internal Button BackgroundButton => _backgroundButton;
+    internal Button DisplayOffButton => _displayOffButton;
+    internal ContextMenuStrip BackgroundMenu => _backgroundMenu;
+    internal FlowLayoutPanel ModesStatusFlow => _modesStatusFlow;
+    internal FlowLayoutPanel ModesActionsFlow => _modesActionsFlow;
+    internal string? GetToolTip(Control control) => _tip.GetToolTip(control);
     internal Button ApplyButton => _apply;
     internal ComboBox TurboCombo => _turbo;
+    internal TrackBar LimitTrackBar => _limit;
+    internal TextBox CustomProfileNameBox => _profileName;
+    internal Button SaveProfileButton => _saveProfile;
+    internal string CustomProfileStatusText => _customProfileStatus.Text;
+    internal IReadOnlyDictionary<PowerMode, Button> CustomProfileButtons => _customProfileButtons;
     internal int TotalGraphSummaryFormats => _temp.SummaryFormatCount + _cpu.SummaryFormatCount +
         _gpu.SummaryFormatCount + _ram.SummaryFormatCount + _disk.SummaryFormatCount + _bat.SummaryFormatCount;
     internal int TotalGraphInvalidations => _temp.GraphInvalidationCount + _cpu.GraphInvalidationCount +
@@ -144,9 +181,7 @@ internal sealed class MainForm : Form
     internal Control TempGraph => _temp.GraphControl;
     internal Control CpuCard => _cpu;
     internal Control CpuGraph => _cpu.GraphControl;
-    internal Control DiskCard => _disk;
     internal Control DiskGraph => _disk.GraphControl;
-    internal Control BatteryCard => _bat;
     internal Control BatteryGraph => _bat.GraphControl;
     internal DayViewState DayState { get; private set; } = DayViewState.Idle;
     internal bool BannerVisible => _monitorBanner.Visible;
@@ -316,8 +351,15 @@ internal sealed class MainForm : Form
     public MainForm(Action<PowerMode> applyMode, Action<uint, uint> applyPower, Action? openFan, Control tools, Control settings,
         Func<DateTime, IReadOnlyList<HistoryPoint>>? readHistory = null, Action? openHistoryFolder = null,
         Func<DateTime, HistoryReadResult>? readHistoryResult = null,
-        Func<BatteryReading>? readBattery = null)
+        Func<BatteryReading>? readBattery = null,
+        Action<TimeSpan?>? enableBackground = null, Action? disableBackground = null, Action? turnOffDisplay = null,
+        Func<string, uint, uint, string?, string?>? saveCustomProfile = null,
+        Action<string>? deleteCustomProfile = null,
+        Action<TimeSpan>? extendBackground = null)
     {
+        _applyMode = applyMode;
+        _saveCustomProfile = saveCustomProfile;
+        _deleteCustomProfile = deleteCustomProfile;
         if (readHistoryResult is not null)
         {
             _readHistory = readHistoryResult;
@@ -373,11 +415,118 @@ internal sealed class MainForm : Form
             table.Controls.Add(desc);
         }
         modes.Controls.Add(table);
-        _current = new Label { AutoSize = true, ForeColor = Fg, Margin = new Padding(12, 8, 3, 0) };
-        modes.Controls.Add(_current);
+        _customHeader = Theme.Header("Perfis personalizados", _fonts);
+        _customHeader.Visible = false;
+        modes.Controls.Add(_customHeader);
+        _customTable = new TableLayoutPanel { AutoSize = true, ColumnCount = 4, Margin = new Padding(8, 0, 0, 0), Visible = false };
+        modes.Controls.Add(_customTable);
+
+        _current = new Label { AutoSize = true, ForeColor = Fg, Margin = new Padding(0, 3, 8, 3) };
+        const string autoBadgeTip = "O modo atual está sendo controlado pelas regras do modo automático.";
+        _autoBadge = new Label
+        {
+            AutoSize = true,
+            BackColor = Theme.Border,
+            ForeColor = Theme.Accent,
+            Padding = new Padding(8, 2, 8, 2),
+            Margin = new Padding(0, 1, 6, 2),
+            Text = "Modo automático",
+            TextAlign = ContentAlignment.MiddleCenter,
+            Visible = false,
+            AccessibleName = "Modo automático",
+            AccessibleDescription = autoBadgeTip,
+        };
+        _tip.SetToolTip(_autoBadge, autoBadgeTip);
+
+        const string backgroundBadgeTip = "Tampa fechada e inatividade não suspendem o PC.";
+        _backgroundBadge = new Label
+        {
+            AutoSize = true,
+            BackColor = Theme.Border,
+            ForeColor = Fg,
+            Padding = new Padding(8, 2, 8, 2),
+            Margin = new Padding(0, 1, 6, 2),
+            Text = "Segundo plano ativo",
+            TextAlign = ContentAlignment.MiddleCenter,
+            Visible = false,
+            AccessibleName = "Segundo plano ativo",
+            AccessibleDescription = backgroundBadgeTip,
+        };
+        _tip.SetToolTip(_backgroundBadge, backgroundBadgeTip);
+
+        _modesStatusFlow = new FlowLayoutPanel
+        {
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            WrapContents = true,
+            BackColor = Bg,
+            Margin = Padding.Empty,
+            Padding = Padding.Empty,
+        };
+        _modesStatusFlow.Controls.AddRange([_current, _autoBadge, _backgroundBadge]);
+        var statusContainer = new Panel
+        {
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            BackColor = Bg,
+            Margin = new Padding(12, 8, 3, 0),
+            Padding = Padding.Empty,
+        };
+        statusContainer.Controls.Add(_modesStatusFlow);
+        modes.Controls.Add(statusContainer);
+
+        modes.Controls.Add(Theme.Header("Ações diárias", _fonts));
+        _backgroundMenu = new ContextMenuStrip();
+        Theme.StyleMenu(_backgroundMenu);
+        _backgroundMenuItems = new BackgroundMenuItems(
+            _backgroundMenu.Items,
+            duration => enableBackground?.Invoke(duration),
+            extendBackground ?? (extra => enableBackground?.Invoke(extra)),
+            () => disableBackground?.Invoke(),
+            includeOffWhenInactive: false);
+        _backgroundMenuItems.Sync(isOn: false, untilUtc: null);
+
+        _backgroundButton = Theme.Button("Modo segundo plano");
+        _backgroundButton.Height = 34;
+        _backgroundButton.AccessibleName = "Modo segundo plano";
+        UpdateBackgroundToolTip(background: false, backgroundUntilUtc: null, nowUtc: null);
+        _backgroundButton.Click += (_, _) =>
+        {
+            _backgroundMenuItems.Sync(_backgroundActive, _backgroundUntilUtc);
+            _backgroundMenu.Show(_backgroundButton, new Point(0, _backgroundButton.Height));
+        };
+
+        const string displayOffTip = "Desliga o monitor sem suspender o PC. Mexer o mouse religa.";
+        _displayOffButton = Theme.Button("Desligar a tela");
+        _displayOffButton.Height = 34;
+        _displayOffButton.AccessibleName = "Desligar a tela";
+        _displayOffButton.AccessibleDescription = displayOffTip;
+        _tip.SetToolTip(_displayOffButton, displayOffTip);
+        _displayOffButton.Click += (_, _) => turnOffDisplay?.Invoke();
+
+        _modesActionsFlow = new FlowLayoutPanel
+        {
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            WrapContents = true,
+            BackColor = Bg,
+            Margin = Padding.Empty,
+            Padding = Padding.Empty,
+        };
+        _modesActionsFlow.Controls.AddRange([_backgroundButton, _displayOffButton]);
+        var actionsContainer = new Panel
+        {
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            BackColor = Bg,
+            Margin = new Padding(8, 0, 0, 0),
+            Padding = Padding.Empty,
+        };
+        actionsContainer.Controls.Add(_modesActionsFlow);
+        modes.Controls.Add(actionsContainer);
 
         modes.Controls.Add(Theme.Header("Avançado", _fonts));
-        var advancedNote = Theme.Note("Turbo e limite da CPU à mão. A combinação aparece como \"Personalizado\" e não é reaplicada ao abrir o app.");
+        var advancedNote = Theme.Note("Turbo e limite da CPU à mão. \"Aplicar\" usa a combinação como \"Personalizado\" (não reaplicada ao abrir); salvar como perfil personalizado reaplica ao abrir o app.");
         modes.Controls.Add(advancedNote);
         _turbo = new ComboBox
         {
@@ -404,7 +553,6 @@ internal sealed class MainForm : Form
         _limit.ValueChanged += (_, _) => _limitLabel.Text = $"{_limit.Value}%";
         _apply = Theme.Button("Aplicar", 90);
         _apply.Enabled = _turbo.SelectedIndex >= 0;
-        _turbo.SelectedIndexChanged += (_, _) => _apply.Enabled = _turbo.SelectedIndex >= 0;
         _apply.Click += (_, _) =>
         {
             if (_turbo.SelectedIndex >= 0) applyPower(TurboOrder[_turbo.SelectedIndex], (uint)_limit.Value);
@@ -418,6 +566,63 @@ internal sealed class MainForm : Form
         };
         advanced.Controls.AddRange([Lbl("Turbo Boost:"), _turbo, Lbl("Limite da CPU:"), _limit, _limitLabel, _apply]);
         modes.Controls.Add(advanced);
+
+        _profileName = new TextBox
+        {
+            Width = 200,
+            MaxLength = PowerService.MaxCustomProfileNameLength,
+            BackColor = CardBg,
+            ForeColor = Fg,
+            BorderStyle = BorderStyle.FixedSingle,
+            Margin = new Padding(4, 8, 8, 0),
+            AccessibleName = "Nome do perfil personalizado",
+        };
+        _saveProfile = Theme.Button("Salvar perfil", 120);
+        _cancelEditProfile = Theme.Button("Cancelar", 90);
+        _cancelEditProfile.Visible = false;
+        _customProfileStatus = new Label
+        {
+            AutoSize = true,
+            ForeColor = Theme.Muted,
+            Margin = new Padding(12, 2, 3, 4),
+            Visible = false,
+        };
+        _turbo.SelectedIndexChanged += (_, _) =>
+        {
+            _apply.Enabled = _turbo.SelectedIndex >= 0;
+            SyncCustomProfileButtons();
+        };
+        _profileName.TextChanged += (_, _) =>
+        {
+            if (_customProfileStatus.Visible) SetCustomProfileStatus(null);
+            SyncCustomProfileButtons();
+        };
+        _profileName.KeyDown += (_, e) =>
+        {
+            if (e.KeyCode == Keys.Enter)
+            {
+                SaveCustomProfileFromInputs();
+                e.SuppressKeyPress = true;
+            }
+            else if (e.KeyCode == Keys.Escape && _editingCustomProfileName is not null)
+            {
+                CancelEditCustomProfile();
+                e.SuppressKeyPress = true;
+            }
+        };
+        _saveProfile.Click += (_, _) => SaveCustomProfileFromInputs();
+        _cancelEditProfile.Click += (_, _) => CancelEditCustomProfile();
+        var saveRow = new FlowLayoutPanel
+        {
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            WrapContents = true,
+            Margin = new Padding(8, 4, 0, 0),
+        };
+        saveRow.Controls.AddRange([Lbl("Nome do perfil:"), _profileName, _saveProfile, _cancelEditProfile]);
+        modes.Controls.Add(saveRow);
+        modes.Controls.Add(_customProfileStatus);
+        SyncCustomProfileButtons();
         if (openFan is not null)
         {
             modes.Controls.Add(Theme.Header("Ventoinha", _fonts));
@@ -439,12 +644,22 @@ internal sealed class MainForm : Form
             var (descMaxW, advancedMaxW) = ComputeModesWrapWidths(
                 viewportW, modes.Padding.Horizontal, table.Margin.Horizontal, buttonColW, descMarginH, advanced.Margin.Horizontal);
             int innerW = Math.Max(120, viewportW - modes.Padding.Horizontal);
+            int statusMaxW = Math.Max(120, innerW - statusContainer.Margin.Horizontal);
+            int actionsMaxW = Math.Max(120, innerW - actionsContainer.Margin.Horizontal);
+            int customDescMaxW = Math.Max(120, descMaxW - 180);
 
             modes.SuspendLayout();
             foreach (var desc in modeDescriptions) desc.MaximumSize = new Size(descMaxW, 0);
-            _current.MaximumSize = new Size(Math.Max(120, innerW - _current.Margin.Horizontal), 0);
+            foreach (var desc in _customDescriptions) desc.MaximumSize = new Size(customDescMaxW, 0);
+            statusContainer.MaximumSize = new Size(statusMaxW, 0);
+            _modesStatusFlow.MaximumSize = new Size(statusMaxW, 0);
+            _current.MaximumSize = new Size(Math.Max(120, statusMaxW - _current.Margin.Horizontal), 0);
+            actionsContainer.MaximumSize = new Size(actionsMaxW, 0);
+            _modesActionsFlow.MaximumSize = new Size(actionsMaxW, 0);
             advancedNote.MaximumSize = new Size(Math.Max(120, innerW - advancedNote.Margin.Horizontal), 0);
             advanced.MaximumSize = new Size(advancedMaxW, 0);
+            saveRow.MaximumSize = new Size(Math.Max(120, innerW - saveRow.Margin.Horizontal), 0);
+            _customProfileStatus.MaximumSize = new Size(Math.Max(120, innerW - _customProfileStatus.Margin.Horizontal), 0);
             modes.ResumeLayout(true);
         }
         _updateModesWrap = UpdateModesWrap;
@@ -671,6 +886,8 @@ internal sealed class MainForm : Form
     {
         base.Dispose(disposing);
         if (!disposing) return;
+        _backgroundMenuItems.Dispose();
+        _backgroundMenu.Dispose();
         _tip.Dispose();
         _fonts.Dispose();
         _bold.Dispose();
@@ -964,31 +1181,222 @@ internal sealed class MainForm : Form
         return true;
     }
 
+    /// <summary>Formata o rótulo do botão de modo segundo plano na aba Modos.</summary>
+    internal static string FormatBackgroundButtonText(bool background, DateTime? backgroundUntilUtc, DateTime? nowUtc = null)
+    {
+        if (!background) return "Modo segundo plano";
+        if (backgroundUntilUtc is not { } until) return "Modo segundo plano: ligado";
+        var rem = BackgroundMode.Remaining(until, nowUtc) ?? TimeSpan.Zero;
+        return $"Modo segundo plano: {BackgroundMode.FormatRemaining(rem)}";
+    }
+
+    /// <summary>Formata o indicador de estado do modo segundo plano na barra de status da aba Modos.</summary>
+    internal static string FormatBackgroundBadgeText(bool background, DateTime? backgroundUntilUtc, DateTime? nowUtc = null)
+    {
+        if (!background) return "";
+        if (backgroundUntilUtc is not { } until) return "Segundo plano ativo";
+        var rem = BackgroundMode.Remaining(until, nowUtc) ?? TimeSpan.Zero;
+        return $"Segundo plano · {BackgroundMode.FormatRemaining(rem)}";
+    }
+
+    /// <summary>Atualiza a lista de perfis personalizados na aba Modos.</summary>
+    public void SetCustomProfiles(IEnumerable<CustomPowerProfile>? customProfiles)
+    {
+        var list = PowerService.NormalizeCustomProfiles(customProfiles);
+        _customTable.SuspendLayout();
+        try
+        {
+            foreach (Control c in _customTable.Controls) c.Dispose();
+            _customTable.Controls.Clear();
+            _customTable.RowStyles.Clear();
+            _customProfileButtons.Clear();
+            _customDescriptions.Clear();
+
+            foreach (var profile in list)
+            {
+                var mode = PowerService.ToPowerMode(profile);
+                var selectButton = Theme.Button(mode.Name, 130);
+                selectButton.Height = 34;
+                selectButton.AccessibleDescription = mode.Description;
+                selectButton.Click += (_, _) => _applyMode(mode);
+                Theme.Highlight(selectButton, mode == _lastShownMode);
+                _customProfileButtons[mode] = selectButton;
+
+                var desc = new Label
+                {
+                    Text = mode.Description,
+                    AutoSize = true,
+                    ForeColor = Dim,
+                    Anchor = AnchorStyles.Left,
+                    Margin = new Padding(8, 0, 8, 0),
+                };
+                _customDescriptions.Add(desc);
+
+                var editButton = Theme.Button("Editar", 72);
+                editButton.Height = 30;
+                editButton.AccessibleName = $"Editar perfil {mode.Name}";
+                editButton.Click += (_, _) => BeginEditCustomProfile(mode);
+
+                var deleteButton = Theme.Button("Excluir", 76);
+                deleteButton.Height = 30;
+                deleteButton.AccessibleName = $"Excluir perfil {mode.Name}";
+                deleteButton.Enabled = _deleteCustomProfile is not null;
+                deleteButton.Click += (_, _) => _deleteCustomProfile?.Invoke(mode.Name);
+
+                _customTable.Controls.Add(selectButton);
+                _customTable.Controls.Add(desc);
+                _customTable.Controls.Add(editButton);
+                _customTable.Controls.Add(deleteButton);
+            }
+
+            bool hasCustom = list.Count > 0;
+            _customHeader.Visible = hasCustom;
+            _customTable.Visible = hasCustom;
+
+            if (_editingCustomProfileName is not null
+                && !list.Any(p => string.Equals(p.Name, _editingCustomProfileName, StringComparison.OrdinalIgnoreCase)))
+            {
+                CancelEditCustomProfile();
+            }
+        }
+        finally
+        {
+            _customTable.ResumeLayout(true);
+        }
+        _updateModesWrap(true);
+    }
+
+    private void BeginEditCustomProfile(PowerMode mode)
+    {
+        _editingCustomProfileName = mode.Name;
+        _profileName.Text = mode.Name;
+        _turbo.SelectedIndex = Array.IndexOf(TurboOrder, mode.Turbo);
+        _limit.Value = (int)Math.Clamp(mode.CpuMax, 50, 100);
+        SetCustomProfileStatus($"Editando \"{mode.Name}\". Altere os valores ou o nome e clique em Atualizar perfil.", isError: false);
+        SyncCustomProfileButtons();
+        _profileName.Focus();
+        _profileName.SelectAll();
+    }
+
+    private void CancelEditCustomProfile()
+    {
+        _editingCustomProfileName = null;
+        _profileName.Text = "";
+        SetCustomProfileStatus(null);
+        SyncCustomProfileButtons();
+    }
+
+    private void SaveCustomProfileFromInputs()
+    {
+        if (_saveCustomProfile is null || _turbo.SelectedIndex < 0) return;
+        string? error = _saveCustomProfile(_profileName.Text, TurboOrder[_turbo.SelectedIndex], (uint)_limit.Value, _editingCustomProfileName);
+        if (error is not null)
+        {
+            SetCustomProfileStatus(error, isError: true);
+            return;
+        }
+        _editingCustomProfileName = null;
+        _profileName.Text = "";
+        SetCustomProfileStatus(null);
+        SyncCustomProfileButtons();
+    }
+
+    private void SetCustomProfileStatus(string? text, bool isError = false)
+    {
+        _customProfileStatus.Text = text ?? "";
+        _customProfileStatus.ForeColor = isError ? Theme.TempHot : Dim;
+        _customProfileStatus.Visible = !string.IsNullOrEmpty(text);
+    }
+
+    private void SyncCustomProfileButtons()
+    {
+        _saveProfile.Enabled = _saveCustomProfile is not null && _turbo.SelectedIndex >= 0 && _profileName.Text.Trim().Length > 0;
+        _saveProfile.Text = _editingCustomProfileName is null ? "Salvar perfil" : "Atualizar perfil";
+        _cancelEditProfile.Visible = _editingCustomProfileName is not null;
+    }
+
     /// <summary>Mostra um aviso na aba Modos quando a leitura do plano de energia falha.</summary>
     public void ShowPowerError(string message)
     {
         string normalized = string.IsNullOrWhiteSpace(message)
             ? "erro ao ler energia"
             : message.Trim().Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)[0].Trim();
+        _lastShownMode = null;
         foreach (var (_, b) in _profileButtons) Theme.Highlight(b, false);
+        foreach (var (_, b) in _customProfileButtons) Theme.Highlight(b, false);
+        _autoBadge.Visible = false;
         _current.ForeColor = Theme.TempWarm;
         _current.Text = $"Aviso: erro ao ler plano de energia ({normalized}).";
         _apply.Enabled = _turbo.SelectedIndex >= 0;
+        SyncCustomProfileButtons();
     }
 
     /// <param name="syncControls">false durante a leitura periódica, para não desfazer o que o usuário está escolhendo.</param>
-    public void ShowPower(uint turbo, uint limit, PowerMode? current, bool syncControls)
+    public void ShowPower(uint turbo, uint limit, PowerMode? current, bool syncControls,
+        bool auto = false, bool background = false, DateTime? backgroundUntilUtc = null, DateTime? nowUtc = null)
     {
+        _lastShownMode = current;
         foreach (var (p, b) in _profileButtons) Theme.Highlight(b, p == current);
+        foreach (var (p, b) in _customProfileButtons) Theme.Highlight(b, p == current);
         _current.ForeColor = Fg;
         _current.Text = $"Ativo agora: turbo {PowerService.TurboNames.GetValueOrDefault(turbo, turbo.ToString())}, limite {limit}%"
             + $" ({current?.Name ?? "Personalizado"})";
+        _autoBadge.Visible = auto;
+
+        _backgroundActive = background;
+        _backgroundUntilUtc = background ? backgroundUntilUtc : null;
+        ApplyBackgroundVisuals(background, _backgroundUntilUtc, nowUtc);
+
         if (syncControls || _turbo.SelectedIndex < 0)
         {
             _turbo.SelectedIndex = Array.IndexOf(TurboOrder, turbo);
             _limit.Value = (int)Math.Clamp(limit, 50, 100);
         }
         _apply.Enabled = _turbo.SelectedIndex >= 0;
+        SyncCustomProfileButtons();
+    }
+
+    /// <summary>Atualiza a contagem regressiva do modo segundo plano na aba Modos sem alterar seleções manuais.</summary>
+    public void RefreshBackgroundCountdown(DateTime? nowUtc = null)
+    {
+        if (!_backgroundActive || _backgroundUntilUtc is null) return;
+        string nextButton = FormatBackgroundButtonText(true, _backgroundUntilUtc, nowUtc);
+        if (!string.Equals(_backgroundButton.Text, nextButton, StringComparison.Ordinal))
+        {
+            _backgroundButton.Text = nextButton;
+            Theme.Highlight(_backgroundButton, true);
+        }
+        string nextBadge = FormatBackgroundBadgeText(true, _backgroundUntilUtc, nowUtc);
+        if (!string.Equals(_backgroundBadge.Text, nextBadge, StringComparison.Ordinal))
+        {
+            _backgroundBadge.Text = nextBadge;
+            _backgroundBadge.AccessibleName = nextBadge;
+        }
+        UpdateBackgroundToolTip(true, _backgroundUntilUtc, nowUtc);
+        _backgroundMenuItems.Sync(true, _backgroundUntilUtc, nowUtc);
+    }
+
+    private void UpdateBackgroundToolTip(bool background, DateTime? backgroundUntilUtc, DateTime? nowUtc)
+    {
+        string tip = BackgroundMode.FormatToolTip(background, backgroundUntilUtc, nowUtc);
+        _tip.SetToolTip(_backgroundButton, tip);
+        _backgroundButton.AccessibleDescription = tip.Replace('\n', ' ');
+    }
+
+    private void ApplyBackgroundVisuals(bool background, DateTime? backgroundUntilUtc, DateTime? nowUtc)
+    {
+        _backgroundButton.Text = FormatBackgroundButtonText(background, backgroundUntilUtc, nowUtc);
+        Theme.Highlight(_backgroundButton, background);
+        _backgroundMenuItems.Sync(background, backgroundUntilUtc, nowUtc);
+        UpdateBackgroundToolTip(background, backgroundUntilUtc, nowUtc);
+
+        string badgeText = FormatBackgroundBadgeText(background, backgroundUntilUtc, nowUtc);
+        _backgroundBadge.Visible = background;
+        if (background)
+        {
+            _backgroundBadge.Text = badgeText;
+            _backgroundBadge.AccessibleName = badgeText;
+        }
     }
 
     public static string Bytes(double b) => !double.IsFinite(b) ? "–" : b switch
@@ -1036,14 +1444,52 @@ internal sealed class MainForm : Form
         bool dayActive,
         CardDayState dayState = CardDayState.Live,
         bool liveOnlyInDayMode = false,
-        string? emptyMessage = null)
+        string? emptyMessage = null) =>
+        FormatGraphSummaryCore(
+            title,
+            unit,
+            live,
+            useDayMode: dayActive || dayState == CardDayState.Loaded,
+            daySegments: daySegments,
+            dayState: dayState,
+            liveOnlyInDayMode: liveOnlyInDayMode,
+            emptyMessage: emptyMessage);
+
+    /// <summary>Resumo em português para leitores de tela no gráfico ao vivo (1 min) ou 24 h.</summary>
+    internal static string FormatGraphSummary(
+        string title,
+        string unit,
+        IReadOnlyList<double> live,
+        IReadOnlyList<(DateTime Time, double Value)>? day,
+        string? emptyMessage = null,
+        CardDayState dayState = CardDayState.Live,
+        bool liveOnlyInDayMode = false) =>
+        FormatGraphSummaryCore(
+            title,
+            unit,
+            live,
+            useDayMode: day is not null,
+            daySegments: day is null ? null : [day],
+            dayState: dayState,
+            liveOnlyInDayMode: liveOnlyInDayMode,
+            emptyMessage: emptyMessage);
+
+    private static string FormatGraphSummaryCore(
+        string title,
+        string unit,
+        IReadOnlyList<double> live,
+        bool useDayMode,
+        IReadOnlyList<IReadOnlyList<(DateTime Time, double Value)>>? daySegments,
+        CardDayState dayState,
+        bool liveOnlyInDayMode,
+        string? emptyMessage)
     {
         if (dayState == CardDayState.Loading)
             return $"{title}, últimas 24 horas: carregando histórico";
         if (dayState == CardDayState.Error)
             return $"{title}, últimas 24 horas: erro ao ler histórico";
 
-        if (dayActive || dayState == CardDayState.Loaded)
+        if (useDayMode)
         {
             double min = double.PositiveInfinity, max = double.NegativeInfinity;
             int count = 0;
@@ -1061,41 +1507,6 @@ internal sealed class MainForm : Form
                         count++;
                     }
                 }
-            }
-            return count == 0
-                ? $"{title}, últimas 24 horas: sem histórico disponível"
-                : $"{title}, últimas 24 horas: mínimo {min:0}{unit}, máximo {max:0}{unit} ({count} leituras)";
-        }
-
-        return FormatGraphSummary(title, unit, live, day: null, emptyMessage: emptyMessage, dayState: CardDayState.Live, liveOnlyInDayMode: liveOnlyInDayMode);
-    }
-
-    /// <summary>Resumo em português para leitores de tela no gráfico ao vivo (1 min) ou 24 h.</summary>
-    internal static string FormatGraphSummary(
-        string title,
-        string unit,
-        IReadOnlyList<double> live,
-        IReadOnlyList<(DateTime Time, double Value)>? day,
-        string? emptyMessage = null,
-        CardDayState dayState = CardDayState.Live,
-        bool liveOnlyInDayMode = false)
-    {
-        if (dayState == CardDayState.Loading)
-            return $"{title}, últimas 24 horas: carregando histórico";
-        if (dayState == CardDayState.Error)
-            return $"{title}, últimas 24 horas: erro ao ler histórico";
-
-        if (day is not null)
-        {
-            double min = double.PositiveInfinity, max = double.NegativeInfinity;
-            int count = 0;
-            for (int i = 0; i < day.Count; i++)
-            {
-                double v = day[i].Value;
-                if (!double.IsFinite(v)) continue;
-                if (v < min) min = v;
-                if (v > max) max = v;
-                count++;
             }
             return count == 0
                 ? $"{title}, últimas 24 horas: sem histórico disponível"
