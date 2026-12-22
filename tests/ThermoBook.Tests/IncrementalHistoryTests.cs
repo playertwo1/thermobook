@@ -528,4 +528,97 @@ public sealed class IncrementalHistoryTests : IDisposable
         Assert.True(incAllocPerRefresh < baseAllocPerRefresh / 20, $"Esperado redução >= 20x em alocações (baseline={baseAllocPerRefresh}, incremental={incAllocPerRefresh})");
         Assert.True(incMsPerRefresh < baseMsPerRefresh, $"Esperado menor latência (baseline={baseMsPerRefresh:F3}ms, incremental={incMsPerRefresh:F3}ms)");
     }
+
+    [Fact]
+    public void MainForm_FormatGraphSummary_mantem_paridade_entre_sobrecargas_em_estados_e_extremos()
+    {
+        var t0 = new DateTime(2026, 11, 18, 12, 0, 0);
+        List<(DateTime Time, double Value)> sampleDay = [(t0.AddMinutes(-5), 42), (t0, 68)];
+        List<List<(DateTime Time, double Value)>> sampleSegments = [sampleDay];
+
+        // CardDayState.Loading prevalece sobre dados de 24h e modo ao vivo em ambas as sobrecargas.
+        string loadingFlat = MainForm.FormatGraphSummary("Temperatura", " °C", [50], sampleDay, dayState: CardDayState.Loading);
+        string loadingSegmented = MainForm.FormatGraphSummary("Temperatura", " °C", [50], sampleSegments, dayActive: true, dayState: CardDayState.Loading);
+        Assert.Equal("Temperatura, últimas 24 horas: carregando histórico", loadingFlat);
+        Assert.Equal(loadingFlat, loadingSegmented);
+
+        string loadingFlatNull = MainForm.FormatGraphSummary("Temperatura", " °C", [50], null, dayState: CardDayState.Loading);
+        string loadingSegmentedNull = MainForm.FormatGraphSummary("Temperatura", " °C", [50], null, dayActive: false, dayState: CardDayState.Loading);
+        Assert.Equal(loadingFlat, loadingFlatNull);
+        Assert.Equal(loadingFlat, loadingSegmentedNull);
+
+        // CardDayState.Error prevalece sobre dados de 24h e modo ao vivo em ambas as sobrecargas.
+        string errorFlat = MainForm.FormatGraphSummary("Processador", "%", [20], sampleDay, dayState: CardDayState.Error);
+        string errorSegmented = MainForm.FormatGraphSummary("Processador", "%", [20], sampleSegments, dayActive: true, dayState: CardDayState.Error);
+        Assert.Equal("Processador, últimas 24 horas: erro ao ler histórico", errorFlat);
+        Assert.Equal(errorFlat, errorSegmented);
+
+        string errorFlatNull = MainForm.FormatGraphSummary("Processador", "%", [20], null, dayState: CardDayState.Error);
+        string errorSegmentedNull = MainForm.FormatGraphSummary("Processador", "%", [20], null, dayActive: false, dayState: CardDayState.Error);
+        Assert.Equal(errorFlat, errorFlatNull);
+        Assert.Equal(errorFlat, errorSegmentedNull);
+
+        // Segmentos de 24h vazios ou nulos em modo 24h produzem a mensagem vazia de 24h.
+        string emptyFlat = MainForm.FormatGraphSummary("Memória", "%", [40], []);
+        string emptySegmentedList = MainForm.FormatGraphSummary("Memória", "%", [40], [], dayActive: true);
+        string emptyInnerSegment = MainForm.FormatGraphSummary("Memória", "%", [40], [[]], dayActive: true);
+        string emptySegmentedNullActive = MainForm.FormatGraphSummary("Memória", "%", [40], null, dayActive: true);
+        string emptySegmentedNullLoaded = MainForm.FormatGraphSummary("Memória", "%", [40], null, dayActive: false, dayState: CardDayState.Loaded);
+        Assert.Equal("Memória, últimas 24 horas: sem histórico disponível", emptyFlat);
+        Assert.Equal(emptyFlat, emptySegmentedList);
+        Assert.Equal(emptyFlat, emptyInnerSegment);
+        Assert.Equal(emptyFlat, emptySegmentedNullActive);
+        Assert.Equal(emptyFlat, emptySegmentedNullLoaded);
+
+        // Valores apenas não finitos em 24h também retornam a mensagem de histórico indisponível.
+        List<(DateTime Time, double Value)> nonFiniteFlatList =
+        [
+            (t0.AddMinutes(-3), double.NaN),
+            (t0.AddMinutes(-2), double.PositiveInfinity),
+            (t0.AddMinutes(-1), double.NegativeInfinity)
+        ];
+        List<List<(DateTime Time, double Value)>> nonFiniteSegments =
+        [
+            [(t0.AddMinutes(-3), double.NaN)],
+            [(t0.AddMinutes(-2), double.PositiveInfinity), (t0.AddMinutes(-1), double.NegativeInfinity)]
+        ];
+        string nonFiniteFlat = MainForm.FormatGraphSummary("GPU", "%", [10], nonFiniteFlatList);
+        string nonFiniteSegmented = MainForm.FormatGraphSummary("GPU", "%", [10], nonFiniteSegments, dayActive: true);
+        Assert.Equal("GPU, últimas 24 horas: sem histórico disponível", nonFiniteFlat);
+        Assert.Equal(nonFiniteFlat, nonFiniteSegmented);
+
+        // Mistura de valores finitos e não finitos em múltiplos segmentos mantém mínimo, máximo e contagem idênticos.
+        List<(DateTime Time, double Value)> mixedFlatList =
+        [
+            (t0.AddMinutes(-4), double.NaN),
+            (t0.AddMinutes(-3), 25),
+            (t0.AddMinutes(-2), double.PositiveInfinity),
+            (t0.AddMinutes(-1), 75),
+            (t0, double.NegativeInfinity)
+        ];
+        List<List<(DateTime Time, double Value)>> mixedSegments =
+        [
+            [(t0.AddMinutes(-4), double.NaN), (t0.AddMinutes(-3), 25)],
+            [(t0.AddMinutes(-2), double.PositiveInfinity), (t0.AddMinutes(-1), 75), (t0, double.NegativeInfinity)]
+        ];
+        string mixedFlat = MainForm.FormatGraphSummary("Temperatura", " °C", [], mixedFlatList);
+        string mixedSegmented = MainForm.FormatGraphSummary("Temperatura", " °C", [], mixedSegments, dayActive: true);
+        Assert.Equal("Temperatura, últimas 24 horas: mínimo 25 °C, máximo 75 °C (2 leituras)", mixedFlat);
+        Assert.Equal(mixedFlat, mixedSegmented);
+
+        // Fallback ao vivo mantém paridade inclusive com liveOnlyInDayMode, valores não finitos e mensagem personalizada.
+        string liveFlat = MainForm.FormatGraphSummary("Bateria", "%", [double.NaN, 80, double.PositiveInfinity, 76], null, liveOnlyInDayMode: true);
+        string liveSegmented = MainForm.FormatGraphSummary("Bateria", "%", [double.NaN, 80, double.PositiveInfinity, 76], null, dayActive: false, liveOnlyInDayMode: true);
+        Assert.Equal("Bateria, ao vivo (último minuto, sem histórico de 24 h): atual 76%, mínimo 76%, máximo 80% (2 leituras)", liveFlat);
+        Assert.Equal(liveFlat, liveSegmented);
+
+        string liveEmptyFlat = MainForm.FormatGraphSummary("Bateria", "%", [double.NaN], null, emptyMessage: "  Sem bateria  ", liveOnlyInDayMode: true);
+        string liveEmptySegmented = MainForm.FormatGraphSummary("Bateria", "%", [double.NaN], null, dayActive: false, liveOnlyInDayMode: true, emptyMessage: "  Sem bateria  ");
+        Assert.Equal("Bateria, ao vivo (último minuto, sem histórico de 24 h): Sem bateria", liveEmptyFlat);
+        Assert.Equal(liveEmptyFlat, liveEmptySegmented);
+
+        // Sobrecarga plana com day == null e CardDayState.Loaded preserva fallback ao vivo existente.
+        string loadedNullDayFlat = MainForm.FormatGraphSummary("Temperatura", " °C", [50, 62], null, dayState: CardDayState.Loaded);
+        Assert.Equal("Temperatura, último minuto: atual 62 °C, mínimo 50 °C, máximo 62 °C (2 leituras)", loadedNullDayFlat);
+    }
 }

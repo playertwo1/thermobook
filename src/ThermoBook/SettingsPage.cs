@@ -10,12 +10,14 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
 {
     private readonly Func<Func<Settings, Settings>, string?> _change;
     private readonly Func<TrayApp.HotkeyAction, Func<Settings, Settings>, string?>? _applyHotkey;
+    private readonly Action<bool>? _onHotkeyCaptureChanged;
     private readonly Theme.DpiFontSet _fonts = new();
     private readonly FlowLayoutPanel _list;
     private readonly List<Label> _wrapLabels = [];
     private readonly List<FlowLayoutPanel> _wrapRows = [];
     private Settings _shown = new();
     private bool _syncing;
+    private bool _capturingHotkey;
     private int _lastViewportWidth = -1;
     private int _currentDpi;
     private readonly HotkeyBinding _displayHotkey, _cycleModeHotkey, _quickPanelHotkey;
@@ -24,16 +26,18 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
     internal const int ProgramsMaxWidth = 330;
     internal const int UpdateProgressMaxWidth = 420;
 
-    internal readonly CheckBox Pill, ModeOsd, Startup, AutoCool, AutoOn, AutoRefreshRate, History, CheckUpdates, UpdateBeta;
-    internal readonly Label UpdateStatus, RefreshRateStatus;
+    internal readonly CheckBox Pill, ModeOsd, Startup, AutoCool, AutoOn, AutoRefreshRate, AutoClamshell, History, CheckUpdates, UpdateBeta;
+    internal readonly Label UpdateStatus, RefreshRateStatus, ClamshellStatus;
     internal readonly UpdateProgressBar UpdateProgress;
     internal readonly Button CheckNow, UpdateNow;
     internal readonly ComboBox OnBattery, OnAc, ProgramName, ProgramMode;
     internal readonly ListBox Programs;
     internal readonly Button ProgramAdd, ProgramRemove, ProgramMoveUp, ProgramMoveDown;
     internal readonly NumericUpDown AlertCelsius, AlertSeconds;
-    internal readonly TextBox Hotkey, CycleModeHotkey, QuickPanelHotkey;
-    internal readonly Button HotkeyApply, CycleModeHotkeyApply, QuickPanelHotkeyApply;
+    internal readonly HotkeyCaptureBox Hotkey, CycleModeHotkey, QuickPanelHotkey;
+    internal readonly Button HotkeyApply, HotkeyClear, HotkeyReset;
+    internal readonly Button CycleModeHotkeyApply, CycleModeHotkeyClear, CycleModeHotkeyReset;
+    internal readonly Button QuickPanelHotkeyApply, QuickPanelHotkeyClear, QuickPanelHotkeyReset;
     internal readonly Label HotkeyStatus, CycleModeHotkeyStatus, QuickPanelHotkeyStatus;
     internal Font HeaderFont => _fonts.Get(Theme.FontRole.Header);
     internal FlowLayoutPanel ListPanel => _list;
@@ -45,15 +49,18 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
     /// <param name="installUpdate">Inicia o download e a instalação da atualização disponível.</param>
     /// <param name="checkUpdate">Dispara uma verificação manual de atualização ignorando o intervalo diário.</param>
     /// <param name="applyHotkey">Aplica uma mudança de atalho indicando qual ação foi acionada (permite tentar novamente um atalho não registrado).</param>
+    /// <param name="onHotkeyCaptureChanged">Notifica o TrayApp para suspender/retomar atalhos globais durante a captura.</param>
     public SettingsPage(
         Func<Func<Settings, Settings>, string?> change,
         Action<bool> setStartup,
         Action? installUpdate = null,
         Action? checkUpdate = null,
-        Func<TrayApp.HotkeyAction, Func<Settings, Settings>, string?>? applyHotkey = null)
+        Func<TrayApp.HotkeyAction, Func<Settings, Settings>, string?>? applyHotkey = null,
+        Action<bool>? onHotkeyCaptureChanged = null)
     {
         _change = change;
         _applyHotkey = applyHotkey;
+        _onHotkeyCaptureChanged = onHotkeyCaptureChanged;
         _currentDpi = Math.Max(96, DeviceDpi);
         SuspendLayout();
         BackColor = Theme.Bg;
@@ -94,20 +101,24 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
             TrayApp.HotkeyAction action,
             string caption,
             string accessibleName,
+            string defaultBinding,
             Func<Settings, string> get,
             Func<Settings, string, Settings> set)
         {
             _list.Controls.Add(new Label { Text = caption, AutoSize = true, ForeColor = Theme.Fg, Margin = new Padding(12, 6, 3, 0) });
-            var input = new TextBox
+            var input = new HotkeyCaptureBox
             {
                 Width = 200,
-                BackColor = Theme.Raised,
-                ForeColor = Theme.Fg,
-                BorderStyle = BorderStyle.FixedSingle,
                 Margin = new Padding(12, 4, 4, 3),
                 AccessibleName = accessibleName,
+                AccessibleDescription = "Foque o campo e pressione a combinação de teclas (Ctrl, Alt, Shift ou Win + letra, número ou F1–F24). Enter aplica, Esc cancela, Tab avança.",
             };
             var apply = Theme.Button("Usar este atalho");
+            apply.AccessibleName = $"Aplicar {accessibleName.ToLowerInvariant()}";
+            var clear = Theme.Button("Limpar");
+            clear.AccessibleName = $"Limpar {accessibleName.ToLowerInvariant()}";
+            var reset = Theme.Button("Padrão");
+            reset.AccessibleName = $"Restaurar {accessibleName.ToLowerInvariant()} padrão ({defaultBinding})";
             var status = new Label
             {
                 AutoSize = true,
@@ -116,23 +127,38 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
                 Margin = new Padding(12, 2, 3, 2),
                 Visible = false,
             };
-            var binding = new HotkeyBinding(action, input, apply, status, get, set);
+            var binding = new HotkeyBinding(action, input, apply, clear, reset, status, defaultBinding, get, set);
             apply.Click += (_, _) => ApplyHotkeyBinding(binding);
-            input.KeyDown += (_, e) => { if (e.KeyCode == Keys.Enter) { ApplyHotkeyBinding(binding); e.SuppressKeyPress = true; } };
-            _list.Controls.Add(Theme.Row(input, apply));
+            clear.Click += (_, _) => ClearHotkeyBinding(binding);
+            reset.Click += (_, _) => ResetHotkeyBinding(binding);
+            input.CaptureStateChanged += _ => UpdateCaptureState();
+            input.ChordCaptured += chord =>
+            {
+                input.Text = chord;
+                ApplyHotkeyBinding(binding);
+            };
+            input.CaptureError += err => SetHotkeyStatus(binding, err, isError: true);
+            input.CaptureConfirmed += () => ApplyHotkeyBinding(binding);
+            input.CaptureCancelled += () =>
+            {
+                input.Text = binding.Get(_shown) ?? "";
+                if (binding.HasError && !binding.HasPersistentError)
+                    SetHotkeyStatus(binding, "", isError: false);
+            };
+            AddWrapRow(input, apply, clear, reset);
             _wrapLabels.Add(status);
             _list.Controls.Add(status);
             return binding;
         }
 
-        _displayHotkey = AddHotkeyRow(TrayApp.HotkeyAction.DisplayOff, "Desligar a tela", "Atalho para desligar a tela", s => s.Hotkey, (s, v) => s with { Hotkey = v });
-        _cycleModeHotkey = AddHotkeyRow(TrayApp.HotkeyAction.CycleMode, "Alternar modo de energia", "Atalho para alternar modo de energia", s => s.CycleModeHotkey, (s, v) => s with { CycleModeHotkey = v });
-        _quickPanelHotkey = AddHotkeyRow(TrayApp.HotkeyAction.QuickPanel, "Abrir/fechar painel rápido", "Atalho para abrir ou fechar o painel rápido", s => s.QuickPanelHotkey, (s, v) => s with { QuickPanelHotkey = v });
+        _displayHotkey = AddHotkeyRow(TrayApp.HotkeyAction.DisplayOff, "Desligar a tela", "Atalho para desligar a tela", HotkeyService.Default, s => s.Hotkey, (s, v) => s with { Hotkey = v });
+        _cycleModeHotkey = AddHotkeyRow(TrayApp.HotkeyAction.CycleMode, "Alternar modo de energia", "Atalho para alternar modo de energia", HotkeyService.DefaultCycleMode, s => s.CycleModeHotkey, (s, v) => s with { CycleModeHotkey = v });
+        _quickPanelHotkey = AddHotkeyRow(TrayApp.HotkeyAction.QuickPanel, "Abrir/fechar painel rápido", "Atalho para abrir ou fechar o painel rápido", HotkeyService.DefaultQuickPanel, s => s.QuickPanelHotkey, (s, v) => s with { QuickPanelHotkey = v });
         _hotkeyBindings = [_displayHotkey, _cycleModeHotkey, _quickPanelHotkey];
-        (Hotkey, HotkeyApply, HotkeyStatus) = (_displayHotkey.Input, _displayHotkey.Apply, _displayHotkey.Status);
-        (CycleModeHotkey, CycleModeHotkeyApply, CycleModeHotkeyStatus) = (_cycleModeHotkey.Input, _cycleModeHotkey.Apply, _cycleModeHotkey.Status);
-        (QuickPanelHotkey, QuickPanelHotkeyApply, QuickPanelHotkeyStatus) = (_quickPanelHotkey.Input, _quickPanelHotkey.Apply, _quickPanelHotkey.Status);
-        AddNote("Ctrl, Alt, Shift ou Win + uma letra, número ou F1–F24. Exemplos: Ctrl+Alt+Shift+D, M ou P. Vazio desliga o atalho.");
+        (Hotkey, HotkeyApply, HotkeyClear, HotkeyReset, HotkeyStatus) = (_displayHotkey.Input, _displayHotkey.Apply, _displayHotkey.Clear, _displayHotkey.Reset, _displayHotkey.Status);
+        (CycleModeHotkey, CycleModeHotkeyApply, CycleModeHotkeyClear, CycleModeHotkeyReset, CycleModeHotkeyStatus) = (_cycleModeHotkey.Input, _cycleModeHotkey.Apply, _cycleModeHotkey.Clear, _cycleModeHotkey.Reset, _cycleModeHotkey.Status);
+        (QuickPanelHotkey, QuickPanelHotkeyApply, QuickPanelHotkeyClear, QuickPanelHotkeyReset, QuickPanelHotkeyStatus) = (_quickPanelHotkey.Input, _quickPanelHotkey.Apply, _quickPanelHotkey.Clear, _quickPanelHotkey.Reset, _quickPanelHotkey.Status);
+        AddNote("Clique no campo e pressione a combinação desejada (Ctrl, Alt, Shift ou Win + letra, número ou F1–F24). Use Limpar para desligar ou Padrão para restaurar.");
 
         _list.Controls.Add(Theme.Header("Alerta de temperatura", _fonts));
         AlertCelsius = Theme.Number(60, 105);
@@ -205,6 +231,10 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
         AutoRefreshRate.CheckedChanged += (_, _) => Change(s => s with { AutoRefreshRate = AutoRefreshRate.Checked });
         _list.Controls.Add(AutoRefreshRate);
         RefreshRateStatus = AddNote("Usa 60 Hz na bateria e a taxa máxima na tomada. Trocar à mão no painel rápido vale até a energia mudar.");
+        AutoClamshell = Theme.Check("Modo tampa fechada automático (monitor externo na tomada)");
+        AutoClamshell.CheckedChanged += (_, _) => Change(s => s with { AutoClamshell = AutoClamshell.Checked });
+        _list.Controls.Add(AutoClamshell);
+        ClamshellStatus = AddNote("Quando há monitor externo ativo e o notebook está na tomada, fechar a tampa não suspende. Só altera a tomada; na bateria segue o padrão do Windows.");
 
         _list.Controls.Add(Theme.Header("Histórico", _fonts));
         History = Theme.Check("Gravar o histórico (um minuto por linha, 30 dias)");
@@ -242,7 +272,11 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
         _list.Controls.Add(Startup);
 
         _list.SizeChanged += (_, _) => UpdateWrap();
-        VisibleChanged += (_, _) => { if (Visible) UpdateWrap(); };
+        VisibleChanged += (_, _) =>
+        {
+            if (Visible) UpdateWrap();
+            else SetCaptureActive(false);
+        };
 
         Controls.Add(_list);
         SyncProgramButtons();
@@ -281,13 +315,14 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
 
     protected override void Dispose(bool disposing)
     {
+        if (disposing) SetCaptureActive(false);
         base.Dispose(disposing);
         if (!disposing) return;
         _fonts.Dispose();
     }
 
-    /// <summary>Mostra as configurações salvas sem disparar mudanças.</summary>
-    public void Show(Settings s, bool startup)
+    /// <summary>Mostra as configurações salvas sem disparar mudanças, mantendo conflitos persistentes visíveis inline.</summary>
+    public void Show(Settings s, bool startup, IReadOnlyDictionary<TrayApp.HotkeyAction, HotkeySlotState>? hotkeyStates = null)
     {
         _syncing = true;
         try
@@ -303,8 +338,11 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
             var rules = s.Auto ?? AutoRules.Default;
             AutoOn.Checked = rules.Enabled;
             AutoRefreshRate.Checked = s.AutoRefreshRate;
-            Select(OnBattery, rules.OnBattery);
-            Select(OnAc, rules.OnAc);
+            AutoClamshell.Checked = s.AutoClamshell;
+            var allModes = PowerService.AllModes(s.CustomProfiles);
+            SyncModeBox(OnBattery, includeNone: true, allModes, rules.OnBattery);
+            SyncModeBox(OnAc, includeNone: true, allModes, rules.OnAc);
+            SyncModeBox(ProgramMode, includeNone: false, allModes, ProgramMode.SelectedItem as string ?? "Frio");
             Programs.Items.Clear();
             foreach (var p in rules.Programs ?? []) Programs.Items.Add($"{p.Process} → {p.Mode}");
             AlertCelsius.Value = Math.Clamp((decimal)s.AlertCelsius, AlertCelsius.Minimum, AlertCelsius.Maximum);
@@ -312,9 +350,20 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
             foreach (var binding in _hotkeyBindings)
             {
                 if (!binding.Input.Focused)
-                {
                     binding.Input.Text = binding.Get(s) ?? "";
-                    if (binding.HasError)
+
+                if (hotkeyStates is not null
+                    && hotkeyStates.TryGetValue(binding.Action, out var slotState)
+                    && slotState.IsError
+                    && !string.IsNullOrWhiteSpace(slotState.Message))
+                {
+                    binding.HasPersistentError = true;
+                    SetHotkeyStatus(binding, slotState.Message, isError: true);
+                }
+                else
+                {
+                    binding.HasPersistentError = false;
+                    if (!binding.Input.Focused && binding.HasError)
                         SetHotkeyStatus(binding, "", isError: false);
                 }
             }
@@ -335,6 +384,13 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
             return $"O monitor atual só suporta {rates.CurrentHz} Hz nesta resolução; nenhuma troca será feita.";
         return $"Monitor atual: {rates.CurrentHz} Hz (alterna entre {rates.LowHz} Hz na bateria e {rates.HighHz} Hz na tomada). Trocar à mão no painel rápido vale até a energia mudar.";
     }
+
+    /// <summary>Atualiza a nota de status em tempo real do modo tampa fechada automático.</summary>
+    public void ShowClamshellStatus(ClamshellStatus status) =>
+        ClamshellStatus.Text = FormatClamshellStatus(status);
+
+    internal static string FormatClamshellStatus(ClamshellStatus status) =>
+        ClamshellMode.FormatStatus(status);
 
     /// <summary>Mostra o estado atual da verificação/download de atualização e ajusta os botões inline.</summary>
     public void ShowUpdate(UpdateUiState state, bool installing = false)
@@ -501,16 +557,71 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
     /// <summary>Caixa de modos; com <paramref name="none"/>, o primeiro item é "(nenhum)" (sem regra).</summary>
     private static ComboBox ModeBox(bool none)
     {
-        var box = Theme.Combo(110);
+        var box = Theme.Combo(130);
         if (none) box.Items.Add("(nenhum)");
         foreach (var m in PowerService.Modes) box.Items.Add(m.Name);
         return box;
     }
 
+    private static void SyncModeBox(ComboBox box, bool includeNone, IReadOnlyList<PowerMode> modes, string? selectedMode)
+    {
+        int expectedCount = modes.Count + (includeNone ? 1 : 0);
+        bool sameItems = box.Items.Count == expectedCount
+            && (!includeNone || Equals(box.Items[0], "(nenhum)"));
+        if (sameItems)
+        {
+            int offset = includeNone ? 1 : 0;
+            for (int i = 0; i < modes.Count; i++)
+            {
+                if (!string.Equals(box.Items[offset + i] as string, modes[i].Name, StringComparison.Ordinal))
+                {
+                    sameItems = false;
+                    break;
+                }
+            }
+        }
+
+        if (!sameItems)
+        {
+            box.BeginUpdate();
+            try
+            {
+                box.Items.Clear();
+                if (includeNone) box.Items.Add("(nenhum)");
+                foreach (var m in modes) box.Items.Add(m.Name);
+            }
+            finally { box.EndUpdate(); }
+        }
+
+        Select(box, selectedMode, includeNone);
+    }
+
     private static string? ModeOf(ComboBox box) => box.SelectedIndex <= 0 && box.Items[0] is "(nenhum)" ? null : (string?)box.SelectedItem;
 
-    private static void Select(ComboBox box, string? mode) =>
-        box.SelectedIndex = mode is null ? 0 : Math.Max(0, box.Items.IndexOf(mode));
+    private static void Select(ComboBox box, string? mode, bool includeNone)
+    {
+        if (string.IsNullOrWhiteSpace(mode))
+        {
+            if (box.Items.Count > 0) box.SelectedIndex = 0;
+            return;
+        }
+        int start = includeNone ? 1 : 0;
+        for (int i = start; i < box.Items.Count; i++)
+        {
+            if (string.Equals(box.Items[i] as string, mode.Trim(), StringComparison.OrdinalIgnoreCase))
+            {
+                box.SelectedIndex = i;
+                return;
+            }
+        }
+        if (includeNone && box.Items.Count > 0)
+            box.SelectedIndex = 0;
+        else if (box.Items.Count > 0)
+        {
+            int fallback = box.Items.IndexOf("Frio");
+            box.SelectedIndex = fallback >= 0 ? fallback : 0;
+        }
+    }
 
     internal void SyncProgramButtons()
     {
@@ -604,21 +715,135 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
     private static List<string> ReadRunningProcessNames() =>
         ProcessSnapshotReader.Shared.ReadProcessNames();
 
+    /// <summary>Campo de captura direta de atalho: grava combinações em KeyDown/ProcessCmdKey mantendo Tab, Enter e Esc acessíveis.</summary>
+    internal sealed class HotkeyCaptureBox : TextBox
+    {
+        private bool _capturing;
+
+        public event Action<bool>? CaptureStateChanged;
+        public event Action<string>? ChordCaptured;
+        public event Action<string>? CaptureError;
+        public event Action? CaptureConfirmed;
+        public event Action? CaptureCancelled;
+
+        internal bool IsCapturing => _capturing;
+
+        public HotkeyCaptureBox()
+        {
+            ReadOnly = true;
+            ShortcutsEnabled = false;
+            BackColor = Theme.Raised;
+            ForeColor = Theme.Fg;
+            BorderStyle = BorderStyle.FixedSingle;
+            PlaceholderText = "Pressione o atalho...";
+        }
+
+        private void SetCapturing(bool active)
+        {
+            if (_capturing == active) return;
+            _capturing = active;
+            BackColor = active ? Theme.Border : Theme.Raised;
+            CaptureStateChanged?.Invoke(active);
+        }
+
+        internal bool HandleKeyCapture(Keys keyCode, Keys modifiers, bool winDown = false)
+        {
+            if (modifiers == Keys.None && !winDown)
+            {
+                if (keyCode == Keys.Tab) return false;
+                if (keyCode == Keys.Escape)
+                {
+                    CaptureCancelled?.Invoke();
+                    return true;
+                }
+                if (keyCode == Keys.Enter)
+                {
+                    CaptureConfirmed?.Invoke();
+                    return true;
+                }
+            }
+            if (modifiers == Keys.Shift && !winDown && keyCode == Keys.Tab)
+                return false;
+
+            if (HotkeyService.IsModifierKey(keyCode))
+                return true;
+
+            if (HotkeyService.TryFromKeyEvent(keyCode, modifiers, winDown, out string formatted, out string? error))
+            {
+                Text = formatted;
+                ChordCaptured?.Invoke(formatted);
+            }
+            else if (!string.IsNullOrWhiteSpace(error))
+            {
+                CaptureError?.Invoke(error);
+            }
+
+            return true;
+        }
+
+        protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+        {
+            var keyCode = keyData & Keys.KeyCode;
+            var modifiers = keyData & Keys.Modifiers;
+            if (HandleKeyCapture(keyCode, modifiers, HotkeyService.IsWinKeyPressed()))
+                return true;
+            return base.ProcessCmdKey(ref msg, keyData);
+        }
+
+        protected override void OnGotFocus(EventArgs e)
+        {
+            base.OnGotFocus(e);
+            SetCapturing(true);
+        }
+
+        protected override void OnLostFocus(EventArgs e)
+        {
+            base.OnLostFocus(e);
+            SetCapturing(false);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) SetCapturing(false);
+            base.Dispose(disposing);
+        }
+    }
+
     private sealed class HotkeyBinding(
         TrayApp.HotkeyAction action,
-        TextBox input,
+        HotkeyCaptureBox input,
         Button apply,
+        Button clear,
+        Button reset,
         Label status,
+        string defaultBinding,
         Func<Settings, string> get,
         Func<Settings, string, Settings> set)
     {
         public TrayApp.HotkeyAction Action { get; } = action;
-        public TextBox Input { get; } = input;
+        public HotkeyCaptureBox Input { get; } = input;
         public Button Apply { get; } = apply;
+        public Button Clear { get; } = clear;
+        public Button Reset { get; } = reset;
         public Label Status { get; } = status;
+        public string DefaultBinding { get; } = defaultBinding;
         public Func<Settings, string> Get { get; } = get;
         public Func<Settings, string, Settings> Set { get; } = set;
         public bool HasError { get; set; }
+        public bool HasPersistentError { get; set; }
+    }
+
+    private void UpdateCaptureState()
+    {
+        bool any = Visible && _hotkeyBindings.Any(b => b.Input.IsCapturing);
+        SetCaptureActive(any);
+    }
+
+    private void SetCaptureActive(bool active)
+    {
+        if (_capturingHotkey == active) return;
+        _capturingHotkey = active;
+        _onHotkeyCaptureChanged?.Invoke(active);
     }
 
     private static void SetHotkeyStatus(HotkeyBinding binding, string text, bool isError)
@@ -632,19 +857,40 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
     private void ApplyHotkeyBinding(HotkeyBinding binding)
     {
         string text = binding.Input.Text.Trim();
-        if (text.Length > 0 && !HotkeyService.TryParse(text, out _, out _))
+        if (text.Length > 0)
         {
-            SetHotkeyStatus(binding, "Atalho inválido.", isError: true);
-            return;
+            if (!HotkeyService.TryFormat(text, out string normalized, out string? parseError))
+            {
+                SetHotkeyStatus(binding, parseError!, isError: true);
+                return;
+            }
+            text = normalized;
         }
         string? error = _applyHotkey is not null
             ? _applyHotkey(binding.Action, s => binding.Set(s, text))
             : _change(s => binding.Set(s, text));
         if (error is not null)
+        {
             SetHotkeyStatus(binding, error, isError: true);
+        }
         else
+        {
+            binding.HasPersistentError = false;
             SetHotkeyStatus(binding, text.Length == 0 ? "Atalho desligado." : "Atalho registrado.", isError: false);
+        }
         binding.Input.Text = binding.Get(_shown) ?? ""; // o que ficou valendo (o anterior, se o novo falhou)
+    }
+
+    private void ClearHotkeyBinding(HotkeyBinding binding)
+    {
+        binding.Input.Text = "";
+        ApplyHotkeyBinding(binding);
+    }
+
+    private void ResetHotkeyBinding(HotkeyBinding binding)
+    {
+        binding.Input.Text = binding.DefaultBinding;
+        ApplyHotkeyBinding(binding);
     }
 
     internal void ApplyHotkey() => ApplyHotkeyBinding(_displayHotkey);
@@ -652,4 +898,8 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
     internal void ApplyCycleModeHotkey() => ApplyHotkeyBinding(_cycleModeHotkey);
 
     internal void ApplyQuickPanelHotkey() => ApplyHotkeyBinding(_quickPanelHotkey);
+
+    internal void ClearHotkey() => ClearHotkeyBinding(_displayHotkey);
+
+    internal void ResetHotkey() => ResetHotkeyBinding(_displayHotkey);
 }

@@ -16,10 +16,33 @@ internal readonly record struct HistorySample(double Temp, double Cpu, double Gp
 /// <summary>Uma linha do histórico lida do CSV. Célula vazia = NaN.</summary>
 internal readonly record struct HistoryPoint(DateTime Time, double Temp, double Cpu, double Gpu, double Ram);
 
+/// <summary>Erro de leitura em um arquivo diário de histórico.</summary>
+internal sealed record HistoryReadError(string Path, string Message);
+
+/// <summary>Resultado estruturado da leitura de 24 h: pontos lidos e eventuais erros de E/S ou permissão por arquivo.</summary>
+internal sealed record HistoryReadResult(
+    IReadOnlyList<HistoryPoint> Points,
+    IReadOnlyList<HistoryReadError> Errors)
+{
+    public bool HasErrors => Errors.Count > 0;
+    public bool HasPoints => Points.Count > 0;
+}
+
+/// <summary>Estado de saúde da gravação do histórico em segundo plano.</summary>
+internal sealed record HistoryWriteStatus(
+    string? LastError,
+    int PendingRows,
+    int DroppedRows)
+{
+    public static readonly HistoryWriteStatus Healthy = new(null, 0, 0);
+    public bool HasError => !string.IsNullOrWhiteSpace(LastError);
+    public bool HasWarning => HasError || DroppedRows > 0;
+}
+
 /// <summary>Métrica selecionada de um <see cref="HistoryPoint"/> para os cartões de 24 h.</summary>
 internal enum HistoryMetric { Temp, Cpu, Gpu, Ram }
 
-/// <summary>Lê os CSVs do <see cref="HistoryWriter"/> para o gráfico de 24 h. Linha quebrada, arquivo ausente ou em uso são pulados.</summary>
+/// <summary>Lê os CSVs do <see cref="HistoryWriter"/> para o gráfico de 24 h. Linhas quebradas e arquivos ausentes são pulados; falhas de E/S e permissão são reportadas.</summary>
 internal static class HistoryReader
 {
     private static readonly CultureInfo Pt = CultureInfo.GetCultureInfo("pt-BR");
@@ -37,10 +60,14 @@ internal static class HistoryReader
     };
 
     /// <summary>Pontos das 24 h até <paramref name="now"/>, em ordem de hora. Pode atravessar dois arquivos.</summary>
-    public static List<HistoryPoint> Last24h(string dir, DateTime now)
+    public static List<HistoryPoint> Last24h(string dir, DateTime now) => [.. ReadLast24h(dir, now).Points];
+
+    /// <summary>Lê as últimas 24 h até <paramref name="now"/> retornando os pontos válidos e os erros de leitura por arquivo.</summary>
+    public static HistoryReadResult ReadLast24h(string dir, DateTime now)
     {
         var from = now.AddHours(-24);
         var points = new List<HistoryPoint>();
+        var errors = new List<HistoryReadError>();
         var byteBuf = new byte[4096];
         var lineBuf = new byte[256];
         var charBuf = new char[256];
@@ -66,11 +93,14 @@ internal static class HistoryReader
                 out _,
                 out _,
                 out _,
-                out _);
+                out _,
+                out var error);
+            if (error is not null)
+                errors.Add(error);
         }
 
         if (needsSort) points.Sort((a, b) => a.Time.CompareTo(b.Time));
-        return points;
+        return new HistoryReadResult(points, errors);
     }
 
     internal static HistoryPoint? Parse(string line) => Parse(line.AsSpan());
@@ -160,7 +190,8 @@ internal static class HistoryReader
         out long bytesRead,
         out int linesParsed,
         out bool hasFuturePoints,
-        out bool opened)
+        out bool opened,
+        out HistoryReadError? error)
     {
         newOffset = startOffset;
         fileLength = 0;
@@ -168,6 +199,7 @@ internal static class HistoryReader
         linesParsed = 0;
         hasFuturePoints = false;
         opened = false;
+        error = null;
 
         try
         {
@@ -258,6 +290,8 @@ internal static class HistoryReader
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
+            string message = string.IsNullOrWhiteSpace(e.Message) ? e.GetType().Name : e.Message;
+            error = new HistoryReadError(path, message);
             return false;
         }
     }
@@ -432,7 +466,16 @@ internal sealed class IncrementalHistoryReader
     }
 
     /// <summary>Retorna a janela ordenada das últimas 24 h até <paramref name="now"/>, lendo apenas bytes novos quando possível.</summary>
-    public IReadOnlyList<HistoryPoint> ReadLast24h(DateTime now)
+    public IReadOnlyList<HistoryPoint> ReadLast24h(DateTime now) => ReadLast24hCore(now, out _);
+
+    /// <summary>Retorna os pontos das últimas 24 h e eventuais erros de E/S ou permissão por arquivo.</summary>
+    public HistoryReadResult ReadLast24hResult(DateTime now)
+    {
+        var points = ReadLast24hCore(now, out var errors);
+        return new HistoryReadResult(points, errors);
+    }
+
+    private IReadOnlyList<HistoryPoint> ReadLast24hCore(DateTime now, out IReadOnlyList<HistoryReadError> errors)
     {
         lock (_gate)
         {
@@ -447,12 +490,12 @@ internal sealed class IncrementalHistoryReader
 
             if (needsFullReload)
             {
-                FullReloadLocked(from, now);
+                errors = FullReloadLocked(from, now);
                 FullReloadCount++;
             }
             else
             {
-                IncrementalRefreshLocked(from, now);
+                errors = IncrementalRefreshLocked(from, now);
                 IncrementalRefreshCount++;
             }
 
@@ -508,7 +551,7 @@ internal sealed class IncrementalHistoryReader
         return false;
     }
 
-    private void FullReloadLocked(DateTime from, DateTime now)
+    private IReadOnlyList<HistoryReadError> FullReloadLocked(DateTime from, DateTime now)
     {
         _files.Clear();
         _buffer = new HistoryPoint[InitialBufferCapacity];
@@ -519,13 +562,15 @@ internal sealed class IncrementalHistoryReader
         _lastSnapshot = null;
         _reloadGeneration++;
 
-        bool needsSort = StreamDaysLocked(from, now, useExistingCursors: false);
+        var (needsSort, errors) = StreamDaysLocked(from, now, useExistingCursors: false);
 
         if (needsSort && _count > 1)
             Array.Sort(_buffer, _head, _count, HistoryPointTimeComparer.Instance);
+
+        return errors;
     }
 
-    private void IncrementalRefreshLocked(DateTime from, DateTime now)
+    private IReadOnlyList<HistoryReadError> IncrementalRefreshLocked(DateTime from, DateTime now)
     {
         // Remove cursores de dias que já saíram da janela de 24 h (virada da meia-noite).
         _staleDays.Clear();
@@ -547,7 +592,7 @@ internal sealed class IncrementalHistoryReader
         }
         _baseIndex += evicted;
 
-        bool needsSort = StreamDaysLocked(from, now, useExistingCursors: true);
+        var (needsSort, errors) = StreamDaysLocked(from, now, useExistingCursors: true);
 
         if (needsSort && _count > 1)
         {
@@ -565,14 +610,17 @@ internal sealed class IncrementalHistoryReader
             _reloadGeneration++;
             _lastSnapshot = null;
         }
+
+        return errors;
     }
 
-    private bool StreamDaysLocked(DateTime from, DateTime now, bool useExistingCursors)
+    private (bool NeedsSort, IReadOnlyList<HistoryReadError> Errors) StreamDaysLocked(DateTime from, DateTime now, bool useExistingCursors)
     {
         bool needsSort = false;
         DateTime lastTime = _count > 0 ? _buffer[_head + _count - 1].Time : DateTime.MinValue;
         long totalBytes = 0;
         int totalLines = 0;
+        List<HistoryReadError>? errors = null;
 
         for (var day = from.Date; day <= now.Date; day = day.AddDays(1))
         {
@@ -598,10 +646,14 @@ internal sealed class IncrementalHistoryReader
                 out long bytesRead,
                 out int linesParsed,
                 out bool hasFuturePoints,
-                out bool opened);
+                out bool opened,
+                out var error);
 
             totalBytes += bytesRead;
             totalLines += linesParsed;
+
+            if (error is not null)
+                (errors ??= []).Add(error);
 
             if (ok && opened)
             {
@@ -617,7 +669,7 @@ internal sealed class IncrementalHistoryReader
 
         LastRefreshBytesRead = totalBytes;
         LastRefreshLinesParsed = totalLines;
-        return needsSort;
+        return (needsSort, errors is null ? [] : errors);
     }
 
     private void AppendPointLocked(HistoryPoint point)
@@ -962,6 +1014,9 @@ internal sealed partial class HistoryWriter : IDisposable
     private DateTime? _pendingPruneDate;
     private TimeSpan _backoff = TimeSpan.Zero;
     private DateTimeOffset? _nextRetryAt;
+    private string? _lastWriteError;
+    private int _droppedRows;
+    private HistoryWriteStatus _writeStatus = HistoryWriteStatus.Healthy;
     private bool _flushRequested;
     private bool _writing;
     private bool _isIdle = true;
@@ -971,6 +1026,15 @@ internal sealed partial class HistoryWriter : IDisposable
 
     internal bool IsSignalDisposed => _signal.SafeWaitHandle.IsClosed;
     internal bool HasWorkerThread => Volatile.Read(ref _workerThread) is not null;
+
+    /// <summary>Estado atual de saúde da gravação (erro ativo, linhas pendentes e linhas descartadas).</summary>
+    public HistoryWriteStatus WriteStatus
+    {
+        get { lock (_gate) return _writeStatus; }
+    }
+
+    /// <summary>Disparado quando o estado de erro/pendentes/descartados da gravação muda (fora do lock interno).</summary>
+    public event Action<HistoryWriteStatus>? WriteStatusChanged;
 
     public HistoryWriter(string dir)
         : this(dir, TimeProvider.System, writeDay: null, pruneDay: null)
@@ -1004,6 +1068,7 @@ internal sealed partial class HistoryWriter : IDisposable
     public void Add(DateTime now, HistorySample sample)
     {
         bool shouldSignal = false;
+        HistoryWriteStatus? statusToNotify = null;
         lock (_gate)
         {
             if (_disposed) return;
@@ -1011,6 +1076,7 @@ internal sealed partial class HistoryWriter : IDisposable
             if (_minute is { } m && minute != m)
             {
                 CloseLocked();
+                statusToNotify = UpdateWriteStatusLocked();
                 _isIdle = false;
                 EnsureWorkerStartedLocked();
                 shouldSignal = true;
@@ -1024,6 +1090,7 @@ internal sealed partial class HistoryWriter : IDisposable
             _mode = sample.Mode;
         }
 
+        NotifyWriteStatus(statusToNotify);
         if (shouldSignal) SignalWorker();
     }
 
@@ -1049,11 +1116,20 @@ internal sealed partial class HistoryWriter : IDisposable
     public bool Flush(int timeoutMs = BackgroundTimers.ShutdownDrainTimeoutMs)
     {
         TaskCompletionSource<bool>? waiter = null;
+        HistoryWriteStatus? statusToNotify = null;
         lock (_gate)
         {
             if (_disposed) return false;
-            if (_minute is not null) CloseLocked();
-            if (_pending.Count == 0 && !_writing) return true;
+            if (_minute is not null)
+            {
+                CloseLocked();
+                statusToNotify = UpdateWriteStatusLocked();
+            }
+            if (_pending.Count == 0 && !_writing)
+            {
+                // Sem trabalho pendente; ainda assim notifica caso algum status tenha mudado.
+                goto Done;
+            }
 
             waiter = new TaskCompletionSource<bool>();
             _flushWaiters.Add(waiter);
@@ -1062,6 +1138,9 @@ internal sealed partial class HistoryWriter : IDisposable
             EnsureWorkerStartedLocked();
         }
 
+    Done:
+        NotifyWriteStatus(statusToNotify);
+        if (waiter is null) return true;
         SignalWorker();
         return waiter.Task.Wait(Math.Max(0, timeoutMs)) && waiter.Task.Result;
     }
@@ -1099,7 +1178,26 @@ internal sealed partial class HistoryWriter : IDisposable
     private void TrimPendingLocked()
     {
         if (_pending.Count > MaxPendingRows)
-            _pending.RemoveRange(0, _pending.Count - MaxPendingRows); // no máximo um dia de espera
+        {
+            int dropped = _pending.Count - MaxPendingRows;
+            _pending.RemoveRange(0, dropped); // no máximo um dia de espera
+            _droppedRows += dropped;
+        }
+    }
+
+    private HistoryWriteStatus? UpdateWriteStatusLocked()
+    {
+        var next = _lastWriteError is not null || _droppedRows > 0
+            ? new HistoryWriteStatus(_lastWriteError, _pending.Count, _droppedRows)
+            : HistoryWriteStatus.Healthy;
+        if (next == _writeStatus) return null;
+        _writeStatus = next;
+        return next;
+    }
+
+    private void NotifyWriteStatus(HistoryWriteStatus? status)
+    {
+        if (status is not null) WriteStatusChanged?.Invoke(status);
     }
 
     private void EnsureWorkerStartedLocked()
@@ -1205,8 +1303,9 @@ internal sealed partial class HistoryWriter : IDisposable
 
                     if (batch is not null)
                     {
-                        var failed = WriteBatch(batch);
+                        var (failed, batchError) = WriteBatch(batch);
                         List<TaskCompletionSource<bool>>? extraFlushWaiters = null;
+                        HistoryWriteStatus? statusToNotify;
 
                         lock (_gate)
                         {
@@ -1216,11 +1315,14 @@ internal sealed partial class HistoryWriter : IDisposable
                             {
                                 _pending.InsertRange(0, failed);
                                 TrimPendingLocked();
+                                _lastWriteError = batchError ?? "Falha ao gravar o arquivo de histórico.";
                                 _backoff = NextBackoff(_backoff);
                                 _nextRetryAt = _timeProvider.GetUtcNow() + _backoff;
                             }
                             else
                             {
+                                _lastWriteError = null;
+                                _droppedRows = 0;
                                 _backoff = TimeSpan.Zero;
                                 _nextRetryAt = null;
                                 if (_pending.Count == 0 && _flushWaiters.Count > 0)
@@ -1230,8 +1332,10 @@ internal sealed partial class HistoryWriter : IDisposable
                                     _flushRequested = false;
                                 }
                             }
+                            statusToNotify = UpdateWriteStatusLocked();
                         }
 
+                        NotifyWriteStatus(statusToNotify);
                         CompleteAll(activeFlushWaiters, result: failed.Count == 0);
                         activeFlushWaiters = null;
                         CompleteAll(extraFlushWaiters, result: true);
@@ -1246,6 +1350,7 @@ internal sealed partial class HistoryWriter : IDisposable
                 catch (Exception ex) when (!IsFatal(ex))
                 {
                     Debug.WriteLine(ex);
+                    HistoryWriteStatus? statusToNotify = null;
                     lock (_gate)
                     {
                         _writing = false;
@@ -1253,11 +1358,14 @@ internal sealed partial class HistoryWriter : IDisposable
                         {
                             _pending.InsertRange(0, batch);
                             TrimPendingLocked();
+                            _lastWriteError = string.IsNullOrWhiteSpace(ex.Message) ? ex.GetType().Name : ex.Message;
                             _backoff = NextBackoff(_backoff);
                             _nextRetryAt = _timeProvider.GetUtcNow() + _backoff;
                             batch = null;
+                            statusToNotify = UpdateWriteStatusLocked();
                         }
                     }
+                    NotifyWriteStatus(statusToNotify);
                     CompleteAll(activeFlushWaiters, result: false);
                     activeFlushWaiters = null;
                 }
@@ -1336,9 +1444,10 @@ internal sealed partial class HistoryWriter : IDisposable
         lock (_gate) _isIdle = false;
     }
 
-    private List<(DateTime Minute, string Line)> WriteBatch(List<(DateTime Minute, string Line)> batch)
+    private (List<(DateTime Minute, string Line)> Failed, string? LastError) WriteBatch(List<(DateTime Minute, string Line)> batch)
     {
         var failed = new List<(DateTime Minute, string Line)>();
+        string? lastError = null;
         foreach (var day in batch.GroupBy(p => p.Minute.Date))
         {
             var rows = day.ToList();
@@ -1353,9 +1462,10 @@ internal sealed partial class HistoryWriter : IDisposable
             {
                 Debug.WriteLine(ex);
                 failed.AddRange(rows);
+                lastError = string.IsNullOrWhiteSpace(ex.Message) ? ex.GetType().Name : ex.Message;
             }
         }
-        return failed;
+        return (failed, lastError);
     }
 
     private void WriteDayToDisk(DateTime day, IReadOnlyList<string> lines)

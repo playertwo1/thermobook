@@ -62,11 +62,28 @@ internal static class Tweaks
             object? current = key.GetValue(t.Name);
             if (current is not (null or int)) return false; // tipo inesperado: não mexe para não perder o valor
             bool fresh = backup.TryAdd(t.Key, (int?)current);
-            if (fresh) save();
+            if (fresh)
+            {
+                try { save(); }
+                catch
+                {
+                    backup.Remove(t.Key);
+                    throw;
+                }
+            }
             try { key.SetValue(t.Name, t.Value, RegistryValueKind.DWord); }
             catch
             {
-                if (fresh) { backup.Remove(t.Key); save(); }
+                if (fresh)
+                {
+                    backup.Remove(t.Key);
+                    try { save(); }
+                    catch
+                    {
+                        backup[t.Key] = (int?)current;
+                        throw;
+                    }
+                }
                 throw;
             }
             return true;
@@ -87,7 +104,12 @@ internal static class Tweaks
                 if (previous is int v) key.SetValue(t.Name, v, RegistryValueKind.DWord);
                 else key.DeleteValue(t.Name, throwOnMissingValue: false);
                 backup.Remove(t.Key);
-                save();
+                try { save(); }
+                catch
+                {
+                    backup[t.Key] = previous;
+                    throw;
+                }
                 undone++;
             }
             catch (Exception e) when (e is UnauthorizedAccessException or SecurityException or IOException) { }

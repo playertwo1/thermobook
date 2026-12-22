@@ -7,6 +7,8 @@ internal static class BackgroundTimers
 {
     public const int ProcessPollPeriodMs = 5000;
     public const int ShutdownDrainTimeoutMs = 1000;
+    public static readonly TimeSpan PreExpiryLeadTime = TimeSpan.FromMinutes(5);
+    public static readonly TimeSpan BalloonExtensionDuration = TimeSpan.FromMinutes(30);
 
     public static bool ShouldPollProcesses(Settings settings, SystemActivityMode activityMode = SystemActivityMode.Active) =>
         activityMode != SystemActivityMode.Suspended
@@ -114,4 +116,82 @@ internal sealed class UiTickScheduler(long initialTickMs)
     }
 
     public void MarkFullscreenChecked(long nowMs) => _lastFullscreenCheckMs = nowMs;
+}
+
+/// <summary>
+/// Controla o agendamento e a deduplicação dos avisos de pré-expiração (5 min antes) e expiração do modo segundo plano.
+/// </summary>
+internal sealed class BackgroundAlertTracker
+{
+    private DateTime? _trackedUntilUtc;
+    private bool _preExpiryEligible;
+    private bool _preExpirySent;
+    private DateTime? _lastExpiredUntilUtc;
+
+    /// <summary>Sincroniza o prazo observado; reinicia o estado de pré-expiração quando o prazo muda.</summary>
+    public void Sync(bool isOn, DateTime? untilUtc, DateTime nowUtc)
+    {
+        if (!isOn || untilUtc is not { } until)
+        {
+            _trackedUntilUtc = null;
+            _preExpiryEligible = false;
+            _preExpirySent = false;
+            return;
+        }
+
+        var normalizedUntil = BackgroundMode.ToUtc(until);
+        var normalizedNow = BackgroundMode.ToUtc(nowUtc);
+        if (_trackedUntilUtc != normalizedUntil)
+        {
+            _trackedUntilUtc = normalizedUntil;
+            _preExpirySent = false;
+            _preExpiryEligible = (normalizedUntil - normalizedNow) > BackgroundTimers.PreExpiryLeadTime;
+            _lastExpiredUntilUtc = null;
+        }
+    }
+
+    /// <summary>Calcula o atraso em ms até o próximo marco relevante (aviso de 5 min ou expiração).</summary>
+    public int NextDueTimeMs(bool isOn, DateTime? untilUtc, DateTime nowUtc)
+    {
+        Sync(isOn, untilUtc, nowUtc);
+        if (!isOn || _trackedUntilUtc is not { } until)
+            return Timeout.Infinite;
+
+        var normalizedNow = BackgroundMode.ToUtc(nowUtc);
+        if (_preExpiryEligible && !_preExpirySent)
+        {
+            var preExpiryAt = until - BackgroundTimers.PreExpiryLeadTime;
+            return BackgroundTimers.ExpiryDueTimeMs(preExpiryAt, normalizedNow);
+        }
+
+        return BackgroundTimers.ExpiryDueTimeMs(until, normalizedNow);
+    }
+
+    /// <summary>Retorna true uma única vez quando falta 5 min ou menos para um prazo originalmente maior que 5 min.</summary>
+    public bool ShouldNotifyPreExpiry(bool isOn, DateTime? untilUtc, DateTime nowUtc)
+    {
+        Sync(isOn, untilUtc, nowUtc);
+        if (!isOn || _trackedUntilUtc is not { } until) return false;
+        if (!_preExpiryEligible || _preExpirySent) return false;
+
+        var remaining = until - BackgroundMode.ToUtc(nowUtc);
+        if (remaining <= TimeSpan.Zero || remaining > BackgroundTimers.PreExpiryLeadTime)
+            return false;
+
+        _preExpirySent = true;
+        return true;
+    }
+
+    /// <summary>Garante que o aviso de expiração só seja exibido uma vez por prazo encerrado.</summary>
+    public bool TryMarkExpiredNotified(DateTime? expiredUntilUtc)
+    {
+        if (expiredUntilUtc is not { } until) return false;
+        var normalizedUntil = BackgroundMode.ToUtc(until);
+        if (_lastExpiredUntilUtc == normalizedUntil) return false;
+        _lastExpiredUntilUtc = normalizedUntil;
+        _trackedUntilUtc = null;
+        _preExpiryEligible = false;
+        _preExpirySent = false;
+        return true;
+    }
 }
