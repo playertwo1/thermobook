@@ -255,7 +255,7 @@ internal static class HistoryReader
                             lineBytes = lineBytes[..^1];
 
                         linesParsed++;
-                        ProcessLineBytes(lineBytes, from, now, onPoint, ref charBuf, ref lastTime, ref needsSort, ref hasFuturePoints);
+                        ProcessLineBytes(lineBytes, from, now, onPoint, ref charBuf, ref lastTime, ref needsSort, ref hasFuturePoints, isTrailing: false);
 
                         pos += nlOffset + 1;
                         lastCommittedOffset = chunkFilePos + pos;
@@ -281,7 +281,7 @@ internal static class HistoryReader
                     tailBytes = tailBytes[..^1];
 
                 linesParsed++;
-                if (ProcessTrailingLineBytes(tailBytes, from, now, onPoint, ref charBuf, ref lastTime, ref needsSort, ref hasFuturePoints))
+                if (ProcessLineBytes(tailBytes, from, now, onPoint, ref charBuf, ref lastTime, ref needsSort, ref hasFuturePoints, isTrailing: true))
                     lastCommittedOffset = chunkFilePos;
             }
 
@@ -296,7 +296,7 @@ internal static class HistoryReader
         }
     }
 
-    private static void ProcessLineBytes(
+    private static bool ProcessLineBytes(
         ReadOnlySpan<byte> lineBytes,
         DateTime from,
         DateTime now,
@@ -304,54 +304,38 @@ internal static class HistoryReader
         ref char[] charBuf,
         ref DateTime lastTime,
         ref bool needsSort,
-        ref bool hasFuturePoints)
-    {
-        if (lineBytes.IsEmpty) return;
-        int maxChars = Encoding.UTF8.GetMaxCharCount(lineBytes.Length);
-        if (charBuf.Length < maxChars) charBuf = new char[Math.Max(charBuf.Length * 2, maxChars)];
-        int charCount = Encoding.UTF8.GetChars(lineBytes, charBuf);
-
-        if (TryParseInWindow(charBuf.AsSpan(0, charCount), from, now, out var p, out bool isAfterNow))
-        {
-            if (p.Time < lastTime) needsSort = true;
-            else lastTime = p.Time;
-            onPoint(p);
-        }
-        else if (isAfterNow)
-        {
-            hasFuturePoints = true;
-        }
-    }
-
-    private static bool ProcessTrailingLineBytes(
-        ReadOnlySpan<byte> lineBytes,
-        DateTime from,
-        DateTime now,
-        Action<HistoryPoint> onPoint,
-        ref char[] charBuf,
-        ref DateTime lastTime,
-        ref bool needsSort,
-        ref bool hasFuturePoints)
+        ref bool hasFuturePoints,
+        bool isTrailing)
     {
         if (lineBytes.IsEmpty) return true;
         int maxChars = Encoding.UTF8.GetMaxCharCount(lineBytes.Length);
         if (charBuf.Length < maxChars) charBuf = new char[Math.Max(charBuf.Length * 2, maxChars)];
         int charCount = Encoding.UTF8.GetChars(lineBytes, charBuf);
 
-        if (!TryParseCore(charBuf.AsSpan(0, charCount), filterWindow: false, default, default, out var p, out _))
-            return false;
-
-        if (p.Time > now)
+        HistoryPoint p;
+        if (isTrailing)
         {
-            hasFuturePoints = true;
+            if (!TryParseCore(charBuf.AsSpan(0, charCount), filterWindow: false, default, default, out p, out _))
+                return false;
+
+            if (p.Time > now)
+            {
+                hasFuturePoints = true;
+                return true;
+            }
+            if (p.Time < from)
+                return true;
+        }
+        else if (!TryParseInWindow(charBuf.AsSpan(0, charCount), from, now, out p, out bool isAfterNow))
+        {
+            if (isAfterNow)
+                hasFuturePoints = true;
             return true;
         }
-        if (p.Time >= from)
-        {
-            if (p.Time < lastTime) needsSort = true;
-            else lastTime = p.Time;
-            onPoint(p);
-        }
+
+        if (p.Time < lastTime) needsSort = true;
+        else lastTime = p.Time;
+        onPoint(p);
         return true;
     }
 
@@ -475,7 +459,7 @@ internal sealed class IncrementalHistoryReader
         return new HistoryReadResult(points, errors);
     }
 
-    private IReadOnlyList<HistoryPoint> ReadLast24hCore(DateTime now, out IReadOnlyList<HistoryReadError> errors)
+    private HistoryWindow ReadLast24hCore(DateTime now, out IReadOnlyList<HistoryReadError> errors)
     {
         lock (_gate)
         {
@@ -505,7 +489,7 @@ internal sealed class IncrementalHistoryReader
             if (_count == 0)
             {
                 _lastSnapshot = null;
-                return [];
+                return new HistoryWindow([], 0, 0, _reloadGeneration, _baseIndex);
             }
 
             if (_lastSnapshot is { } cached && cached.ReloadGeneration == _reloadGeneration
@@ -1313,11 +1297,7 @@ internal sealed partial class HistoryWriter : IDisposable
                             batch = null;
                             if (failed.Count > 0)
                             {
-                                _pending.InsertRange(0, failed);
-                                TrimPendingLocked();
-                                _lastWriteError = batchError ?? "Falha ao gravar o arquivo de histórico.";
-                                _backoff = NextBackoff(_backoff);
-                                _nextRetryAt = _timeProvider.GetUtcNow() + _backoff;
+                                RequeueFailedBatchLocked(failed, batchError ?? "Falha ao gravar o arquivo de histórico.");
                             }
                             else
                             {
@@ -1356,11 +1336,7 @@ internal sealed partial class HistoryWriter : IDisposable
                         _writing = false;
                         if (batch is not null)
                         {
-                            _pending.InsertRange(0, batch);
-                            TrimPendingLocked();
-                            _lastWriteError = string.IsNullOrWhiteSpace(ex.Message) ? ex.GetType().Name : ex.Message;
-                            _backoff = NextBackoff(_backoff);
-                            _nextRetryAt = _timeProvider.GetUtcNow() + _backoff;
+                            RequeueFailedBatchLocked(batch, string.IsNullOrWhiteSpace(ex.Message) ? ex.GetType().Name : ex.Message);
                             batch = null;
                             statusToNotify = UpdateWriteStatusLocked();
                         }
@@ -1381,12 +1357,7 @@ internal sealed partial class HistoryWriter : IDisposable
                 if (ReferenceEquals(_workerThread, Thread.CurrentThread))
                     Volatile.Write(ref _workerThread, null);
                 disposed = _disposed;
-                flushWaiters = [.. _flushWaiters];
-                _flushWaiters.Clear();
-                idleWaiters = [.. _idleWaiters];
-                _idleWaiters.Clear();
-                _flushRequested = false;
-                _writing = false;
+                DrainPendingWaitersLocked(out flushWaiters, out idleWaiters);
             }
 
             CompleteAll(activeFlushWaiters, result: false);
@@ -1502,18 +1473,34 @@ internal sealed partial class HistoryWriter : IDisposable
     private static bool IsFatal(Exception ex) =>
         ex is OutOfMemoryException or StackOverflowException or AccessViolationException;
 
+    private void RequeueFailedBatchLocked(List<(DateTime Minute, string Line)> failed, string errorMessage)
+    {
+        _pending.InsertRange(0, failed);
+        TrimPendingLocked();
+        _lastWriteError = errorMessage;
+        _backoff = NextBackoff(_backoff);
+        _nextRetryAt = _timeProvider.GetUtcNow() + _backoff;
+    }
+
+    private void DrainPendingWaitersLocked(
+        out List<TaskCompletionSource<bool>> flushWaiters,
+        out List<TaskCompletionSource<bool>> idleWaiters)
+    {
+        flushWaiters = [.. _flushWaiters];
+        _flushWaiters.Clear();
+        idleWaiters = [.. _idleWaiters];
+        _idleWaiters.Clear();
+        _flushRequested = false;
+        _writing = false;
+    }
+
     private void CompleteAllPendingWaiters()
     {
         List<TaskCompletionSource<bool>> flushWaiters;
         List<TaskCompletionSource<bool>> idleWaiters;
         lock (_gate)
         {
-            flushWaiters = [.. _flushWaiters];
-            _flushWaiters.Clear();
-            idleWaiters = [.. _idleWaiters];
-            _idleWaiters.Clear();
-            _flushRequested = false;
-            _writing = false;
+            DrainPendingWaitersLocked(out flushWaiters, out idleWaiters);
         }
         CompleteAll(flushWaiters, result: false);
         CompleteAll(idleWaiters, result: true);

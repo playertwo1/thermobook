@@ -29,6 +29,9 @@ internal sealed class QuickPanel : FloatingForm
     private bool _auto;
     private bool _backgroundActive;
     private DateTime? _backgroundUntilUtc;
+    private bool _backgroundKeepScreenOn;
+    private bool _backgroundAutoLease;
+    private string? _backgroundAutoProcess;
     private bool _backgroundMenuOpen;
     private string? _displayOffShortcut;
     private string? _cycleModeShortcut;
@@ -46,12 +49,12 @@ internal sealed class QuickPanel : FloatingForm
     internal Button[][] NavRows => _navRows;
 
     public QuickPanel(Action<PowerMode> applyMode, Action toggleBackground, Action turnOffDisplay, Action openFull, Action openTools, Action? toggleRefreshRate = null)
-        : this(applyMode, toggleBackground, enableBackground: null, disableBackground: null, extendBackground: null, turnOffDisplay, openFull, openTools, toggleRefreshRate) { }
+        : this(applyMode, toggleBackground, enableBackground: null, disableBackground: null, extendBackground: null, customBackground: null, toggleKeepScreenOn: null, turnOffDisplay, openFull, openTools, toggleRefreshRate) { }
 
-    public QuickPanel(Action<PowerMode> applyMode, Action<TimeSpan?> enableBackground, Action disableBackground, Action turnOffDisplay, Action openFull, Action openTools, Action? toggleRefreshRate = null, Action<TimeSpan>? extendBackground = null)
-        : this(applyMode, toggleBackground: null, enableBackground, disableBackground, extendBackground, turnOffDisplay, openFull, openTools, toggleRefreshRate) { }
+    public QuickPanel(Action<PowerMode> applyMode, Action<TimeSpan?> enableBackground, Action disableBackground, Action turnOffDisplay, Action openFull, Action openTools, Action? toggleRefreshRate = null, Action<TimeSpan>? extendBackground = null, Action? customBackground = null, Action? toggleKeepScreenOn = null)
+        : this(applyMode, toggleBackground: null, enableBackground, disableBackground, extendBackground, customBackground, toggleKeepScreenOn, turnOffDisplay, openFull, openTools, toggleRefreshRate) { }
 
-    private QuickPanel(Action<PowerMode> applyMode, Action? toggleBackground, Action<TimeSpan?>? enableBackground, Action? disableBackground, Action<TimeSpan>? extendBackground, Action turnOffDisplay, Action openFull, Action openTools, Action? toggleRefreshRate)
+    private QuickPanel(Action<PowerMode> applyMode, Action? toggleBackground, Action<TimeSpan?>? enableBackground, Action? disableBackground, Action<TimeSpan>? extendBackground, Action? customBackground, Action? toggleKeepScreenOn, Action turnOffDisplay, Action openFull, Action openTools, Action? toggleRefreshRate)
     {
         _applyMode = applyMode;
         SuspendLayout();
@@ -122,13 +125,15 @@ internal sealed class QuickPanel : FloatingForm
                 enableBackground,
                 extendBackground ?? (extra => enableBackground(extra)),
                 disableBackground,
-                includeOffWhenInactive: false);
+                includeOffWhenInactive: false,
+                onCustomTimer: customBackground,
+                onToggleKeepScreenOn: toggleKeepScreenOn);
             _backgroundMenuItems.Sync(isOn: false, untilUtc: null);
             _backgroundMenu.Closed += (_, e) =>
                 HandleBackgroundMenuClosed(e.CloseReason, ContainsFocus, DesktopBounds.Contains(Control.MousePosition));
             _background.Click += (_, _) =>
             {
-                _backgroundMenuItems.Sync(_backgroundActive, _backgroundUntilUtc);
+                _backgroundMenuItems.Sync(_backgroundActive, _backgroundUntilUtc, keepScreenOn: _backgroundKeepScreenOn, isAutoProcessLease: _backgroundAutoLease, autoProcessName: _backgroundAutoProcess);
                 _backgroundMenuOpen = true;
                 _backgroundMenu.Show(_background, new Point(0, _background.Height));
             };
@@ -344,38 +349,63 @@ internal sealed class QuickPanel : FloatingForm
     }
 
     /// <summary>Formata o texto do botão de segundo plano no painel rápido.</summary>
-    internal static string FormatBackgroundButtonText(bool background, DateTime? backgroundUntilUtc, DateTime? nowUtc = null)
+    internal static string FormatBackgroundButtonText(
+        bool background,
+        DateTime? backgroundUntilUtc,
+        DateTime? nowUtc = null,
+        bool keepScreenOn = false,
+        bool isAutoProcessLease = false)
     {
         if (!background) return "Segundo\nplano desligado";
-        if (backgroundUntilUtc is not { } until) return "Segundo\nplano ligado";
+        string suffix = keepScreenOn ? " · tela" : "";
+        if (backgroundUntilUtc is not { } until)
+            return isAutoProcessLease ? $"Segundo plano\nautomático{suffix}" : $"Segundo\nplano ligado{suffix}";
         var rem = BackgroundMode.Remaining(until, nowUtc) ?? TimeSpan.Zero;
-        return $"Segundo plano\n{BackgroundMode.FormatRemaining(rem)}";
+        return $"Segundo plano\n{BackgroundMode.FormatRemaining(rem)}{suffix}";
     }
 
     /// <summary>Formata o tooltip dinâmico do botão de segundo plano com estado, horário local de término e dica do menu.</summary>
-    internal static string FormatBackgroundToolTip(bool background, DateTime? backgroundUntilUtc, DateTime? nowUtc = null, TimeZoneInfo? timeZone = null) =>
-        BackgroundMode.FormatToolTip(background, backgroundUntilUtc, nowUtc, timeZone);
+    internal static string FormatBackgroundToolTip(
+        bool background,
+        DateTime? backgroundUntilUtc,
+        DateTime? nowUtc = null,
+        TimeZoneInfo? timeZone = null,
+        bool keepScreenOn = false,
+        bool isAutoProcessLease = false,
+        string? autoProcessName = null) =>
+        BackgroundMode.FormatToolTip(background, backgroundUntilUtc, nowUtc, timeZone, keepScreenOn, isAutoProcessLease, autoProcessName);
 
     private void UpdateBackgroundToolTip(bool background, DateTime? backgroundUntilUtc, DateTime? nowUtc)
     {
         if (_backgroundMenu is null) return;
-        string tip = BackgroundMode.FormatToolTip(background, backgroundUntilUtc, nowUtc);
+        string tip = BackgroundMode.FormatToolTip(background, backgroundUntilUtc, nowUtc, keepScreenOn: _backgroundKeepScreenOn, isAutoProcessLease: _backgroundAutoLease, autoProcessName: _backgroundAutoProcess);
         _tip.SetToolTip(_background, tip);
         _background.AccessibleDescription = tip.Replace('\n', ' ');
     }
 
     /// <summary>Marca o modo atual (null = Personalizado), o estado do segundo plano e se o modo veio do modo automático.</summary>
-    public void SetState(PowerMode? current, bool background, bool auto = false, DateTime? backgroundUntilUtc = null, DateTime? nowUtc = null)
+    public void SetState(
+        PowerMode? current,
+        bool background,
+        bool auto = false,
+        DateTime? backgroundUntilUtc = null,
+        DateTime? nowUtc = null,
+        bool backgroundKeepScreenOn = false,
+        bool backgroundAutoLease = false,
+        string? backgroundAutoProcess = null)
     {
         _currentMode = current;
         _auto = auto;
         _backgroundActive = background;
         _backgroundUntilUtc = background ? backgroundUntilUtc : null;
+        _backgroundKeepScreenOn = backgroundKeepScreenOn;
+        _backgroundAutoLease = background && backgroundAutoLease;
+        _backgroundAutoProcess = _backgroundAutoLease ? backgroundAutoProcess : null;
         _modeCaption.Text = FormatModeCaption(current, auto, _cycleModeShortcut);
         foreach (var (m, b) in _modeButtons) Theme.Highlight(b, m == current);
-        _background.Text = FormatBackgroundButtonText(background, _backgroundUntilUtc, nowUtc);
+        _background.Text = FormatBackgroundButtonText(background, _backgroundUntilUtc, nowUtc, _backgroundKeepScreenOn, _backgroundAutoLease);
         Theme.Highlight(_background, background);
-        _backgroundMenuItems?.Sync(background, _backgroundUntilUtc, nowUtc);
+        _backgroundMenuItems?.Sync(background, _backgroundUntilUtc, nowUtc, keepScreenOn: _backgroundKeepScreenOn, isAutoProcessLease: _backgroundAutoLease, autoProcessName: _backgroundAutoProcess);
         UpdateBackgroundToolTip(background, _backgroundUntilUtc, nowUtc);
     }
 
@@ -424,14 +454,14 @@ internal sealed class QuickPanel : FloatingForm
     public void RefreshBackgroundCountdown(DateTime? nowUtc = null)
     {
         if (!_backgroundActive || _backgroundUntilUtc is null) return;
-        string next = FormatBackgroundButtonText(true, _backgroundUntilUtc, nowUtc);
+        string next = FormatBackgroundButtonText(true, _backgroundUntilUtc, nowUtc, _backgroundKeepScreenOn, _backgroundAutoLease);
         if (!string.Equals(_background.Text, next, StringComparison.Ordinal))
         {
             _background.Text = next;
             Theme.Highlight(_background, true);
         }
         UpdateBackgroundToolTip(true, _backgroundUntilUtc, nowUtc);
-        _backgroundMenuItems?.Sync(true, _backgroundUntilUtc, nowUtc);
+        _backgroundMenuItems?.Sync(true, _backgroundUntilUtc, nowUtc, keepScreenOn: _backgroundKeepScreenOn, isAutoProcessLease: _backgroundAutoLease, autoProcessName: _backgroundAutoProcess);
     }
 
     /// <summary>Coloca o foco inicial no botão do modo ativo (ou no primeiro modo quando Personalizado).</summary>
@@ -466,15 +496,15 @@ internal sealed class QuickPanel : FloatingForm
         ToolStripDropDownCloseReason reason,
         bool containsFocus,
         bool pointerInsidePanel) => reason switch
-    {
-        ToolStripDropDownCloseReason.AppFocusChange => BackgroundMenuCloseAction.Hide,
-        ToolStripDropDownCloseReason.AppClicked => containsFocus || pointerInsidePanel
-            ? BackgroundMenuCloseAction.None
-            : BackgroundMenuCloseAction.Hide,
-        ToolStripDropDownCloseReason.Keyboard or ToolStripDropDownCloseReason.ItemClicked =>
-            BackgroundMenuCloseAction.Reactivate,
-        _ => BackgroundMenuCloseAction.None,
-    };
+        {
+            ToolStripDropDownCloseReason.AppFocusChange => BackgroundMenuCloseAction.Hide,
+            ToolStripDropDownCloseReason.AppClicked => containsFocus || pointerInsidePanel
+                ? BackgroundMenuCloseAction.None
+                : BackgroundMenuCloseAction.Hide,
+            ToolStripDropDownCloseReason.Keyboard or ToolStripDropDownCloseReason.ItemClicked =>
+                BackgroundMenuCloseAction.Reactivate,
+            _ => BackgroundMenuCloseAction.None,
+        };
 
     /// <summary>Atualiza o estado do painel rápido ao fechar o menu de segundo plano.</summary>
     internal void HandleBackgroundMenuClosed(ToolStripDropDownCloseReason reason, bool containsFocus, bool pointerInsidePanel)

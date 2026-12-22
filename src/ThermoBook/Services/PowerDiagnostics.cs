@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text;
 
 namespace ThermoBook.Services;
@@ -23,15 +24,15 @@ internal static class PowerDiagnostics
     public static string Format(PowerMode m, IEnumerable<DiagRow> rows, Guid overlay)
     {
         var sb = new StringBuilder();
-        sb.AppendLine($"Modo comparado: {m.Name}");
-        sb.AppendLine($"{"Configuração",-22}{"Atual AC/DC",-14}{"Esperado AC/DC",-16}Situação");
+        sb.AppendLine(CultureInfo.InvariantCulture, $"Modo comparado: {m.Name}");
+        sb.AppendLine(CultureInfo.InvariantCulture, $"{"Configuração",-22}{"Atual AC/DC",-14}{"Esperado AC/DC",-16}Situação");
         foreach (var r in rows)
         {
             string actual = r.Actual is { } a ? $"{a.Ac}/{a.Dc}" : "-";
             string state = r.Ok switch { true => "ok", false => "DIFERENTE", null => "ausente no hardware" };
-            sb.AppendLine($"{r.Name,-22}{actual,-14}{$"{r.Expected.Ac}/{r.Expected.Dc}",-16}{state}");
+            sb.AppendLine(CultureInfo.InvariantCulture, $"{r.Name,-22}{actual,-14}{$"{r.Expected.Ac}/{r.Expected.Dc}",-16}{state}");
         }
-        sb.Append($"{"Overlay",-22}{OverlayName(overlay),-30}esperado {OverlayName(m.Overlay)}{(overlay == m.Overlay ? " (ok)" : " (DIFERENTE)")}");
+        sb.Append(CultureInfo.InvariantCulture, $"{"Overlay",-22}{OverlayName(overlay),-30}esperado {OverlayName(m.Overlay)}{(overlay == m.Overlay ? " (ok)" : " (DIFERENTE)")}");
         return sb.ToString();
     }
 

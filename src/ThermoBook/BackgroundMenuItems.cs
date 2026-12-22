@@ -18,13 +18,18 @@ internal sealed class BackgroundMenuItems : IDisposable
 
     private readonly ToolStripItemCollection _items;
     private readonly bool _includeOffWhenInactive;
+    private readonly bool _includeCustomTimer;
+    private readonly bool _includeKeepScreenOn;
     private readonly ToolStripMenuItem _statusItem;
     private readonly ToolStripMenuItem _offItem;
+    private readonly ToolStripMenuItem _customTimerItem;
+    private readonly ToolStripMenuItem _keepScreenOnItem;
     private readonly ToolStripMenuItem[] _extendItems;
     private readonly ToolStripMenuItem[] _presetItems;
     private readonly ToolStripSeparator _sep1 = new();
     private readonly ToolStripSeparator _sep2 = new();
     private readonly ToolStripSeparator _sep3 = new();
+    private readonly ToolStripSeparator _sep4 = new();
     private LayoutKind _layout = LayoutKind.None;
 
     public BackgroundMenuItems(
@@ -32,12 +37,18 @@ internal sealed class BackgroundMenuItems : IDisposable
         Action<TimeSpan?> onEnable,
         Action<TimeSpan> onExtend,
         Action onDisable,
-        bool includeOffWhenInactive)
+        bool includeOffWhenInactive,
+        Action? onCustomTimer = null,
+        Action? onToggleKeepScreenOn = null)
     {
         _items = items;
         _includeOffWhenInactive = includeOffWhenInactive;
+        _includeCustomTimer = onCustomTimer is not null;
+        _includeKeepScreenOn = onToggleKeepScreenOn is not null;
         _statusItem = new ToolStripMenuItem { Enabled = false };
         _offItem = new ToolStripMenuItem("Desligar", null, (_, _) => onDisable());
+        _customTimerItem = new ToolStripMenuItem("Personalizado / Até horário...", null, (_, _) => onCustomTimer?.Invoke());
+        _keepScreenOnItem = new ToolStripMenuItem("Manter tela ligada", null, (_, _) => onToggleKeepScreenOn?.Invoke());
 
         _extendItems = new ToolStripMenuItem[BackgroundMode.Extensions.Length];
         for (int i = 0; i < BackgroundMode.Extensions.Length; i++)
@@ -56,9 +67,26 @@ internal sealed class BackgroundMenuItems : IDisposable
         }
     }
 
-    public void Sync(bool isOn, DateTime? untilUtc, DateTime? nowUtc = null, TimeZoneInfo? timeZone = null)
+    public void Sync(
+        bool isOn,
+        DateTime? untilUtc,
+        DateTime? nowUtc = null,
+        TimeZoneInfo? timeZone = null,
+        bool keepScreenOn = false,
+        bool isAutoProcessLease = false,
+        string? autoProcessName = null)
     {
-        var entries = BackgroundMode.BuildMenuEntries(isOn, untilUtc, nowUtc, _includeOffWhenInactive, timeZone);
+        var entries = BackgroundMode.BuildMenuEntries(
+            isOn,
+            untilUtc,
+            nowUtc,
+            _includeOffWhenInactive,
+            timeZone,
+            keepScreenOn,
+            _includeKeepScreenOn,
+            _includeCustomTimer,
+            isAutoProcessLease,
+            autoProcessName);
         LayoutKind targetLayout = !isOn
             ? LayoutKind.Inactive
             : untilUtc is not null ? LayoutKind.ActiveTimed : LayoutKind.ActiveIndefinite;
@@ -66,7 +94,7 @@ internal sealed class BackgroundMenuItems : IDisposable
         int extendIndex = 0;
         int presetIndex = 0;
         int sepIndex = 0;
-        ToolStripSeparator[] seps = [_sep1, _sep2, _sep3];
+        ToolStripSeparator[] seps = [_sep1, _sep2, _sep3, _sep4];
 
         bool rebuild = _layout != targetLayout;
         if (rebuild)
@@ -83,6 +111,8 @@ internal sealed class BackgroundMenuItems : IDisposable
                 BackgroundMenuItemKind.Off => Apply(_offItem, entry),
                 BackgroundMenuItemKind.Extend => Apply(_extendItems[extendIndex++], entry),
                 BackgroundMenuItemKind.Preset => Apply(_presetItems[presetIndex++], entry),
+                BackgroundMenuItemKind.CustomTimer => Apply(_customTimerItem, entry),
+                BackgroundMenuItemKind.KeepScreenOn => Apply(_keepScreenOnItem, entry),
                 BackgroundMenuItemKind.Separator => seps[sepIndex++],
                 _ => throw new InvalidOperationException($"Tipo de item desconhecido: {entry.Kind}"),
             };
@@ -106,10 +136,13 @@ internal sealed class BackgroundMenuItems : IDisposable
     {
         _statusItem.Dispose();
         _offItem.Dispose();
+        _customTimerItem.Dispose();
+        _keepScreenOnItem.Dispose();
         foreach (var item in _extendItems) item.Dispose();
         foreach (var item in _presetItems) item.Dispose();
         _sep1.Dispose();
         _sep2.Dispose();
         _sep3.Dispose();
+        _sep4.Dispose();
     }
 }

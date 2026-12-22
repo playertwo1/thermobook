@@ -1,6 +1,7 @@
 <Solution>
   <Folder Name="/src/">
     <Project Path="src/ThermoBook/ThermoBook.csproj" />
+    <Project Path="src/ThermoBook.Cli/ThermoBook.Cli.csproj" />
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/ThermoBook.Tests/ThermoBook.Tests.csproj" />

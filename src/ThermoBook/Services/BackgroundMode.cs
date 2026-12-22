@@ -12,6 +12,8 @@ internal enum BackgroundMenuItemKind
     Separator,
     Extend,
     Preset,
+    CustomTimer,
+    KeepScreenOn,
     Off,
 }
 
@@ -87,18 +89,52 @@ internal static class BackgroundMode
         return local.ToString("HH:mm", CultureInfo.InvariantCulture);
     }
 
+    /// <summary>
+    /// Converte um horário local 24h escolhido pelo usuário (ex.: 18:30) para o próximo instante UTC correspondente.
+    /// Se o horário já passou (ou é igual ao minuto atual) no dia local de <paramref name="nowUtc"/>, avança para o dia seguinte.
+    /// </summary>
+    public static DateTime ResolveClockTargetUtc(TimeOnly targetLocal, DateTime nowUtc, TimeZoneInfo? timeZone = null)
+    {
+        var tz = timeZone ?? TimeZoneInfo.Local;
+        var utcNow = ToUtc(nowUtc);
+        var localNow = TimeZoneInfo.ConvertTimeFromUtc(utcNow, tz);
+        var targetLocalDateTime = localNow.Date.Add(targetLocal.ToTimeSpan());
+        if (targetLocalDateTime <= localNow)
+            targetLocalDateTime = targetLocalDateTime.AddDays(1);
+        var unspecified = DateTime.SpecifyKind(targetLocalDateTime, DateTimeKind.Unspecified);
+        return TimeZoneInfo.ConvertTimeToUtc(unspecified, tz);
+    }
+
     /// <summary>Formata o tooltip dinâmico do botão de segundo plano com estado, horário local de término e dica do menu.</summary>
-    public static string FormatToolTip(bool isOn, DateTime? untilUtc, DateTime? nowUtc = null, TimeZoneInfo? timeZone = null)
+    public static string FormatToolTip(
+        bool isOn,
+        DateTime? untilUtc,
+        DateTime? nowUtc = null,
+        TimeZoneInfo? timeZone = null,
+        bool keepScreenOn = false,
+        bool isAutoProcessLease = false,
+        string? autoProcessName = null)
     {
         if (!isOn)
             return "Segundo plano desligado. Tampa fechada e inatividade não suspendem o PC quando ativo.\nClique para escolher a duração.";
+
+        string extras = FormatActiveExtras(keepScreenOn, isAutoProcessLease, autoProcessName);
         if (untilUtc is not { } until)
-            return "Segundo plano ligado (indefinido). Tampa fechada e inatividade não suspendem o PC.\nClique para abrir as opções ou desligar.";
+            return $"Segundo plano ligado ({(isAutoProcessLease ? FormatAutoLeaseLabel(autoProcessName) : "indefinido")}){extras}. Tampa fechada e inatividade não suspendem o PC.\nClique para abrir as opções ou desligar.";
         var rem = Remaining(until, nowUtc) ?? TimeSpan.Zero;
         string remText = FormatRemaining(rem);
         string restPrefix = remText is "1 min" or "< 1 min" ? "resta" : "restam";
         string endTime = FormatLocalEndTime(until, timeZone);
-        return $"Segundo plano ligado até {endTime} ({restPrefix} {remText}). Tampa fechada e inatividade não suspendem o PC.\nClique para estender, trocar ou desligar.";
+        return $"Segundo plano ligado até {endTime} ({restPrefix} {remText}){extras}. Tampa fechada e inatividade não suspendem o PC.\nClique para estender, trocar ou desligar.";
+    }
+
+    private static string FormatAutoLeaseLabel(string? processName) =>
+        string.IsNullOrWhiteSpace(processName) ? "automático" : $"automático: {processName}";
+
+    private static string FormatActiveExtras(bool keepScreenOn, bool isAutoProcessLease, string? autoProcessName)
+    {
+        if (!keepScreenOn) return "";
+        return " · tela ligada";
     }
 
     /// <summary>Monta a lista coerente de itens do menu de segundo plano para a bandeja e o painel rápido.</summary>
@@ -107,7 +143,12 @@ internal static class BackgroundMode
         DateTime? untilUtc,
         DateTime? nowUtc = null,
         bool includeOffWhenInactive = false,
-        TimeZoneInfo? timeZone = null)
+        TimeZoneInfo? timeZone = null,
+        bool keepScreenOn = false,
+        bool includeKeepScreenOn = false,
+        bool includeCustomTimer = false,
+        bool isAutoProcessLease = false,
+        string? autoProcessName = null)
     {
         var entries = new List<BackgroundMenuEntry>();
         if (!isOn)
@@ -119,19 +160,32 @@ internal static class BackgroundMode
             }
             foreach (var (label, duration) in Presets)
                 entries.Add(new BackgroundMenuEntry(BackgroundMenuItemKind.Preset, label, Enabled: true, Checked: false, Duration: duration));
+            if (includeCustomTimer)
+                entries.Add(new BackgroundMenuEntry(BackgroundMenuItemKind.CustomTimer, "Personalizado / Até horário...", Enabled: true, Checked: false));
+            if (includeKeepScreenOn)
+            {
+                entries.Add(new BackgroundMenuEntry(BackgroundMenuItemKind.Separator));
+                entries.Add(new BackgroundMenuEntry(BackgroundMenuItemKind.KeepScreenOn, "Manter tela ligada", Enabled: true, Checked: keepScreenOn));
+            }
             return entries;
         }
 
         bool isTimed = untilUtc is not null;
+        string screenSuffix = keepScreenOn ? " · tela ligada" : "";
         if (untilUtc is { } until)
         {
             var rem = Remaining(until, nowUtc) ?? TimeSpan.Zero;
-            string statusText = $"Ativo até {FormatLocalEndTime(until, timeZone)} ({FormatRemaining(rem)})";
+            string statusText = $"Ativo até {FormatLocalEndTime(until, timeZone)} ({FormatRemaining(rem)}){screenSuffix}";
+            entries.Add(new BackgroundMenuEntry(BackgroundMenuItemKind.Status, statusText, Enabled: false, Checked: true));
+        }
+        else if (isAutoProcessLease)
+        {
+            string statusText = $"Ativo · {FormatAutoLeaseLabel(autoProcessName)}{screenSuffix}";
             entries.Add(new BackgroundMenuEntry(BackgroundMenuItemKind.Status, statusText, Enabled: false, Checked: true));
         }
         else
         {
-            entries.Add(new BackgroundMenuEntry(BackgroundMenuItemKind.Status, "Ativo · Indefinido", Enabled: false, Checked: false));
+            entries.Add(new BackgroundMenuEntry(BackgroundMenuItemKind.Status, $"Ativo · Indefinido{screenSuffix}", Enabled: false, Checked: false));
         }
 
         entries.Add(new BackgroundMenuEntry(BackgroundMenuItemKind.Separator));
@@ -145,8 +199,16 @@ internal static class BackgroundMode
 
         foreach (var (label, duration) in Presets)
         {
-            bool isChecked = !isTimed && duration is null;
+            bool isChecked = !isTimed && !isAutoProcessLease && duration is null;
             entries.Add(new BackgroundMenuEntry(BackgroundMenuItemKind.Preset, label, Enabled: true, Checked: isChecked, Duration: duration));
+        }
+        if (includeCustomTimer)
+            entries.Add(new BackgroundMenuEntry(BackgroundMenuItemKind.CustomTimer, "Personalizado / Até horário...", Enabled: true, Checked: false));
+
+        if (includeKeepScreenOn)
+        {
+            entries.Add(new BackgroundMenuEntry(BackgroundMenuItemKind.Separator));
+            entries.Add(new BackgroundMenuEntry(BackgroundMenuItemKind.KeepScreenOn, "Manter tela ligada", Enabled: true, Checked: keepScreenOn));
         }
 
         entries.Add(new BackgroundMenuEntry(BackgroundMenuItemKind.Separator));

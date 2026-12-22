@@ -27,6 +27,7 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
     internal const int UpdateProgressMaxWidth = 420;
 
     internal readonly CheckBox Pill, ModeOsd, Startup, AutoCool, AutoOn, AutoRefreshRate, AutoClamshell, History, CheckUpdates, UpdateBeta;
+    internal readonly CheckBox ProgramKeepAwake, ProgramKeepScreenOn;
     internal readonly Label UpdateStatus, RefreshRateStatus, ClamshellStatus;
     internal readonly UpdateProgressBar UpdateProgress;
     internal readonly Button CheckNow, UpdateNow;
@@ -211,10 +212,21 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
         ProgramName.DropDown += (_, _) => FillRunning();
         ProgramName.TextChanged += (_, _) => SyncProgramButtons();
         ProgramName.KeyDown += (_, e) => { if (e.KeyCode == Keys.Enter) { AddProgram(); e.SuppressKeyPress = true; } };
-        ProgramMode = ModeBox(false);
+        ProgramMode = ModeBox(true);
         ProgramMode.AccessibleName = "Modo para o programa";
-        ProgramMode.SelectedIndex = 1; // Frio
+        Select(ProgramMode, "Frio", includeNone: true);
         ProgramMode.SelectedIndexChanged += (_, _) => SyncProgramButtons();
+        ProgramKeepAwake = Theme.Check("Manter acordado");
+        ProgramKeepAwake.Margin = new Padding(12, 4, 8, 3);
+        ProgramKeepScreenOn = Theme.Check("Manter tela ligada");
+        ProgramKeepScreenOn.Margin = new Padding(4, 4, 4, 3);
+        ProgramKeepScreenOn.Enabled = false;
+        ProgramKeepAwake.CheckedChanged += (_, _) =>
+        {
+            ProgramKeepScreenOn.Enabled = ProgramKeepAwake.Checked;
+            if (!ProgramKeepAwake.Checked) ProgramKeepScreenOn.Checked = false;
+            SyncProgramButtons();
+        };
         ProgramAdd = Theme.Button("Adicionar");
         ProgramAdd.Click += (_, _) => AddProgram();
         ProgramRemove = Theme.Button("Remover");
@@ -226,6 +238,7 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
         ProgramMoveDown.AccessibleName = "Descer prioridade do programa";
         ProgramMoveDown.Click += (_, _) => MoveProgram(1);
         AddWrapRow(ProgramName, Theme.Caption("→"), ProgramMode, ProgramAdd, ProgramRemove, ProgramMoveUp, ProgramMoveDown);
+        AddWrapRow(ProgramKeepAwake, ProgramKeepScreenOn);
         AddNote("Programa aberto vence tomada/bateria; o primeiro da lista vale. Escreva o nome do .exe ou abra a lista para escolher um processo aberto. Trocar o modo à mão vale até as regras pedirem outro.");
         AutoRefreshRate = Theme.Check("Trocar taxa da tela automaticamente (60 Hz na bateria, máxima na tomada)");
         AutoRefreshRate.CheckedChanged += (_, _) => Change(s => s with { AutoRefreshRate = AutoRefreshRate.Checked });
@@ -342,9 +355,9 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
             var allModes = PowerService.AllModes(s.CustomProfiles);
             SyncModeBox(OnBattery, includeNone: true, allModes, rules.OnBattery);
             SyncModeBox(OnAc, includeNone: true, allModes, rules.OnAc);
-            SyncModeBox(ProgramMode, includeNone: false, allModes, ProgramMode.SelectedItem as string ?? "Frio");
+            SyncModeBox(ProgramMode, includeNone: true, allModes, ProgramMode.SelectedItem as string ?? "Frio");
             Programs.Items.Clear();
-            foreach (var p in rules.Programs ?? []) Programs.Items.Add($"{p.Process} → {p.Mode}");
+            foreach (var p in rules.Programs ?? []) Programs.Items.Add(FormatProgramRule(p));
             AlertCelsius.Value = Math.Clamp((decimal)s.AlertCelsius, AlertCelsius.Minimum, AlertCelsius.Maximum);
             AlertSeconds.Value = Math.Clamp(s.AlertSeconds, AlertSeconds.Minimum, AlertSeconds.Maximum);
             foreach (var binding in _hotkeyBindings)
@@ -563,15 +576,15 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
         return box;
     }
 
-    private static void SyncModeBox(ComboBox box, bool includeNone, IReadOnlyList<PowerMode> modes, string? selectedMode)
+    private static void SyncModeBox(ComboBox box, bool includeNone, PowerMode[] modes, string? selectedMode)
     {
-        int expectedCount = modes.Count + (includeNone ? 1 : 0);
+        int expectedCount = modes.Length + (includeNone ? 1 : 0);
         bool sameItems = box.Items.Count == expectedCount
             && (!includeNone || Equals(box.Items[0], "(nenhum)"));
         if (sameItems)
         {
             int offset = includeNone ? 1 : 0;
-            for (int i = 0; i < modes.Count; i++)
+            for (int i = 0; i < modes.Length; i++)
             {
                 if (!string.Equals(box.Items[offset + i] as string, modes[i].Name, StringComparison.Ordinal))
                 {
@@ -623,11 +636,24 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
         }
     }
 
+    internal static string FormatProgramRule(ProgramRule rule)
+    {
+        bool hasMode = !string.IsNullOrWhiteSpace(rule.Mode);
+        if (!rule.KeepAwake)
+            return $"{rule.Process} → {rule.Mode}";
+
+        string awakeSuffix = rule.KeepScreenOn ? "manter acordado (tela ligada)" : "manter acordado";
+        return hasMode
+            ? $"{rule.Process} → {rule.Mode} · {awakeSuffix}"
+            : $"{rule.Process} → {awakeSuffix}";
+    }
+
     internal void SyncProgramButtons()
     {
         int index = Programs.SelectedIndex;
         int count = Programs.Items.Count;
-        ProgramAdd.Enabled = ProgramName.Text.Trim().Length > 0 && ProgramMode.SelectedItem is string;
+        bool hasMode = ProgramMode.SelectedIndex >= 0 && ModeOf(ProgramMode) is not null;
+        ProgramAdd.Enabled = ProgramName.Text.Trim().Length > 0 && (hasMode || ProgramKeepAwake.Checked);
         ProgramRemove.Enabled = index >= 0 && index < count;
         ProgramMoveUp.Enabled = index > 0 && index < count;
         ProgramMoveDown.Enabled = index >= 0 && index < count - 1;
@@ -636,12 +662,15 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
     internal void AddProgram()
     {
         string name = ProgramName.Text.Trim();
-        if (name.Length == 0 || ProgramMode.SelectedItem is not string mode) return;
+        string? mode = ProgramMode.SelectedIndex >= 0 ? ModeOf(ProgramMode) : null;
+        bool keepAwake = ProgramKeepAwake.Checked;
+        bool keepScreenOn = keepAwake && ProgramKeepScreenOn.Checked;
+        if (name.Length == 0 || (mode is null && !keepAwake)) return;
         ChangeRules(r =>
         {
             var list = new List<ProgramRule>(r.Programs ?? []);
             int existing = list.FindIndex(p => SameProcess(p.Process, name));
-            var updated = new ProgramRule(name, mode);
+            var updated = new ProgramRule(name, mode, keepAwake, keepScreenOn);
             if (existing >= 0)
             {
                 list[existing] = updated;
@@ -656,6 +685,8 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
             return r with { Programs = list };
         });
         ProgramName.Text = "";
+        ProgramKeepAwake.Checked = false;
+        ProgramKeepScreenOn.Checked = false;
         SyncProgramButtons();
     }
 

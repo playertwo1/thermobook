@@ -577,37 +577,37 @@ internal sealed partial class SensorService : IDisposable
 
         public List<T> Query<T>(string wql, Func<ManagementBaseObject, T> project)
         {
-            if (_disabled) return [];
-            try
+            List<T>? list = null;
+            if (!Execute(wql, obj =>
             {
-                using var searcher = new ManagementObjectSearcher(Connect(), new ObjectQuery(wql), CreateFastEnumerationOptions());
-                using var results = searcher.Get();
-                var list = new List<T>();
-                foreach (ManagementBaseObject obj in results)
-                {
-                    using (obj)
-                    {
-                        list.Add(project(obj));
-                    }
-                }
-                ClearError();
-                return list;
-            }
-            catch (ManagementException ex)
+                (list ??= []).Add(project(obj));
+                return true;
+            }))
             {
-                HandleManagementException(ex);
-                return []; // classe inexistente nesta máquina (ex.: VM sem contadores de GPU): só esse cartão fica sem leitura
-            }
-            catch (COMException)
-            {
-                RecordComError();
                 return [];
             }
+
+            return list ?? [];
         }
 
         public T? First<T>(string wql, Func<ManagementBaseObject, T> project) where T : struct
         {
-            if (_disabled) return null;
+            T? result = null;
+            if (!Execute(wql, obj =>
+            {
+                result = project(obj);
+                return false;
+            }))
+            {
+                return null;
+            }
+
+            return result;
+        }
+
+        private bool Execute(string wql, Func<ManagementBaseObject, bool> onRow)
+        {
+            if (_disabled) return false;
             try
             {
                 using var searcher = new ManagementObjectSearcher(Connect(), new ObjectQuery(wql), CreateFastEnumerationOptions());
@@ -616,22 +616,21 @@ internal sealed partial class SensorService : IDisposable
                 {
                     using (obj)
                     {
-                        ClearError();
-                        return project(obj);
+                        if (!onRow(obj)) break;
                     }
                 }
                 ClearError();
-                return null;
+                return true;
             }
             catch (ManagementException ex)
             {
                 HandleManagementException(ex);
-                return null;
+                return false; // classe inexistente nesta máquina (ex.: VM sem contadores de GPU): só esse cartão fica sem leitura
             }
             catch (COMException)
             {
                 RecordComError();
-                return null;
+                return false;
             }
         }
 
@@ -687,7 +686,7 @@ internal sealed partial class SensorService : IDisposable
         }
     }
 
-    private static double D(object? v) => v is null ? 0 : Convert.ToDouble(v);
+    private static double D(object? v) => v is null ? 0 : Convert.ToDouble(v, System.Globalization.CultureInfo.InvariantCulture);
 
     public void Dispose()
     {

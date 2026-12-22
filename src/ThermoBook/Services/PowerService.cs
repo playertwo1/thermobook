@@ -59,7 +59,7 @@ internal static partial class PowerService
 
     /// <summary>Descrição curta exibida em botões, menus e dicas de um perfil personalizado.</summary>
     public static string CustomDescription(uint turbo, uint cpuMax) =>
-        $"Perfil personalizado: turbo {TurboNames.GetValueOrDefault(turbo, turbo.ToString())}, CPU máx. {cpuMax}%.";
+        $"Perfil personalizado: turbo {TurboNames.GetValueOrDefault(turbo, turbo.ToString(System.Globalization.CultureInfo.InvariantCulture))}, CPU máx. {cpuMax}%.";
 
     /// <summary>Converte um perfil personalizado salvo em <see cref="PowerMode"/>.</summary>
     public static PowerMode ToPowerMode(CustomPowerProfile profile)
@@ -214,7 +214,11 @@ internal static partial class PowerService
 
     public static readonly Dictionary<uint, string> TurboNames = new()
     {
-        [0] = "desligado", [1] = "ligado", [2] = "agressivo", [3] = "eficiência", [4] = "eficiência agressiva",
+        [0] = "desligado",
+        [1] = "ligado",
+        [2] = "agressivo",
+        [3] = "eficiência",
+        [4] = "eficiência agressiva",
     };
 
     // Subgrupos

@@ -1,0 +1,242 @@
+using System.Diagnostics;
+using System.IO.Pipes;
+using System.Text;
+
+namespace ThermoBook.Services;
+
+/// <summary>
+/// Servidor de named pipe por usuário (<see cref="PipeOptions.CurrentUserOnly"/>) hospedado pelo <see cref="TrayApp"/>.
+/// Aceita conexões assíncronas da CLI complementar e despacha comandos sem expor ações elevadas (<c>--tarefa</c>).
+/// </summary>
+internal sealed class IpcCommandServer : IDisposable
+{
+    private readonly string _pipeName;
+    private readonly Func<IpcRequest, CancellationToken, Task<IpcResponse>> _handleRequest;
+    private readonly CancellationTokenSource _cts = new();
+    private readonly Task _listenTask;
+    private int _disposed;
+
+    public IpcCommandServer(
+        Func<IpcRequest, CancellationToken, Task<IpcResponse>> handleRequest,
+        string pipeName = IpcProtocol.DefaultPipeName)
+    {
+        _handleRequest = handleRequest;
+        _pipeName = pipeName;
+        _listenTask = Task.Run(() => ListenLoopAsync(_cts.Token));
+    }
+
+    private async Task ListenLoopAsync(CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested)
+        {
+            NamedPipeServerStream? server = null;
+            try
+            {
+                server = new NamedPipeServerStream(
+                    _pipeName,
+                    PipeDirection.InOut,
+                    NamedPipeServerStream.MaxAllowedServerInstances,
+                    PipeTransmissionMode.Byte,
+                    PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+
+                await server.WaitForConnectionAsync(ct).ConfigureAwait(false);
+                var connected = server;
+                server = null;
+                _ = Task.Run(() => HandleClientAsync(connected, ct), CancellationToken.None);
+            }
+            catch (OperationCanceledException)
+            {
+                server?.Dispose();
+                break;
+            }
+            catch (Exception ex)
+            {
+                server?.Dispose();
+                Debug.WriteLine(ex);
+                try { await Task.Delay(250, ct).ConfigureAwait(false); }
+                catch (OperationCanceledException) { break; }
+            }
+        }
+    }
+
+    private async Task HandleClientAsync(NamedPipeServerStream stream, CancellationToken ct)
+    {
+        await using (stream.ConfigureAwait(false))
+        {
+            IpcResponse response;
+            try
+            {
+                using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: false, bufferSize: 1024, leaveOpen: true);
+                string? line = await reader.ReadLineAsync(ct).ConfigureAwait(false);
+                if (string.IsNullOrWhiteSpace(line))
+                {
+                    response = new IpcResponse(false, IpcExitCodes.InvalidArguments, "Requisição IPC vazia.");
+                }
+                else
+                {
+                    var request = IpcProtocol.DeserializeRequest(line);
+                    if (request is null || string.IsNullOrWhiteSpace(request.Command))
+                    {
+                        response = new IpcResponse(false, IpcExitCodes.InvalidArguments, "Requisição IPC inválida.");
+                    }
+                    else
+                    {
+                        response = await _handleRequest(request, ct).ConfigureAwait(false);
+                    }
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                response = new IpcResponse(false, IpcExitCodes.Timeout, "ThermoBook está encerrando.");
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine(ex);
+                response = new IpcResponse(false, IpcExitCodes.CommandFailed, $"Erro ao processar comando: {ex.Message}");
+            }
+
+            try
+            {
+                using var writer = new StreamWriter(stream, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false), bufferSize: 1024, leaveOpen: true)
+                {
+                    AutoFlush = true,
+                };
+                await writer.WriteLineAsync(IpcProtocol.SerializeResponse(response)).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine(ex);
+            }
+        }
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            return;
+
+        _cts.Cancel();
+        try { _listenTask.Wait(TimeSpan.FromMilliseconds(500)); }
+        catch { }
+        _cts.Dispose();
+    }
+}
+
+/// <summary>Dependências de runtime injetadas para despachar comandos IPC de forma testável.</summary>
+internal sealed record IpcCommandHandlers(
+    Func<IpcStatusData> GetStatus,
+    Func<string[]> ListModes,
+    Func<string> GetMode,
+    Func<string, (bool Ok, string Message, string? AppliedMode)> SetMode,
+    Func<int?, bool, bool?, (bool Ok, string Message, IpcBackgroundData State)> BackgroundOn,
+    Func<int, (bool Ok, string Message, IpcBackgroundData State)> BackgroundExtend,
+    Func<(bool Ok, string Message, IpcBackgroundData State)> BackgroundOff,
+    Func<IpcBackgroundData> BackgroundStatus,
+    Func<IpcRefreshData?> GetRefresh,
+    Func<(bool Ok, string Message, IpcRefreshData? State)> ToggleRefresh,
+    Func<int, (bool Ok, string Message, IpcRefreshData? State)> SetRefresh,
+    Func<(bool Ok, string Message)> TurnOffDisplay);
+
+/// <summary>Roteia comandos IPC validados para os manipuladores do <see cref="TrayApp"/> sem expor tarefas elevadas.</summary>
+internal static class IpcCommandDispatcher
+{
+    public static IpcResponse Dispatch(IpcRequest request, IpcCommandHandlers h)
+    {
+        switch (request.Command.Trim().ToLowerInvariant())
+        {
+            case "status":
+                {
+                    var status = h.GetStatus();
+                    string bgText = FormatBackgroundSummary(status.Background);
+                    string refreshText = status.Refresh is { } r ? $"{r.CurrentHz} Hz" : "indisponível";
+                    string msg = $"Modo: {status.Mode} (turbo {status.Turbo}, limite {status.Limit}%)\nSegundo plano: {bgText}\nTaxa da tela: {refreshText}";
+                    return new IpcResponse(true, IpcExitCodes.Ok, msg, Status: status);
+                }
+            case "mode.list":
+                {
+                    var modes = h.ListModes();
+                    return new IpcResponse(true, IpcExitCodes.Ok, string.Join(Environment.NewLine, modes), Modes: modes);
+                }
+            case "mode.get":
+                {
+                    string mode = h.GetMode();
+                    return new IpcResponse(true, IpcExitCodes.Ok, mode, Mode: mode);
+                }
+            case "mode.set":
+                {
+                    if (string.IsNullOrWhiteSpace(request.Mode))
+                        return new IpcResponse(false, IpcExitCodes.InvalidArguments, "Informe o nome do modo.");
+                    var (ok, message, appliedMode) = h.SetMode(request.Mode);
+                    return new IpcResponse(ok, ok ? IpcExitCodes.Ok : IpcExitCodes.CommandFailed, message, Mode: appliedMode);
+                }
+            case "background.on":
+                {
+                    if (!request.Indefinite && (request.Minutes is null || request.Minutes <= 0))
+                        return new IpcResponse(false, IpcExitCodes.InvalidArguments, "Informe --minutes positivo ou --indefinite.");
+                    var (ok, message, state) = h.BackgroundOn(request.Minutes, request.Indefinite, request.KeepScreenOn);
+                    return new IpcResponse(ok, ok ? IpcExitCodes.Ok : IpcExitCodes.CommandFailed, message, Background: state);
+                }
+            case "background.extend":
+                {
+                    if (request.Minutes is not { } minutes || minutes <= 0)
+                        return new IpcResponse(false, IpcExitCodes.InvalidArguments, "Informe --minutes positivo.");
+                    var (ok, message, state) = h.BackgroundExtend(minutes);
+                    return new IpcResponse(ok, ok ? IpcExitCodes.Ok : IpcExitCodes.CommandFailed, message, Background: state);
+                }
+            case "background.off":
+                {
+                    var (ok, message, state) = h.BackgroundOff();
+                    return new IpcResponse(ok, ok ? IpcExitCodes.Ok : IpcExitCodes.CommandFailed, message, Background: state);
+                }
+            case "background.status":
+                {
+                    var state = h.BackgroundStatus();
+                    return new IpcResponse(true, IpcExitCodes.Ok, FormatBackgroundSummary(state), Background: state);
+                }
+            case "refresh.get":
+                {
+                    var info = h.GetRefresh();
+                    if (info is null)
+                        return new IpcResponse(false, IpcExitCodes.CommandFailed, "Não foi possível ler a taxa de atualização do monitor.");
+                    return new IpcResponse(true, IpcExitCodes.Ok, $"{info.CurrentHz} Hz", Refresh: info);
+                }
+            case "refresh.toggle":
+                {
+                    var (ok, message, state) = h.ToggleRefresh();
+                    return new IpcResponse(ok, ok ? IpcExitCodes.Ok : IpcExitCodes.CommandFailed, message, Refresh: state);
+                }
+            case "refresh.set":
+                {
+                    if (request.RefreshHz is not { } hz || hz <= 1)
+                        return new IpcResponse(false, IpcExitCodes.InvalidArguments, "Taxa de atualização inválida.");
+                    var (ok, message, state) = h.SetRefresh(hz);
+                    return new IpcResponse(ok, ok ? IpcExitCodes.Ok : IpcExitCodes.CommandFailed, message, Refresh: state);
+                }
+            case "display.off":
+                {
+                    var (ok, message) = h.TurnOffDisplay();
+                    return new IpcResponse(ok, ok ? IpcExitCodes.Ok : IpcExitCodes.CommandFailed, message);
+                }
+            default:
+                return new IpcResponse(false, IpcExitCodes.InvalidArguments, $"Comando IPC não suportado: '{request.Command}'.");
+        }
+    }
+
+    internal static string FormatBackgroundSummary(IpcBackgroundData bg)
+    {
+        if (!bg.Active)
+            return "desligado";
+
+        string screen = bg.KeepScreenOn ? " · tela ligada" : "";
+        if (bg.AutoLease)
+        {
+            string proc = string.IsNullOrWhiteSpace(bg.AutoProcess) ? "automático" : $"automático ({bg.AutoProcess})";
+            return $"ativo · {proc}{screen}";
+        }
+        if (bg.Indefinite || bg.UntilUtc is null)
+            return $"ativo · indefinido{screen}";
+
+        string rem = bg.RemainingMinutes is { } m ? $"{m} min restantes" : "ativo";
+        return $"ativo ({rem}){screen}";
+    }
+}

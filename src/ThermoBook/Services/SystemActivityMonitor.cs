@@ -206,16 +206,16 @@ internal sealed class SystemActivityMonitor : IDisposable
                 break;
 
             case PBT_POWERSETTINGCHANGE when settingGuid == PowerService.ActivePowerScheme:
-            {
-                // Só reage a troca de plano de verdade: o aviso também chega ao registrar e quando o próprio app reativa o plano (Commit), o que daria laço.
-                var plan = _getActivePlan();
-                if (plan != _plan)
                 {
-                    _plan = plan;
-                    _onPlanChanged();
+                    // Só reage a troca de plano de verdade: o aviso também chega ao registrar e quando o próprio app reativa o plano (Commit), o que daria laço.
+                    var plan = _getActivePlan();
+                    if (plan != _plan)
+                    {
+                        _plan = plan;
+                        _onPlanChanged();
+                    }
+                    break;
                 }
-                break;
-            }
 
             case PBT_POWERSETTINGCHANGE when settingGuid == PowerService.ConsoleDisplayState && uintData is { } state:
                 if (_policy.SetDisplayOff(SystemActivityPolicy.IsDisplayOffState(state), out var prevDisp, out var currDisp))
