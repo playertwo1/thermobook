@@ -1,7 +1,27 @@
+using System.Globalization;
+
 namespace ThermoBook.Services;
 
 /// <summary>Valores em tomada (AC) e bateria (DC).</summary>
 internal sealed record PairValue(uint Ac, uint Dc);
+
+/// <summary>Tipo de item exibido nos menus de modo segundo plano (bandeja e painel rápido).</summary>
+internal enum BackgroundMenuItemKind
+{
+    Status,
+    Separator,
+    Extend,
+    Preset,
+    Off,
+}
+
+/// <summary>Descrição imutável de um item de menu do modo segundo plano compartilhada entre bandeja e painel rápido.</summary>
+internal sealed record BackgroundMenuEntry(
+    BackgroundMenuItemKind Kind,
+    string Text = "",
+    bool Enabled = true,
+    bool Checked = false,
+    TimeSpan? Duration = null);
 
 /// <summary>
 /// Modo segundo plano: tampa fechada e inatividade não suspendem o PC. Guarda o que havia antes (por plano)
@@ -25,6 +45,12 @@ internal static class BackgroundMode
         ("1 hora", TimeSpan.FromHours(1)),
         ("2 horas", TimeSpan.FromHours(2)),
         ("Indefinido", null),
+    ];
+
+    public static readonly (string Label, TimeSpan Duration)[] Extensions =
+    [
+        ("+30 min", TimeSpan.FromMinutes(30)),
+        ("+1 hora", TimeSpan.FromHours(1)),
     ];
 
     public static bool IsOn(Settings s) => s.BackgroundPlans is { Count: > 0 };
@@ -54,7 +80,67 @@ internal static class BackgroundMode
         return minutes == 0 ? $"{hours}h" : $"{hours}h {minutes:00}m";
     }
 
-    private static DateTime ToUtc(DateTime dt) => dt.Kind switch
+    /// <summary>Formata o horário local de término no padrão 24h (ex.: "15:30").</summary>
+    public static string FormatLocalEndTime(DateTime untilUtc, TimeZoneInfo? timeZone = null)
+    {
+        var local = TimeZoneInfo.ConvertTimeFromUtc(ToUtc(untilUtc), timeZone ?? TimeZoneInfo.Local);
+        return local.ToString("HH:mm", CultureInfo.InvariantCulture);
+    }
+
+    /// <summary>Monta a lista coerente de itens do menu de segundo plano para a bandeja e o painel rápido.</summary>
+    public static IReadOnlyList<BackgroundMenuEntry> BuildMenuEntries(
+        bool isOn,
+        DateTime? untilUtc,
+        DateTime? nowUtc = null,
+        bool includeOffWhenInactive = false,
+        TimeZoneInfo? timeZone = null)
+    {
+        var entries = new List<BackgroundMenuEntry>();
+        if (!isOn)
+        {
+            if (includeOffWhenInactive)
+            {
+                entries.Add(new BackgroundMenuEntry(BackgroundMenuItemKind.Off, "Desligado", Enabled: true, Checked: true));
+                entries.Add(new BackgroundMenuEntry(BackgroundMenuItemKind.Separator));
+            }
+            foreach (var (label, duration) in Presets)
+                entries.Add(new BackgroundMenuEntry(BackgroundMenuItemKind.Preset, label, Enabled: true, Checked: false, Duration: duration));
+            return entries;
+        }
+
+        bool isTimed = untilUtc is not null;
+        if (untilUtc is { } until)
+        {
+            var rem = Remaining(until, nowUtc) ?? TimeSpan.Zero;
+            string statusText = $"Ativo até {FormatLocalEndTime(until, timeZone)} ({FormatRemaining(rem)})";
+            entries.Add(new BackgroundMenuEntry(BackgroundMenuItemKind.Status, statusText, Enabled: false, Checked: true));
+        }
+        else
+        {
+            entries.Add(new BackgroundMenuEntry(BackgroundMenuItemKind.Status, "Ativo · Indefinido", Enabled: false, Checked: false));
+        }
+
+        entries.Add(new BackgroundMenuEntry(BackgroundMenuItemKind.Separator));
+
+        if (isTimed)
+        {
+            foreach (var (label, extra) in Extensions)
+                entries.Add(new BackgroundMenuEntry(BackgroundMenuItemKind.Extend, label, Enabled: true, Checked: false, Duration: extra));
+            entries.Add(new BackgroundMenuEntry(BackgroundMenuItemKind.Separator));
+        }
+
+        foreach (var (label, duration) in Presets)
+        {
+            bool isChecked = !isTimed && duration is null;
+            entries.Add(new BackgroundMenuEntry(BackgroundMenuItemKind.Preset, label, Enabled: true, Checked: isChecked, Duration: duration));
+        }
+
+        entries.Add(new BackgroundMenuEntry(BackgroundMenuItemKind.Separator));
+        entries.Add(new BackgroundMenuEntry(BackgroundMenuItemKind.Off, "Desligar", Enabled: true, Checked: false));
+        return entries;
+    }
+
+    internal static DateTime ToUtc(DateTime dt) => dt.Kind switch
     {
         DateTimeKind.Utc => dt,
         DateTimeKind.Unspecified => DateTime.SpecifyKind(dt, DateTimeKind.Utc),
@@ -67,6 +153,20 @@ internal static class BackgroundMode
     {
         DateTime? untilUtc = duration is { } d ? ToUtc(nowUtc ?? DateTime.UtcNow) + d : null;
         return EnableUntil(s, plan, read, write, save, untilUtc, commit);
+    }
+
+    /// <summary>Estende o prazo ativo somando <paramref name="extra"/> ao prazo atual sem sobrescrever snapshots salvos.</summary>
+    public static Settings Extend(Settings s, Guid plan, ReadFn read, WriteFn write, Action<Settings> save,
+        TimeSpan extra, DateTime? nowUtc = null, Action? commit = null)
+    {
+        if (extra <= TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(extra), "A extensão precisa ser positiva.");
+
+        var now = ToUtc(nowUtc ?? DateTime.UtcNow);
+        DateTime baseUtc = IsOn(s) && s.BackgroundUntilUtc is { } currentUntil
+            ? (ToUtc(currentUntil) > now ? ToUtc(currentUntil) : now)
+            : now;
+        return EnableUntil(s, plan, read, write, save, baseUtc + extra, commit);
     }
 
     /// <summary>Liga ou reaplica no plano mantendo ou atualizando o prazo UTC informado sem sobrescrever snapshots existentes.</summary>
