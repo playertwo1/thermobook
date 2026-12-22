@@ -217,7 +217,6 @@ internal sealed class QuickPanel : FloatingForm
 
     internal Label ModeCaptionLabel => _modeCaption;
     internal Button ScreenButton => _screen;
-    internal Button FullPanelButton => _full;
 
     /// <summary>Formata o cabeçalho da seção de modos incluindo o atalho global ativo de alternância, quando houver.</summary>
     internal static string FormatModeCaption(PowerMode? current, bool auto, string? cycleModeShortcut)

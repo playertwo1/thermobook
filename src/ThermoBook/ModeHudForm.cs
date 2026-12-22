@@ -42,8 +42,6 @@ internal sealed class ModeHudForm : FloatingForm
         }
     }
 
-    internal PowerMode? CurrentMode => _mode;
-
     public ModeHudForm()
     {
         Text = "Modo de energia do ThermoBook";

@@ -832,13 +832,5 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
 
     internal void ClearHotkey() => ClearHotkeyBinding(_displayHotkey);
 
-    internal void ClearCycleModeHotkey() => ClearHotkeyBinding(_cycleModeHotkey);
-
-    internal void ClearQuickPanelHotkey() => ClearHotkeyBinding(_quickPanelHotkey);
-
     internal void ResetHotkey() => ResetHotkeyBinding(_displayHotkey);
-
-    internal void ResetCycleModeHotkey() => ResetHotkeyBinding(_cycleModeHotkey);
-
-    internal void ResetQuickPanelHotkey() => ResetHotkeyBinding(_quickPanelHotkey);
 }

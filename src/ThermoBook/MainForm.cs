@@ -144,9 +144,7 @@ internal sealed class MainForm : Form
     internal Control TempGraph => _temp.GraphControl;
     internal Control CpuCard => _cpu;
     internal Control CpuGraph => _cpu.GraphControl;
-    internal Control DiskCard => _disk;
     internal Control DiskGraph => _disk.GraphControl;
-    internal Control BatteryCard => _bat;
     internal Control BatteryGraph => _bat.GraphControl;
     internal DayViewState DayState { get; private set; } = DayViewState.Idle;
     internal bool BannerVisible => _monitorBanner.Visible;
