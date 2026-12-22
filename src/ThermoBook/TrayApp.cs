@@ -189,7 +189,8 @@ internal sealed class TrayApp : ApplicationContext
             turnOffDisplay: DisplayService.TurnOff,
             saveCustomProfile: SaveCustomProfile,
             deleteCustomProfile: DeleteCustomProfile,
-            extendBackground: extra => ExtendBackground(extra));
+            extendBackground: extra => ExtendBackground(extra),
+            getCustomProfileAutoImpact: name => PowerService.GetCustomProfileAutoImpact(_settings, name));
         _panel.MonitorVisibilityChanged += SyncSensorPolling;
         _history.WriteStatusChanged += OnHistoryWriteStatusChanged;
         _ = _panel.Handle; // cria a janela (escondida) para o BeginInvoke do sinal de outra instância
