@@ -87,6 +87,20 @@ internal static class BackgroundMode
         return local.ToString("HH:mm", CultureInfo.InvariantCulture);
     }
 
+    /// <summary>Formata o tooltip dinâmico do botão de segundo plano com estado, horário local de término e dica do menu.</summary>
+    public static string FormatToolTip(bool isOn, DateTime? untilUtc, DateTime? nowUtc = null, TimeZoneInfo? timeZone = null)
+    {
+        if (!isOn)
+            return "Segundo plano desligado. Tampa fechada e inatividade não suspendem o PC quando ativo.\nClique para escolher a duração.";
+        if (untilUtc is not { } until)
+            return "Segundo plano ligado (indefinido). Tampa fechada e inatividade não suspendem o PC.\nClique para abrir as opções ou desligar.";
+        var rem = Remaining(until, nowUtc) ?? TimeSpan.Zero;
+        string remText = FormatRemaining(rem);
+        string restPrefix = remText is "1 min" or "< 1 min" ? "resta" : "restam";
+        string endTime = FormatLocalEndTime(until, timeZone);
+        return $"Segundo plano ligado até {endTime} ({restPrefix} {remText}). Tampa fechada e inatividade não suspendem o PC.\nClique para estender, trocar ou desligar.";
+    }
+
     /// <summary>Monta a lista coerente de itens do menu de segundo plano para a bandeja e o painel rápido.</summary>
     public static IReadOnlyList<BackgroundMenuEntry> BuildMenuEntries(
         bool isOn,

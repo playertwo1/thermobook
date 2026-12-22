@@ -353,23 +353,13 @@ internal sealed class QuickPanel : FloatingForm
     }
 
     /// <summary>Formata o tooltip dinâmico do botão de segundo plano com estado, horário local de término e dica do menu.</summary>
-    internal static string FormatBackgroundToolTip(bool background, DateTime? backgroundUntilUtc, DateTime? nowUtc = null, TimeZoneInfo? timeZone = null)
-    {
-        if (!background)
-            return "Segundo plano desligado. Tampa fechada e inatividade não suspendem o PC quando ativo.\nClique para escolher a duração.";
-        if (backgroundUntilUtc is not { } until)
-            return "Segundo plano ligado (indefinido). Tampa fechada e inatividade não suspendem o PC.\nClique para abrir as opções ou desligar.";
-        var rem = BackgroundMode.Remaining(until, nowUtc) ?? TimeSpan.Zero;
-        string remText = BackgroundMode.FormatRemaining(rem);
-        string restPrefix = remText is "1 min" or "< 1 min" ? "resta" : "restam";
-        string endTime = BackgroundMode.FormatLocalEndTime(until, timeZone);
-        return $"Segundo plano ligado até {endTime} ({restPrefix} {remText}). Tampa fechada e inatividade não suspendem o PC.\nClique para estender, trocar ou desligar.";
-    }
+    internal static string FormatBackgroundToolTip(bool background, DateTime? backgroundUntilUtc, DateTime? nowUtc = null, TimeZoneInfo? timeZone = null) =>
+        BackgroundMode.FormatToolTip(background, backgroundUntilUtc, nowUtc, timeZone);
 
     private void UpdateBackgroundToolTip(bool background, DateTime? backgroundUntilUtc, DateTime? nowUtc)
     {
         if (_backgroundMenu is null) return;
-        string tip = FormatBackgroundToolTip(background, backgroundUntilUtc, nowUtc);
+        string tip = BackgroundMode.FormatToolTip(background, backgroundUntilUtc, nowUtc);
         _tip.SetToolTip(_background, tip);
         _background.AccessibleDescription = tip.Replace('\n', ' ');
     }

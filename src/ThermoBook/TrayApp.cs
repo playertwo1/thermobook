@@ -177,7 +177,8 @@ internal sealed class TrayApp : ApplicationContext
             disableBackground: () => SetBackground(enable: false),
             turnOffDisplay: DisplayService.TurnOff,
             saveCustomProfile: SaveCustomProfile,
-            deleteCustomProfile: DeleteCustomProfile);
+            deleteCustomProfile: DeleteCustomProfile,
+            extendBackground: extra => ExtendBackground(extra));
         _panel.MonitorVisibilityChanged += SyncSensorPolling;
         _history.WriteStatusChanged += OnHistoryWriteStatusChanged;
         _ = _panel.Handle; // cria a janela (escondida) para o BeginInvoke do sinal de outra instância
