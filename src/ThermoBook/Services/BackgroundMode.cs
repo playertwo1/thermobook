@@ -188,7 +188,7 @@ internal static class BackgroundMode
     {
         var previous = s;
         DateTime? normalizedUntil = untilUtc is { } u ? ToUtc(u) : null;
-        var plans = new Dictionary<string, Dictionary<string, PairValue>>(s.BackgroundPlans ?? []);
+        var plans = new Dictionary<string, Dictionary<string, PairValue>>(s.BackgroundPlans ?? [], StringComparer.OrdinalIgnoreCase);
         string key = plan.ToString();
         bool capturedNewPlan = !plans.ContainsKey(key);
         bool changed = false;
@@ -197,7 +197,7 @@ internal static class BackgroundMode
         {
             var snap = new Dictionary<string, PairValue>();
             foreach (var (k, sub, setting) in Items)
-                if (read(plan, sub, setting) is { } v) snap[k] = new PairValue(v.Ac, v.Dc);
+                if (ResolveOriginalPair(previous, plan, key, k, sub, setting, read) is { } pair) snap[k] = pair;
             plans[key] = snap;
             planSnapshot = snap;
             s = s with { BackgroundPlans = plans, BackgroundUntilUtc = normalizedUntil };
@@ -234,13 +234,17 @@ internal static class BackgroundMode
             bool restored = true;
             if (capturedNewPlan)
             {
+                bool clamshellOwnsPlan = TryGetClamshellOriginalAc(previous, key, out _);
                 for (int i = attempted.Count - 1; i >= 0; i--)
                 {
                     var item = attempted[i];
                     var original = planSnapshot[item.Key];
+                    uint rollbackAc = item.Key == "lid" && clamshellOwnsPlan
+                        ? ClamshellMode.LidActionDoNothing
+                        : original.Ac;
                     try
                     {
-                        if (!write(plan, item.Sub, item.Setting, original.Ac, original.Dc))
+                        if (!write(plan, item.Sub, item.Setting, rollbackAc, original.Dc))
                             restored = false;
                     }
                     catch
@@ -274,5 +278,34 @@ internal static class BackgroundMode
         s = s with { BackgroundPlans = null, BackgroundUntilUtc = null };
         save(s);
         return s;
+    }
+
+    /// <summary>
+    /// Se o modo tampa fechada automático já estiver ativo neste plano, usa o valor AC original salvo em
+    /// <see cref="Settings.ClamshellPlans"/> combinado com o valor DC atual para não capturar 0 como original.
+    /// </summary>
+    private static PairValue? ResolveOriginalPair(Settings s, Guid plan, string planKey, string itemKey, Guid sub, Guid setting, ReadFn read)
+    {
+        if (read(plan, sub, setting) is not { } v) return null;
+        if (itemKey == "lid" && TryGetClamshellOriginalAc(s, planKey, out var clamshellAc))
+            return new PairValue(clamshellAc, v.Dc);
+        return new PairValue(v.Ac, v.Dc);
+    }
+
+    private static bool TryGetClamshellOriginalAc(Settings s, string planKey, out uint originalAc)
+    {
+        if (s.ClamshellPlans is not null)
+        {
+            foreach (var (clamshellKey, ac) in s.ClamshellPlans)
+            {
+                if (string.Equals(clamshellKey, planKey, StringComparison.OrdinalIgnoreCase))
+                {
+                    originalAc = ac;
+                    return true;
+                }
+            }
+        }
+        originalAc = default;
+        return false;
     }
 }

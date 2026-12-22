@@ -303,6 +303,7 @@ public class ClamshellModeTests
         };
         Settings current = new(AutoClamshell: true);
         var now = new DateTime(2026, 12, 21, 12, 0, 0, DateTimeKind.Utc);
+        int undockCommits = 0;
 
         // 1. Docado: ClamshellMode ativa (altera apenas AC da tampa; DC continua 1).
         var docked = ClamshellMode.Reconcile(
@@ -310,6 +311,7 @@ public class ClamshellModeTests
             readAc: (p, _, set) => power[(p, set)].Ac,
             writeAc: (p, _, set, ac) => { power[(p, set)] = (ac, power[(p, set)].Dc); return true; },
             save: s => current = s);
+        Assert.Equal(ClamshellTransition.Activated, docked.Transition);
         Assert.Equal((0u, 1u), power[(PlanA, PowerService.LidAction)]);
         Assert.Equal(1u, current.ClamshellPlans![PlanA.ToString()]);
 
@@ -324,18 +326,296 @@ public class ClamshellModeTests
         Assert.True(BackgroundMode.IsOn(current));
         Assert.Equal(now.AddHours(1), current.BackgroundUntilUtc);
         Assert.Equal(1u, current.ClamshellPlans![PlanA.ToString()]); // snapshot do clamshell intacto
+        Assert.Equal(new PairValue(1, 1), current.BackgroundPlans![PlanA.ToString()]["lid"]); // AC original preservado (não 0)
+        Assert.Equal((0u, 0u), power[(PlanA, PowerService.LidAction)]);
 
-        // 3. Usuário desdoca antes do timer de 1 hora acabar: BackgroundMode e timer seguem intactos.
+        // 3. Usuário desdoca antes do timer de 1 hora acabar: BackgroundMode, timer e AC=0 seguem intactos.
         var undocked = ClamshellMode.Reconcile(
             current, onAc: false, hasExternalDisplay: false, PlanA,
             readAc: (p, _, set) => power[(p, set)].Ac,
             writeAc: (p, _, set, ac) => { power[(p, set)] = (ac, power[(p, set)].Dc); return true; },
-            save: s => current = s);
+            save: s => current = s,
+            commit: () => undockCommits++);
         Assert.Equal(ClamshellTransition.Deactivated, undocked.Transition);
         Assert.Null(current.ClamshellPlans);
+        Assert.Equal(0, undockCommits);
         Assert.True(BackgroundMode.IsOn(current));
         Assert.Equal(now.AddHours(1), current.BackgroundUntilUtc);
-        Assert.Equal(0u, power[(PlanA, PowerService.LidAction)].Dc); // DC do BackgroundMode não foi alterado
+        Assert.Equal((0u, 0u), power[(PlanA, PowerService.LidAction)]); // AC e DC do BackgroundMode intactos
+
+        // 4. Quando o BackgroundMode desliga depois, restaura exatamente (1, 1).
+        current = BackgroundMode.Disable(
+            current,
+            write: (p, _, set, ac, dc) => { power[(p, set)] = (ac, dc); return true; },
+            save: s => current = s);
+        Assert.False(BackgroundMode.IsOn(current));
+        Assert.Equal((1u, 1u), power[(PlanA, PowerService.LidAction)]);
+    }
+
+    [Theory]
+    [InlineData(true, true)]   // Clamshell -> Background -> Clamshell off -> Background off
+    [InlineData(true, false)]  // Clamshell -> Background -> Background off -> Clamshell off
+    [InlineData(false, true)]  // Background -> Clamshell -> Clamshell off -> Background off
+    [InlineData(false, false)] // Background -> Clamshell -> Background off -> Clamshell off
+    public void Sobreposicao_ClamshellMode_e_BackgroundMode_preserva_AC_original_em_todas_as_ordens(
+        bool clamshellFirst, bool clamshellOffFirst)
+    {
+        var power = new Dictionary<(Guid Plan, Guid Setting), (uint Ac, uint Dc)>
+        {
+            [(PlanA, PowerService.LidAction)] = (2, 1), // AC=Hibernar, DC=Suspender
+            [(PlanA, PowerService.StandbyIdle)] = (900, 300),
+            [(PlanA, PowerService.HibernateIdle)] = (3600, 1800),
+        };
+        Settings current = new(AutoClamshell: true);
+
+        (uint Ac, uint Dc)? Read(Guid p, Guid _, Guid set) => power[(p, set)];
+        bool Write(Guid p, Guid _, Guid set, uint ac, uint dc) { power[(p, set)] = (ac, dc); return true; }
+        uint? ReadAc(Guid p, Guid _, Guid set) => power[(p, set)].Ac;
+        bool WriteAc(Guid p, Guid _, Guid set, uint ac) { power[(p, set)] = (ac, power[(p, set)].Dc); return true; }
+
+        if (clamshellFirst)
+        {
+            var docked = ClamshellMode.Reconcile(current, onAc: true, hasExternalDisplay: true, PlanA, ReadAc, WriteAc, s => current = s);
+            Assert.Equal(ClamshellTransition.Activated, docked.Transition);
+            Assert.Equal((0u, 1u), power[(PlanA, PowerService.LidAction)]);
+
+            current = BackgroundMode.Enable(current, PlanA, Read, Write, s => current = s);
+        }
+        else
+        {
+            current = BackgroundMode.Enable(current, PlanA, Read, Write, s => current = s);
+            Assert.Equal((0u, 0u), power[(PlanA, PowerService.LidAction)]);
+
+            var docked = ClamshellMode.Reconcile(current, onAc: true, hasExternalDisplay: true, PlanA, ReadAc, WriteAc, s => current = s);
+            Assert.Equal(ClamshellTransition.Activated, docked.Transition);
+        }
+
+        Assert.Equal((0u, 0u), power[(PlanA, PowerService.LidAction)]);
+        Assert.Equal(2u, current.ClamshellPlans![PlanA.ToString()]);
+        Assert.Equal(new PairValue(2, 1), current.BackgroundPlans![PlanA.ToString()]["lid"]);
+
+        if (clamshellOffFirst)
+        {
+            int commits = 0;
+            var undocked = ClamshellMode.Reconcile(current, onAc: false, hasExternalDisplay: false, PlanA, ReadAc, WriteAc, s => current = s, commit: () => commits++);
+            Assert.Equal(ClamshellTransition.Deactivated, undocked.Transition);
+            Assert.Equal(0, commits);
+            Assert.Null(current.ClamshellPlans);
+            Assert.Equal((0u, 0u), power[(PlanA, PowerService.LidAction)]); // BackgroundMode segue intacto
+
+            current = BackgroundMode.Disable(current, Write, s => current = s);
+        }
+        else
+        {
+            current = BackgroundMode.Disable(current, Write, s => current = s);
+            // Assim como TrayApp.DisableBackground, reaplica clamshell enquanto continua docado.
+            ClamshellMode.Reconcile(current, onAc: true, hasExternalDisplay: true, PlanA, ReadAc, WriteAc, s => current = s, reapply: true);
+            Assert.Equal((0u, 1u), power[(PlanA, PowerService.LidAction)]);
+            Assert.Equal(2u, current.ClamshellPlans![PlanA.ToString()]);
+
+            var undocked = ClamshellMode.Reconcile(current, onAc: false, hasExternalDisplay: false, PlanA, ReadAc, WriteAc, s => current = s);
+            Assert.Equal(ClamshellTransition.Deactivated, undocked.Transition);
+        }
+
+        Assert.Null(current.ClamshellPlans);
+        Assert.Null(current.BackgroundPlans);
+        Assert.Equal((2u, 1u), power[(PlanA, PowerService.LidAction)]);
+    }
+
+    [Fact]
+    public void ClamshellMode_troca_de_plano_docado_nao_sobrescreve_plano_sob_BackgroundMode()
+    {
+        var power = new Dictionary<(Guid Plan, Guid Setting), (uint Ac, uint Dc)>
+        {
+            [(PlanA, PowerService.LidAction)] = (1, 1),
+            [(PlanA, PowerService.StandbyIdle)] = (900, 300),
+            [(PlanA, PowerService.HibernateIdle)] = (0, 0),
+            [(PlanB, PowerService.LidAction)] = (3, 2),
+        };
+        Settings current = new(AutoClamshell: true);
+
+        (uint Ac, uint Dc)? Read(Guid p, Guid _, Guid set) => power[(p, set)];
+        bool Write(Guid p, Guid _, Guid set, uint ac, uint dc) { power[(p, set)] = (ac, dc); return true; }
+        uint? ReadAc(Guid p, Guid _, Guid set) => power[(p, set)].Ac;
+        bool WriteAc(Guid p, Guid _, Guid set, uint ac) { power[(p, set)] = (ac, power[(p, set)].Dc); return true; }
+
+        // Docado no PlanA com Clamshell + BackgroundMode ativos.
+        ClamshellMode.Reconcile(current, onAc: true, hasExternalDisplay: true, PlanA, ReadAc, WriteAc, s => current = s);
+        current = BackgroundMode.Enable(current, PlanA, Read, Write, s => current = s);
+        Assert.Equal((0u, 0u), power[(PlanA, PowerService.LidAction)]);
+
+        // Troca para PlanB enquanto docado: PlanA continua em (0, 0) por estar no BackgroundPlans; PlanB vai para AC=0.
+        var switched = ClamshellMode.Reconcile(current, onAc: true, hasExternalDisplay: true, PlanB, ReadAc, WriteAc, s => current = s);
+        Assert.Equal(ClamshellTransition.None, switched.Transition);
+        Assert.Equal((0u, 0u), power[(PlanA, PowerService.LidAction)]);
+        Assert.Equal((0u, 2u), power[(PlanB, PowerService.LidAction)]);
+        Assert.Single(current.ClamshellPlans!);
+        Assert.Equal(3u, current.ClamshellPlans![PlanB.ToString()]);
+
+        // Desdoca: restaura PlanB para AC=3 sem tocar no PlanA.
+        int undockCommits = 0;
+        var undocked = ClamshellMode.Reconcile(current, onAc: false, hasExternalDisplay: false, PlanB, ReadAc, WriteAc, s => current = s, commit: () => undockCommits++);
+        Assert.Equal(ClamshellTransition.Deactivated, undocked.Transition);
+        Assert.Equal(1, undockCommits);
+        Assert.Equal((0u, 0u), power[(PlanA, PowerService.LidAction)]);
+        Assert.Equal((3u, 2u), power[(PlanB, PowerService.LidAction)]);
+
+        // Desliga BackgroundMode: restaura PlanA para (1, 1).
+        current = BackgroundMode.Disable(current, Write, s => current = s);
+        Assert.Equal((1u, 1u), power[(PlanA, PowerService.LidAction)]);
+        Assert.Equal((3u, 2u), power[(PlanB, PowerService.LidAction)]);
+    }
+
+    [Fact]
+    public void Saida_e_recuperacao_na_inicializacao_preservam_BackgroundMode_e_valor_AC_original()
+    {
+        var power = new Dictionary<(Guid Plan, Guid Setting), (uint Ac, uint Dc)>
+        {
+            [(PlanA, PowerService.LidAction)] = (1, 2),
+            [(PlanA, PowerService.StandbyIdle)] = (900, 300),
+            [(PlanA, PowerService.HibernateIdle)] = (0, 0),
+        };
+        Settings current = new(AutoClamshell: true);
+
+        (uint Ac, uint Dc)? Read(Guid p, Guid _, Guid set) => power[(p, set)];
+        bool Write(Guid p, Guid _, Guid set, uint ac, uint dc) { power[(p, set)] = (ac, dc); return true; }
+        uint? ReadAc(Guid p, Guid _, Guid set) => power[(p, set)].Ac;
+        bool WriteAc(Guid p, Guid _, Guid set, uint ac) { power[(p, set)] = (ac, power[(p, set)].Dc); return true; }
+
+        // Docado com ambos ativos.
+        ClamshellMode.Reconcile(current, onAc: true, hasExternalDisplay: true, PlanA, ReadAc, WriteAc, s => current = s);
+        current = BackgroundMode.Enable(current, PlanA, Read, Write, s => current = s);
+
+        // Saída do app (RestoreClamshellOnExit): desativa Clamshell sem desfazer AC=0 do BackgroundMode.
+        int exitCommits = 0;
+        var onExit = ClamshellMode.Deactivate(current, WriteAc, s => current = s, commit: () => exitCommits++);
+        Assert.Equal(ClamshellTransition.Deactivated, onExit.Transition);
+        Assert.Equal(0, exitCommits);
+        Assert.Null(current.ClamshellPlans);
+        Assert.True(BackgroundMode.IsOn(current));
+        Assert.Equal((0u, 0u), power[(PlanA, PowerService.LidAction)]);
+
+        // Reinicialização ainda docado (TrayApp reaplica Background e concilia Clamshell):
+        current = BackgroundMode.EnableUntil(current, PlanA, Read, Write, s => current = s, current.BackgroundUntilUtc);
+        var restartedDocked = ClamshellMode.Reconcile(current, onAc: true, hasExternalDisplay: true, PlanA, ReadAc, WriteAc, s => current = s, reapply: true);
+        Assert.Equal(ClamshellTransition.Activated, restartedDocked.Transition);
+        Assert.Equal(1u, current.ClamshellPlans![PlanA.ToString()]);
+        Assert.Equal((0u, 0u), power[(PlanA, PowerService.LidAction)]);
+
+        // Queda abrupta e reinicialização fora do dock com snapshots residuais de ambos os modos:
+        int recoveryCommits = 0;
+        var restartedUndocked = ClamshellMode.Reconcile(current, onAc: false, hasExternalDisplay: false, PlanA, ReadAc, WriteAc, s => current = s, commit: () => recoveryCommits++, reapply: true);
+        Assert.Equal(ClamshellTransition.Deactivated, restartedUndocked.Transition);
+        Assert.Equal(0, recoveryCommits);
+        Assert.Null(current.ClamshellPlans);
+        Assert.True(BackgroundMode.IsOn(current));
+        Assert.Equal((0u, 0u), power[(PlanA, PowerService.LidAction)]);
+
+        // Ao desligar o BackgroundMode, restaura (1, 2).
+        current = BackgroundMode.Disable(current, Write, s => current = s);
+        Assert.Equal((1u, 2u), power[(PlanA, PowerService.LidAction)]);
+    }
+
+    [Fact]
+    public void Comparacao_de_chaves_GUID_entre_ClamshellPlans_e_BackgroundPlans_ignora_maiusculas_e_minusculas()
+    {
+        var plan = Guid.Parse("abcdef11-1111-1111-1111-111111111111");
+        string upperKey = plan.ToString().ToUpperInvariant();
+        var power = new Dictionary<(Guid Plan, Guid Setting), (uint Ac, uint Dc)>
+        {
+            [(plan, PowerService.LidAction)] = (0, 2), // AC já está em 0 pelo ClamshellMode
+            [(plan, PowerService.StandbyIdle)] = (900, 300),
+            [(plan, PowerService.HibernateIdle)] = (0, 0),
+        };
+
+        // Simula JSON desserializado com chave GUID em maiúsculas em ClamshellPlans.
+        Settings current = new(
+            AutoClamshell: true,
+            ClamshellPlans: new Dictionary<string, uint> { [upperKey] = 3 });
+
+        current = BackgroundMode.Enable(
+            current, plan,
+            read: (p, _, set) => power[(p, set)],
+            write: (p, _, set, ac, dc) => { power[(p, set)] = (ac, dc); return true; },
+            save: s => current = s);
+
+        Assert.Equal(new PairValue(3, 2), current.BackgroundPlans![plan.ToString()]["lid"]);
+
+        // Simula JSON desserializado com chave GUID em maiúsculas em BackgroundPlans ao desativar ClamshellMode.
+        var deserialized = current with
+        {
+            BackgroundPlans = new Dictionary<string, Dictionary<string, PairValue>>
+            {
+                [upperKey] = current.BackgroundPlans![plan.ToString()],
+            },
+        };
+        int commits = 0;
+        var deactivated = ClamshellMode.Deactivate(
+            deserialized,
+            writeAc: (p, _, set, ac) => { power[(p, set)] = (ac, power[(p, set)].Dc); return true; },
+            save: s => current = s,
+            commit: () => commits++);
+
+        Assert.Equal(ClamshellTransition.Deactivated, deactivated.Transition);
+        Assert.Equal(0, commits);
+        Assert.Equal((0u, 0u), power[(plan, PowerService.LidAction)]);
+    }
+
+    [Fact]
+    public void Rollback_de_BackgroundMode_e_ClamshellMode_nao_sobrescreve_o_outro_modo_ativo()
+    {
+        var power = new Dictionary<(Guid Plan, Guid Setting), (uint Ac, uint Dc)>
+        {
+            [(PlanA, PowerService.LidAction)] = (1, 2),
+            [(PlanA, PowerService.StandbyIdle)] = (900, 300),
+            [(PlanA, PowerService.HibernateIdle)] = (3600, 1800),
+        };
+
+        // Caso 1: Clamshell ativo; BackgroundMode.Enable falha após gravar "lid" -> rollback mantém AC=0 e restaura DC=2.
+        Settings withClamshell = new(AutoClamshell: true);
+        ClamshellMode.Reconcile(
+            withClamshell, onAc: true, hasExternalDisplay: true, PlanA,
+            readAc: (p, _, set) => power[(p, set)].Ac,
+            writeAc: (p, _, set, ac) => { power[(p, set)] = (ac, power[(p, set)].Dc); return true; },
+            save: s => withClamshell = s);
+        Assert.Equal((0u, 2u), power[(PlanA, PowerService.LidAction)]);
+
+        Assert.Throws<InvalidOperationException>(() => BackgroundMode.Enable(
+            withClamshell, PlanA,
+            read: (p, _, set) => power[(p, set)],
+            write: (p, _, set, ac, dc) =>
+            {
+                if (set == PowerService.StandbyIdle && ac == 0 && dc == 0)
+                    throw new InvalidOperationException("falha simulada");
+                power[(p, set)] = (ac, dc);
+                return true;
+            },
+            save: s => withClamshell = s));
+
+        Assert.Equal((0u, 2u), power[(PlanA, PowerService.LidAction)]);
+        Assert.False(BackgroundMode.IsOn(withClamshell));
+        Assert.True(ClamshellMode.IsActive(withClamshell));
+
+        // Caso 2: BackgroundMode ativo; ClamshellMode.Activate falha no commit -> rollback não restaura AC=1.
+        power[(PlanA, PowerService.LidAction)] = (1, 2);
+        Settings withBackground = new(AutoClamshell: true);
+        withBackground = BackgroundMode.Enable(
+            withBackground, PlanA,
+            read: (p, _, set) => power[(p, set)],
+            write: (p, _, set, ac, dc) => { power[(p, set)] = (ac, dc); return true; },
+            save: s => withBackground = s);
+        Assert.Equal((0u, 0u), power[(PlanA, PowerService.LidAction)]);
+
+        Assert.Throws<InvalidOperationException>(() => ClamshellMode.Reconcile(
+            withBackground, onAc: true, hasExternalDisplay: true, PlanA,
+            readAc: (p, _, set) => power[(p, set)].Ac,
+            writeAc: (p, _, set, ac) => { power[(p, set)] = (ac, power[(p, set)].Dc); return true; },
+            save: s => withBackground = s,
+            commit: () => throw new InvalidOperationException("falha simulada no commit")));
+
+        Assert.Equal((0u, 0u), power[(PlanA, PowerService.LidAction)]);
+        Assert.True(BackgroundMode.IsOn(withBackground));
+        Assert.False(ClamshellMode.IsActive(withBackground));
     }
 
     [Fact]

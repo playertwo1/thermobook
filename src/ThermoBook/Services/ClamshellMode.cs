@@ -104,7 +104,7 @@ internal static class ClamshellMode
                 nextPlans[activeKey] = originalAc;
                 continue;
             }
-            if (Guid.TryParse(key, out var otherPlan))
+            if (Guid.TryParse(key, out var otherPlan) && !IsLidOwnedByBackground(s, key))
             {
                 writeAc(otherPlan, PowerService.SubButtons, PowerService.LidAction, originalAc);
                 restoredOtherPlan = true;
@@ -118,10 +118,10 @@ internal static class ClamshellMode
             uint? resolvedOriginal = ResolveOriginalAcLid(s, activePlan, activeKey, readAc);
             if (resolvedOriginal is not { } original)
             {
-                // Hardware/plano sem configuração de tampa: limpa planos antigos restaurados (se houver) sem ativar.
-                if (restoredOtherPlan)
+                // Hardware/plano sem configuração de tampa: limpa planos antigos (se houver) sem ativar.
+                if (wasActive || restoredOtherPlan)
                 {
-                    commit?.Invoke();
+                    if (restoredOtherPlan) commit?.Invoke();
                     var cleaned = s with { ClamshellPlans = null };
                     save(cleaned);
                     return new ClamshellResult(cleaned, wasActive ? ClamshellTransition.Deactivated : ClamshellTransition.None);
@@ -158,7 +158,7 @@ internal static class ClamshellMode
         catch
         {
             bool rolledBack = true;
-            if (wroteActive && capturedNewPlan)
+            if (wroteActive && capturedNewPlan && !IsLidOwnedByBackground(previous, activeKey))
             {
                 try
                 {
@@ -182,8 +182,9 @@ internal static class ClamshellMode
     }
 
     /// <summary>
-    /// Desativa o modo tampa fechada: restaura o valor AC salvo de todos os planos em <see cref="Settings.ClamshellPlans"/>,
-    /// aplica o plano e só então limpa o snapshot (mantendo <see cref="Settings.BackgroundPlans"/> intacto).
+    /// Desativa o modo tampa fechada: restaura o valor AC salvo dos planos em <see cref="Settings.ClamshellPlans"/>
+    /// que não estejam sob controle de <see cref="Settings.BackgroundPlans"/>, aplica o plano se houve escrita
+    /// e só então limpa o snapshot (mantendo <see cref="Settings.BackgroundPlans"/> intacto).
     /// </summary>
     public static ClamshellResult Deactivate(
         Settings s,
@@ -194,12 +195,16 @@ internal static class ClamshellMode
         if (!IsActive(s))
             return new ClamshellResult(s, ClamshellTransition.None);
 
+        bool wroteAny = false;
         foreach (var (key, originalAc) in s.ClamshellPlans!)
         {
             if (!Guid.TryParse(key, out var plan)) continue;
-            writeAc(plan, PowerService.SubButtons, PowerService.LidAction, originalAc);
+            if (IsLidOwnedByBackground(s, key)) continue;
+            if (writeAc(plan, PowerService.SubButtons, PowerService.LidAction, originalAc))
+                wroteAny = true;
         }
-        commit?.Invoke();
+        if (wroteAny)
+            commit?.Invoke();
 
         var updated = s with { ClamshellPlans = null };
         save(updated);
@@ -223,17 +228,29 @@ internal static class ClamshellMode
     /// Se o modo segundo plano manual já estiver ativo neste plano, usa o valor AC original guardado lá
     /// para não capturar 0 como se fosse a preferência do usuário.
     /// </summary>
-    private static uint? ResolveOriginalAcLid(Settings s, Guid plan, string planKey, ReadAcFn readAc)
+    private static uint? ResolveOriginalAcLid(Settings s, Guid plan, string planKey, ReadAcFn readAc) =>
+        TryGetBackgroundLid(s, planKey, out var pair)
+            ? pair.Ac
+            : readAc(plan, PowerService.SubButtons, PowerService.LidAction);
+
+    private static bool IsLidOwnedByBackground(Settings s, string planKey) =>
+        TryGetBackgroundLid(s, planKey, out _);
+
+    private static bool TryGetBackgroundLid(Settings s, string planKey, out PairValue pair)
     {
         if (s.BackgroundPlans is not null)
         {
             foreach (var (bgKey, snap) in s.BackgroundPlans)
             {
                 if (string.Equals(bgKey, planKey, StringComparison.OrdinalIgnoreCase)
-                    && snap.TryGetValue("lid", out var pair))
-                    return pair.Ac;
+                    && snap.TryGetValue("lid", out var found))
+                {
+                    pair = found;
+                    return true;
+                }
             }
         }
-        return readAc(plan, PowerService.SubButtons, PowerService.LidAction);
+        pair = default!;
+        return false;
     }
 }
