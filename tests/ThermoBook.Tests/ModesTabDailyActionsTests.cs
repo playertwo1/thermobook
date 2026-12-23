@@ -229,4 +229,69 @@ public class ModesTabDailyActionsTests
         Assert.True(form.ModesStatusFlow.MaximumSize.Width > 0);
         Assert.True(form.ModesActionsFlow.MaximumSize.Width > 0);
     }
+
+    [Fact]
+    public void MainForm_RefreshBackgroundCountdown_evita_reaplicar_tooltip_e_reconstruir_menu_no_mesmo_minuto()
+    {
+        using var form = new MainForm(_ => { }, (_, _) => { }, openFan: null, new Panel(), new Panel(), _ => []);
+        form.Show();
+        form.ShowTab(PanelTab.Modes);
+
+        var t0 = new DateTime(2026, 12, 21, 16, 0, 0, DateTimeKind.Utc);
+        var until = t0.AddMinutes(45);
+        var frio = PowerService.ModeByName("Frio")!;
+        form.ShowPower(frio.Turbo, frio.CpuMax, frio, syncControls: true, auto: false, background: true, backgroundUntilUtc: until, nowUtc: t0);
+
+        int tipUpdatesAfterEnable = form.BackgroundToolTipUpdateCount;
+        int menuBuildsAfterEnable = form.BackgroundMenuBuildCount;
+        string expectedEnd = BackgroundMode.FormatLocalEndTime(until);
+
+        // 59 ticks no mesmo minuto (44m59s até 44m01s -> todos formatam como "45 min").
+        for (int sec = 1; sec < 60; sec++)
+            form.RefreshBackgroundCountdown(t0.AddSeconds(sec));
+
+        Assert.Equal(tipUpdatesAfterEnable, form.BackgroundToolTipUpdateCount);
+        Assert.Equal(menuBuildsAfterEnable, form.BackgroundMenuBuildCount);
+        Assert.Equal("Modo segundo plano: 45 min", form.BackgroundButton.Text);
+        Assert.Contains("45 min", form.GetToolTip(form.BackgroundButton));
+        Assert.Contains("45 min", form.BackgroundButton.AccessibleDescription);
+        var statusItem = Assert.IsType<ToolStripMenuItem>(form.BackgroundMenu.Items[0]);
+        Assert.Equal($"Ativo até {expectedEnd} (45 min)", statusItem.Text);
+
+        // Virada de minuto: 45 min -> 44 min atualiza tooltip e texto do menu sem reconstruir o layout.
+        form.RefreshBackgroundCountdown(t0.AddMinutes(1));
+        Assert.Equal(tipUpdatesAfterEnable + 1, form.BackgroundToolTipUpdateCount);
+        Assert.Equal(menuBuildsAfterEnable, form.BackgroundMenuBuildCount);
+        Assert.Contains("44 min", form.GetToolTip(form.BackgroundButton));
+        Assert.Contains("44 min", form.BackgroundButton.AccessibleDescription);
+        Assert.Equal($"Ativo até {expectedEnd} (44 min)", statusItem.Text);
+
+        // Transições de limite: 1 min -> < 1 min -> 0 min.
+        form.RefreshBackgroundCountdown(until.AddMinutes(-1));
+        Assert.Equal(tipUpdatesAfterEnable + 2, form.BackgroundToolTipUpdateCount);
+        Assert.Contains("resta 1 min", form.GetToolTip(form.BackgroundButton));
+        Assert.Equal($"Ativo até {expectedEnd} (1 min)", statusItem.Text);
+
+        form.RefreshBackgroundCountdown(until.AddSeconds(-30));
+        Assert.Equal(tipUpdatesAfterEnable + 3, form.BackgroundToolTipUpdateCount);
+        Assert.Contains("resta < 1 min", form.GetToolTip(form.BackgroundButton));
+        Assert.Equal($"Ativo até {expectedEnd} (< 1 min)", statusItem.Text);
+
+        form.RefreshBackgroundCountdown(until);
+        Assert.Equal(tipUpdatesAfterEnable + 4, form.BackgroundToolTipUpdateCount);
+        Assert.Equal(menuBuildsAfterEnable, form.BackgroundMenuBuildCount);
+        Assert.Contains("0 min", form.GetToolTip(form.BackgroundButton));
+        Assert.Equal($"Ativo até {expectedEnd} (0 min)", statusItem.Text);
+
+        // Mudança de estado (temporizado -> indefinido -> desligado) atualiza tooltip e reconstrói menu.
+        form.ShowPower(frio.Turbo, frio.CpuMax, frio, syncControls: false, auto: false, background: true, backgroundUntilUtc: null, nowUtc: until);
+        Assert.Equal(tipUpdatesAfterEnable + 5, form.BackgroundToolTipUpdateCount);
+        Assert.Equal(menuBuildsAfterEnable + 1, form.BackgroundMenuBuildCount);
+        Assert.Contains("indefinido", form.GetToolTip(form.BackgroundButton), StringComparison.OrdinalIgnoreCase);
+
+        form.ShowPower(frio.Turbo, frio.CpuMax, frio, syncControls: false, auto: false, background: false, backgroundUntilUtc: null, nowUtc: until);
+        Assert.Equal(tipUpdatesAfterEnable + 6, form.BackgroundToolTipUpdateCount);
+        Assert.Equal(menuBuildsAfterEnable + 2, form.BackgroundMenuBuildCount);
+        Assert.Contains("desligado", form.GetToolTip(form.BackgroundButton), StringComparison.OrdinalIgnoreCase);
+    }
 }

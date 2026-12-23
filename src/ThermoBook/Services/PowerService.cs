@@ -9,6 +9,12 @@ internal sealed record PowerMode(string Name, string Description, Guid Overlay,
     uint CpuMinAc, uint CpuMinDc, uint CpuMax, uint Turbo, uint Epp, uint CoresMinAc, uint CoresMinDc, uint DiskIdleSeconds,
     bool IsCustom = false);
 
+/// <summary>Regras do modo automático que referenciam um perfil personalizado.</summary>
+internal sealed record CustomProfileAutoImpact(bool OnBattery, bool OnAc, IReadOnlyList<string> Programs)
+{
+    public bool HasAny => OnBattery || OnAc || Programs.Count > 0;
+}
+
 /// <summary>
 /// Lê e grava configurações do plano de energia ativo (tomada e bateria) e aplica o catálogo de modos,
 /// pela mesma API que o powercfg usa. Não precisa de administrador.
@@ -59,7 +65,7 @@ internal static partial class PowerService
 
     /// <summary>Descrição curta exibida em botões, menus e dicas de um perfil personalizado.</summary>
     public static string CustomDescription(uint turbo, uint cpuMax) =>
-        $"Perfil personalizado: turbo {TurboNames.GetValueOrDefault(turbo, turbo.ToString())}, CPU máx. {cpuMax}%.";
+        $"Perfil personalizado: turbo {TurboNames.GetValueOrDefault(turbo, turbo.ToString(System.Globalization.CultureInfo.InvariantCulture))}, CPU máx. {cpuMax}%.";
 
     /// <summary>Converte um perfil personalizado salvo em <see cref="PowerMode"/>.</summary>
     public static PowerMode ToPowerMode(CustomPowerProfile profile)
@@ -163,6 +169,47 @@ internal static partial class PowerService
         return (nextSettings, ToPowerMode(updated), null);
     }
 
+    /// <summary>Lista as regras do modo automático (<see cref="Settings.Auto"/>) que referenciam o perfil informado.</summary>
+    public static CustomProfileAutoImpact GetCustomProfileAutoImpact(Settings? settings, string? name)
+    {
+        if (settings?.Auto is not { } auto || string.IsNullOrWhiteSpace(name))
+            return new CustomProfileAutoImpact(false, false, []);
+
+        string trimmed = name.Trim();
+        bool onBattery = string.Equals(auto.OnBattery, trimmed, StringComparison.OrdinalIgnoreCase);
+        bool onAc = string.Equals(auto.OnAc, trimmed, StringComparison.OrdinalIgnoreCase);
+        List<string> programs = [];
+        if (auto.Programs is not null)
+        {
+            foreach (var rule in auto.Programs)
+            {
+                if (rule is not null && string.Equals(rule.Mode, trimmed, StringComparison.OrdinalIgnoreCase))
+                {
+                    string process = string.IsNullOrWhiteSpace(rule.Process) ? "(programa)" : rule.Process.Trim();
+                    programs.Add(process);
+                }
+            }
+        }
+        return new CustomProfileAutoImpact(onBattery, onAc, programs);
+    }
+
+    /// <summary>Formata a mensagem de confirmação para exclusão de um perfil personalizado, listando regras do modo automático afetadas.</summary>
+    public static string FormatDeleteCustomProfileConfirmation(string name, CustomProfileAutoImpact impact)
+    {
+        string trimmed = string.IsNullOrWhiteSpace(name) ? "" : name.Trim();
+        if (!impact.HasAny)
+            return $"Excluir o perfil personalizado \"{trimmed}\"?";
+
+        List<string> affected = [];
+        if (impact.OnBattery) affected.Add("Na bateria");
+        if (impact.OnAc) affected.Add("Na tomada");
+        foreach (var program in impact.Programs)
+            affected.Add($"Programa: {program}");
+
+        string rulesList = string.Join("\n", affected.Select(item => $"• {item}"));
+        return $"Excluir o perfil personalizado \"{trimmed}\"?\n\nEste perfil está em uso nas seguintes regras do modo automático, que serão limpas ou removidas:\n{rulesList}";
+    }
+
     /// <summary>Remove um perfil personalizado de <see cref="Settings"/> e limpa referências em <see cref="Settings.Profile"/> e <see cref="Settings.Auto"/>.</summary>
     public static (Settings Settings, bool Removed) DeleteCustomProfile(Settings settings, string? name)
     {
@@ -214,7 +261,11 @@ internal static partial class PowerService
 
     public static readonly Dictionary<uint, string> TurboNames = new()
     {
-        [0] = "desligado", [1] = "ligado", [2] = "agressivo", [3] = "eficiência", [4] = "eficiência agressiva",
+        [0] = "desligado",
+        [1] = "ligado",
+        [2] = "agressivo",
+        [3] = "eficiência",
+        [4] = "eficiência agressiva",
     };
 
     // Subgrupos

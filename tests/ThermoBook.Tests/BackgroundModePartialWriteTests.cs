@@ -16,7 +16,9 @@ public class BackgroundModePartialWriteTests
         var hibernate = PowerService.HibernateIdle;
         var valores = new Dictionary<Guid, (uint Ac, uint Dc)>
         {
-            [lid] = (1, 2), [standby] = (900, 300), [hibernate] = (3600, 1800),
+            [lid] = (1, 2),
+            [standby] = (900, 300),
+            [hibernate] = (3600, 1800),
         };
         var salvos = new List<Settings>();
         var erroDc = new InvalidOperationException("falha na escrita em bateria");

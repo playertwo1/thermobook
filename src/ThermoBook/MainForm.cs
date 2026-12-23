@@ -36,6 +36,14 @@ internal sealed class MainForm : Form
     private const int HistoryLength = 60; // um ponto por segundo: o último minuto
     private const int LimitLabelLogicalWidth = 48;
     private const int LimitLabelLogicalHeight = 23;
+    private const int CustomSelectLogicalMinWidth = 130;
+    private const int CustomSelectLogicalMaxWidth = 220;
+    private const int CustomSelectLogicalHeight = 34;
+    private const int CustomEditLogicalWidth = 72;
+    private const int CustomDeleteLogicalWidth = 76;
+    private const int CustomActionLogicalHeight = 30;
+
+    internal readonly record struct CustomProfileRow(PowerMode Mode, Button SelectButton, Label DescriptionLabel, Button EditButton, Button DeleteButton);
 
     internal readonly record struct BatteryReading(bool HasBattery, double Percent, bool Plugged, bool Charging, int SecondsLeft)
     {
@@ -61,11 +69,15 @@ internal sealed class MainForm : Form
     private readonly Action<PowerMode> _applyMode;
     private readonly Func<string, uint, uint, string?, string?>? _saveCustomProfile;
     private readonly Action<string>? _deleteCustomProfile;
+    private readonly Func<string, CustomProfileAutoImpact>? _getCustomProfileAutoImpact;
+    private readonly Func<string, bool> _confirm;
     private readonly Card _temp = new("Temperatura", Theme.TempOk, 30, 100), _cpu = new("Processador", Theme.Cpu), _gpu = new("GPU", Theme.Gpu),
         _ram = new("Memória RAM", Theme.Ram), _disk = new("Disco (SSD)", Theme.Disk), _bat = new("Bateria", Theme.Fg);
     private readonly Dictionary<PowerMode, Button> _profileButtons = [];
     private readonly Dictionary<PowerMode, Button> _customProfileButtons = [];
     private readonly List<Label> _customDescriptions = [];
+    private readonly List<CustomProfileRow> _customRows = [];
+    private int? _scaledDpi;
     private readonly Label _customHeader;
     private readonly TableLayoutPanel _customTable;
     private readonly ComboBox _turbo;
@@ -84,6 +96,9 @@ internal sealed class MainForm : Form
     private readonly FlowLayoutPanel _modesStatusFlow, _modesActionsFlow;
     private bool _backgroundActive;
     private DateTime? _backgroundUntilUtc;
+    private bool _backgroundKeepScreenOn;
+    private bool _backgroundAutoLease;
+    private string? _backgroundAutoProcess;
     private string? _editingCustomProfileName;
     private PowerMode? _lastShownMode;
     private readonly Button[] _tabButtons = new Button[TabNames.Length];
@@ -114,17 +129,24 @@ internal sealed class MainForm : Form
     private DateTime _latestAt;
     private string? _sensorError;
     private string? _lastStatusToolTip;
+    private string? _lastBackgroundToolTip;
     private bool _dirty;
     private bool _lastBatteryAvailable;
     private FormWindowState _lastWindowState = FormWindowState.Normal;
     private bool _wasMonitorVisible;
+    private bool _wasSettingsVisible;
 
     public PanelTab Tab { get; private set; }
 
     internal bool IsMonitorVisible => Visible && WindowState != FormWindowState.Minimized && Tab == PanelTab.Monitor;
 
+    internal bool IsSettingsVisible => Visible && WindowState != FormWindowState.Minimized && Tab == PanelTab.Settings;
+
     /// <summary>Disparado quando <see cref="IsMonitorVisible"/> muda (troca de aba, exibir/ocultar ou minimizar/restaurar).</summary>
     internal event Action? MonitorVisibilityChanged;
+
+    /// <summary>Disparado quando <see cref="IsSettingsVisible"/> muda (troca de aba, exibir/ocultar ou minimizar/restaurar).</summary>
+    internal event Action? SettingsVisibilityChanged;
 
     internal int MinCardHistoryCount => Math.Min(Math.Min(_temp.HistoryCount, _cpu.HistoryCount),
         Math.Min(Math.Min(_gpu.HistoryCount, _ram.HistoryCount),
@@ -149,6 +171,8 @@ internal sealed class MainForm : Form
     internal Color StatusColor => _status.ForeColor;
     internal string? StatusToolTip => _tip.GetToolTip(_status);
     internal int StatusToolTipUpdateCount { get; private set; }
+    internal int BackgroundToolTipUpdateCount { get; private set; }
+    internal int BackgroundMenuBuildCount => _backgroundMenuItems.MenuBuildCount;
     internal Size LimitLabelSize => _limitLabel.Size;
     internal Font LimitLabelFont => _limitLabel.Font;
     internal string CurrentPowerText => _current.Text;
@@ -172,6 +196,9 @@ internal sealed class MainForm : Form
     internal Button SaveProfileButton => _saveProfile;
     internal string CustomProfileStatusText => _customProfileStatus.Text;
     internal IReadOnlyDictionary<PowerMode, Button> CustomProfileButtons => _customProfileButtons;
+    internal IReadOnlyList<CustomProfileRow> CustomProfileRows => _customRows;
+    internal TableLayoutPanel CustomProfilesTable => _customTable;
+    private int EffectiveDpi => Math.Max(96, _scaledDpi ?? DeviceDpi);
     internal int TotalGraphSummaryFormats => _temp.SummaryFormatCount + _cpu.SummaryFormatCount +
         _gpu.SummaryFormatCount + _ram.SummaryFormatCount + _disk.SummaryFormatCount + _bat.SummaryFormatCount;
     internal int TotalGraphInvalidations => _temp.GraphInvalidationCount + _cpu.GraphInvalidationCount +
@@ -355,11 +382,18 @@ internal sealed class MainForm : Form
         Action<TimeSpan?>? enableBackground = null, Action? disableBackground = null, Action? turnOffDisplay = null,
         Func<string, uint, uint, string?, string?>? saveCustomProfile = null,
         Action<string>? deleteCustomProfile = null,
-        Action<TimeSpan>? extendBackground = null)
+        Action<TimeSpan>? extendBackground = null,
+        Action? customBackground = null,
+        Action? toggleKeepScreenOn = null,
+        Func<string, CustomProfileAutoImpact>? getCustomProfileAutoImpact = null,
+        Func<string, bool>? confirm = null)
     {
         _applyMode = applyMode;
         _saveCustomProfile = saveCustomProfile;
         _deleteCustomProfile = deleteCustomProfile;
+        _getCustomProfileAutoImpact = getCustomProfileAutoImpact;
+        _confirm = confirm ?? (text => MessageBox.Show(this, text, "ThermoBook", MessageBoxButtons.OKCancel,
+            MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) == DialogResult.OK);
         if (readHistoryResult is not null)
         {
             _readHistory = readHistoryResult;
@@ -483,7 +517,9 @@ internal sealed class MainForm : Form
             duration => enableBackground?.Invoke(duration),
             extendBackground ?? (extra => enableBackground?.Invoke(extra)),
             () => disableBackground?.Invoke(),
-            includeOffWhenInactive: false);
+            includeOffWhenInactive: false,
+            onCustomTimer: customBackground,
+            onToggleKeepScreenOn: toggleKeepScreenOn);
         _backgroundMenuItems.Sync(isOn: false, untilUtc: null);
 
         _backgroundButton = Theme.Button("Modo segundo plano");
@@ -492,7 +528,7 @@ internal sealed class MainForm : Form
         UpdateBackgroundToolTip(background: false, backgroundUntilUtc: null, nowUtc: null);
         _backgroundButton.Click += (_, _) =>
         {
-            _backgroundMenuItems.Sync(_backgroundActive, _backgroundUntilUtc);
+            _backgroundMenuItems.Sync(_backgroundActive, _backgroundUntilUtc, keepScreenOn: _backgroundKeepScreenOn, isAutoProcessLease: _backgroundAutoLease, autoProcessName: _backgroundAutoProcess);
             _backgroundMenu.Show(_backgroundButton, new Point(0, _backgroundButton.Height));
         };
 
@@ -530,8 +566,11 @@ internal sealed class MainForm : Form
         modes.Controls.Add(advancedNote);
         _turbo = new ComboBox
         {
-            DropDownStyle = ComboBoxStyle.DropDownList, BackColor = CardBg, ForeColor = Fg,
-            Width = 190, Margin = new Padding(4, 8, 14, 0),
+            DropDownStyle = ComboBoxStyle.DropDownList,
+            BackColor = CardBg,
+            ForeColor = Fg,
+            Width = 190,
+            Margin = new Padding(4, 8, 14, 0),
             AccessibleName = "Turbo Boost",
         };
         // Tema escuro nativo só nos controles que precisam: o modo escuro global do WinForms apaga as cores das bordas dos perfis.
@@ -539,12 +578,20 @@ internal sealed class MainForm : Form
         foreach (var t in TurboOrder)
         {
             string name = PowerService.TurboNames[t];
-            _turbo.Items.Add(char.ToUpper(name[0]) + name[1..]);
+            _turbo.Items.Add(char.ToUpper(name[0], System.Globalization.CultureInfo.CurrentCulture) + name[1..]);
         }
         _limit = new TrackBar
         {
-            Minimum = 50, Maximum = 100, SmallChange = 5, LargeChange = 10, TickFrequency = 10,
-            AutoSize = false, Width = 200, Height = 34, BackColor = Bg, Margin = new Padding(4, 6, 0, 0),
+            Minimum = 50,
+            Maximum = 100,
+            SmallChange = 5,
+            LargeChange = 10,
+            TickFrequency = 10,
+            AutoSize = false,
+            Width = 200,
+            Height = 34,
+            BackColor = Bg,
+            Margin = new Padding(4, 6, 0, 0),
             AccessibleName = "Limite da CPU em porcentagem",
         };
         _limitLabel = Lbl("100%", Fg);
@@ -646,7 +693,17 @@ internal sealed class MainForm : Form
             int innerW = Math.Max(120, viewportW - modes.Padding.Horizontal);
             int statusMaxW = Math.Max(120, innerW - statusContainer.Margin.Horizontal);
             int actionsMaxW = Math.Max(120, innerW - actionsContainer.Margin.Horizontal);
-            int customDescMaxW = Math.Max(120, descMaxW - 180);
+            int customDescMaxW = descMaxW;
+            if (_customRows.Count > 0)
+            {
+                int selectColW = _customRows.Max(r => r.SelectButton.Width + r.SelectButton.Margin.Horizontal);
+                int customDescMarginH = _customRows.Max(r => r.DescriptionLabel.Margin.Horizontal);
+                int editColW = _customRows.Max(r => r.EditButton.Width + r.EditButton.Margin.Horizontal);
+                int deleteColW = _customRows.Max(r => r.DeleteButton.Width + r.DeleteButton.Margin.Horizontal);
+                customDescMaxW = ComputeCustomDescriptionMaxWidth(
+                    viewportW, modes.Padding.Horizontal, _customTable.Margin.Horizontal,
+                    selectColW, customDescMarginH, editColW, deleteColW);
+            }
 
             modes.SuspendLayout();
             foreach (var desc in modeDescriptions) desc.MaximumSize = new Size(descMaxW, 0);
@@ -668,8 +725,14 @@ internal sealed class MainForm : Form
 
         _status = new Label
         {
-            Dock = DockStyle.Bottom, AutoSize = true, AutoEllipsis = true, Padding = new Padding(12, 4, 12, 4),
-            TextAlign = ContentAlignment.MiddleLeft, BackColor = Bg, ForeColor = Dim, Text = "Coletando dados...",
+            Dock = DockStyle.Bottom,
+            AutoSize = true,
+            AutoEllipsis = true,
+            Padding = new Padding(12, 4, 12, 4),
+            TextAlign = ContentAlignment.MiddleLeft,
+            BackColor = Bg,
+            ForeColor = Dim,
+            Text = "Coletando dados...",
         };
 
         var nav = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, Padding = new Padding(12, 8, 12, 4), BackColor = Bg };
@@ -784,6 +847,7 @@ internal sealed class MainForm : Form
         ActiveControl = _tabButtons[(int)tab]; // o anel de foco acompanha a aba, mesmo quando ela é aberta pelo painel rápido
         if (tab == PanelTab.Monitor) RefreshMonitor();
         NotifyMonitorVisibilityChanged();
+        NotifySettingsVisibilityChanged();
     }
 
     private void NotifyMonitorVisibilityChanged()
@@ -792,6 +856,14 @@ internal sealed class MainForm : Form
         if (now == _wasMonitorVisible) return;
         _wasMonitorVisible = now;
         MonitorVisibilityChanged?.Invoke();
+    }
+
+    private void NotifySettingsVisibilityChanged()
+    {
+        bool now = IsSettingsVisible;
+        if (now == _wasSettingsVisible) return;
+        _wasSettingsVisible = now;
+        SettingsVisibilityChanged?.Invoke();
     }
 
     /// <summary>Calcula o índice da aba seguinte para as setas, Home e End na faixa de abas.</summary>
@@ -852,6 +924,7 @@ internal sealed class MainForm : Form
         float factor = Theme.DpiFontSet.ScaleFactor(oldDpi, newDpi);
         if (factor == 1f) return;
 
+        _scaledDpi = newDpi;
         _fonts.Rescale(oldDpi, newDpi);
 
         var prevBold = _bold;
@@ -870,6 +943,7 @@ internal sealed class MainForm : Form
                 scalable.RescaleDpi(oldDpi, newDpi);
 
         UpdateLimitLabelSize(newDpi);
+        RescaleCustomProfileRows(newDpi);
         _updateModesWrap(true);
     }
 
@@ -900,6 +974,7 @@ internal sealed class MainForm : Form
         base.OnVisibleChanged(e);
         if (Visible) RefreshMonitor();
         NotifyMonitorVisibilityChanged();
+        NotifySettingsVisibilityChanged();
     }
 
     protected override void OnResize(EventArgs e)
@@ -910,6 +985,7 @@ internal sealed class MainForm : Form
             RefreshMonitor();
         _lastWindowState = state;
         NotifyMonitorVisibilityChanged();
+        NotifySettingsVisibilityChanged();
     }
 
     /// <summary>Acrescenta uma leitura aos cartões. Com o painel escondido, minimizado ou fora da aba Monitor, guarda só o histórico numérico.</summary>
@@ -1182,43 +1258,74 @@ internal sealed class MainForm : Form
     }
 
     /// <summary>Formata o rótulo do botão de modo segundo plano na aba Modos.</summary>
-    internal static string FormatBackgroundButtonText(bool background, DateTime? backgroundUntilUtc, DateTime? nowUtc = null)
+    internal static string FormatBackgroundButtonText(
+        bool background,
+        DateTime? backgroundUntilUtc,
+        DateTime? nowUtc = null,
+        bool keepScreenOn = false,
+        bool isAutoProcessLease = false)
     {
         if (!background) return "Modo segundo plano";
-        if (backgroundUntilUtc is not { } until) return "Modo segundo plano: ligado";
+        string suffix = keepScreenOn ? " · tela ligada" : "";
+        if (backgroundUntilUtc is not { } until)
+            return isAutoProcessLease ? $"Modo segundo plano: automático{suffix}" : $"Modo segundo plano: ligado{suffix}";
         var rem = BackgroundMode.Remaining(until, nowUtc) ?? TimeSpan.Zero;
-        return $"Modo segundo plano: {BackgroundMode.FormatRemaining(rem)}";
+        return $"Modo segundo plano: {BackgroundMode.FormatRemaining(rem)}{suffix}";
     }
 
     /// <summary>Formata o indicador de estado do modo segundo plano na barra de status da aba Modos.</summary>
-    internal static string FormatBackgroundBadgeText(bool background, DateTime? backgroundUntilUtc, DateTime? nowUtc = null)
+    internal static string FormatBackgroundBadgeText(
+        bool background,
+        DateTime? backgroundUntilUtc,
+        DateTime? nowUtc = null,
+        bool keepScreenOn = false,
+        bool isAutoProcessLease = false,
+        string? autoProcessName = null)
     {
         if (!background) return "";
-        if (backgroundUntilUtc is not { } until) return "Segundo plano ativo";
+        string screenSuffix = keepScreenOn ? " · tela ligada" : "";
+        if (backgroundUntilUtc is not { } until)
+        {
+            if (isAutoProcessLease)
+            {
+                string proc = string.IsNullOrWhiteSpace(autoProcessName) ? "automático" : $"automático ({autoProcessName})";
+                return $"Segundo plano · {proc}{screenSuffix}";
+            }
+            return $"Segundo plano ativo{screenSuffix}";
+        }
         var rem = BackgroundMode.Remaining(until, nowUtc) ?? TimeSpan.Zero;
-        return $"Segundo plano · {BackgroundMode.FormatRemaining(rem)}";
+        return $"Segundo plano · {BackgroundMode.FormatRemaining(rem)}{screenSuffix}";
     }
 
     /// <summary>Atualiza a lista de perfis personalizados na aba Modos.</summary>
     public void SetCustomProfiles(IEnumerable<CustomPowerProfile>? customProfiles)
     {
         var list = PowerService.NormalizeCustomProfiles(customProfiles);
+        int dpi = EffectiveDpi;
         _customTable.SuspendLayout();
         try
         {
-            foreach (Control c in _customTable.Controls) c.Dispose();
+            var previous = new Control[_customTable.Controls.Count];
+            _customTable.Controls.CopyTo(previous, 0);
             _customTable.Controls.Clear();
+            foreach (var c in previous)
+            {
+                _tip.SetToolTip(c, null);
+                c.Dispose();
+            }
             _customTable.RowStyles.Clear();
             _customProfileButtons.Clear();
             _customDescriptions.Clear();
+            _customRows.Clear();
 
             foreach (var profile in list)
             {
                 var mode = PowerService.ToPowerMode(profile);
-                var selectButton = Theme.Button(mode.Name, 130);
-                selectButton.Height = 34;
+                var selectButton = Theme.Button(mode.Name, CustomSelectLogicalMinWidth);
+                selectButton.AutoEllipsis = true;
                 selectButton.AccessibleDescription = mode.Description;
                 selectButton.Click += (_, _) => _applyMode(mode);
+                _tip.SetToolTip(selectButton, $"{mode.Name}\n{mode.Description}");
                 Theme.Highlight(selectButton, mode == _lastShownMode);
                 _customProfileButtons[mode] = selectButton;
 
@@ -1228,20 +1335,21 @@ internal sealed class MainForm : Form
                     AutoSize = true,
                     ForeColor = Dim,
                     Anchor = AnchorStyles.Left,
-                    Margin = new Padding(8, 0, 8, 0),
                 };
                 _customDescriptions.Add(desc);
 
-                var editButton = Theme.Button("Editar", 72);
-                editButton.Height = 30;
+                var editButton = Theme.Button("Editar", CustomEditLogicalWidth);
                 editButton.AccessibleName = $"Editar perfil {mode.Name}";
                 editButton.Click += (_, _) => BeginEditCustomProfile(mode);
 
-                var deleteButton = Theme.Button("Excluir", 76);
-                deleteButton.Height = 30;
+                var deleteButton = Theme.Button("Excluir", CustomDeleteLogicalWidth);
                 deleteButton.AccessibleName = $"Excluir perfil {mode.Name}";
                 deleteButton.Enabled = _deleteCustomProfile is not null;
-                deleteButton.Click += (_, _) => _deleteCustomProfile?.Invoke(mode.Name);
+                deleteButton.Click += (_, _) => ConfirmAndDeleteCustomProfile(mode.Name);
+
+                var row = new CustomProfileRow(mode, selectButton, desc, editButton, deleteButton);
+                ApplyCustomProfileRowLayout(row, dpi);
+                _customRows.Add(row);
 
                 _customTable.Controls.Add(selectButton);
                 _customTable.Controls.Add(desc);
@@ -1264,6 +1372,58 @@ internal sealed class MainForm : Form
             _customTable.ResumeLayout(true);
         }
         _updateModesWrap(true);
+    }
+
+    private void RescaleCustomProfileRows(int dpi)
+    {
+        if (_customRows.Count == 0) return;
+        _customTable.SuspendLayout();
+        try
+        {
+            foreach (var row in _customRows)
+                ApplyCustomProfileRowLayout(row, dpi);
+        }
+        finally
+        {
+            _customTable.ResumeLayout(true);
+        }
+    }
+
+    private static void ApplyCustomProfileRowLayout(CustomProfileRow row, int dpi)
+    {
+        var buttonMargin = new Padding(Theme.Scale(4, dpi), Theme.Scale(3, dpi), Theme.Scale(4, dpi), Theme.Scale(3, dpi));
+
+        var selectMeasured = TextRenderer.MeasureText(row.SelectButton.Text, row.SelectButton.Font);
+        int selectWidth = Math.Clamp(
+            selectMeasured.Width + Theme.Scale(20, dpi),
+            Theme.Scale(CustomSelectLogicalMinWidth, dpi),
+            Theme.Scale(CustomSelectLogicalMaxWidth, dpi));
+        int selectHeight = Math.Max(Theme.Scale(CustomSelectLogicalHeight, dpi), selectMeasured.Height + Theme.Scale(10, dpi));
+        row.SelectButton.Size = new Size(selectWidth, selectHeight);
+        row.SelectButton.Margin = buttonMargin;
+
+        row.DescriptionLabel.Margin = new Padding(Theme.Scale(8, dpi), 0, Theme.Scale(8, dpi), 0);
+
+        var editMeasured = TextRenderer.MeasureText(row.EditButton.Text, row.EditButton.Font);
+        int editWidth = Math.Max(Theme.Scale(CustomEditLogicalWidth, dpi), editMeasured.Width + Theme.Scale(16, dpi));
+        int editHeight = Math.Max(Theme.Scale(CustomActionLogicalHeight, dpi), editMeasured.Height + Theme.Scale(10, dpi));
+        row.EditButton.Size = new Size(editWidth, editHeight);
+        row.EditButton.Margin = buttonMargin;
+
+        var deleteMeasured = TextRenderer.MeasureText(row.DeleteButton.Text, row.DeleteButton.Font);
+        int deleteWidth = Math.Max(Theme.Scale(CustomDeleteLogicalWidth, dpi), deleteMeasured.Width + Theme.Scale(16, dpi));
+        int deleteHeight = Math.Max(Theme.Scale(CustomActionLogicalHeight, dpi), deleteMeasured.Height + Theme.Scale(10, dpi));
+        row.DeleteButton.Size = new Size(deleteWidth, deleteHeight);
+        row.DeleteButton.Margin = buttonMargin;
+    }
+
+    private void ConfirmAndDeleteCustomProfile(string name)
+    {
+        if (_deleteCustomProfile is null) return;
+        var impact = _getCustomProfileAutoImpact?.Invoke(name) ?? new CustomProfileAutoImpact(false, false, []);
+        string prompt = PowerService.FormatDeleteCustomProfileConfirmation(name, impact);
+        if (!_confirm(prompt)) return;
+        _deleteCustomProfile(name);
     }
 
     private void BeginEditCustomProfile(PowerMode mode)
@@ -1333,18 +1493,22 @@ internal sealed class MainForm : Form
 
     /// <param name="syncControls">false durante a leitura periódica, para não desfazer o que o usuário está escolhendo.</param>
     public void ShowPower(uint turbo, uint limit, PowerMode? current, bool syncControls,
-        bool auto = false, bool background = false, DateTime? backgroundUntilUtc = null, DateTime? nowUtc = null)
+        bool auto = false, bool background = false, DateTime? backgroundUntilUtc = null, DateTime? nowUtc = null,
+        bool backgroundKeepScreenOn = false, bool backgroundAutoLease = false, string? backgroundAutoProcess = null)
     {
         _lastShownMode = current;
         foreach (var (p, b) in _profileButtons) Theme.Highlight(b, p == current);
         foreach (var (p, b) in _customProfileButtons) Theme.Highlight(b, p == current);
         _current.ForeColor = Fg;
-        _current.Text = $"Ativo agora: turbo {PowerService.TurboNames.GetValueOrDefault(turbo, turbo.ToString())}, limite {limit}%"
+        _current.Text = $"Ativo agora: turbo {PowerService.TurboNames.GetValueOrDefault(turbo, turbo.ToString(System.Globalization.CultureInfo.InvariantCulture))}, limite {limit}%"
             + $" ({current?.Name ?? "Personalizado"})";
         _autoBadge.Visible = auto;
 
         _backgroundActive = background;
         _backgroundUntilUtc = background ? backgroundUntilUtc : null;
+        _backgroundKeepScreenOn = backgroundKeepScreenOn;
+        _backgroundAutoLease = background && backgroundAutoLease;
+        _backgroundAutoProcess = _backgroundAutoLease ? backgroundAutoProcess : null;
         ApplyBackgroundVisuals(background, _backgroundUntilUtc, nowUtc);
 
         if (syncControls || _turbo.SelectedIndex < 0)
@@ -1360,37 +1524,39 @@ internal sealed class MainForm : Form
     public void RefreshBackgroundCountdown(DateTime? nowUtc = null)
     {
         if (!_backgroundActive || _backgroundUntilUtc is null) return;
-        string nextButton = FormatBackgroundButtonText(true, _backgroundUntilUtc, nowUtc);
+        string nextButton = FormatBackgroundButtonText(true, _backgroundUntilUtc, nowUtc, _backgroundKeepScreenOn, _backgroundAutoLease);
         if (!string.Equals(_backgroundButton.Text, nextButton, StringComparison.Ordinal))
         {
             _backgroundButton.Text = nextButton;
             Theme.Highlight(_backgroundButton, true);
         }
-        string nextBadge = FormatBackgroundBadgeText(true, _backgroundUntilUtc, nowUtc);
+        string nextBadge = FormatBackgroundBadgeText(true, _backgroundUntilUtc, nowUtc, _backgroundKeepScreenOn, _backgroundAutoLease, _backgroundAutoProcess);
         if (!string.Equals(_backgroundBadge.Text, nextBadge, StringComparison.Ordinal))
         {
             _backgroundBadge.Text = nextBadge;
             _backgroundBadge.AccessibleName = nextBadge;
         }
         UpdateBackgroundToolTip(true, _backgroundUntilUtc, nowUtc);
-        _backgroundMenuItems.Sync(true, _backgroundUntilUtc, nowUtc);
+        _backgroundMenuItems.Sync(true, _backgroundUntilUtc, nowUtc, keepScreenOn: _backgroundKeepScreenOn, isAutoProcessLease: _backgroundAutoLease, autoProcessName: _backgroundAutoProcess);
     }
 
     private void UpdateBackgroundToolTip(bool background, DateTime? backgroundUntilUtc, DateTime? nowUtc)
     {
-        string tip = BackgroundMode.FormatToolTip(background, backgroundUntilUtc, nowUtc);
+        string tip = BackgroundMode.FormatToolTip(background, backgroundUntilUtc, nowUtc, keepScreenOn: _backgroundKeepScreenOn, isAutoProcessLease: _backgroundAutoLease, autoProcessName: _backgroundAutoProcess);
+        if (!ShouldUpdateToolTip(ref _lastBackgroundToolTip, tip)) return;
         _tip.SetToolTip(_backgroundButton, tip);
         _backgroundButton.AccessibleDescription = tip.Replace('\n', ' ');
+        BackgroundToolTipUpdateCount++;
     }
 
     private void ApplyBackgroundVisuals(bool background, DateTime? backgroundUntilUtc, DateTime? nowUtc)
     {
-        _backgroundButton.Text = FormatBackgroundButtonText(background, backgroundUntilUtc, nowUtc);
+        _backgroundButton.Text = FormatBackgroundButtonText(background, backgroundUntilUtc, nowUtc, _backgroundKeepScreenOn, _backgroundAutoLease);
         Theme.Highlight(_backgroundButton, background);
-        _backgroundMenuItems.Sync(background, backgroundUntilUtc, nowUtc);
+        _backgroundMenuItems.Sync(background, backgroundUntilUtc, nowUtc, keepScreenOn: _backgroundKeepScreenOn, isAutoProcessLease: _backgroundAutoLease, autoProcessName: _backgroundAutoProcess);
         UpdateBackgroundToolTip(background, backgroundUntilUtc, nowUtc);
 
-        string badgeText = FormatBackgroundBadgeText(background, backgroundUntilUtc, nowUtc);
+        string badgeText = FormatBackgroundBadgeText(background, backgroundUntilUtc, nowUtc, _backgroundKeepScreenOn, _backgroundAutoLease, _backgroundAutoProcess);
         _backgroundBadge.Visible = background;
         if (background)
         {
@@ -1430,6 +1596,20 @@ internal sealed class MainForm : Form
         int descMax = Math.Max(120, available - tableMarginHorizontal - buttonColWidth - descMarginHorizontal);
         int advancedMax = Math.Max(120, available - advancedMarginHorizontal);
         return (descMax, advancedMax);
+    }
+
+    /// <summary>Calcula a largura máxima das descrições dos perfis personalizados a partir das larguras e margens reais dos botões escalados.</summary>
+    internal static int ComputeCustomDescriptionMaxWidth(
+        int viewportWidth,
+        int paddingHorizontal,
+        int customTableMarginHorizontal,
+        int selectColWidth,
+        int descMarginHorizontal,
+        int editColWidth,
+        int deleteColWidth)
+    {
+        int available = Math.Max(120, viewportWidth - paddingHorizontal);
+        return Math.Max(120, available - customTableMarginHorizontal - selectColWidth - descMarginHorizontal - editColWidth - deleteColWidth);
     }
 
     private static Label Lbl(string text, Color? color = null) =>
@@ -1718,7 +1898,7 @@ internal sealed class MainForm : Form
             _dayFont = new Font("Segoe UI", 8f);
             _detail = new Label { Dock = DockStyle.Top, AutoSize = true, Padding = new Padding(0, 0, 0, 2), ForeColor = Dim, Text = "...", AutoEllipsis = true };
             _value = new Label { Dock = DockStyle.Top, AutoSize = true, Padding = new Padding(0, 2, 0, 2), Font = _valueFont, ForeColor = color, Text = "--" };
-            _titleLabel = new Label { Dock = DockStyle.Fill, AutoSize = true, Padding = new Padding(0, 0, 0, 2), Font = _titleFont, ForeColor = Dim, Text = title.ToUpper() };
+            _titleLabel = new Label { Dock = DockStyle.Fill, AutoSize = true, Padding = new Padding(0, 0, 0, 2), Font = _titleFont, ForeColor = Dim, Text = title.ToUpper(System.Globalization.CultureInfo.CurrentCulture) };
             _liveBadge = new Label
             {
                 Dock = DockStyle.Right,

@@ -20,7 +20,7 @@ internal static class UpdateInstaller
     internal static string DefaultDir => Path.Combine(Path.GetTempPath(), "ThermoBook-Update");
 
     internal static async Task<DownloadResult> DownloadAsync(UpdateInfo info, string dir, IProgress<int>? progress = null,
-        HttpMessageHandler? handler = null, CancellationToken cancel = default, long maxBytes = MaxBytes)
+        HttpMessageHandler? handler = null, long maxBytes = MaxBytes, CancellationToken cancel = default)
     {
         if (info.Sha256 is null) return new(null, "A Release não informa a impressão digital (SHA-256) do instalador; por segurança não instalo sem conferir.");
         if (!UpdateService.IsTrustedDownloadUrl(info.DownloadUrl))

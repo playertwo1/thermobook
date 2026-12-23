@@ -29,7 +29,7 @@ internal static partial class TrayIconRenderer
             using (var path = RoundedRect(new RectangleF(0, 0, size - 1, size - 1), size * 0.22f))
                 g.FillPath(bg, path);
 
-            string text = celsius is null ? "--" : Math.Round(celsius.Value).ToString("0");
+            string text = celsius is null ? "--" : Math.Round(celsius.Value).ToString("0", System.Globalization.CultureInfo.InvariantCulture);
             using var fmt = new StringFormat(StringFormat.GenericTypographic)
             {
                 Alignment = StringAlignment.Center,

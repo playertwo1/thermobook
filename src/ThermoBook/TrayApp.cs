@@ -79,7 +79,6 @@ internal sealed class TrayApp : ApplicationContext
     private const string DisplayOffMenuTip = "Desliga o monitor sem suspender o PC. Mexer o mouse religa.";
     private const string QuickPanelMenuTip = "Abre ou fecha o painel rápido de modos e ações.";
     internal const int SuspendFlushTimeoutMs = 500;
-    internal const int ClamshellDebounceMs = 350;
     internal const long TrayTooltipMinIntervalMs = 5_000;
 
     internal struct TrayTooltipThrottleState
@@ -120,7 +119,7 @@ internal sealed class TrayApp : ApplicationContext
     private Dictionary<HotkeyAction, HotkeySlotState> _hotkeyStates = [];
     private readonly System.Windows.Forms.Timer _timer = new() { Interval = SensorService.ActivePollIntervalMs };
     private readonly DisplaySyncDebouncer _displaySyncDebouncer;
-    private string? _lastDisplayTopology;
+    private readonly DisplayStateCache _displayCache = new();
     private Icon _icon;
     private double? _shownTemp;
     private string? _shownStatus;
@@ -132,11 +131,14 @@ internal sealed class TrayApp : ApplicationContext
     private bool _menuOpen;
     private TrayBalloonKind _activeBalloon = TrayBalloonKind.None;
     private readonly AutoMode _auto = new();
+    private readonly KeepAwakeLock _keepAwakeLock = new();
+    private readonly BackgroundLeaseCoordinator _backgroundLease = new();
+    private readonly IpcCommandServer _ipcServer;
+    private bool _displayLockSuspendedForTurnOff;
     private readonly System.Threading.Timer _processTimer;
     private bool _processTimerActive;
     private readonly System.Threading.Timer _backgroundExpiryTimer;
     private readonly BackgroundAlertTracker _backgroundAlerts = new();
-    private readonly System.Threading.Timer _clamshellDebounceTimer;
     private UpdateInfo? _update;
     private UpdateUiState _updateState = UpdateUiState.Idle();
     private ToolStripMenuItem _updateItem = null!;
@@ -186,11 +188,15 @@ internal sealed class TrayApp : ApplicationContext
             _settingsPage,
             enableBackground: duration => SetBackground(enable: true, duration),
             disableBackground: () => SetBackground(enable: false),
-            turnOffDisplay: DisplayService.TurnOff,
+            turnOffDisplay: TurnOffDisplay,
             saveCustomProfile: SaveCustomProfile,
             deleteCustomProfile: DeleteCustomProfile,
-            extendBackground: extra => ExtendBackground(extra));
+            extendBackground: extra => ExtendBackground(extra),
+            customBackground: ShowCustomBackgroundDialog,
+            toggleKeepScreenOn: ToggleKeepScreenOn,
+            getCustomProfileAutoImpact: name => PowerService.GetCustomProfileAutoImpact(_settings, name));
         _panel.MonitorVisibilityChanged += SyncSensorPolling;
+        _panel.SettingsVisibilityChanged += OnSettingsVisibilityChanged;
         _history.WriteStatusChanged += OnHistoryWriteStatusChanged;
         _ = _panel.Handle; // cria a janela (escondida) para o BeginInvoke do sinal de outra instância
         _openPanelWait = ThreadPool.RegisterWaitForSingleObject(openPanelSignal,
@@ -207,15 +213,16 @@ internal sealed class TrayApp : ApplicationContext
         _menu.Items.Add(_profileStartSeparator);
         RebuildProfileMenu();
         _menu.Items.Add(new ToolStripSeparator());
-        _displayOffItem = new ToolStripMenuItem("Desligar a tela", null, (_, _) => DisplayService.TurnOff())
-            { ToolTipText = DisplayOffMenuTip };
+        _displayOffItem = new ToolStripMenuItem("Desligar a tela", null, (_, _) => TurnOffDisplay())
+        { ToolTipText = DisplayOffMenuTip };
         _menu.Items.Add(_displayOffItem);
         _menu.Items.Add(new ToolStripMenuItem("Ferramentas...", null, (_, _) => ShowPanel(PanelTab.Tools))
-            { ToolTipText = "Limpeza e otimização do Windows (abre o painel na aba Ferramentas)." });
+        { ToolTipText = "Limpeza e otimização do Windows (abre o painel na aba Ferramentas)." });
         _flyout = new PillFlyout(_pill);
         _flyout.ActivityChanged += SyncSensorPolling;
         _quick = new QuickPanel(m => ApplyMode(m), duration => SetBackground(enable: true, duration), () => SetBackground(enable: false),
-            DisplayService.TurnOff, () => ShowPanel(), () => ShowPanel(PanelTab.Tools), ToggleRefreshRate, extra => ExtendBackground(extra));
+            TurnOffDisplay, () => ShowPanel(), () => ShowPanel(PanelTab.Tools), ToggleRefreshRate, extra => ExtendBackground(extra),
+            customBackground: ShowCustomBackgroundDialog, toggleKeepScreenOn: ToggleKeepScreenOn);
         _quick.DpiChanged += (_, _) => { if (_quick.Visible) PositionQuickPanel(); };
         _quick.VisibleChanged += OnQuickVisibilityChanged;
         _pill.Clicked += ToggleQuickPanel;
@@ -238,7 +245,9 @@ internal sealed class TrayApp : ApplicationContext
             duration => SetBackground(enable: true, duration),
             extra => ExtendBackground(extra),
             () => SetBackground(enable: false),
-            includeOffWhenInactive: true);
+            includeOffWhenInactive: true,
+            onCustomTimer: ShowCustomBackgroundDialog,
+            onToggleKeepScreenOn: ToggleKeepScreenOn);
         UpdateBackgroundMenu(BackgroundMode.IsOn(_settings), _settings.BackgroundUntilUtc);
         _menu.Items.Add(_background);
         _autoModeItem = new ToolStripMenuItem("Modo automático") { CheckOnClick = true, ToolTipText = "Troca o modo pela tomada/bateria e por programas abertos (regras em Configurações)." };
@@ -282,7 +291,7 @@ internal sealed class TrayApp : ApplicationContext
                 CheckBackgroundPreExpiry();
             UpdateBackgroundMenu(BackgroundMode.IsOn(_settings), _settings.BackgroundUntilUtc);
             RefreshPowerState();
-            UpdateClamshellViews();
+            UpdateClamshellMenuText();
             SyncSensorPolling();
         };
         _menu.Closed += (_, _) =>
@@ -302,7 +311,6 @@ internal sealed class TrayApp : ApplicationContext
         _tray.BalloonTipClosed += (_, _) => OnBalloonTipClosed();
 
         _backgroundExpiryTimer = new System.Threading.Timer(_ => OnBackgroundExpiryTimer(), null, Timeout.Infinite, Timeout.Infinite);
-        _clamshellDebounceTimer = new System.Threading.Timer(_ => OnClamshellDebounceTimer(), null, Timeout.Infinite, Timeout.Infinite);
         _modeState.Changed += OnModeStateChanged; // antes da primeira leitura: todas as janelas recebem o estado inicial
         SyncCustomProfiles();
         ReapplySavedProfile();
@@ -311,7 +319,7 @@ internal sealed class TrayApp : ApplicationContext
         EvaluateClamshell(notifyOsd: false, reapply: true);
         _hotkeyWindow = new HotkeyWindow(new Dictionary<HotkeyAction, Action>
         {
-            [HotkeyAction.DisplayOff] = DisplayService.TurnOff,
+            [HotkeyAction.DisplayOff] = TurnOffDisplay,
             [HotkeyAction.CycleMode] = CyclePowerMode,
             [HotkeyAction.QuickPanel] = ToggleQuickPanel,
         });
@@ -328,10 +336,12 @@ internal sealed class TrayApp : ApplicationContext
         // Primeira procura 30 s depois de abrir (não disputa a partida); depois confere de hora em hora se já passou um dia.
         _updateTimer = new System.Threading.Timer(_ => StartUpdateCheck(), null, 30_000, 3_600_000);
         _activityMonitor = new SystemActivityMonitor(OnPlanChanged, OnActivityModeChanged, OnPowerStatusChanged);
-        _displaySyncDebouncer = new DisplaySyncDebouncer(SyncDisplayState, CanSyncDisplay);
+        _displaySyncDebouncer = new DisplaySyncDebouncer(OnDisplayOrPowerDebounced, CanRunDisplayDebouncer);
         SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
         SystemEvents.PowerModeChanged += OnPowerModeChanged;
         _timer.Tick += (_, _) => OnTick();
+        _ipcServer = new IpcCommandServer(HandleIpcRequestAsync);
+        SyncKeepAwakeLock();
         if (showPanel) ShowPanel();
         SyncBackgroundTimers();
         SyncSensorPolling();
@@ -455,17 +465,17 @@ internal sealed class TrayApp : ApplicationContext
         SyncBackgroundTimers();
         SyncSensorPolling();
 
-        if (current != SystemActivityMode.Active)
-            _displaySyncDebouncer.Cancel();
-
         if (current == SystemActivityMode.Suspended)
         {
+            _displaySyncDebouncer.Cancel();
             _history.Flush(SuspendFlushTimeoutMs);
             return;
         }
 
         if (current == SystemActivityMode.Active)
         {
+            _displaySyncDebouncer.Cancel();
+            _displayCache.Invalidate();
             if (!ExpireBackgroundIfDue())
                 CheckBackgroundPreExpiry();
             SyncBackgroundExpiryTimer();
@@ -476,6 +486,37 @@ internal sealed class TrayApp : ApplicationContext
         }
     }
 
+    private bool EffectiveKeepScreenOn =>
+        BackgroundMode.IsOn(_settings)
+        && !_displayLockSuspendedForTurnOff
+        && (_settings.BackgroundKeepScreenOn || (_backgroundLease.IsAutoLeaseActive && _backgroundLease.AutoKeepScreenOn));
+
+    private void SyncKeepAwakeLock() => _keepAwakeLock.Sync(EffectiveKeepScreenOn);
+
+    private void TurnOffDisplay()
+    {
+        _displayLockSuspendedForTurnOff = true;
+        _keepAwakeLock.Release();
+        DisplayService.TurnOff();
+    }
+
+    private void ShowCustomBackgroundDialog()
+    {
+        if (IsExiting || _panel.IsDisposed) return;
+        using var dialog = new CustomBackgroundDialog();
+        if (dialog.ShowDialog() == DialogResult.OK && dialog.SelectedUntilUtc is { } untilUtc)
+            SetBackgroundUntil(untilUtc);
+    }
+
+    private void ToggleKeepScreenOn()
+    {
+        _displayLockSuspendedForTurnOff = false;
+        ChangeSettings(s => s with { BackgroundKeepScreenOn = !s.BackgroundKeepScreenOn });
+        SyncKeepAwakeLock();
+        RefreshPowerState();
+        UpdateIcon(force: true);
+    }
+
     /// <summary>Liga no plano ativo com a duração informada (null = indefinido), preservando snapshots existentes.</summary>
     private void ApplyBackground(TimeSpan? duration = null)
     {
@@ -484,7 +525,32 @@ internal sealed class TrayApp : ApplicationContext
             _settings = BackgroundMode.Enable(_settings, PowerService.ActivePlan(), PowerService.ReadPlan, PowerService.WritePlan, PersistSettings, duration, commit: PowerService.Commit);
         }
         catch (Exception ex) { ShowError($"Não consegui ligar o modo segundo plano: {ex.Message}"); }
-        finally { SyncBackgroundExpiryTimer(); }
+        finally
+        {
+            SyncKeepAwakeLock();
+            SyncBackgroundExpiryTimer();
+        }
+    }
+
+    /// <summary>Liga no plano ativo até um prazo UTC específico, preservando snapshots existentes.</summary>
+    private void SetBackgroundUntil(DateTime? untilUtc)
+    {
+        _displayLockSuspendedForTurnOff = false;
+        _backgroundLease.NotifyManualSessionStarted();
+        try
+        {
+            _settings = BackgroundMode.EnableUntil(_settings, PowerService.ActivePlan(), PowerService.ReadPlan, PowerService.WritePlan, PersistSettings, untilUtc, commit: PowerService.Commit);
+        }
+        catch (Exception ex) { ShowError($"Não consegui ligar o modo segundo plano: {ex.Message}"); }
+        finally
+        {
+            SyncKeepAwakeLock();
+            SyncBackgroundExpiryTimer();
+        }
+        if (_activeBalloon is TrayBalloonKind.BackgroundPreExpiry or TrayBalloonKind.BackgroundExpired)
+            ClearBalloon(ref _activeBalloon);
+        RefreshPowerState();
+        UpdateIcon(force: true);
     }
 
     /// <summary>Reaplica no plano ativo mantendo o prazo UTC salvo.</summary>
@@ -495,7 +561,11 @@ internal sealed class TrayApp : ApplicationContext
             _settings = BackgroundMode.EnableUntil(_settings, PowerService.ActivePlan(), PowerService.ReadPlan, PowerService.WritePlan, PersistSettings, _settings.BackgroundUntilUtc, commit: PowerService.Commit);
         }
         catch (Exception ex) { ShowError($"Não consegui ligar o modo segundo plano: {ex.Message}"); }
-        finally { SyncBackgroundExpiryTimer(); }
+        finally
+        {
+            SyncKeepAwakeLock();
+            SyncBackgroundExpiryTimer();
+        }
     }
 
     private void DisableBackground()
@@ -507,6 +577,7 @@ internal sealed class TrayApp : ApplicationContext
         catch (Exception ex) { ShowError($"Não consegui mudar o modo segundo plano: {ex.Message}"); }
         finally
         {
+            SyncKeepAwakeLock();
             SyncBackgroundExpiryTimer();
             // Se o modo tampa fechada continuar aplicável após desligar o modo segundo plano manual, reaplica 0 em AC.
             EvaluateClamshell(notifyOsd: false, reapply: true);
@@ -516,12 +587,18 @@ internal sealed class TrayApp : ApplicationContext
     /// <summary>Estende o prazo ativo somando <paramref name="extra"/> sem sobrescrever snapshots salvos.</summary>
     private void ExtendBackground(TimeSpan extra)
     {
+        _displayLockSuspendedForTurnOff = false;
+        _backgroundLease.NotifyManualSessionStarted();
         try
         {
             _settings = BackgroundMode.Extend(_settings, PowerService.ActivePlan(), PowerService.ReadPlan, PowerService.WritePlan, PersistSettings, extra, commit: PowerService.Commit);
         }
         catch (Exception ex) { ShowError($"Não consegui estender o modo segundo plano: {ex.Message}"); }
-        finally { SyncBackgroundExpiryTimer(); }
+        finally
+        {
+            SyncKeepAwakeLock();
+            SyncBackgroundExpiryTimer();
+        }
         if (_activeBalloon is TrayBalloonKind.BackgroundPreExpiry or TrayBalloonKind.BackgroundExpired)
             ClearBalloon(ref _activeBalloon);
         RefreshPowerState();
@@ -530,8 +607,17 @@ internal sealed class TrayApp : ApplicationContext
 
     private void SetBackground(bool enable, TimeSpan? duration = null)
     {
-        if (enable) ApplyBackground(duration);
-        else DisableBackground();
+        _displayLockSuspendedForTurnOff = false;
+        if (enable)
+        {
+            _backgroundLease.NotifyManualSessionStarted();
+            ApplyBackground(duration);
+        }
+        else
+        {
+            _backgroundLease.NotifySessionStopped();
+            DisableBackground();
+        }
         if (_activeBalloon is TrayBalloonKind.BackgroundPreExpiry or TrayBalloonKind.BackgroundExpired)
             ClearBalloon(ref _activeBalloon);
         RefreshPowerState(); // publica o novo estado a todas as janelas na hora, sem esperar a leitura de sensores
@@ -542,6 +628,8 @@ internal sealed class TrayApp : ApplicationContext
     {
         if (!BackgroundMode.IsExpired(_settings)) return false;
         var expiredUntilUtc = _settings.BackgroundUntilUtc;
+        _displayLockSuspendedForTurnOff = false;
+        _backgroundLease.NotifySessionStopped();
         DisableBackground();
         RefreshPowerState();
         UpdateIcon(force: true);
@@ -586,20 +674,36 @@ internal sealed class TrayApp : ApplicationContext
 
     private void UpdateBackgroundMenu(bool background, DateTime? untilUtc)
     {
-        _background.Checked = background;
-        _backgroundMenuItems.Sync(background, untilUtc);
+        bool keepScreenOn = background ? EffectiveKeepScreenOn : _settings.BackgroundKeepScreenOn;
+        bool autoLease = background && _backgroundLease.IsAutoLeaseActive;
+        string? autoProc = autoLease ? _backgroundLease.AutoProcessName : null;
+        if (_background.Checked != background)
+            _background.Checked = background;
+        _backgroundMenuItems.Sync(background, untilUtc, keepScreenOn: keepScreenOn, isAutoProcessLease: autoLease, autoProcessName: autoProc);
+
+        string nextText;
         if (!background)
         {
-            _background.Text = "Modo segundo plano";
-            return;
+            nextText = "Modo segundo plano";
         }
-        if (untilUtc is not { } until)
+        else
         {
-            _background.Text = "Modo segundo plano (indefinido)";
-            return;
+            string screenSuffix = keepScreenOn ? " · tela ligada" : "";
+            if (untilUtc is not { } until)
+            {
+                nextText = autoLease
+                    ? $"Modo segundo plano (automático{screenSuffix})"
+                    : $"Modo segundo plano (indefinido{screenSuffix})";
+            }
+            else
+            {
+                var rem = BackgroundMode.Remaining(until) ?? TimeSpan.Zero;
+                nextText = $"Modo segundo plano ({BackgroundMode.FormatRemaining(rem)}{screenSuffix})";
+            }
         }
-        var rem = BackgroundMode.Remaining(until) ?? TimeSpan.Zero;
-        _background.Text = $"Modo segundo plano ({BackgroundMode.FormatRemaining(rem)})";
+
+        if (!string.Equals(_background.Text, nextText, StringComparison.Ordinal))
+            _background.Text = nextText;
     }
 
     private void RebuildProfileMenu()
@@ -1021,10 +1125,15 @@ internal sealed class TrayApp : ApplicationContext
                 bool background = BackgroundMode.IsOn(_settings);
                 bool auto = power.Mode is not null && power.Mode == _auto.Wanted;
                 DateTime? backgroundUntilUtc = _settings.BackgroundUntilUtc;
-                _modeState.Set(new ModeState(power.Mode, power.Turbo, power.Limit, background, auto, backgroundUntilUtc));
+                bool keepScreenOn = background ? EffectiveKeepScreenOn : _settings.BackgroundKeepScreenOn;
+                bool autoLease = background && _backgroundLease.IsAutoLeaseActive;
+                string? autoProcess = autoLease ? _backgroundLease.AutoProcessName : null;
+                SyncKeepAwakeLock();
+                _modeState.Set(new ModeState(power.Mode, power.Turbo, power.Limit, background, auto, backgroundUntilUtc, keepScreenOn, autoLease, autoProcess));
                 // Sem mudança o evento não dispara; ao abrir o painel, depois de aplicar ou ao recuperar de erro, o painel precisa acompanhar mesmo assim.
                 if (syncControls || recovered)
-                    _panel.ShowPower(power.Turbo, power.Limit, power.Mode, syncControls, auto, background, backgroundUntilUtc);
+                    _panel.ShowPower(power.Turbo, power.Limit, power.Mode, syncControls, auto, background, backgroundUntilUtc,
+                        backgroundKeepScreenOn: keepScreenOn, backgroundAutoLease: autoLease, backgroundAutoProcess: autoProcess);
             },
             error =>
             {
@@ -1040,13 +1149,15 @@ internal sealed class TrayApp : ApplicationContext
     {
         foreach (var (p, item) in _profileItems) item.Checked = p == s.Mode;
         UpdateBackgroundMenu(s.Background, s.BackgroundUntilUtc);
-        _profileLabel = (s.Mode?.Name ?? $"Personalizado (turbo {PowerService.TurboNames.GetValueOrDefault(s.Turbo, s.Turbo.ToString())}, {s.Limit}%)")
+        _profileLabel = (s.Mode?.Name ?? $"Personalizado (turbo {PowerService.TurboNames.GetValueOrDefault(s.Turbo, s.Turbo.ToString(System.Globalization.CultureInfo.InvariantCulture))}, {s.Limit}%)")
             + (s.Auto ? " · automático" : "");
         _turbo = s.Turbo;
         _modeName = s.Mode?.Name ?? "Personalizado";
-        _panel.ShowPower(s.Turbo, s.Limit, s.Mode, syncControls: false, s.Auto, s.Background, s.BackgroundUntilUtc);
+        _panel.ShowPower(s.Turbo, s.Limit, s.Mode, syncControls: false, s.Auto, s.Background, s.BackgroundUntilUtc,
+            backgroundKeepScreenOn: s.BackgroundKeepScreenOn, backgroundAutoLease: s.BackgroundAutoLease, backgroundAutoProcess: s.BackgroundAutoProcess);
         _pill.SetMode(s.Mode, s.Background, s.Auto, s.BackgroundUntilUtc);
-        _quick.SetState(s.Mode, s.Background, s.Auto, s.BackgroundUntilUtc);
+        _quick.SetState(s.Mode, s.Background, s.Auto, s.BackgroundUntilUtc,
+            backgroundKeepScreenOn: s.BackgroundKeepScreenOn, backgroundAutoLease: s.BackgroundAutoLease, backgroundAutoProcess: s.BackgroundAutoProcess);
         _flyout.RefreshCountdown();
     }
 
@@ -1086,25 +1197,25 @@ internal sealed class TrayApp : ApplicationContext
         switch (result.Status)
         {
             case UpdateCheckStatus.Available when result.Info is { } info:
-            {
-                var next = current with { LastUpdateCheck = now };
-                bool isNewVersion = info.Tag != next.NotifiedVersion;
-                bool notify = !manual && isNewVersion;
-                if (isNewVersion) next = next with { NotifiedVersion = info.Tag };
-                return (next, true, info, UpdateUiState.Available(info, now), notify);
-            }
+                {
+                    var next = current with { LastUpdateCheck = now };
+                    bool isNewVersion = info.Tag != next.NotifiedVersion;
+                    bool notify = !manual && isNewVersion;
+                    if (isNewVersion) next = next with { NotifiedVersion = info.Tag };
+                    return (next, true, info, UpdateUiState.Available(info, now), notify);
+                }
             case UpdateCheckStatus.UpToDate:
-            {
-                var next = current with { LastUpdateCheck = now };
-                return (next, true, null, UpdateUiState.UpToDate(now, currentVersion), false);
-            }
+                {
+                    var next = current with { LastUpdateCheck = now };
+                    return (next, true, null, UpdateUiState.UpToDate(now, currentVersion), false);
+                }
             default:
-            {
-                string error = string.IsNullOrWhiteSpace(result.Error)
-                    ? "Não foi possível verificar atualizações."
-                    : result.Error;
-                return (current, false, currentUpdate, UpdateUiState.CheckFailed(error, currentUpdate), false);
-            }
+                {
+                    string error = string.IsNullOrWhiteSpace(result.Error)
+                        ? "Não foi possível verificar atualizações."
+                        : result.Error;
+                    return (current, false, currentUpdate, UpdateUiState.CheckFailed(error, currentUpdate), false);
+                }
         }
     }
 
@@ -1459,7 +1570,7 @@ internal sealed class TrayApp : ApplicationContext
         if (IsExiting) return;
         try
         {
-            if (_settings.Auto is not { Enabled: true, Programs.Count: > 0 }) { _running = AutoMode.EmptyProcessSet; return; }
+            if (!BackgroundTimers.ShouldPollProcesses(_settings, ActivityMode)) { _running = AutoMode.EmptyProcessSet; return; }
             _running = AutoMode.NormalizeSet(ProcessSnapshotReader.Shared.ReadProcessNames());
         }
         catch (Exception ex) { Debug.WriteLine(ex); } // exceção no timer derrubaria o app
@@ -1486,8 +1597,181 @@ internal sealed class TrayApp : ApplicationContext
             else if (_auto.Wanted != before) RefreshPowerState(); // só o selo "automático" muda
         }
 
+        RunAutoKeepAwake();
         RunAutoRefreshRate();
     }
+
+    private void RunAutoKeepAwake()
+    {
+        var decision = AutoMode.EvaluateKeepAwake(_settings.Auto, _running);
+        bool prevKeepScreenOn = _backgroundLease.AutoKeepScreenOn;
+        string? prevProc = _backgroundLease.AutoProcessName;
+        var action = _backgroundLease.Reconcile(BackgroundMode.IsOn(_settings), decision);
+        switch (action)
+        {
+            case BackgroundLeaseAction.ActivateAutoLease:
+                _displayLockSuspendedForTurnOff = false;
+                ApplyBackground(duration: null);
+                SyncKeepAwakeLock();
+                RefreshPowerState();
+                UpdateIcon(force: true);
+                break;
+            case BackgroundLeaseAction.ReleaseAutoLease:
+                _displayLockSuspendedForTurnOff = false;
+                DisableBackground();
+                SyncKeepAwakeLock();
+                RefreshPowerState();
+                UpdateIcon(force: true);
+                break;
+            default:
+                if (_backgroundLease.IsAutoLeaseActive
+                    && (prevKeepScreenOn != _backgroundLease.AutoKeepScreenOn || !string.Equals(prevProc, _backgroundLease.AutoProcessName, StringComparison.Ordinal)))
+                {
+                    SyncKeepAwakeLock();
+                    RefreshPowerState();
+                }
+                break;
+        }
+    }
+
+    private async Task<IpcResponse> HandleIpcRequestAsync(IpcRequest request, CancellationToken ct)
+    {
+        if (IsExiting || _panel.IsDisposed)
+            return new IpcResponse(false, IpcExitCodes.NotRunning, "ThermoBook está encerrando.");
+
+        var tcs = new TaskCompletionSource<IpcResponse>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var reg = ct.Register(() => tcs.TrySetResult(new IpcResponse(false, IpcExitCodes.Timeout, "ThermoBook está encerrando.")));
+        PostToUi(() =>
+        {
+            if (IsExiting || _panel.IsDisposed)
+            {
+                tcs.TrySetResult(new IpcResponse(false, IpcExitCodes.NotRunning, "ThermoBook está encerrando."));
+                return;
+            }
+            try
+            {
+                tcs.TrySetResult(IpcCommandDispatcher.Dispatch(request, CreateIpcHandlers()));
+            }
+            catch (Exception ex)
+            {
+                tcs.TrySetResult(new IpcResponse(false, IpcExitCodes.CommandFailed, $"Erro ao executar comando: {ex.Message}"));
+            }
+        });
+        return await tcs.Task.ConfigureAwait(false);
+    }
+
+    private IpcCommandHandlers CreateIpcHandlers() => new(
+        GetStatus: () =>
+        {
+            var power = PowerService.ReadCurrentState(_settings.CustomProfiles, _settings.Profile);
+            string modeName = power.Mode?.Name ?? "Personalizado";
+            return new IpcStatusData(
+                modeName,
+                power.Turbo,
+                power.Limit,
+                BuildIpcBackgroundData(),
+                ToIpcRefreshData(DisplayService.QueryPrimary()));
+        },
+        ListModes: () => [.. PowerService.AllModes(_settings.CustomProfiles).Select(m => m.Name)],
+        GetMode: () =>
+        {
+            var power = PowerService.ReadCurrentState(_settings.CustomProfiles, _settings.Profile);
+            return power.Mode?.Name ?? "Personalizado";
+        },
+        SetMode: name =>
+        {
+            var mode = PowerService.ModeByName(name, _settings.CustomProfiles);
+            if (mode is null)
+                return (false, $"Modo desconhecido: '{name}'. Use 'thermobook-cli mode list' para ver os modos disponíveis.", null);
+            bool ok = ApplyMode(mode);
+            return ok
+                ? (true, $"Modo aplicado: {mode.Name}.", mode.Name)
+                : (false, $"Não consegui aplicar o modo '{mode.Name}'.", null);
+        },
+        BackgroundOn: (minutes, indefinite, keepScreenOn) =>
+        {
+            if (keepScreenOn is { } keep && _settings.BackgroundKeepScreenOn != keep)
+                TrySaveSettings(_settings with { BackgroundKeepScreenOn = keep });
+            TimeSpan? duration = indefinite || minutes is null ? null : TimeSpan.FromMinutes(minutes.Value);
+            SetBackground(enable: true, duration);
+            bool active = BackgroundMode.IsOn(_settings);
+            var data = BuildIpcBackgroundData();
+            return active
+                ? (true, $"Modo segundo plano: {IpcCommandDispatcher.FormatBackgroundSummary(data)}.", data)
+                : (false, "Não consegui ligar o modo segundo plano.", data);
+        },
+        BackgroundExtend: minutes =>
+        {
+            ExtendBackground(TimeSpan.FromMinutes(minutes));
+            bool active = BackgroundMode.IsOn(_settings);
+            var data = BuildIpcBackgroundData();
+            return active
+                ? (true, $"Modo segundo plano estendido: {IpcCommandDispatcher.FormatBackgroundSummary(data)}.", data)
+                : (false, "Não consegui estender o modo segundo plano.", data);
+        },
+        BackgroundOff: () =>
+        {
+            SetBackground(enable: false);
+            bool active = BackgroundMode.IsOn(_settings);
+            var data = BuildIpcBackgroundData();
+            return !active
+                ? (true, "Modo segundo plano desligado.", data)
+                : (false, "Não consegui desligar o modo segundo plano.", data);
+        },
+        BackgroundStatus: BuildIpcBackgroundData,
+        GetRefresh: () => ToIpcRefreshData(DisplayService.QueryPrimary()),
+        ToggleRefresh: () =>
+        {
+            var before = DisplayService.QueryPrimary();
+            if (before is not { CanToggle: true } rates)
+                return (false, "O monitor atual não suporta alternância de taxa de atualização.", ToIpcRefreshData(before));
+            var result = DisplayService.SetRefreshRate(rates.ToggleTarget);
+            RefreshDisplayState();
+            var after = ToIpcRefreshData(DisplayService.QueryPrimary());
+            return result.Succeeded
+                ? (true, $"Taxa de atualização alterada para {rates.ToggleTarget} Hz.", after)
+                : (false, result.Error ?? "Não consegui alterar a taxa de atualização.", after);
+        },
+        SetRefresh: hz =>
+        {
+            var info = DisplayService.QueryPrimary();
+            if (info is { SupportedRates: { Count: > 0 } supported } && !supported.Contains(hz))
+                return (false, $"Taxa de {hz} Hz não suportada pelo monitor atual. Taxas disponíveis: {string.Join(", ", supported)} Hz.", ToIpcRefreshData(info));
+            var result = DisplayService.SetRefreshRate(hz);
+            RefreshDisplayState();
+            var after = ToIpcRefreshData(DisplayService.QueryPrimary());
+            return result.Succeeded
+                ? (true, $"Taxa de atualização definida para {hz} Hz.", after)
+                : (false, result.Error ?? $"Não consegui definir {hz} Hz no monitor atual.", after);
+        },
+        TurnOffDisplay: () =>
+        {
+            TurnOffDisplay();
+            return (true, "Monitor desligado.");
+        });
+
+    private IpcBackgroundData BuildIpcBackgroundData()
+    {
+        bool active = BackgroundMode.IsOn(_settings);
+        DateTime? untilUtc = active ? _settings.BackgroundUntilUtc : null;
+        int? remainingMinutes = active && untilUtc is { } until
+            ? (int)Math.Ceiling((BackgroundMode.Remaining(until) ?? TimeSpan.Zero).TotalMinutes)
+            : null;
+        bool autoLease = active && _backgroundLease.IsAutoLeaseActive;
+        return new IpcBackgroundData(
+            Active: active,
+            Indefinite: active && untilUtc is null,
+            UntilUtc: untilUtc,
+            RemainingMinutes: remainingMinutes,
+            KeepScreenOn: active ? EffectiveKeepScreenOn : _settings.BackgroundKeepScreenOn,
+            AutoLease: autoLease,
+            AutoProcess: autoLease ? _backgroundLease.AutoProcessName : null);
+    }
+
+    private static IpcRefreshData? ToIpcRefreshData(RefreshRateInfo? info) =>
+        info is { } r
+            ? new IpcRefreshData(r.CurrentHz, r.LowHz, r.HighHz, r.CanToggle, [.. r.SupportedRates])
+            : null;
 
     /// <summary>Indica se o selo "automático" da taxa da tela deve aparecer no painel rápido.</summary>
     internal static bool ShouldShowRefreshRateAuto(bool autoEnabled, RefreshRateTarget? wanted, RefreshRateInfo? info)
@@ -1498,27 +1782,58 @@ internal sealed class TrayApp : ApplicationContext
         return rates.CurrentHz == expectedHz;
     }
 
-    private bool CanSyncDisplay() => !IsExiting && !_panel.IsDisposed && ActivityMode == SystemActivityMode.Active;
+    private bool CanRunDisplayDebouncer() => !IsExiting && !_panel.IsDisposed;
+
+    private bool CanSyncDisplay() => CanRunDisplayDebouncer() && ActivityMode == SystemActivityMode.Active;
+
+    private void OnSettingsVisibilityChanged()
+    {
+        if (IsExiting || _panel.IsDisposed || !_panel.IsSettingsVisible) return;
+        UpdateClamshellViews();
+    }
 
     /// <summary>Evento do Windows disparado fora da thread da interface ao conectar/desconectar monitores ou mudar resolução/taxa.</summary>
     private void OnDisplaySettingsChanged(object? sender, EventArgs e)
     {
         if (IsExiting) return;
-        PostToUi(_displaySyncDebouncer.Schedule);
-        ScheduleClamshellEvaluation();
+        PostToUi(() =>
+        {
+            _displayCache.Invalidate();
+            _displaySyncDebouncer.Schedule();
+        });
+    }
+
+    /// <summary>Callback único após debounce de eventos de tela e energia: invalida o cache, concilia tampa fechada e sincroniza taxa.</summary>
+    private void OnDisplayOrPowerDebounced() => HandleDisplayOrPowerEventCore(
+        canSyncDisplay: CanSyncDisplay(),
+        cache: _displayCache,
+        evaluateClamshell: () => EvaluateClamshell(notifyOsd: true),
+        syncDisplayState: SyncDisplayState);
+
+    /// <summary>Núcleo testável do callback coalescido de eventos de tela e energia.</summary>
+    internal static void HandleDisplayOrPowerEventCore(
+        bool canSyncDisplay,
+        DisplayStateCache cache,
+        Action evaluateClamshell,
+        Action syncDisplayState)
+    {
+        cache.Invalidate();
+        evaluateClamshell();
+        if (canSyncDisplay)
+            syncDisplayState();
     }
 
     /// <summary>Sincroniza o estado do monitor principal após eventos de tela (com debounce) ou retomada da sessão.</summary>
     private void SyncDisplayState() => SyncDisplayStateCore(
         canRun: CanSyncDisplay(),
         autoEnabled: _settings.AutoRefreshRate,
-        onAc: SystemInformation.PowerStatus.PowerLineStatus != PowerLineStatus.Offline,
+        onAc: IsOnAcPower(),
         auto: _auto,
-        queryPrimary: DisplayService.QueryPrimary,
+        queryPrimary: () => _displayCache.GetOrQueryPrimary(DisplayService.QueryPrimary, forceRefresh: true),
         setRefreshRate: DisplayService.SetRefreshRate,
         updateViews: ApplyDisplayViews,
         onError: ShowError,
-        onTopologyObserved: key => { if (key is not null) _lastDisplayTopology = key; });
+        onTopologyObserved: _displayCache.ObserveTopology);
 
     /// <summary>
     /// Núcleo testável da sincronização de tela: lê o monitor principal, reavalia <see cref="AutoMode.DecideRefreshRate"/>
@@ -1560,9 +1875,12 @@ internal sealed class TrayApp : ApplicationContext
             var result = setRefreshRate(targetHz);
             if (!result.Succeeded && result.Error is not null)
                 onError?.Invoke(result.Error);
-            info = queryPrimary();
-            if (info is { TopologyKey: not null })
-                onTopologyObserved?.Invoke(info.Value.TopologyKey);
+            if (result.Changed)
+            {
+                info = queryPrimary();
+                if (info is { TopologyKey: not null })
+                    onTopologyObserved?.Invoke(info.Value.TopologyKey);
+            }
         }
 
         bool autoActive = ShouldShowRefreshRateAuto(autoEnabled: true, auto.WantedRefreshRate, info);
@@ -1575,23 +1893,25 @@ internal sealed class TrayApp : ApplicationContext
         if (!CanSyncDisplay()) return;
         if (!_settings.AutoRefreshRate)
         {
-            if (_auto.ResetRefreshRate()) RefreshDisplayState();
+            if (_auto.ResetRefreshRate())
+                UpdateDisplayViews(_displayCache.GetOrQueryPrimary(DisplayService.QueryPrimary));
             return;
         }
 
-        bool onAc = SystemInformation.PowerStatus.PowerLineStatus != PowerLineStatus.Offline;
+        bool onAc = IsOnAcPower();
         var before = _auto.WantedRefreshRate;
-        var target = _auto.DecideRefreshRate(enabled: true, onAc, _lastDisplayTopology);
+        var target = _auto.DecideRefreshRate(enabled: true, onAc, _displayCache.LastTopologyKey);
         if (target is null)
         {
-            if (_auto.WantedRefreshRate != before) RefreshDisplayState();
+            if (_auto.WantedRefreshRate != before)
+                UpdateDisplayViews(_displayCache.GetOrQueryPrimary(DisplayService.QueryPrimary));
             return;
         }
 
-        var info = DisplayService.QueryPrimary();
-        if (info is { TopologyKey: { } realKey } && !string.Equals(realKey, _lastDisplayTopology, StringComparison.OrdinalIgnoreCase))
+        var info = _displayCache.GetOrQueryPrimary(DisplayService.QueryPrimary);
+        if (info is { TopologyKey: { } realKey } && !string.Equals(realKey, _displayCache.LastTopologyKey, StringComparison.OrdinalIgnoreCase))
         {
-            _lastDisplayTopology = realKey;
+            _displayCache.ObserveTopology(realKey);
             _auto.DecideRefreshRate(enabled: true, onAc, realKey);
         }
         if (AutoMode.ResolveRefreshRate(target.Value, info) is not { } targetHz)
@@ -1603,33 +1923,64 @@ internal sealed class TrayApp : ApplicationContext
         var result = DisplayService.SetRefreshRate(targetHz);
         if (!result.Succeeded && result.Error is not null)
             ShowError(result.Error);
-        RefreshDisplayState();
+        if (result.Changed)
+            info = _displayCache.GetOrQueryPrimary(DisplayService.QueryPrimary, forceRefresh: true);
+        UpdateDisplayViews(info);
     }
 
     /// <summary>Alterna manualmente entre a taxa baixa (60 Hz) e a máxima no painel rápido; vale até a próxima troca tomada/bateria.</summary>
     private void ToggleRefreshRate()
     {
         if (IsExiting || _panel.IsDisposed) return;
-        var info = DisplayService.QueryPrimary();
+        ToggleRefreshRateCore(
+            _displayCache,
+            DisplayService.QueryPrimary,
+            DisplayService.SetRefreshRate,
+            UpdateDisplayViews,
+            ShowError);
+    }
+
+    /// <summary>Núcleo testável da alternância manual de taxa: usa o cache e só reconsulta o monitor quando a taxa realmente muda.</summary>
+    internal static void ToggleRefreshRateCore(
+        DisplayStateCache cache,
+        Func<RefreshRateInfo?> queryPrimary,
+        Func<int, RefreshRateChangeResult> setRefreshRate,
+        Action<RefreshRateInfo?> updateDisplayViews,
+        Action<string>? onError = null)
+    {
+        var info = cache.GetOrQueryPrimary(queryPrimary);
         if (info is not { CanToggle: true } rates)
         {
-            UpdateDisplayViews(info);
+            updateDisplayViews(info);
             return;
         }
 
-        var result = DisplayService.SetRefreshRate(rates.ToggleTarget);
+        var result = setRefreshRate(rates.ToggleTarget);
         if (!result.Succeeded && result.Error is not null)
-            ShowError(result.Error);
-        RefreshDisplayState();
+            onError?.Invoke(result.Error);
+        if (result.Changed)
+            info = cache.GetOrQueryPrimary(queryPrimary, forceRefresh: true);
+        updateDisplayViews(info);
     }
 
-    private void RefreshDisplayState()
+    private void RefreshDisplayState(bool forceRefresh = false, bool includeClamshell = true) => RefreshDisplayStateCore(
+        _displayCache,
+        DisplayService.QueryPrimary,
+        UpdateDisplayViews,
+        includeClamshell ? () => UpdateClamshellViews() : null,
+        forceRefresh);
+
+    /// <summary>Núcleo testável de atualização das views de tela a partir do cache (ou forçando nova leitura).</summary>
+    internal static void RefreshDisplayStateCore(
+        DisplayStateCache cache,
+        Func<RefreshRateInfo?> queryPrimary,
+        Action<RefreshRateInfo?> updateDisplayViews,
+        Action? updateClamshellViews = null,
+        bool forceRefresh = false)
     {
-        var info = DisplayService.QueryPrimary();
-        if (info is { TopologyKey: { } key })
-            _lastDisplayTopology = key;
-        UpdateDisplayViews(info);
-        UpdateClamshellViews();
+        var info = cache.GetOrQueryPrimary(queryPrimary, forceRefresh);
+        updateDisplayViews(info);
+        updateClamshellViews?.Invoke();
     }
 
     private void UpdateDisplayViews(RefreshRateInfo? info) =>
@@ -1645,30 +1996,9 @@ internal sealed class TrayApp : ApplicationContext
 
     private void OnPowerModeChanged(object? sender, PowerModeChangedEventArgs e)
     {
+        if (IsExiting) return;
         if (e.Mode is PowerModes.StatusChange or PowerModes.Resume)
-            ScheduleClamshellEvaluation();
-    }
-
-    private void ScheduleClamshellEvaluation()
-    {
-        if (IsExiting) return;
-        try { _clamshellDebounceTimer.Change(ClamshellDebounceMs, Timeout.Infinite); }
-        catch (ObjectDisposedException) { }
-    }
-
-    private void OnClamshellDebounceTimer()
-    {
-        if (IsExiting) return;
-        PostToUi(() =>
-        {
-            if (IsExiting || _panel.IsDisposed) return;
-            EvaluateClamshell(notifyOsd: true);
-            if (ActivityMode == SystemActivityMode.Active)
-            {
-                RunAutoRefreshRate();
-                RefreshDisplayState();
-            }
-        });
+            PostToUi(_displaySyncDebouncer.Schedule);
     }
 
     /// <summary>Concilia o modo tampa fechada automático com o estado atual de tomada (AC) e monitor externo.</summary>
@@ -1676,37 +2006,65 @@ internal sealed class TrayApp : ApplicationContext
     {
         if (IsExiting || _panel.IsDisposed) return;
         bool onAc = IsOnAcPower();
-        bool hasExternal = DisplayService.HasExternalDisplay();
         ClamshellTransition transition = ClamshellTransition.None;
 
-        if (_settings.AutoClamshell || ClamshellMode.IsActive(_settings))
-        {
-            try
+        EvaluateClamshellCore(
+            autoClamshell: _settings.AutoClamshell,
+            clamshellActive: ClamshellMode.IsActive(_settings),
+            settingsVisible: _panel.IsSettingsVisible,
+            onAc: onAc,
+            cache: _displayCache,
+            hasExternalDisplay: DisplayService.HasExternalDisplay,
+            reconcile: hasExternal =>
             {
-                var result = ClamshellMode.Reconcile(
-                    _settings,
-                    onAc,
-                    hasExternal,
-                    PowerService.ActivePlan(),
-                    PowerService.ReadPlanAc,
-                    PowerService.WritePlanAc,
-                    PersistSettings,
-                    PowerService.Commit,
-                    reapply: reapply);
-                _settings = result.Settings;
-                transition = result.Transition;
-            }
-            catch (Exception ex)
-            {
-                Debug.WriteLine(ex);
-                if (reportError)
-                    ShowError($"Não consegui ajustar o modo tampa fechada automático: {ex.Message}");
-            }
-        }
+                try
+                {
+                    var result = ClamshellMode.Reconcile(
+                        _settings,
+                        onAc,
+                        hasExternal,
+                        PowerService.ActivePlan(),
+                        PowerService.ReadPlanAc,
+                        PowerService.WritePlanAc,
+                        PersistSettings,
+                        PowerService.Commit,
+                        reapply: reapply);
+                    _settings = result.Settings;
+                    transition = result.Transition;
+                }
+                catch (Exception ex)
+                {
+                    Debug.WriteLine(ex);
+                    if (reportError)
+                        ShowError($"Não consegui ajustar o modo tampa fechada automático: {ex.Message}");
+                }
+            },
+            updateClamshellViews: (ac, external) => UpdateClamshellViews(ac, external));
 
-        UpdateClamshellViews(onAc, hasExternal);
         if (notifyOsd && transition != ClamshellTransition.None)
             ShowClamshellToast(transition);
+    }
+
+    /// <summary>Núcleo testável da avaliação do modo tampa fechada: só consulta monitor externo quando necessário.</summary>
+    internal static void EvaluateClamshellCore(
+        bool autoClamshell,
+        bool clamshellActive,
+        bool settingsVisible,
+        bool onAc,
+        DisplayStateCache cache,
+        Func<bool> hasExternalDisplay,
+        Action<bool> reconcile,
+        Action<bool, bool?> updateClamshellViews)
+    {
+        bool needsClamshell = autoClamshell || clamshellActive;
+        bool? hasExternal = cache.GetOrQueryExternalDisplay(
+            hasExternalDisplay,
+            required: needsClamshell || settingsVisible);
+
+        if (needsClamshell && hasExternal is { } external)
+            reconcile(external);
+
+        updateClamshellViews(onAc, hasExternal);
     }
 
     private void RestoreClamshellOnExit()
@@ -1728,13 +2086,30 @@ internal sealed class TrayApp : ApplicationContext
             : "Tampa fechada automática";
     }
 
-    private void UpdateClamshellViews(bool? onAc = null, bool? hasExternal = null)
+    private void UpdateClamshellViews(bool? onAc = null, bool? hasExternal = null) => UpdateClamshellViewsCore(
+        settingsVisible: _panel.IsSettingsVisible,
+        onAc: onAc ?? IsOnAcPower(),
+        hasExternal: hasExternal,
+        cache: _displayCache,
+        hasExternalDisplay: DisplayService.HasExternalDisplay,
+        updateMenuText: UpdateClamshellMenuText,
+        showSettingsStatus: (ac, external) =>
+            _settingsPage.ShowClamshellStatus(new ClamshellStatus(_settings.AutoClamshell, ac, external, ClamshellMode.IsActive(_settings))));
+
+    /// <summary>Núcleo testável de atualização das views do modo tampa fechada sem consultar Win32 com a aba oculta.</summary>
+    internal static void UpdateClamshellViewsCore(
+        bool settingsVisible,
+        bool onAc,
+        bool? hasExternal,
+        DisplayStateCache cache,
+        Func<bool> hasExternalDisplay,
+        Action updateMenuText,
+        Action<bool, bool> showSettingsStatus)
     {
-        bool ac = onAc ?? IsOnAcPower();
-        bool external = hasExternal ?? DisplayService.HasExternalDisplay();
-        bool active = ClamshellMode.IsActive(_settings);
-        UpdateClamshellMenuText();
-        _settingsPage.ShowClamshellStatus(new ClamshellStatus(_settings.AutoClamshell, ac, external, active));
+        updateMenuText();
+        bool? external = hasExternal ?? cache.GetOrQueryExternalDisplay(hasExternalDisplay, required: settingsVisible);
+        if (external is { } ext)
+            showSettingsStatus(onAc, ext);
     }
 
     /// <summary>Pílula visível se o usuário quer e nenhum app em tela cheia (jogo, vídeo, apresentação) está na frente.</summary>
@@ -1777,7 +2152,7 @@ internal sealed class TrayApp : ApplicationContext
         if (_quick.Visible) { _quick.Hide(); return; }
         ExpireBackgroundIfDue();
         _quick.RefreshBackgroundCountdown();
-        RefreshDisplayState();
+        RefreshDisplayState(includeClamshell: false);
         PositionQuickPanel();
         _quick.Show();
         PositionQuickPanel();
@@ -2087,6 +2462,8 @@ internal sealed class TrayApp : ApplicationContext
         }
 
         _shutdown.Cancel();
+        _ipcServer.Dispose();
+        _keepAwakeLock.Release();
         SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
         SystemEvents.PowerModeChanged -= OnPowerModeChanged;
         InvalidateUpdateCheck();
@@ -2097,7 +2474,7 @@ internal sealed class TrayApp : ApplicationContext
         _sensors.Dispose(); // encerra a thread de sensores antes de dar Flush no histórico
         var drainSw = Stopwatch.StartNew();
         bool timersDrained = BackgroundTimers.DrainAll(
-            timers: [_processTimer, _updateTimer, _backgroundExpiryTimer, _clamshellDebounceTimer],
+            timers: [_processTimer, _updateTimer, _backgroundExpiryTimer],
             waitHandles: [_openPanelWait],
             totalTimeoutMs: BackgroundTimers.ShutdownDrainTimeoutMs);
         RestoreClamshellOnExit();
@@ -2113,6 +2490,7 @@ internal sealed class TrayApp : ApplicationContext
         _tray.Visible = false;
         _tray.Dispose();
         _backgroundMenuItems.Dispose();
+        _panel.SettingsVisibilityChanged -= OnSettingsVisibilityChanged;
         _panel.Dispose();
         _quick.VisibleChanged -= OnQuickVisibilityChanged;
         _quick.Dispose();
@@ -2510,5 +2888,52 @@ internal sealed class DisplaySyncDebouncer : IDisposable
         _timer.Tick -= OnTick;
         _timer.Stop();
         _timer.Dispose();
+    }
+}
+
+/// <summary>
+/// Cache em memória do último estado de monitor principal e presença de monitor externo lidos da Win32,
+/// invalidado em mudanças de tela, retomada da sessão e trocas bem-sucedidas de taxa de atualização.
+/// </summary>
+internal sealed class DisplayStateCache
+{
+    public RefreshRateInfo? Primary { get; private set; }
+    public bool? HasExternalDisplay { get; private set; }
+    public string? LastTopologyKey { get; private set; }
+
+    public void Invalidate()
+    {
+        Primary = null;
+        HasExternalDisplay = null;
+    }
+
+    public void ObserveTopology(string? topologyKey)
+    {
+        if (topologyKey is not null)
+            LastTopologyKey = topologyKey;
+    }
+
+    public RefreshRateInfo? GetOrQueryPrimary(Func<RefreshRateInfo?> queryPrimary, bool forceRefresh = false)
+    {
+        if (!forceRefresh && Primary is { } cached)
+            return cached;
+
+        var info = queryPrimary();
+        Primary = info;
+        if (info is { TopologyKey: { } key })
+            LastTopologyKey = key;
+        return info;
+    }
+
+    public bool? GetOrQueryExternalDisplay(Func<bool> hasExternalDisplay, bool required, bool forceRefresh = false)
+    {
+        if (!forceRefresh && HasExternalDisplay is { } cached)
+            return cached;
+        if (!required)
+            return null;
+
+        bool value = hasExternalDisplay();
+        HasExternalDisplay = value;
+        return value;
     }
 }

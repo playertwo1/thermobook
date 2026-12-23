@@ -277,4 +277,121 @@ public class BackgroundExpiryAlertsTests
         Assert.Contains(expectedEnd, panel.GetToolTip(panel.BackgroundButton));
         Assert.Contains(expectedEnd, panel.BackgroundButton.AccessibleDescription);
     }
+
+    [Fact]
+    public void BackgroundMenuItems_Sync_reaproveita_layout_em_60_ticks_no_mesmo_minuto_e_atualiza_nas_viradas()
+    {
+        var t0 = new DateTime(2026, 12, 21, 18, 0, 0, DateTimeKind.Utc);
+        var until = t0.AddMinutes(45); // 15:45 em UTC-3
+        var utcMinus2 = TimeZoneInfo.CreateCustomTimeZone("BRT2-Test", TimeSpan.FromHours(-2), "BRT2", "BRT2");
+
+        Assert.Equal("Ativo até 15:45 (45 min)", BackgroundMode.FormatMenuStatusText(until, t0, UtcMinus3));
+
+        using var menu = new ContextMenuStrip();
+        using var sync = new BackgroundMenuItems(
+            menu.Items,
+            onEnable: _ => { },
+            onExtend: _ => { },
+            onDisable: () => { },
+            includeOffWhenInactive: true);
+
+        // Layout inicial temporizado constrói o menu 1 vez.
+        sync.Sync(isOn: true, until, t0, UtcMinus3);
+        Assert.Equal(1, sync.MenuBuildCount);
+        var statusItem = Assert.IsType<ToolStripMenuItem>(menu.Items[0]);
+        Assert.Equal("Ativo até 15:45 (45 min)", statusItem.Text);
+
+        // 60 ticks no mesmo minuto (incluindo t0 e t0+1s..t0+59s) não chamam BuildMenuEntries novamente.
+        for (int sec = 0; sec < 60; sec++)
+            sync.Sync(isOn: true, until, t0.AddSeconds(sec), UtcMinus3);
+        Assert.Equal(1, sync.MenuBuildCount);
+        Assert.Equal("Ativo até 15:45 (45 min)", statusItem.Text);
+
+        // Viradas de minuto atualizam apenas o texto do item de status sem reconstruir o menu.
+        sync.Sync(isOn: true, until, t0.AddMinutes(1), UtcMinus3);
+        Assert.Equal(1, sync.MenuBuildCount);
+        Assert.Equal("Ativo até 15:45 (44 min)", statusItem.Text);
+
+        sync.Sync(isOn: true, until, until.AddMinutes(-1), UtcMinus3);
+        Assert.Equal(1, sync.MenuBuildCount);
+        Assert.Equal("Ativo até 15:45 (1 min)", statusItem.Text);
+
+        sync.Sync(isOn: true, until, until.AddSeconds(-20), UtcMinus3);
+        Assert.Equal(1, sync.MenuBuildCount);
+        Assert.Equal("Ativo até 15:45 (< 1 min)", statusItem.Text);
+
+        sync.Sync(isOn: true, until, until, UtcMinus3);
+        Assert.Equal(1, sync.MenuBuildCount);
+        Assert.Equal("Ativo até 15:45 (0 min)", statusItem.Text);
+
+        // Extensão de prazo e troca de fuso atualizam o status sem reconstruir o layout temporizado.
+        var extendedUntil = until.AddMinutes(30); // 16:15 em UTC-3
+        sync.Sync(isOn: true, extendedUntil, t0.AddMinutes(1), UtcMinus3);
+        Assert.Equal(1, sync.MenuBuildCount);
+        Assert.Equal("Ativo até 16:15 (1h 14m)", statusItem.Text);
+
+        sync.Sync(isOn: true, extendedUntil, t0.AddMinutes(1), utcMinus2);
+        Assert.Equal(1, sync.MenuBuildCount);
+        Assert.Equal("Ativo até 17:15 (1h 14m)", statusItem.Text);
+
+        // Troca de layout (temporizado -> indefinido -> inativo) reconstrói uma vez por estado e ignora repetições.
+        sync.Sync(isOn: true, untilUtc: null, t0, UtcMinus3);
+        sync.Sync(isOn: true, untilUtc: null, t0.AddSeconds(30), UtcMinus3);
+        Assert.Equal(2, sync.MenuBuildCount);
+        Assert.Equal("Ativo · Indefinido", statusItem.Text);
+
+        sync.Sync(isOn: false, untilUtc: null, t0, UtcMinus3);
+        sync.Sync(isOn: false, untilUtc: null, t0.AddSeconds(30), UtcMinus3);
+        Assert.Equal(3, sync.MenuBuildCount);
+        Assert.Equal("Desligado", Assert.IsType<ToolStripMenuItem>(menu.Items[0]).Text);
+    }
+
+    [Fact]
+    public void QuickPanel_RefreshBackgroundCountdown_deduplica_tooltip_e_menu_no_mesmo_minuto()
+    {
+        using var panel = new QuickPanel(
+            _ => { },
+            enableBackground: _ => { },
+            disableBackground: () => { },
+            turnOffDisplay: () => { },
+            openFull: () => { },
+            openTools: () => { });
+        panel.Location = new Point(-3000, -3000);
+        panel.Show();
+        Application.DoEvents();
+
+        var t0 = new DateTime(2026, 12, 21, 18, 0, 0, DateTimeKind.Utc);
+        var until = t0.AddMinutes(45);
+        panel.SetState(PowerService.Modes[0], background: true, backgroundUntilUtc: until, nowUtc: t0);
+
+        int tipUpdatesAfterEnable = panel.BackgroundToolTipUpdateCount;
+        int menuBuildsAfterEnable = panel.BackgroundMenuBuildCount;
+        string expectedEnd = BackgroundMode.FormatLocalEndTime(until);
+        var menu = Assert.IsType<ContextMenuStrip>(panel.BackgroundMenu);
+        var statusItem = Assert.IsType<ToolStripMenuItem>(menu.Items[0]);
+
+        for (int sec = 1; sec < 60; sec++)
+            panel.RefreshBackgroundCountdown(t0.AddSeconds(sec));
+
+        Assert.Equal(tipUpdatesAfterEnable, panel.BackgroundToolTipUpdateCount);
+        Assert.Equal(menuBuildsAfterEnable, panel.BackgroundMenuBuildCount);
+        Assert.Equal("Segundo plano\n45 min", panel.BackgroundButton.Text);
+        Assert.Contains("45 min", panel.GetToolTip(panel.BackgroundButton));
+        Assert.Equal($"Ativo até {expectedEnd} (45 min)", statusItem.Text);
+
+        // Virada de minuto atualiza tooltip, botão e status do menu sem reconstruir o layout.
+        panel.RefreshBackgroundCountdown(t0.AddMinutes(1));
+        Assert.Equal(tipUpdatesAfterEnable + 1, panel.BackgroundToolTipUpdateCount);
+        Assert.Equal(menuBuildsAfterEnable, panel.BackgroundMenuBuildCount);
+        Assert.Equal("Segundo plano\n44 min", panel.BackgroundButton.Text);
+        Assert.Contains("44 min", panel.GetToolTip(panel.BackgroundButton));
+        Assert.Contains("44 min", panel.BackgroundButton.AccessibleDescription);
+        Assert.Equal($"Ativo até {expectedEnd} (44 min)", statusItem.Text);
+
+        // Mudança para indefinido atualiza tooltip e reconstrói menu.
+        panel.SetState(PowerService.Modes[0], background: true, backgroundUntilUtc: null, nowUtc: t0.AddMinutes(1));
+        Assert.Equal(tipUpdatesAfterEnable + 2, panel.BackgroundToolTipUpdateCount);
+        Assert.Equal(menuBuildsAfterEnable + 1, panel.BackgroundMenuBuildCount);
+        Assert.Contains("indefinido", panel.GetToolTip(panel.BackgroundButton), StringComparison.OrdinalIgnoreCase);
+    }
 }

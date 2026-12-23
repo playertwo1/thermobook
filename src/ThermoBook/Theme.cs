@@ -143,8 +143,13 @@ internal static partial class Theme
     {
         var b = new DarkButton
         {
-            Text = text, FlatStyle = FlatStyle.Flat, BackColor = Raised, ForeColor = Fg, UseVisualStyleBackColor = false,
-            Height = 32, Margin = new Padding(4, 3, 4, 3),
+            Text = text,
+            FlatStyle = FlatStyle.Flat,
+            BackColor = Raised,
+            ForeColor = Fg,
+            UseVisualStyleBackColor = false,
+            Height = 32,
+            Margin = new Padding(4, 3, 4, 3),
         };
         if (width > 0) b.Width = width; else b.AutoSize = true;
         b.FlatAppearance.BorderSize = 0;
@@ -245,8 +250,12 @@ internal static partial class Theme
     {
         var box = new ComboBox
         {
-            DropDownStyle = ComboBoxStyle.DropDownList, Width = width, BackColor = Raised, ForeColor = Fg,
-            FlatStyle = FlatStyle.Flat, Margin = new Padding(4, 6, 4, 3),
+            DropDownStyle = ComboBoxStyle.DropDownList,
+            Width = width,
+            BackColor = Raised,
+            ForeColor = Fg,
+            FlatStyle = FlatStyle.Flat,
+            Margin = new Padding(4, 6, 4, 3),
         };
         ApplyDarkComboBox(box);
         if (items.Length > 0) box.Items.AddRange(items);
@@ -257,8 +266,13 @@ internal static partial class Theme
     {
         var n = new NumericUpDown
         {
-            Minimum = min, Maximum = max, Width = width, BackColor = Raised, ForeColor = Fg,
-            BorderStyle = BorderStyle.FixedSingle, Margin = new Padding(4, 6, 4, 3),
+            Minimum = min,
+            Maximum = max,
+            Width = width,
+            BackColor = Raised,
+            ForeColor = Fg,
+            BorderStyle = BorderStyle.FixedSingle,
+            Margin = new Padding(4, 6, 4, 3),
         };
         ApplyDarkExplorer(n);
         return n;

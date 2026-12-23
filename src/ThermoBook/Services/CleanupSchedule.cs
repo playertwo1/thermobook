@@ -27,7 +27,7 @@ internal sealed partial record CleanupSchedule(ScheduleFrequency Frequency, int 
         var m = Token().Match(text);
         if (!m.Success) return false;
         var f = m.Groups[1].Value == "semanal" ? ScheduleFrequency.Weekly : ScheduleFrequency.Monthly;
-        int day = int.Parse(m.Groups[2].Value), hour = int.Parse(m.Groups[3].Value), minute = int.Parse(m.Groups[4].Value);
+        int day = int.Parse(m.Groups[2].Value, CultureInfo.InvariantCulture), hour = int.Parse(m.Groups[3].Value, CultureInfo.InvariantCulture), minute = int.Parse(m.Groups[4].Value, CultureInfo.InvariantCulture);
         bool dayOk = f == ScheduleFrequency.Weekly ? day <= 6 : day is >= 1 and <= 28;
         if (!dayOk || hour > 23 || minute > 59) return false;
         schedule = new(f, day, hour, minute);
