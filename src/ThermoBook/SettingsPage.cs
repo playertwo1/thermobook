@@ -2,6 +2,16 @@ using ThermoBook.Services;
 
 namespace ThermoBook;
 
+/// <summary>Resultado de uma operação de exportação de backup de configurações.</summary>
+internal sealed record SettingsBackupResult(bool Success, string Message);
+
+/// <summary>Resultado de uma operação de importação de backup de configurações, incluindo eventuais avisos por slot de atalho.</summary>
+internal sealed record SettingsImportResult(
+    bool Success,
+    string Message,
+    bool IsWarning = false,
+    IReadOnlyDictionary<TrayApp.HotkeyAction, string>? HotkeyWarnings = null);
+
 /// <summary>
 /// Aba Configurações: pílula, atalho, alerta e iniciar com o Windows. Não guarda estado: cada mudança vai para o TrayApp,
 /// que salva e devolve o resultado por <see cref="Show"/> (o mesmo caminho do menu da bandeja).
@@ -11,6 +21,10 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
     private readonly Func<Func<Settings, Settings>, string?> _change;
     private readonly Func<TrayApp.HotkeyAction, Func<Settings, Settings>, string?>? _applyHotkey;
     private readonly Action<bool>? _onHotkeyCaptureChanged;
+    private readonly Func<string, SettingsBackupResult>? _exportSettings;
+    private readonly Func<string, SettingsImportResult>? _importSettings;
+    private readonly Func<string?> _pickExportPath;
+    private readonly Func<string?> _pickImportPath;
     private readonly Theme.DpiFontSet _fonts = new();
     private readonly FlowLayoutPanel _list;
     private readonly List<Label> _wrapLabels = [];
@@ -33,9 +47,9 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
 
     internal readonly CheckBox Pill, ModeOsd, Startup, AutoCool, AutoOn, AutoRefreshRate, AutoClamshell, History, CheckUpdates, UpdateBeta;
     internal readonly CheckBox ProgramKeepAwake, ProgramKeepScreenOn;
-    internal readonly Label UpdateStatus, RefreshRateStatus, ClamshellStatus;
+    internal readonly Label UpdateStatus, RefreshRateStatus, ClamshellStatus, BackupStatus;
     internal readonly UpdateProgressBar UpdateProgress;
-    internal readonly Button CheckNow, UpdateNow;
+    internal readonly Button CheckNow, UpdateNow, ExportSettings, ImportSettings;
     internal readonly ComboBox OnBattery, OnAc, ProgramName, ProgramMode;
     internal readonly ListBox Programs;
     internal readonly Button ProgramAdd, ProgramRemove, ProgramMoveUp, ProgramMoveDown;
@@ -57,17 +71,29 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
     /// <param name="checkUpdate">Dispara uma verificação manual de atualização ignorando o intervalo diário.</param>
     /// <param name="applyHotkey">Aplica uma mudança de atalho indicando qual ação foi acionada (permite tentar novamente um atalho não registrado).</param>
     /// <param name="onHotkeyCaptureChanged">Notifica o TrayApp para suspender/retomar atalhos globais durante a captura.</param>
+    /// <param name="exportSettings">Exporta as configurações portáveis para o caminho escolhido.</param>
+    /// <param name="importSettings">Importa configurações portáveis do caminho escolhido.</param>
+    /// <param name="pickExportPath">Seletor de arquivo para exportação (padrão: <see cref="SaveFileDialog"/>).</param>
+    /// <param name="pickImportPath">Seletor de arquivo para importação (padrão: <see cref="OpenFileDialog"/>).</param>
     public SettingsPage(
         Func<Func<Settings, Settings>, string?> change,
         Action<bool> setStartup,
         Action? installUpdate = null,
         Action? checkUpdate = null,
         Func<TrayApp.HotkeyAction, Func<Settings, Settings>, string?>? applyHotkey = null,
-        Action<bool>? onHotkeyCaptureChanged = null)
+        Action<bool>? onHotkeyCaptureChanged = null,
+        Func<string, SettingsBackupResult>? exportSettings = null,
+        Func<string, SettingsImportResult>? importSettings = null,
+        Func<string?>? pickExportPath = null,
+        Func<string?>? pickImportPath = null)
     {
         _change = change;
         _applyHotkey = applyHotkey;
         _onHotkeyCaptureChanged = onHotkeyCaptureChanged;
+        _exportSettings = exportSettings;
+        _importSettings = importSettings;
+        _pickExportPath = pickExportPath ?? ShowExportFileDialog;
+        _pickImportPath = pickImportPath ?? ShowImportFileDialog;
         _currentDpi = Math.Max(96, DeviceDpi);
         SuspendLayout();
         BackColor = Theme.Bg;
@@ -291,6 +317,27 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
         _list.Controls.Add(Theme.Header("Inicialização", _fonts));
         Startup = AddCheck("Iniciar com o Windows");
         Startup.CheckedChanged += (_, _) => { if (!_syncing) setStartup(Startup.Checked); };
+
+        _list.Controls.Add(Theme.Header("Backup e restauração", _fonts));
+        ExportSettings = Theme.Button("Exportar configurações...");
+        ExportSettings.AccessibleName = "Exportar configurações";
+        ExportSettings.Click += (_, _) => ExportSettingsClick();
+        ImportSettings = Theme.Button("Importar configurações...");
+        ImportSettings.AccessibleName = "Importar configurações";
+        ImportSettings.Click += (_, _) => ImportSettingsClick();
+        AddWrapRow(ExportSettings, ImportSettings);
+        BackupStatus = new Label
+        {
+            AutoSize = true,
+            MaximumSize = new Size(640, 0),
+            ForeColor = Theme.Muted,
+            Margin = new Padding(12, 4, 3, 2),
+            Visible = false,
+            AccessibleName = "Status do backup e restauração",
+        };
+        _wrapLabels.Add(BackupStatus);
+        _list.Controls.Add(BackupStatus);
+        AddNote("Salva perfis personalizados, modo automático, atalhos e alertas em um arquivo JSON portável. Snapshots desta máquina (energia, registro e posição da pílula) são preservados ao importar.");
 
         _list.SizeChanged += (_, _) => UpdateWrap();
         VisibleChanged += (_, _) =>
@@ -963,4 +1010,72 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
     internal void ClearHotkey() => ClearHotkeyBinding(_displayHotkey);
 
     internal void ResetHotkey() => ResetHotkeyBinding(_displayHotkey);
+
+    internal void ExportSettingsClick()
+    {
+        if (_exportSettings is null) return;
+        string? path = _pickExportPath();
+        if (string.IsNullOrWhiteSpace(path)) return;
+
+        var result = _exportSettings(path);
+        SetBackupStatus(result.Message, isError: !result.Success, isWarning: false);
+    }
+
+    internal void ImportSettingsClick()
+    {
+        if (_importSettings is null) return;
+        string? path = _pickImportPath();
+        if (string.IsNullOrWhiteSpace(path)) return;
+
+        var result = _importSettings(path);
+        SetBackupStatus(result.Message, isError: !result.Success, isWarning: result.IsWarning);
+
+        if (result.HotkeyWarnings is { Count: > 0 })
+        {
+            foreach (var (action, warning) in result.HotkeyWarnings)
+            {
+                var binding = _hotkeyBindings.FirstOrDefault(b => b.Action == action);
+                if (binding is not null)
+                    SetHotkeyStatus(binding, warning, isError: true);
+            }
+        }
+    }
+
+    private void SetBackupStatus(string text, bool isError, bool isWarning)
+    {
+        BackupStatus.Text = text;
+        BackupStatus.ForeColor = isError
+            ? Theme.TempHot
+            : isWarning
+                ? Theme.TempWarm
+                : Theme.TempOk;
+        BackupStatus.Visible = !string.IsNullOrWhiteSpace(text);
+    }
+
+    private string? ShowExportFileDialog()
+    {
+        using var dialog = new SaveFileDialog
+        {
+            Title = "Exportar configurações do ThermoBook",
+            Filter = "Backup do ThermoBook (*.json)|*.json|Todos os arquivos (*.*)|*.*",
+            DefaultExt = "json",
+            AddExtension = true,
+            OverwritePrompt = true,
+            FileName = $"thermobook-backup-{DateTime.Now:yyyyMMdd}.json",
+        };
+        return dialog.ShowDialog(FindForm()) == DialogResult.OK ? dialog.FileName : null;
+    }
+
+    private string? ShowImportFileDialog()
+    {
+        using var dialog = new OpenFileDialog
+        {
+            Title = "Importar configurações do ThermoBook",
+            Filter = "Backup do ThermoBook (*.json)|*.json|Todos os arquivos (*.*)|*.*",
+            DefaultExt = "json",
+            CheckFileExists = true,
+            Multiselect = false,
+        };
+        return dialog.ShowDialog(FindForm()) == DialogResult.OK ? dialog.FileName : null;
+    }
 }

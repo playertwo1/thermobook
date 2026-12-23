@@ -1,0 +1,387 @@
+using System.Drawing;
+using System.Text.Json;
+using System.Windows.Forms;
+using ThermoBook.Services;
+
+namespace ThermoBook.Tests;
+
+public class SettingsBackupTests
+{
+    private static string TempDir() =>
+        Path.Combine(Path.GetTempPath(), "thermobook-backup-tests", Guid.NewGuid().ToString("N"));
+
+    private static Settings RichSettings() => new(
+        Profile: "MeuModo",
+        AlertCelsius: 84,
+        AlertSeconds: 45,
+        AutoCool: true,
+        Hotkey: "Ctrl+Alt+F9",
+        BackgroundPlans: new() { ["plan-guid"] = new() { ["lid"] = new(0, 1) } },
+        PillMonitor: "DISPLAY1:1920x1080",
+        PillPositions: new() { ["DISPLAY1:1920x1080"] = new(100, 20, Horizontal: true) },
+        ShowPill: false,
+        TweakBackup: new() { ["hkcu-tweak"] = 1 },
+        Auto: new AutoRules(
+            Enabled: true,
+            OnBattery: "Economia",
+            OnAc: "MeuModo",
+            Programs: [new("ffmpeg", "Frio", KeepAwake: true, KeepScreenOn: true)]),
+        CleanupAuto: new CleanupSchedule(ScheduleFrequency.Weekly, 0, 3, 15),
+        History: false,
+        CheckUpdates: false,
+        UpdateBeta: true,
+        LastUpdateCheck: new DateTime(2026, 12, 1, 12, 0, 0, DateTimeKind.Utc),
+        NotifiedVersion: "0.2.0",
+        CycleModeHotkey: "Ctrl+Alt+M",
+        QuickPanelHotkey: "Ctrl+Alt+P",
+        BackgroundUntilUtc: new DateTime(2026, 12, 24, 10, 0, 0, DateTimeKind.Utc),
+        ShowModeOsd: false,
+        AutoRefreshRate: true,
+        CustomProfiles: [new("MeuModo", Turbo: 2, CpuMax: 85)],
+        AutoClamshell: true,
+        ClamshellPlans: new() { ["plan-guid"] = 1u },
+        BackgroundKeepScreenOn: true);
+
+    [Fact]
+    public void ExportPortable_grava_todos_17_campos_portaveis_metadados_e_nenhum_snapshot_local()
+    {
+        var dir = TempDir();
+        var exportPath = Path.Combine(dir, "backup.json");
+        var exportedAt = new DateTime(2026, 12, 23, 22, 30, 0, DateTimeKind.Utc);
+        try
+        {
+            SettingsStore.ExportPortable(exportPath, RichSettings(), "0.4.2+abc123", exportedAt);
+
+            Assert.True(File.Exists(exportPath));
+            Assert.Empty(Directory.GetFiles(dir, "*.tmp"));
+
+            string json = File.ReadAllText(exportPath);
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+
+            Assert.Equal(SettingsStore.CurrentBackupSchemaVersion, root.GetProperty("schemaVersion").GetInt32());
+            Assert.Equal("0.4.2", root.GetProperty("appVersion").GetString());
+            Assert.Equal(exportedAt, root.GetProperty("exportedAtUtc").GetDateTime().ToUniversalTime());
+
+            var settingsEl = root.GetProperty("settings");
+            string[] expectedPortableFields =
+            [
+                "Profile", "CustomProfiles", "Auto", "Hotkey", "CycleModeHotkey", "QuickPanelHotkey",
+                "ShowPill", "ShowModeOsd", "AlertCelsius", "AlertSeconds", "AutoCool",
+                "AutoRefreshRate", "AutoClamshell", "History", "CheckUpdates", "UpdateBeta",
+                "BackgroundKeepScreenOn",
+            ];
+            foreach (string field in expectedPortableFields)
+                Assert.True(settingsEl.TryGetProperty(field, out _), $"Campo portável ausente: {field}");
+
+            string[] excludedLocalFields =
+            [
+                "BackgroundPlans", "ClamshellPlans", "TweakBackup", "PillMonitor", "PillPositions",
+                "CleanupAuto", "LastUpdateCheck", "NotifiedVersion", "BackgroundUntilUtc",
+            ];
+            foreach (string field in excludedLocalFields)
+            {
+                Assert.False(settingsEl.TryGetProperty(field, out _), $"Campo local vazou no backup: {field}");
+                Assert.DoesNotContain(field, json, StringComparison.Ordinal);
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void ImportPortable_restaura_campos_portaveis_e_preserva_snapshots_locais()
+    {
+        var dir = TempDir();
+        var exportPath = Path.Combine(dir, "backup.json");
+        try
+        {
+            var source = RichSettings();
+            SettingsStore.ExportPortable(exportPath, source, "0.4.2");
+
+            var localMachine = new Settings(
+                Profile: "Equilibrado",
+                BackgroundPlans: new() { ["local-plan"] = new() { ["sleep"] = new(300, 600) } },
+                ClamshellPlans: new() { ["local-plan"] = 2u },
+                TweakBackup: new() { ["local-key"] = 42 },
+                PillMonitor: "DISPLAY2:2560x1440",
+                PillPositions: new() { ["DISPLAY2:2560x1440"] = new(2400, 400, Horizontal: false) },
+                CleanupAuto: new CleanupSchedule(ScheduleFrequency.Monthly, 15, 2, 0),
+                LastUpdateCheck: new DateTime(2026, 12, 20, 8, 0, 0, DateTimeKind.Utc),
+                NotifiedVersion: "0.3.9",
+                BackgroundUntilUtc: new DateTime(2026, 12, 25, 18, 0, 0, DateTimeKind.Utc));
+
+            bool ok = SettingsStore.TryImportPortableFile(exportPath, localMachine, out var merged, out var error);
+
+            Assert.True(ok, error);
+            Assert.Null(error);
+
+            // Todos os 17 campos portáveis foram importados
+            Assert.Equal(source.Profile, merged.Profile);
+            Assert.Equal(source.CustomProfiles, merged.CustomProfiles);
+            Assert.Equal(source.Auto!.Enabled, merged.Auto!.Enabled);
+            Assert.Equal(source.Auto.OnBattery, merged.Auto.OnBattery);
+            Assert.Equal(source.Auto.OnAc, merged.Auto.OnAc);
+            Assert.Equal(source.Auto.Programs, merged.Auto.Programs);
+            Assert.Equal(source.Hotkey, merged.Hotkey);
+            Assert.Equal(source.CycleModeHotkey, merged.CycleModeHotkey);
+            Assert.Equal(source.QuickPanelHotkey, merged.QuickPanelHotkey);
+            Assert.Equal(source.ShowPill, merged.ShowPill);
+            Assert.Equal(source.ShowModeOsd, merged.ShowModeOsd);
+            Assert.Equal(source.AlertCelsius, merged.AlertCelsius);
+            Assert.Equal(source.AlertSeconds, merged.AlertSeconds);
+            Assert.Equal(source.AutoCool, merged.AutoCool);
+            Assert.Equal(source.AutoRefreshRate, merged.AutoRefreshRate);
+            Assert.Equal(source.AutoClamshell, merged.AutoClamshell);
+            Assert.Equal(source.History, merged.History);
+            Assert.Equal(source.CheckUpdates, merged.CheckUpdates);
+            Assert.Equal(source.UpdateBeta, merged.UpdateBeta);
+            Assert.Equal(source.BackgroundKeepScreenOn, merged.BackgroundKeepScreenOn);
+
+            // Todos os 9 campos locais da máquina foram preservados intactos
+            Assert.Same(localMachine.BackgroundPlans, merged.BackgroundPlans);
+            Assert.Same(localMachine.ClamshellPlans, merged.ClamshellPlans);
+            Assert.Same(localMachine.TweakBackup, merged.TweakBackup);
+            Assert.Equal(localMachine.PillMonitor, merged.PillMonitor);
+            Assert.Same(localMachine.PillPositions, merged.PillPositions);
+            Assert.Equal(localMachine.CleanupAuto, merged.CleanupAuto);
+            Assert.Equal(localMachine.LastUpdateCheck, merged.LastUpdateCheck);
+            Assert.Equal(localMachine.NotifiedVersion, merged.NotifiedVersion);
+            Assert.Equal(localMachine.BackgroundUntilUtc, merged.BackgroundUntilUtc);
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("   ")]
+    [InlineData("{ json invalido")]
+    [InlineData("[]")]
+    [InlineData("null")]
+    [InlineData("""{ "settings": {} }""")]
+    [InlineData("""{ "schemaVersion": 0, "settings": {} }""")]
+    [InlineData("""{ "schemaVersion": 99, "settings": {} }""")]
+    [InlineData("""{ "schemaVersion": 1 }""")]
+    [InlineData("""{ "schemaVersion": 1, "settings": null }""")]
+    public void TryParsePortableBackup_rejeita_payloads_invalidos_e_versoes_futuras(string json)
+    {
+        bool ok = SettingsStore.TryParsePortableBackup(json, out var backup, out var error);
+        Assert.False(ok);
+        Assert.Null(backup);
+        Assert.False(string.IsNullOrWhiteSpace(error));
+    }
+
+    [Fact]
+    public void SanitizePortableSettings_normaliza_perfis_limita_alertas_e_remove_processos_em_branco()
+    {
+        var raw = new PortableSettings(
+            Profile: "ModoDesconhecido",
+            CustomProfiles:
+            [
+                new("  ", 2, 80),
+                new("Frio", 2, 80), // nome reservado
+                new(" Silencioso ", 9, 20), // turbo > 4 e cpuMax < 50
+                new("silencioso", 1, 90), // duplicado
+            ],
+            Auto: new AutoRules(
+                Enabled: true,
+                OnBattery: "ModoInexistente",
+                OnAc: "silencioso",
+                Programs:
+                [
+                    new("   ", "Frio"),
+                    new("ffmpeg.exe", "Frio", KeepAwake: false, KeepScreenOn: true),
+                    new("obs64", "Inexistente", KeepAwake: true, KeepScreenOn: true),
+                    new("invalido", "Inexistente", KeepAwake: false, KeepScreenOn: false),
+                ]),
+            AlertCelsius: 200,
+            AlertSeconds: 1);
+
+        var clean = SettingsStore.SanitizePortableSettings(raw);
+
+        Assert.Null(clean.Profile);
+        var profile = Assert.Single(clean.CustomProfiles!);
+        Assert.Equal("Silencioso", profile.Name);
+        Assert.Equal(4u, profile.Turbo);
+        Assert.Equal(50u, profile.CpuMax);
+
+        Assert.Equal(105, clean.AlertCelsius);
+        Assert.Equal(5, clean.AlertSeconds);
+
+        Assert.NotNull(clean.Auto);
+        Assert.Null(clean.Auto!.OnBattery);
+        Assert.Equal("Silencioso", clean.Auto.OnAc);
+        Assert.Equal(2, clean.Auto.Programs!.Count);
+        Assert.Equal(new ProgramRule("ffmpeg.exe", "Frio", KeepAwake: false, KeepScreenOn: false), clean.Auto.Programs[0]);
+        Assert.Equal(new ProgramRule("obs64", null, KeepAwake: true, KeepScreenOn: true), clean.Auto.Programs[1]);
+    }
+
+    [Fact]
+    public void Load_cria_copia_bak_quando_settings_esta_corrompido_e_retorna_padroes()
+    {
+        var dir = TempDir();
+        var path = Path.Combine(dir, "settings.json");
+        try
+        {
+            Directory.CreateDirectory(dir);
+            const string corruptPayload = "{ isto nao e json valido";
+            File.WriteAllText(path, corruptPayload);
+
+            var loaded = new SettingsStore(path).Load();
+
+            Assert.Equal(new Settings(), loaded);
+            var backups = Directory.GetFiles(dir, "settings.json.corrupt.*.bak");
+            var backupFile = Assert.Single(backups);
+            Assert.Equal(corruptPayload, File.ReadAllText(backupFile));
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void ImportSettingsCore_aplica_configuracoes_e_sinaliza_conflito_de_atalho_sem_perder_demais_campos()
+    {
+        var dir = TempDir();
+        var exportPath = Path.Combine(dir, "backup.json");
+        try
+        {
+            var exported = new Settings(
+                Profile: "Frio",
+                AlertCelsius: 82,
+                AlertSeconds: 20,
+                Hotkey: "Ctrl+Alt+F9",
+                CycleModeHotkey: "Ctrl+Alt+M",
+                QuickPanelHotkey: "Ctrl+Alt+P",
+                CustomProfiles: [new("Leitura", 0, 65)]);
+            SettingsStore.ExportPortable(exportPath, exported, "0.1.0");
+
+            var current = new Settings(
+                Hotkey: HotkeyService.Default,
+                CycleModeHotkey: HotkeyService.DefaultCycleMode,
+                QuickPanelHotkey: HotkeyService.DefaultQuickPanel,
+                TweakBackup: new() { ["keep"] = 7 });
+            var registered = new Dictionary<TrayApp.HotkeyAction, string>
+            {
+                [TrayApp.HotkeyAction.DisplayOff] = current.Hotkey,
+                [TrayApp.HotkeyAction.CycleMode] = current.CycleModeHotkey,
+                [TrayApp.HotkeyAction.QuickPanel] = current.QuickPanelHotkey,
+            };
+            var states = new Dictionary<TrayApp.HotkeyAction, HotkeySlotState>();
+
+            var result = TrayApp.ImportSettingsCore(
+                exportPath,
+                () => current,
+                edit =>
+                {
+                    bool committed = false;
+                    string? err = TrayApp.ChangeSettingsCore(
+                        previous: current,
+                        edit: edit,
+                        registerHotkey: (action, text) =>
+                        {
+                            if (string.IsNullOrWhiteSpace(text))
+                            {
+                                registered.Remove(action);
+                                return true;
+                            }
+                            if (string.Equals(text, "Ctrl+Alt+F9", StringComparison.OrdinalIgnoreCase))
+                                return false; // simula conflito com outro app
+                            registered[action] = text;
+                            return true;
+                        },
+                        isHotkeyRegistered: action => registered.ContainsKey(action),
+                        hotkeyStates: states,
+                        installing: false,
+                        currentUpdate: null,
+                        currentUpdateState: UpdateUiState.Idle(),
+                        trySave: next =>
+                        {
+                            current = next;
+                            committed = true;
+                            return true;
+                        },
+                        commitRuntime: (_, _, _, _) => { },
+                        applyPostSave: (_, _) => { },
+                        syncViews: () => { });
+                    return (committed, err);
+                });
+
+            Assert.True(result.Success);
+            Assert.True(result.IsWarning);
+            Assert.NotNull(result.HotkeyWarnings);
+            Assert.True(result.HotkeyWarnings!.ContainsKey(TrayApp.HotkeyAction.DisplayOff));
+
+            // Demais configurações foram aplicadas normalmente
+            Assert.Equal("Frio", current.Profile);
+            Assert.Equal(82, current.AlertCelsius);
+            Assert.Equal(20, current.AlertSeconds);
+            Assert.Equal("Ctrl+Alt+M", current.CycleModeHotkey);
+            Assert.Equal("Ctrl+Alt+P", current.QuickPanelHotkey);
+            Assert.Single(current.CustomProfiles!);
+            // Atalho conflitante manteve o anterior e snapshot local permaneceu intacto
+            Assert.Equal(HotkeyService.Default, current.Hotkey);
+            Assert.Equal(7, current.TweakBackup!["keep"]);
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void SettingsPage_secao_backup_mostra_status_inline_e_aviso_no_slot_de_atalho_em_conflito()
+    {
+        using var page = new SettingsPage(
+            change: _ => null,
+            setStartup: _ => { },
+            exportSettings: path => new SettingsBackupResult(true, $"Exportado para {Path.GetFileName(path)}."),
+            importSettings: _ => new SettingsImportResult(
+                Success: true,
+                Message: "Configurações importadas com aviso nos atalhos.",
+                IsWarning: true,
+                HotkeyWarnings: new Dictionary<TrayApp.HotkeyAction, string>
+                {
+                    [TrayApp.HotkeyAction.DisplayOff] = "Conflito em Ctrl+Alt+F9.",
+                }),
+            pickExportPath: () => @"C:\temp\backup.json",
+            pickImportPath: () => @"C:\temp\backup.json");
+
+        Assert.Equal("Exportar configurações", page.ExportSettings.AccessibleName);
+        Assert.Equal("Importar configurações", page.ImportSettings.AccessibleName);
+        Assert.False(page.BackupStatus.Visible);
+
+        page.ExportSettingsClick();
+        Assert.True(page.BackupStatus.Visible);
+        Assert.Contains("backup.json", page.BackupStatus.Text);
+        Assert.Equal(Theme.TempOk, page.BackupStatus.ForeColor);
+
+        page.ImportSettingsClick();
+        Assert.True(page.BackupStatus.Visible);
+        Assert.Equal(Theme.TempWarm, page.BackupStatus.ForeColor);
+        Assert.True(page.HotkeyStatus.Visible);
+        Assert.Equal("Conflito em Ctrl+Alt+F9.", page.HotkeyStatus.Text);
+        Assert.Equal(Theme.TempHot, page.HotkeyStatus.ForeColor);
+    }
+
+    [Fact]
+    public void SettingsPage_erro_de_importacao_mostra_mensagem_inline_em_vermelho()
+    {
+        using var page = new SettingsPage(
+            change: _ => null,
+            setStartup: _ => { },
+            importSettings: _ => new SettingsImportResult(false, "Versão futura não suportada."),
+            pickImportPath: () => @"C:\temp\future.json");
+
+        page.ImportSettingsClick();
+        Assert.True(page.BackupStatus.Visible);
+        Assert.Equal("Versão futura não suportada.", page.BackupStatus.Text);
+        Assert.Equal(Theme.TempHot, page.BackupStatus.ForeColor);
+    }
+}

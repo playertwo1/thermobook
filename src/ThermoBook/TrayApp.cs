@@ -180,7 +180,9 @@ internal sealed class TrayApp : ApplicationContext
             StartInstallUpdate,
             () => StartUpdateCheck(manual: true, supersede: true),
             applyHotkey: (action, edit) => ChangeSettings(edit, action),
-            onHotkeyCaptureChanged: OnHotkeyCaptureChanged);
+            onHotkeyCaptureChanged: OnHotkeyCaptureChanged,
+            exportSettings: ExportSettingsToFile,
+            importSettings: ImportSettingsFromFile);
         _updateState = InitialUpdateState(_settings, DateTime.Now, Application.ProductVersion);
         _panel = new MainForm(
             m => ApplyMode(m),
@@ -892,6 +894,8 @@ internal sealed class TrayApp : ApplicationContext
             {
                 if (committed.AlertCelsius != previous.AlertCelsius || committed.AlertSeconds != previous.AlertSeconds)
                     _alert = new TempAlert(committed.AlertCelsius, TimeSpan.FromSeconds(committed.AlertSeconds));
+                if (!CustomProfilesEqual(previous.CustomProfiles, committed.CustomProfiles) || !Equals(previous.Auto, committed.Auto))
+                    _auto.Reset();
                 if (invalidateUpdate)
                     InvalidateUpdateCheck();
                 _update = nextUpdate;
@@ -913,8 +917,97 @@ internal sealed class TrayApp : ApplicationContext
                     EvaluateClamshell(notifyOsd: true, reportError: true);
                 if (triggerUpdateCheck) StartUpdateCheck(manual: false, supersede: true);
             },
-            syncViews: SyncSettingsViews,
+            syncViews: () =>
+            {
+                if (!CustomProfilesEqual(previous.CustomProfiles, _settings.CustomProfiles))
+                    SyncCustomProfiles();
+                SyncSettingsViews();
+            },
             retryHotkey: retryHotkey);
+    }
+
+    private static bool CustomProfilesEqual(List<CustomPowerProfile>? a, List<CustomPowerProfile>? b)
+    {
+        if (ReferenceEquals(a, b)) return true;
+        int countA = a?.Count ?? 0;
+        int countB = b?.Count ?? 0;
+        if (countA != countB) return false;
+        for (int i = 0; i < countA; i++)
+        {
+            if (a![i] != b![i]) return false;
+        }
+        return true;
+    }
+
+    /// <summary>Exporta as configurações portáveis atuais para um arquivo JSON escolhido pelo usuário.</summary>
+    private SettingsBackupResult ExportSettingsToFile(string path)
+    {
+        try
+        {
+            SettingsStore.ExportPortable(path, _settings, Application.ProductVersion);
+            return new SettingsBackupResult(true, $"Configurações exportadas para {Path.GetFileName(path)}.");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return new SettingsBackupResult(false, $"Não consegui exportar as configurações: {ex.Message}");
+        }
+    }
+
+    /// <summary>Importa um arquivo JSON de backup portável e aplica todas as configurações válidas via <see cref="ChangeSettings"/>.</summary>
+    private SettingsImportResult ImportSettingsFromFile(string path) =>
+        ImportSettingsCore(
+            path,
+            () => _settings,
+            edit =>
+            {
+                bool saved = false;
+                string? error = ChangeSettings(s =>
+                {
+                    var next = edit(s);
+                    saved = true;
+                    return next;
+                });
+                // Detecta se a gravação falhou: ChangeSettingsCore inclui a mensagem fixa de erro de gravação.
+                bool saveFailed = error is not null && error.Contains("Não consegui salvar as configurações.", StringComparison.Ordinal);
+                return (saved && !saveFailed, error);
+            });
+
+    /// <summary>Núcleo testável de importação de backup: valida, aplica via <see cref="ChangeSettingsCore"/> e coleta eventuais conflitos de atalho.</summary>
+    internal static SettingsImportResult ImportSettingsCore(
+        string path,
+        Func<Settings> getCurrent,
+        Func<Func<Settings, Settings>, (bool Committed, string? Error)> applyChange)
+    {
+        var previous = getCurrent();
+        if (!SettingsStore.TryImportPortableFile(path, previous, out var merged, out var parseError))
+            return new SettingsImportResult(false, parseError ?? "Não foi possível importar o arquivo selecionado.");
+
+        var (committed, changeError) = applyChange(_ => merged);
+        if (!committed)
+            return new SettingsImportResult(false, changeError ?? "Não consegui salvar as configurações importadas.");
+
+        if (string.IsNullOrWhiteSpace(changeError))
+            return new SettingsImportResult(true, "Configurações importadas com sucesso.");
+
+        var current = getCurrent();
+        var hotkeyWarnings = new Dictionary<HotkeyAction, string>();
+        foreach (var slot in HotkeySlots)
+        {
+            string requested = slot.Get(merged) ?? "";
+            string actual = slot.Get(current) ?? "";
+            if (!string.IsNullOrWhiteSpace(requested) && !HotkeyService.SameBinding(requested, actual))
+            {
+                hotkeyWarnings[slot.Action] = string.IsNullOrWhiteSpace(actual)
+                    ? $"Não consegui registrar {requested} (já em uso ou inválido). O atalho ficou desativado."
+                    : $"Não consegui registrar {requested} (já em uso ou inválido). Ficou o atalho anterior.";
+            }
+        }
+
+        return new SettingsImportResult(
+            Success: true,
+            Message: $"Configurações importadas com aviso nos atalhos: {changeError}",
+            IsWarning: true,
+            HotkeyWarnings: hotkeyWarnings.Count > 0 ? hotkeyWarnings : null);
     }
 
     private void OnHotkeyCaptureChanged(bool capturing)
