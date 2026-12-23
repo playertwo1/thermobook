@@ -20,6 +20,7 @@ internal sealed class QuickPanel : FloatingForm
     private readonly Button _refreshRate;
     private readonly Button _full;
     private readonly Label _modeCaption;
+    private readonly Label _clamshellBadge;
     private readonly ToolTip _tip = new();
     private readonly ContextMenuStrip? _backgroundMenu;
     private readonly BackgroundMenuItems? _backgroundMenuItems;
@@ -58,6 +59,8 @@ internal sealed class QuickPanel : FloatingForm
     internal int BackgroundToolTipUpdateCount { get; private set; }
     internal int BackgroundMenuBuildCount => _backgroundMenuItems?.MenuBuildCount ?? 0;
     internal Button RefreshRateButton => _refreshRate;
+    internal Label ClamshellBadge => _clamshellBadge;
+    internal bool ClamshellBadgeVisible => _clamshellBadge.Visible;
     internal IReadOnlyDictionary<PowerMode, Button> ModeButtons => _modeButtons;
     internal Button[][] NavRows => _navRows;
 
@@ -97,12 +100,12 @@ internal sealed class QuickPanel : FloatingForm
             Dock = DockStyle.Fill,
             BackColor = Bg,
             ColumnCount = 3,
-            RowCount = 6,
+            RowCount = 7,
             Margin = Padding.Empty,
             Padding = Padding.Empty,
         };
         for (int c = 0; c < 3; c++) layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 33.3333f));
-        for (int r = 0; r < 6; r++) layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        for (int r = 0; r < 7; r++) layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
         _modeCaption = Caption("Modo de energia", new Padding(2, 0, 2, 4));
         layout.Controls.Add(_modeCaption, 0, 0);
@@ -190,9 +193,29 @@ internal sealed class QuickPanel : FloatingForm
         layout.Controls.Add(_refreshRate, 0, 4);
         layout.SetColumnSpan(_refreshRate, 3);
 
+        const string clamshellBadgeTip = "Monitor externo na tomada: fechar a tampa não suspende o PC.";
+        _clamshellBadge = new Label
+        {
+            AutoSize = true,
+            Dock = DockStyle.Fill,
+            Font = _captionFont,
+            BackColor = Theme.Border,
+            ForeColor = Theme.Accent,
+            Padding = new Padding(8, 3, 8, 3),
+            Margin = new Padding(2, 4, 2, 0),
+            Text = "Tampa fechada automática ativa",
+            TextAlign = ContentAlignment.MiddleCenter,
+            Visible = false,
+            AccessibleName = "Tampa fechada automática ativa",
+            AccessibleDescription = clamshellBadgeTip,
+        };
+        _tip.SetToolTip(_clamshellBadge, clamshellBadgeTip);
+        layout.Controls.Add(_clamshellBadge, 0, 5);
+        layout.SetColumnSpan(_clamshellBadge, 3);
+
         _full = MakeButton("Abrir painel completo", new Size(0, 36), new Padding(2, 6, 2, 0), 0);
         _full.Click += (_, _) => { Hide(); openFull(); };
-        layout.Controls.Add(_full, 0, 5);
+        layout.Controls.Add(_full, 0, 6);
         layout.SetColumnSpan(_full, 3);
 
         Controls.Add(layout);
@@ -455,7 +478,7 @@ internal sealed class QuickPanel : FloatingForm
         BackgroundToolTipUpdateCount++;
     }
 
-    /// <summary>Marca o modo atual (null = Personalizado), o estado do segundo plano e se o modo veio do modo automático.</summary>
+    /// <summary>Marca o modo atual (null = Personalizado), o estado do segundo plano, do modo automático e da tampa fechada automática.</summary>
     public void SetState(
         PowerMode? current,
         bool background,
@@ -464,7 +487,8 @@ internal sealed class QuickPanel : FloatingForm
         DateTime? nowUtc = null,
         bool backgroundKeepScreenOn = false,
         bool backgroundAutoLease = false,
-        string? backgroundAutoProcess = null)
+        string? backgroundAutoProcess = null,
+        bool clamshell = false)
     {
         _currentMode = current;
         _auto = auto;
@@ -479,6 +503,7 @@ internal sealed class QuickPanel : FloatingForm
         Theme.Highlight(_background, background);
         _backgroundMenuItems?.Sync(background, _backgroundUntilUtc, nowUtc, keepScreenOn: _backgroundKeepScreenOn, isAutoProcessLease: _backgroundAutoLease, autoProcessName: _backgroundAutoProcess);
         UpdateBackgroundToolTip(background, _backgroundUntilUtc, nowUtc);
+        _clamshellBadge.Visible = clamshell;
     }
 
     /// <summary>Formata o texto do botão de taxa de atualização no painel rápido.</summary>

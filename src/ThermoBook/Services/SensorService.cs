@@ -98,6 +98,7 @@ internal sealed partial class SensorService : IDisposable
     private readonly object _batteryCacheGate = new();
     private BatteryTelemetry? _cachedBattery;
     private DateTime _lastBatteryReadUtc = DateTime.MinValue;
+    private long _batteryCacheGeneration;
     private int _disposed;
     private int _wakeCleanup; // 0 = ativo, 1 = posse transferida para Loop(), 2 = Loop() já encerrou
 
@@ -202,6 +203,7 @@ internal sealed partial class SensorService : IDisposable
         _battery.InvalidateDeviceCache();
         lock (_batteryCacheGate)
         {
+            _batteryCacheGeneration++;
             _lastBatteryReadUtc = DateTime.MinValue;
         }
         Wake();
@@ -210,24 +212,27 @@ internal sealed partial class SensorService : IDisposable
     private BatteryTelemetry ReadBatteryWithCooldown(SensorDemand demand)
     {
         var nowUtc = _utcNow();
-        if (!demand.HasFlag(SensorDemand.Battery))
+        long generation;
+        lock (_batteryCacheGate)
         {
-            lock (_batteryCacheGate)
+            generation = _batteryCacheGeneration;
+            if (!demand.HasFlag(SensorDemand.Battery)
+                && _cachedBattery is not null
+                && _lastBatteryReadUtc != DateTime.MinValue
+                && nowUtc - _lastBatteryReadUtc < _batteryBackgroundCooldown)
             {
-                if (_cachedBattery is not null
-                    && _lastBatteryReadUtc != DateTime.MinValue
-                    && nowUtc - _lastBatteryReadUtc < _batteryBackgroundCooldown)
-                {
-                    return _cachedBattery;
-                }
+                return _cachedBattery;
             }
         }
 
         var reading = _battery.Read();
         lock (_batteryCacheGate)
         {
-            _cachedBattery = reading;
-            _lastBatteryReadUtc = nowUtc;
+            if (_batteryCacheGeneration == generation)
+            {
+                _cachedBattery = reading;
+                _lastBatteryReadUtc = nowUtc;
+            }
         }
         return reading;
     }

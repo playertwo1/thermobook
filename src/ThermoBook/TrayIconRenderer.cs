@@ -15,7 +15,7 @@ internal static partial class TrayIconRenderer
     };
 
     /// <param name="celsius">null enquanto ainda não houver leitura.</param>
-    /// <param name="background">Modo segundo plano ligado: pontinho azul no canto.</param>
+    /// <param name="background">Proteção de tampa ativa (modo segundo plano ou tampa fechada automática): pontinho azul no canto.</param>
     public static Icon Render(double? celsius, int size, bool background = false)
     {
         using var bmp = new Bitmap(size, size);
