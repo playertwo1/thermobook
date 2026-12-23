@@ -62,10 +62,11 @@ static partial class Program
         return 0;
     }
 
-    /// <summary>Usado pelo desinstalador: desliga o segundo plano, desfaz a otimização e volta ao modo Eficiência (padrão de fábrica).</summary>
+    /// <summary>Usado pelo desinstalador: desliga o segundo plano e a tampa fechada, desfaz a otimização e volta ao modo Eficiência (padrão de fábrica).</summary>
     private static int Restore() => Uninstall.Run(new SettingsStore(SettingsStore.DefaultPath), Microsoft.Win32.Registry.CurrentUser,
-        Microsoft.Win32.Registry.LocalMachine, PowerService.WritePlan, () => PowerService.Apply(PowerService.ModeByName("Eficiência")!),
-        task => ElevatedTask.LaunchAsync(task).GetAwaiter().GetResult());
+        Microsoft.Win32.Registry.LocalMachine, PowerService.WritePlan, PowerService.WritePlanAc,
+        () => PowerService.Apply(PowerService.ModeByName("Eficiência")!),
+        task => ElevatedTask.LaunchAsync(task).GetAwaiter().GetResult(), PowerService.Commit);
 
     [LibraryImport("kernel32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]

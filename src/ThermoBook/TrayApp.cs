@@ -79,7 +79,6 @@ internal sealed class TrayApp : ApplicationContext
     private const string DisplayOffMenuTip = "Desliga o monitor sem suspender o PC. Mexer o mouse religa.";
     private const string QuickPanelMenuTip = "Abre ou fecha o painel rápido de modos e ações.";
     internal const int SuspendFlushTimeoutMs = 500;
-    internal const int ClamshellDebounceMs = 350;
     internal const long TrayTooltipMinIntervalMs = 5_000;
 
     internal struct TrayTooltipThrottleState
@@ -120,7 +119,7 @@ internal sealed class TrayApp : ApplicationContext
     private Dictionary<HotkeyAction, HotkeySlotState> _hotkeyStates = [];
     private readonly System.Windows.Forms.Timer _timer = new() { Interval = SensorService.ActivePollIntervalMs };
     private readonly DisplaySyncDebouncer _displaySyncDebouncer;
-    private string? _lastDisplayTopology;
+    private readonly DisplayStateCache _displayCache = new();
     private Icon _icon;
     private double? _shownTemp;
     private string? _shownStatus;
@@ -140,7 +139,6 @@ internal sealed class TrayApp : ApplicationContext
     private bool _processTimerActive;
     private readonly System.Threading.Timer _backgroundExpiryTimer;
     private readonly BackgroundAlertTracker _backgroundAlerts = new();
-    private readonly System.Threading.Timer _clamshellDebounceTimer;
     private UpdateInfo? _update;
     private UpdateUiState _updateState = UpdateUiState.Idle();
     private ToolStripMenuItem _updateItem = null!;
@@ -195,8 +193,10 @@ internal sealed class TrayApp : ApplicationContext
             deleteCustomProfile: DeleteCustomProfile,
             extendBackground: extra => ExtendBackground(extra),
             customBackground: ShowCustomBackgroundDialog,
-            toggleKeepScreenOn: ToggleKeepScreenOn);
+            toggleKeepScreenOn: ToggleKeepScreenOn,
+            getCustomProfileAutoImpact: name => PowerService.GetCustomProfileAutoImpact(_settings, name));
         _panel.MonitorVisibilityChanged += SyncSensorPolling;
+        _panel.SettingsVisibilityChanged += OnSettingsVisibilityChanged;
         _history.WriteStatusChanged += OnHistoryWriteStatusChanged;
         _ = _panel.Handle; // cria a janela (escondida) para o BeginInvoke do sinal de outra instância
         _openPanelWait = ThreadPool.RegisterWaitForSingleObject(openPanelSignal,
@@ -291,7 +291,7 @@ internal sealed class TrayApp : ApplicationContext
                 CheckBackgroundPreExpiry();
             UpdateBackgroundMenu(BackgroundMode.IsOn(_settings), _settings.BackgroundUntilUtc);
             RefreshPowerState();
-            UpdateClamshellViews();
+            UpdateClamshellMenuText();
             SyncSensorPolling();
         };
         _menu.Closed += (_, _) =>
@@ -311,7 +311,6 @@ internal sealed class TrayApp : ApplicationContext
         _tray.BalloonTipClosed += (_, _) => OnBalloonTipClosed();
 
         _backgroundExpiryTimer = new System.Threading.Timer(_ => OnBackgroundExpiryTimer(), null, Timeout.Infinite, Timeout.Infinite);
-        _clamshellDebounceTimer = new System.Threading.Timer(_ => OnClamshellDebounceTimer(), null, Timeout.Infinite, Timeout.Infinite);
         _modeState.Changed += OnModeStateChanged; // antes da primeira leitura: todas as janelas recebem o estado inicial
         SyncCustomProfiles();
         ReapplySavedProfile();
@@ -337,7 +336,7 @@ internal sealed class TrayApp : ApplicationContext
         // Primeira procura 30 s depois de abrir (não disputa a partida); depois confere de hora em hora se já passou um dia.
         _updateTimer = new System.Threading.Timer(_ => StartUpdateCheck(), null, 30_000, 3_600_000);
         _activityMonitor = new SystemActivityMonitor(OnPlanChanged, OnActivityModeChanged, OnPowerStatusChanged);
-        _displaySyncDebouncer = new DisplaySyncDebouncer(SyncDisplayState, CanSyncDisplay);
+        _displaySyncDebouncer = new DisplaySyncDebouncer(OnDisplayOrPowerDebounced, CanRunDisplayDebouncer);
         SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
         SystemEvents.PowerModeChanged += OnPowerModeChanged;
         _timer.Tick += (_, _) => OnTick();
@@ -466,17 +465,17 @@ internal sealed class TrayApp : ApplicationContext
         SyncBackgroundTimers();
         SyncSensorPolling();
 
-        if (current != SystemActivityMode.Active)
-            _displaySyncDebouncer.Cancel();
-
         if (current == SystemActivityMode.Suspended)
         {
+            _displaySyncDebouncer.Cancel();
             _history.Flush(SuspendFlushTimeoutMs);
             return;
         }
 
         if (current == SystemActivityMode.Active)
         {
+            _displaySyncDebouncer.Cancel();
+            _displayCache.Invalidate();
             if (!ExpireBackgroundIfDue())
                 CheckBackgroundPreExpiry();
             SyncBackgroundExpiryTimer();
@@ -1783,27 +1782,58 @@ internal sealed class TrayApp : ApplicationContext
         return rates.CurrentHz == expectedHz;
     }
 
-    private bool CanSyncDisplay() => !IsExiting && !_panel.IsDisposed && ActivityMode == SystemActivityMode.Active;
+    private bool CanRunDisplayDebouncer() => !IsExiting && !_panel.IsDisposed;
+
+    private bool CanSyncDisplay() => CanRunDisplayDebouncer() && ActivityMode == SystemActivityMode.Active;
+
+    private void OnSettingsVisibilityChanged()
+    {
+        if (IsExiting || _panel.IsDisposed || !_panel.IsSettingsVisible) return;
+        UpdateClamshellViews();
+    }
 
     /// <summary>Evento do Windows disparado fora da thread da interface ao conectar/desconectar monitores ou mudar resolução/taxa.</summary>
     private void OnDisplaySettingsChanged(object? sender, EventArgs e)
     {
         if (IsExiting) return;
-        PostToUi(_displaySyncDebouncer.Schedule);
-        ScheduleClamshellEvaluation();
+        PostToUi(() =>
+        {
+            _displayCache.Invalidate();
+            _displaySyncDebouncer.Schedule();
+        });
+    }
+
+    /// <summary>Callback único após debounce de eventos de tela e energia: invalida o cache, concilia tampa fechada e sincroniza taxa.</summary>
+    private void OnDisplayOrPowerDebounced() => HandleDisplayOrPowerEventCore(
+        canSyncDisplay: CanSyncDisplay(),
+        cache: _displayCache,
+        evaluateClamshell: () => EvaluateClamshell(notifyOsd: true),
+        syncDisplayState: SyncDisplayState);
+
+    /// <summary>Núcleo testável do callback coalescido de eventos de tela e energia.</summary>
+    internal static void HandleDisplayOrPowerEventCore(
+        bool canSyncDisplay,
+        DisplayStateCache cache,
+        Action evaluateClamshell,
+        Action syncDisplayState)
+    {
+        cache.Invalidate();
+        evaluateClamshell();
+        if (canSyncDisplay)
+            syncDisplayState();
     }
 
     /// <summary>Sincroniza o estado do monitor principal após eventos de tela (com debounce) ou retomada da sessão.</summary>
     private void SyncDisplayState() => SyncDisplayStateCore(
         canRun: CanSyncDisplay(),
         autoEnabled: _settings.AutoRefreshRate,
-        onAc: SystemInformation.PowerStatus.PowerLineStatus != PowerLineStatus.Offline,
+        onAc: IsOnAcPower(),
         auto: _auto,
-        queryPrimary: DisplayService.QueryPrimary,
+        queryPrimary: () => _displayCache.GetOrQueryPrimary(DisplayService.QueryPrimary, forceRefresh: true),
         setRefreshRate: DisplayService.SetRefreshRate,
         updateViews: ApplyDisplayViews,
         onError: ShowError,
-        onTopologyObserved: key => { if (key is not null) _lastDisplayTopology = key; });
+        onTopologyObserved: _displayCache.ObserveTopology);
 
     /// <summary>
     /// Núcleo testável da sincronização de tela: lê o monitor principal, reavalia <see cref="AutoMode.DecideRefreshRate"/>
@@ -1845,9 +1875,12 @@ internal sealed class TrayApp : ApplicationContext
             var result = setRefreshRate(targetHz);
             if (!result.Succeeded && result.Error is not null)
                 onError?.Invoke(result.Error);
-            info = queryPrimary();
-            if (info is { TopologyKey: not null })
-                onTopologyObserved?.Invoke(info.Value.TopologyKey);
+            if (result.Changed)
+            {
+                info = queryPrimary();
+                if (info is { TopologyKey: not null })
+                    onTopologyObserved?.Invoke(info.Value.TopologyKey);
+            }
         }
 
         bool autoActive = ShouldShowRefreshRateAuto(autoEnabled: true, auto.WantedRefreshRate, info);
@@ -1860,23 +1893,25 @@ internal sealed class TrayApp : ApplicationContext
         if (!CanSyncDisplay()) return;
         if (!_settings.AutoRefreshRate)
         {
-            if (_auto.ResetRefreshRate()) RefreshDisplayState();
+            if (_auto.ResetRefreshRate())
+                UpdateDisplayViews(_displayCache.GetOrQueryPrimary(DisplayService.QueryPrimary));
             return;
         }
 
-        bool onAc = SystemInformation.PowerStatus.PowerLineStatus != PowerLineStatus.Offline;
+        bool onAc = IsOnAcPower();
         var before = _auto.WantedRefreshRate;
-        var target = _auto.DecideRefreshRate(enabled: true, onAc, _lastDisplayTopology);
+        var target = _auto.DecideRefreshRate(enabled: true, onAc, _displayCache.LastTopologyKey);
         if (target is null)
         {
-            if (_auto.WantedRefreshRate != before) RefreshDisplayState();
+            if (_auto.WantedRefreshRate != before)
+                UpdateDisplayViews(_displayCache.GetOrQueryPrimary(DisplayService.QueryPrimary));
             return;
         }
 
-        var info = DisplayService.QueryPrimary();
-        if (info is { TopologyKey: { } realKey } && !string.Equals(realKey, _lastDisplayTopology, StringComparison.OrdinalIgnoreCase))
+        var info = _displayCache.GetOrQueryPrimary(DisplayService.QueryPrimary);
+        if (info is { TopologyKey: { } realKey } && !string.Equals(realKey, _displayCache.LastTopologyKey, StringComparison.OrdinalIgnoreCase))
         {
-            _lastDisplayTopology = realKey;
+            _displayCache.ObserveTopology(realKey);
             _auto.DecideRefreshRate(enabled: true, onAc, realKey);
         }
         if (AutoMode.ResolveRefreshRate(target.Value, info) is not { } targetHz)
@@ -1888,33 +1923,64 @@ internal sealed class TrayApp : ApplicationContext
         var result = DisplayService.SetRefreshRate(targetHz);
         if (!result.Succeeded && result.Error is not null)
             ShowError(result.Error);
-        RefreshDisplayState();
+        if (result.Changed)
+            info = _displayCache.GetOrQueryPrimary(DisplayService.QueryPrimary, forceRefresh: true);
+        UpdateDisplayViews(info);
     }
 
     /// <summary>Alterna manualmente entre a taxa baixa (60 Hz) e a máxima no painel rápido; vale até a próxima troca tomada/bateria.</summary>
     private void ToggleRefreshRate()
     {
         if (IsExiting || _panel.IsDisposed) return;
-        var info = DisplayService.QueryPrimary();
+        ToggleRefreshRateCore(
+            _displayCache,
+            DisplayService.QueryPrimary,
+            DisplayService.SetRefreshRate,
+            UpdateDisplayViews,
+            ShowError);
+    }
+
+    /// <summary>Núcleo testável da alternância manual de taxa: usa o cache e só reconsulta o monitor quando a taxa realmente muda.</summary>
+    internal static void ToggleRefreshRateCore(
+        DisplayStateCache cache,
+        Func<RefreshRateInfo?> queryPrimary,
+        Func<int, RefreshRateChangeResult> setRefreshRate,
+        Action<RefreshRateInfo?> updateDisplayViews,
+        Action<string>? onError = null)
+    {
+        var info = cache.GetOrQueryPrimary(queryPrimary);
         if (info is not { CanToggle: true } rates)
         {
-            UpdateDisplayViews(info);
+            updateDisplayViews(info);
             return;
         }
 
-        var result = DisplayService.SetRefreshRate(rates.ToggleTarget);
+        var result = setRefreshRate(rates.ToggleTarget);
         if (!result.Succeeded && result.Error is not null)
-            ShowError(result.Error);
-        RefreshDisplayState();
+            onError?.Invoke(result.Error);
+        if (result.Changed)
+            info = cache.GetOrQueryPrimary(queryPrimary, forceRefresh: true);
+        updateDisplayViews(info);
     }
 
-    private void RefreshDisplayState()
+    private void RefreshDisplayState(bool forceRefresh = false, bool includeClamshell = true) => RefreshDisplayStateCore(
+        _displayCache,
+        DisplayService.QueryPrimary,
+        UpdateDisplayViews,
+        includeClamshell ? () => UpdateClamshellViews() : null,
+        forceRefresh);
+
+    /// <summary>Núcleo testável de atualização das views de tela a partir do cache (ou forçando nova leitura).</summary>
+    internal static void RefreshDisplayStateCore(
+        DisplayStateCache cache,
+        Func<RefreshRateInfo?> queryPrimary,
+        Action<RefreshRateInfo?> updateDisplayViews,
+        Action? updateClamshellViews = null,
+        bool forceRefresh = false)
     {
-        var info = DisplayService.QueryPrimary();
-        if (info is { TopologyKey: { } key })
-            _lastDisplayTopology = key;
-        UpdateDisplayViews(info);
-        UpdateClamshellViews();
+        var info = cache.GetOrQueryPrimary(queryPrimary, forceRefresh);
+        updateDisplayViews(info);
+        updateClamshellViews?.Invoke();
     }
 
     private void UpdateDisplayViews(RefreshRateInfo? info) =>
@@ -1930,30 +1996,9 @@ internal sealed class TrayApp : ApplicationContext
 
     private void OnPowerModeChanged(object? sender, PowerModeChangedEventArgs e)
     {
+        if (IsExiting) return;
         if (e.Mode is PowerModes.StatusChange or PowerModes.Resume)
-            ScheduleClamshellEvaluation();
-    }
-
-    private void ScheduleClamshellEvaluation()
-    {
-        if (IsExiting) return;
-        try { _clamshellDebounceTimer.Change(ClamshellDebounceMs, Timeout.Infinite); }
-        catch (ObjectDisposedException) { }
-    }
-
-    private void OnClamshellDebounceTimer()
-    {
-        if (IsExiting) return;
-        PostToUi(() =>
-        {
-            if (IsExiting || _panel.IsDisposed) return;
-            EvaluateClamshell(notifyOsd: true);
-            if (ActivityMode == SystemActivityMode.Active)
-            {
-                RunAutoRefreshRate();
-                RefreshDisplayState();
-            }
-        });
+            PostToUi(_displaySyncDebouncer.Schedule);
     }
 
     /// <summary>Concilia o modo tampa fechada automático com o estado atual de tomada (AC) e monitor externo.</summary>
@@ -1961,37 +2006,65 @@ internal sealed class TrayApp : ApplicationContext
     {
         if (IsExiting || _panel.IsDisposed) return;
         bool onAc = IsOnAcPower();
-        bool hasExternal = DisplayService.HasExternalDisplay();
         ClamshellTransition transition = ClamshellTransition.None;
 
-        if (_settings.AutoClamshell || ClamshellMode.IsActive(_settings))
-        {
-            try
+        EvaluateClamshellCore(
+            autoClamshell: _settings.AutoClamshell,
+            clamshellActive: ClamshellMode.IsActive(_settings),
+            settingsVisible: _panel.IsSettingsVisible,
+            onAc: onAc,
+            cache: _displayCache,
+            hasExternalDisplay: DisplayService.HasExternalDisplay,
+            reconcile: hasExternal =>
             {
-                var result = ClamshellMode.Reconcile(
-                    _settings,
-                    onAc,
-                    hasExternal,
-                    PowerService.ActivePlan(),
-                    PowerService.ReadPlanAc,
-                    PowerService.WritePlanAc,
-                    PersistSettings,
-                    PowerService.Commit,
-                    reapply: reapply);
-                _settings = result.Settings;
-                transition = result.Transition;
-            }
-            catch (Exception ex)
-            {
-                Debug.WriteLine(ex);
-                if (reportError)
-                    ShowError($"Não consegui ajustar o modo tampa fechada automático: {ex.Message}");
-            }
-        }
+                try
+                {
+                    var result = ClamshellMode.Reconcile(
+                        _settings,
+                        onAc,
+                        hasExternal,
+                        PowerService.ActivePlan(),
+                        PowerService.ReadPlanAc,
+                        PowerService.WritePlanAc,
+                        PersistSettings,
+                        PowerService.Commit,
+                        reapply: reapply);
+                    _settings = result.Settings;
+                    transition = result.Transition;
+                }
+                catch (Exception ex)
+                {
+                    Debug.WriteLine(ex);
+                    if (reportError)
+                        ShowError($"Não consegui ajustar o modo tampa fechada automático: {ex.Message}");
+                }
+            },
+            updateClamshellViews: (ac, external) => UpdateClamshellViews(ac, external));
 
-        UpdateClamshellViews(onAc, hasExternal);
         if (notifyOsd && transition != ClamshellTransition.None)
             ShowClamshellToast(transition);
+    }
+
+    /// <summary>Núcleo testável da avaliação do modo tampa fechada: só consulta monitor externo quando necessário.</summary>
+    internal static void EvaluateClamshellCore(
+        bool autoClamshell,
+        bool clamshellActive,
+        bool settingsVisible,
+        bool onAc,
+        DisplayStateCache cache,
+        Func<bool> hasExternalDisplay,
+        Action<bool> reconcile,
+        Action<bool, bool?> updateClamshellViews)
+    {
+        bool needsClamshell = autoClamshell || clamshellActive;
+        bool? hasExternal = cache.GetOrQueryExternalDisplay(
+            hasExternalDisplay,
+            required: needsClamshell || settingsVisible);
+
+        if (needsClamshell && hasExternal is { } external)
+            reconcile(external);
+
+        updateClamshellViews(onAc, hasExternal);
     }
 
     private void RestoreClamshellOnExit()
@@ -2013,13 +2086,30 @@ internal sealed class TrayApp : ApplicationContext
             : "Tampa fechada automática";
     }
 
-    private void UpdateClamshellViews(bool? onAc = null, bool? hasExternal = null)
+    private void UpdateClamshellViews(bool? onAc = null, bool? hasExternal = null) => UpdateClamshellViewsCore(
+        settingsVisible: _panel.IsSettingsVisible,
+        onAc: onAc ?? IsOnAcPower(),
+        hasExternal: hasExternal,
+        cache: _displayCache,
+        hasExternalDisplay: DisplayService.HasExternalDisplay,
+        updateMenuText: UpdateClamshellMenuText,
+        showSettingsStatus: (ac, external) =>
+            _settingsPage.ShowClamshellStatus(new ClamshellStatus(_settings.AutoClamshell, ac, external, ClamshellMode.IsActive(_settings))));
+
+    /// <summary>Núcleo testável de atualização das views do modo tampa fechada sem consultar Win32 com a aba oculta.</summary>
+    internal static void UpdateClamshellViewsCore(
+        bool settingsVisible,
+        bool onAc,
+        bool? hasExternal,
+        DisplayStateCache cache,
+        Func<bool> hasExternalDisplay,
+        Action updateMenuText,
+        Action<bool, bool> showSettingsStatus)
     {
-        bool ac = onAc ?? IsOnAcPower();
-        bool external = hasExternal ?? DisplayService.HasExternalDisplay();
-        bool active = ClamshellMode.IsActive(_settings);
-        UpdateClamshellMenuText();
-        _settingsPage.ShowClamshellStatus(new ClamshellStatus(_settings.AutoClamshell, ac, external, active));
+        updateMenuText();
+        bool? external = hasExternal ?? cache.GetOrQueryExternalDisplay(hasExternalDisplay, required: settingsVisible);
+        if (external is { } ext)
+            showSettingsStatus(onAc, ext);
     }
 
     /// <summary>Pílula visível se o usuário quer e nenhum app em tela cheia (jogo, vídeo, apresentação) está na frente.</summary>
@@ -2062,7 +2152,7 @@ internal sealed class TrayApp : ApplicationContext
         if (_quick.Visible) { _quick.Hide(); return; }
         ExpireBackgroundIfDue();
         _quick.RefreshBackgroundCountdown();
-        RefreshDisplayState();
+        RefreshDisplayState(includeClamshell: false);
         PositionQuickPanel();
         _quick.Show();
         PositionQuickPanel();
@@ -2384,7 +2474,7 @@ internal sealed class TrayApp : ApplicationContext
         _sensors.Dispose(); // encerra a thread de sensores antes de dar Flush no histórico
         var drainSw = Stopwatch.StartNew();
         bool timersDrained = BackgroundTimers.DrainAll(
-            timers: [_processTimer, _updateTimer, _backgroundExpiryTimer, _clamshellDebounceTimer],
+            timers: [_processTimer, _updateTimer, _backgroundExpiryTimer],
             waitHandles: [_openPanelWait],
             totalTimeoutMs: BackgroundTimers.ShutdownDrainTimeoutMs);
         RestoreClamshellOnExit();
@@ -2400,6 +2490,7 @@ internal sealed class TrayApp : ApplicationContext
         _tray.Visible = false;
         _tray.Dispose();
         _backgroundMenuItems.Dispose();
+        _panel.SettingsVisibilityChanged -= OnSettingsVisibilityChanged;
         _panel.Dispose();
         _quick.VisibleChanged -= OnQuickVisibilityChanged;
         _quick.Dispose();
@@ -2797,5 +2888,52 @@ internal sealed class DisplaySyncDebouncer : IDisposable
         _timer.Tick -= OnTick;
         _timer.Stop();
         _timer.Dispose();
+    }
+}
+
+/// <summary>
+/// Cache em memória do último estado de monitor principal e presença de monitor externo lidos da Win32,
+/// invalidado em mudanças de tela, retomada da sessão e trocas bem-sucedidas de taxa de atualização.
+/// </summary>
+internal sealed class DisplayStateCache
+{
+    public RefreshRateInfo? Primary { get; private set; }
+    public bool? HasExternalDisplay { get; private set; }
+    public string? LastTopologyKey { get; private set; }
+
+    public void Invalidate()
+    {
+        Primary = null;
+        HasExternalDisplay = null;
+    }
+
+    public void ObserveTopology(string? topologyKey)
+    {
+        if (topologyKey is not null)
+            LastTopologyKey = topologyKey;
+    }
+
+    public RefreshRateInfo? GetOrQueryPrimary(Func<RefreshRateInfo?> queryPrimary, bool forceRefresh = false)
+    {
+        if (!forceRefresh && Primary is { } cached)
+            return cached;
+
+        var info = queryPrimary();
+        Primary = info;
+        if (info is { TopologyKey: { } key })
+            LastTopologyKey = key;
+        return info;
+    }
+
+    public bool? GetOrQueryExternalDisplay(Func<bool> hasExternalDisplay, bool required, bool forceRefresh = false)
+    {
+        if (!forceRefresh && HasExternalDisplay is { } cached)
+            return cached;
+        if (!required)
+            return null;
+
+        bool value = hasExternalDisplay();
+        HasExternalDisplay = value;
+        return value;
     }
 }

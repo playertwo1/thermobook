@@ -646,12 +646,12 @@ public class ClamshellModeTests
         Assert.Equal(ClamshellTransition.Activated, docked.Transition);
         Assert.Equal(1u, current.ClamshellPlans![PlanA.ToString()]);
 
-        // Usuário desliga o BackgroundMode ainda docado e o controlador reaplica clamshell.
+        // Usuário desliga o BackgroundMode ainda docado: mantém AC=0 (posse do clamshell) e restaura DC=1.
         current = BackgroundMode.Disable(
             current,
             write: (p, _, set, ac, dc) => { power[(p, set)] = (ac, dc); return true; },
             save: s => current = s);
-        Assert.Equal(1u, power[(PlanA, PowerService.LidAction)].Ac);
+        Assert.Equal((0u, 1u), power[(PlanA, PowerService.LidAction)]);
 
         ClamshellMode.Reconcile(
             current, onAc: true, hasExternalDisplay: true, PlanA,
@@ -661,6 +661,224 @@ public class ClamshellModeTests
             reapply: true);
         Assert.Equal(0u, power[(PlanA, PowerService.LidAction)].Ac);
         Assert.Equal(1u, current.ClamshellPlans![PlanA.ToString()]);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void BackgroundMode_Disable_mantem_AC_zero_e_restaura_DC_quando_clamshell_possui_o_plano(bool upperCaseClamshellKey)
+    {
+        var plan = Guid.Parse("abcdef11-1111-1111-1111-111111111111");
+        string clamshellKey = upperCaseClamshellKey ? plan.ToString().ToUpperInvariant() : plan.ToString();
+        var lidWrites = new List<(uint Ac, uint Dc)>();
+        var power = new Dictionary<(Guid Plan, Guid Setting), (uint Ac, uint Dc)>
+        {
+            [(plan, PowerService.LidAction)] = (0, 0),
+            [(plan, PowerService.StandbyIdle)] = (0, 0),
+            [(plan, PowerService.HibernateIdle)] = (0, 0),
+        };
+        Settings current = new(
+            AutoClamshell: true,
+            ClamshellPlans: new Dictionary<string, uint> { [clamshellKey] = 2 },
+            BackgroundPlans: new Dictionary<string, Dictionary<string, PairValue>>
+            {
+                [plan.ToString()] = new()
+                {
+                    ["lid"] = new PairValue(2, 1),
+                    ["standby"] = new PairValue(900, 300),
+                    ["hibernate"] = new PairValue(3600, 1800),
+                },
+            });
+        int commits = 0;
+
+        current = BackgroundMode.Disable(
+            current,
+            write: (p, _, set, ac, dc) =>
+            {
+                if (set == PowerService.LidAction) lidWrites.Add((ac, dc));
+                power[(p, set)] = (ac, dc);
+                return true;
+            },
+            save: s => current = s,
+            commit: () => commits++);
+
+        Assert.Equal(1, commits);
+        Assert.Null(current.BackgroundPlans);
+        Assert.True(ClamshellMode.IsActive(current));
+        Assert.Equal([(0u, 1u)], lidWrites);
+        Assert.Equal((0u, 1u), power[(plan, PowerService.LidAction)]);
+        Assert.Equal((900u, 300u), power[(plan, PowerService.StandbyIdle)]);
+        Assert.Equal((3600u, 1800u), power[(plan, PowerService.HibernateIdle)]);
+    }
+
+    [Fact]
+    public void ClamshellMode_Activate_usa_caminho_rapido_para_chave_GUID_em_maiusculas()
+    {
+        var plan = Guid.Parse("abcdef11-1111-1111-1111-111111111111");
+        string upperKey = plan.ToString().ToUpperInvariant();
+        uint acLid = 0;
+        var events = new List<string>();
+        Settings current = new(
+            AutoClamshell: true,
+            ClamshellPlans: new Dictionary<string, uint> { [upperKey] = 1 });
+
+        var noop = ClamshellMode.Activate(
+            current, plan,
+            readAc: (_, _, _) => { events.Add("read"); return acLid; },
+            writeAc: (_, _, _, v) => { events.Add($"write:{v}"); acLid = v; return true; },
+            save: _ => events.Add("save"),
+            commit: () => events.Add("commit"));
+
+        Assert.Equal(ClamshellTransition.None, noop.Transition);
+        Assert.Same(current, noop.Settings);
+        Assert.Empty(events);
+
+        // Com reapply=true e valor AC divergente, reaplica 0 sem reescrever o snapshot.
+        acLid = 1;
+        var reapplied = ClamshellMode.Activate(
+            current, plan,
+            readAc: (_, _, _) => acLid,
+            writeAc: (_, _, _, v) => { events.Add($"write:{v}"); acLid = v; return true; },
+            save: _ => events.Add("save"),
+            commit: () => events.Add("commit"),
+            reapply: true);
+
+        Assert.Equal(ClamshellTransition.None, reapplied.Transition);
+        Assert.Equal(0u, acLid);
+        Assert.Equal(["write:0", "commit"], events);
+    }
+
+    [Fact]
+    public void ClamshellMode_Activate_ignora_outro_plano_quando_writeAc_retorna_false()
+    {
+        var acLid = new Dictionary<Guid, uint> { [PlanB] = 3 };
+        Settings persisted = new(
+            AutoClamshell: true,
+            ClamshellPlans: new Dictionary<string, uint> { [PlanA.ToString()] = 1 });
+        int commits = 0;
+
+        // PlanA ausente (writeAc retorna false) e PlanB sem configuração de tampa: não deve chamar commit.
+        var noLid = ClamshellMode.Activate(
+            persisted, PlanB,
+            readAc: (_, _, _) => null,
+            writeAc: (p, _, _, _) => p != PlanA,
+            save: s => persisted = s,
+            commit: () => commits++);
+
+        Assert.Equal(ClamshellTransition.Deactivated, noLid.Transition);
+        Assert.Null(persisted.ClamshellPlans);
+        Assert.Equal(0, commits);
+
+        // PlanA ausente (writeAc retorna false) e PlanB falha no commit: não tenta reaplicar 0 no PlanA.
+        var planAWrites = new List<uint>();
+        persisted = new(
+            AutoClamshell: true,
+            ClamshellPlans: new Dictionary<string, uint> { [PlanA.ToString()] = 1 });
+        Assert.Throws<InvalidOperationException>(() => ClamshellMode.Activate(
+            persisted, PlanB,
+            readAc: (p, _, _) => acLid[p],
+            writeAc: (p, _, _, v) =>
+            {
+                if (p == PlanA) { planAWrites.Add(v); return false; }
+                acLid[p] = v;
+                return true;
+            },
+            save: s => persisted = s,
+            commit: () => throw new InvalidOperationException("falha no commit")));
+
+        Assert.Equal([1u], planAWrites);
+        Assert.Equal(3u, acLid[PlanB]);
+        Assert.Equal(1u, persisted.ClamshellPlans![PlanA.ToString()]);
+    }
+
+    [Theory]
+    [InlineData("save")]
+    [InlineData("writeActive")]
+    [InlineData("commit")]
+    public void ClamshellMode_Activate_troca_de_plano_reaplica_plano_anterior_em_erro_e_mantem_settings_sincronizado(string failureStage)
+    {
+        var acLid = new Dictionary<Guid, uint> { [PlanA] = 0, [PlanB] = 3 };
+        Settings persisted = new(
+            AutoClamshell: true,
+            ClamshellPlans: new Dictionary<string, uint> { [PlanA.ToString()] = 1 });
+        int saveCalls = 0;
+
+        Assert.Throws<InvalidOperationException>(() => ClamshellMode.Activate(
+            persisted, PlanB,
+            readAc: (p, _, _) => acLid[p],
+            writeAc: (p, _, _, v) =>
+            {
+                if (failureStage == "writeActive" && p == PlanB && v == 0)
+                    throw new InvalidOperationException("falha ao gravar plano ativo");
+                acLid[p] = v;
+                return true;
+            },
+            save: s =>
+            {
+                saveCalls++;
+                if (failureStage == "save" && saveCalls == 1)
+                    throw new InvalidOperationException("falha ao salvar");
+                persisted = s;
+            },
+            commit: () =>
+            {
+                if (failureStage == "commit")
+                    throw new InvalidOperationException("falha no commit");
+            }));
+
+        Assert.Equal(0u, acLid[PlanA]);
+        Assert.Equal(3u, acLid[PlanB]);
+        Assert.NotNull(persisted.ClamshellPlans);
+        Assert.Single(persisted.ClamshellPlans!);
+        Assert.Equal(1u, persisted.ClamshellPlans![PlanA.ToString()]);
+    }
+
+    [Theory]
+    [InlineData(false, true)]  // PlanB voltou para 3, mas PlanA não conseguiu voltar para 0 -> ClamshellPlans = null
+    [InlineData(true, false)]  // PlanB ficou em 0 e PlanA voltou para 0 -> ClamshellPlans = { PlanA, PlanB }
+    [InlineData(true, true)]   // PlanB ficou em 0 e PlanA ficou restaurado em 1 -> ClamshellPlans = { PlanB }
+    public void ClamshellMode_Activate_troca_de_plano_persiste_apenas_planos_ainda_sobrescritos_se_rollback_falhar(
+        bool activeRollbackFails, bool otherReapplyFails)
+    {
+        var acLid = new Dictionary<Guid, uint> { [PlanA] = 0, [PlanB] = 3 };
+        Settings persisted = new(
+            AutoClamshell: true,
+            ClamshellPlans: new Dictionary<string, uint> { [PlanA.ToString()] = 1 });
+
+        Assert.Throws<InvalidOperationException>(() => ClamshellMode.Activate(
+            persisted, PlanB,
+            readAc: (p, _, _) => acLid[p],
+            writeAc: (p, _, _, v) =>
+            {
+                if (p == PlanB && v == 3 && activeRollbackFails) return false;
+                if (p == PlanA && v == 0 && otherReapplyFails) return false;
+                acLid[p] = v;
+                return true;
+            },
+            save: s => persisted = s,
+            commit: () => throw new InvalidOperationException("falha no commit")));
+
+        if (!activeRollbackFails && otherReapplyFails)
+        {
+            Assert.Equal(1u, acLid[PlanA]);
+            Assert.Equal(3u, acLid[PlanB]);
+            Assert.Null(persisted.ClamshellPlans);
+        }
+        else if (activeRollbackFails && !otherReapplyFails)
+        {
+            Assert.Equal(0u, acLid[PlanA]);
+            Assert.Equal(0u, acLid[PlanB]);
+            Assert.Equal(2, persisted.ClamshellPlans!.Count);
+            Assert.Equal(1u, persisted.ClamshellPlans![PlanA.ToString()]);
+            Assert.Equal(3u, persisted.ClamshellPlans![PlanB.ToString()]);
+        }
+        else
+        {
+            Assert.Equal(1u, acLid[PlanA]);
+            Assert.Equal(0u, acLid[PlanB]);
+            Assert.Single(persisted.ClamshellPlans!);
+            Assert.Equal(3u, persisted.ClamshellPlans![PlanB.ToString()]);
+        }
     }
 
     [Fact]
