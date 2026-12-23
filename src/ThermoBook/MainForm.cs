@@ -1754,7 +1754,7 @@ internal sealed class MainForm : Form
     {
         double range = max - min;
         double norm = range > 0 ? Math.Clamp((value - min) / range, 0, 1) : 0;
-        float usableH = Math.Max(1f, plotRect.Height - 2f);
+        float usableH = Math.Max(1f, plotRect.Height - 3f);
         return (float)(plotRect.Bottom - 1f - norm * usableH);
     }
 

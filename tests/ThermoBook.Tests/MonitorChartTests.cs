@@ -37,7 +37,7 @@ public class MonitorChartTests
     [Fact]
     public void ValueToPlotY_mapeia_limiares_de_temperatura_75_e_90_e_escala_percentual()
     {
-        var plot = new RectangleF(40f, 4f, 200f, 102f); // usableH = 100
+        var plot = new RectangleF(40f, 4f, 200f, 103f); // usableH = 100
 
         float yMin = MainForm.ValueToPlotY(30, 30, 100, plot);
         float yMax = MainForm.ValueToPlotY(100, 30, 100, plot);
@@ -45,7 +45,7 @@ public class MonitorChartTests
         float y90 = MainForm.ValueToPlotY(90, 30, 100, plot);
 
         Assert.Equal(plot.Bottom - 1f, yMin, precision: 2);
-        Assert.Equal(plot.Top + 1f, yMax, precision: 2);
+        Assert.Equal(plot.Top + 2f, yMax, precision: 2);
         Assert.True(yMax < y90 && y90 < y75 && y75 < yMin);
 
         // Verifica que os limiares canônicos batem com DESIGN.md / TrayIconRenderer.
@@ -61,7 +61,7 @@ public class MonitorChartTests
 
         // Escala 0-100% para demais cartões.
         float y50Pct = MainForm.ValueToPlotY(50, 0, 100, plot);
-        Assert.Equal(plot.Top + 1f + 50f, y50Pct, precision: 2);
+        Assert.Equal(plot.Top + 2f + 50f, y50Pct, precision: 2);
     }
 
     [Fact]
