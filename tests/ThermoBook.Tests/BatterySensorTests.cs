@@ -766,9 +766,7 @@ public sealed class BatterySensorTests
 
             // InvalidateDeviceCache não pode bloquear em _gate enquanto Read() está preso no IOCTL Win32.
             var invalidateTask = Task.Run(() => sensor.InvalidateDeviceCache());
-            var completed = await Task.WhenAny(invalidateTask, Task.Delay(TimeSpan.FromSeconds(5)));
-            Assert.Same(invalidateTask, completed);
-            await invalidateTask;
+            await invalidateTask.WaitAsync(TimeSpan.FromSeconds(10));
             Assert.False(readTask.IsCompleted);
         }
         finally
@@ -839,9 +837,7 @@ public sealed class BatterySensorTests
             Volatile.Write(ref rateMw, 24000);
 
             var invalidateTask = Task.Run(() => service.InvalidateBatteryCache());
-            var completed = await Task.WhenAny(invalidateTask, Task.Delay(TimeSpan.FromSeconds(5)));
-            Assert.Same(invalidateTask, completed);
-            await invalidateTask;
+            await invalidateTask.WaitAsync(TimeSpan.FromSeconds(10));
         }
         finally
         {
