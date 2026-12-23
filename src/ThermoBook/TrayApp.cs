@@ -99,7 +99,7 @@ internal sealed class TrayApp : ApplicationContext
     private TempAlert _alert;
     private readonly MainForm _panel;
     private readonly SettingsPage _settingsPage;
-    private readonly ToolStripMenuItem _pillItem, _startupItem, _autoCoolItem, _autoModeItem, _autoRefreshRateItem, _autoClamshellItem, _displayOffItem, _quickPanelItem;
+    private readonly ToolStripMenuItem _pillItem, _startupItem, _autoCoolItem, _autoModeItem, _autoRefreshRateItem, _autoBrightnessItem, _autoClamshellItem, _displayOffItem, _quickPanelItem;
     private readonly RegisteredWaitHandle _openPanelWait;
     private readonly NotifyIcon _tray;
     private readonly ContextMenuStrip _menu = new();
@@ -121,6 +121,9 @@ internal sealed class TrayApp : ApplicationContext
     private readonly System.Windows.Forms.Timer _timer = new() { Interval = SensorService.ActivePollIntervalMs };
     private readonly DisplaySyncDebouncer _displaySyncDebouncer;
     private readonly DisplayStateCache _displayCache = new();
+    private readonly object _brightnessWorkLock = new();
+    private Task _brightnessWorkTask = Task.CompletedTask;
+    private long _brightnessGeneration;
     private Icon _icon;
     private double? _shownTemp;
     private bool _shownLidProtection;
@@ -262,6 +265,13 @@ internal sealed class TrayApp : ApplicationContext
         };
         _autoRefreshRateItem.Click += (_, _) => ChangeSettings(s => s with { AutoRefreshRate = _autoRefreshRateItem.Checked });
         _menu.Items.Add(_autoRefreshRateItem);
+        _autoBrightnessItem = new ToolStripMenuItem("Brilho automático da tela")
+        {
+            CheckOnClick = true,
+            ToolTipText = "Ajusta o brilho do painel interno automaticamente na bateria e na tomada (valores em Configurações).",
+        };
+        _autoBrightnessItem.Click += (_, _) => ChangeSettings(s => s with { AutoBrightness = _autoBrightnessItem.Checked });
+        _menu.Items.Add(_autoBrightnessItem);
         _autoClamshellItem = new ToolStripMenuItem("Tampa fechada automática")
         {
             CheckOnClick = true,
@@ -476,6 +486,8 @@ internal sealed class TrayApp : ApplicationContext
 
         if (current == SystemActivityMode.Active)
         {
+            if (previous == SystemActivityMode.Suspended)
+                _auto.ResetBrightness();
             _displaySyncDebouncer.Cancel();
             _displayCache.Invalidate();
             if (!ExpireBackgroundIfDue())
@@ -909,6 +921,15 @@ internal sealed class TrayApp : ApplicationContext
                     if (ActivityMode == SystemActivityMode.Active) SyncDisplayState();
                     else if (!committed.AutoRefreshRate) _auto.ResetRefreshRate();
                 }
+                if (committed.AutoBrightness != previous.AutoBrightness
+                    || committed.AutoBrightnessBattery != previous.AutoBrightnessBattery
+                    || committed.AutoBrightnessAc != previous.AutoBrightnessAc)
+                {
+                    if (!committed.AutoBrightness)
+                        _auto.ResetBrightness();
+                    else if (ActivityMode == SystemActivityMode.Active)
+                        RunAutoBrightness();
+                }
                 if (committed.AutoClamshell != previous.AutoClamshell)
                     EvaluateClamshell(notifyOsd: true, reportError: true);
                 if (triggerUpdateCheck) StartUpdateCheck(manual: false, supersede: true);
@@ -1051,6 +1072,8 @@ internal sealed class TrayApp : ApplicationContext
         _autoCoolItem.Checked = _settings.AutoCool;
         _autoModeItem.Checked = _settings.Auto is { Enabled: true };
         _autoRefreshRateItem.Checked = _settings.AutoRefreshRate;
+        _autoBrightnessItem.Checked = _settings.AutoBrightness;
+        _autoBrightnessItem.Text = $"Brilho automático ({DisplayService.ClampBrightness(_settings.AutoBrightnessBattery)}% / {DisplayService.ClampBrightness(_settings.AutoBrightnessAc)}%)";
         _autoClamshellItem.Checked = _settings.AutoClamshell;
         UpdateClamshellMenuText();
         if (_updateItem is not null) ShowUpdate(); // ligar/desligar a procura esconde ou mostra o aviso na hora
@@ -1602,6 +1625,7 @@ internal sealed class TrayApp : ApplicationContext
 
         RunAutoKeepAwake();
         RunAutoRefreshRate();
+        RunAutoBrightness();
     }
 
     private void RunAutoKeepAwake()
@@ -1793,6 +1817,7 @@ internal sealed class TrayApp : ApplicationContext
     {
         if (IsExiting || _panel.IsDisposed || !_panel.IsSettingsVisible) return;
         UpdateClamshellViews();
+        RefreshBrightnessStatusAsync();
     }
 
     /// <summary>Evento do Windows disparado fora da thread da interface ao conectar/desconectar monitores ou mudar resolução/taxa.</summary>
@@ -1836,7 +1861,8 @@ internal sealed class TrayApp : ApplicationContext
         setRefreshRate: DisplayService.SetRefreshRate,
         updateViews: ApplyDisplayViews,
         onError: ShowError,
-        onTopologyObserved: _displayCache.ObserveTopology);
+        onTopologyObserved: _displayCache.ObserveTopology,
+        syncBrightness: RunAutoBrightness);
 
     /// <summary>
     /// Núcleo testável da sincronização de tela: lê o monitor principal, reavalia <see cref="AutoMode.DecideRefreshRate"/>
@@ -1851,9 +1877,12 @@ internal sealed class TrayApp : ApplicationContext
         Func<int, RefreshRateChangeResult> setRefreshRate,
         Action<RefreshRateInfo?, bool> updateViews,
         Action<string>? onError = null,
-        Action<string?>? onTopologyObserved = null)
+        Action<string?>? onTopologyObserved = null,
+        Action? syncBrightness = null)
     {
         if (!canRun) return;
+
+        syncBrightness?.Invoke();
 
         var info = queryPrimary();
         if (info is null)
@@ -1931,6 +1960,110 @@ internal sealed class TrayApp : ApplicationContext
         UpdateDisplayViews(info);
     }
 
+    /// <summary>Núcleo testável da decisão de brilho automático: só retorna alvo quando a regra deve escrever no painel interno.</summary>
+    internal static int? EvaluateAutoBrightnessCore(
+        bool canRun,
+        bool autoEnabled,
+        bool onAc,
+        int batteryPercent,
+        int acPercent,
+        AutoMode auto)
+    {
+        if (!autoEnabled)
+        {
+            auto.ResetBrightness();
+            return null;
+        }
+        if (!canRun) return null;
+        return auto.DecideBrightness(enabled: true, onAc, batteryPercent, acPercent);
+    }
+
+    /// <summary>Avalia a regra de brilho automático em memória e despacha a escrita WMI fora da thread da interface.</summary>
+    private void RunAutoBrightness()
+    {
+        var target = EvaluateAutoBrightnessCore(
+            canRun: CanSyncDisplay(),
+            autoEnabled: _settings.AutoBrightness,
+            onAc: IsOnAcPower(),
+            batteryPercent: _settings.AutoBrightnessBattery,
+            acPercent: _settings.AutoBrightnessAc,
+            auto: _auto);
+        if (target is { } percent)
+            EnqueueBrightnessWrite(percent);
+    }
+
+    private void EnqueueBrightnessWrite(int targetPercent)
+    {
+        long generation = Interlocked.Increment(ref _brightnessGeneration);
+        lock (_brightnessWorkLock)
+        {
+            _brightnessWorkTask = _brightnessWorkTask.ContinueWith(
+                _ => ExecuteBrightnessWrite(targetPercent, generation),
+                CancellationToken.None,
+                TaskContinuationOptions.None,
+                TaskScheduler.Default);
+        }
+    }
+
+    private void ExecuteBrightnessWrite(int targetPercent, long generation)
+    {
+        if (IsExiting || Volatile.Read(ref _brightnessGeneration) != generation)
+            return;
+
+        var result = DisplayService.SetBrightness(targetPercent);
+        if (IsExiting || Volatile.Read(ref _brightnessGeneration) != generation)
+            return;
+
+        if (!result.Supported)
+        {
+            PostToUi(() =>
+            {
+                if (!IsExiting && !_panel.IsDisposed && Volatile.Read(ref _brightnessGeneration) == generation)
+                    _settingsPage.ShowBrightnessStatus(null);
+            });
+            return;
+        }
+
+        if (!result.Succeeded && result.Error is not null)
+            Debug.WriteLine(result.Error);
+
+        BrightnessInfo? info = DisplayService.QueryBrightness();
+        if (IsExiting || Volatile.Read(ref _brightnessGeneration) != generation)
+            return;
+
+        PostToUi(() =>
+        {
+            if (!IsExiting && !_panel.IsDisposed && Volatile.Read(ref _brightnessGeneration) == generation)
+                _settingsPage.ShowBrightnessStatus(info);
+        });
+    }
+
+    /// <summary>Consulta o suporte e o brilho atual do painel interno fora da thread da interface quando Configurações abre.</summary>
+    private void RefreshBrightnessStatusAsync()
+    {
+        long generation = Interlocked.Increment(ref _brightnessGeneration);
+        lock (_brightnessWorkLock)
+        {
+            _brightnessWorkTask = _brightnessWorkTask.ContinueWith(
+                _ =>
+                {
+                    if (IsExiting || Volatile.Read(ref _brightnessGeneration) != generation)
+                        return;
+                    BrightnessInfo? info = DisplayService.QueryBrightness();
+                    if (IsExiting || Volatile.Read(ref _brightnessGeneration) != generation)
+                        return;
+                    PostToUi(() =>
+                    {
+                        if (!IsExiting && !_panel.IsDisposed && Volatile.Read(ref _brightnessGeneration) == generation)
+                            _settingsPage.ShowBrightnessStatus(info);
+                    });
+                },
+                CancellationToken.None,
+                TaskContinuationOptions.None,
+                TaskScheduler.Default);
+        }
+    }
+
     /// <summary>Alterna manualmente entre a taxa baixa (60 Hz) e a máxima no painel rápido; vale até a próxima troca tomada/bateria.</summary>
     private void ToggleRefreshRate()
     {
@@ -2001,7 +2134,15 @@ internal sealed class TrayApp : ApplicationContext
     {
         if (IsExiting) return;
         if (e.Mode is PowerModes.StatusChange or PowerModes.Resume)
-            PostToUi(_displaySyncDebouncer.Schedule);
+        {
+            bool isResume = e.Mode == PowerModes.Resume;
+            PostToUi(() =>
+            {
+                if (isResume)
+                    _auto.ResetBrightness();
+                _displaySyncDebouncer.Schedule();
+            });
+        }
     }
 
     /// <summary>Concilia o modo tampa fechada automático com o estado atual de tomada (AC) e monitor externo.</summary>

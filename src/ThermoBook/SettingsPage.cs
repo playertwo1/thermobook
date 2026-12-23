@@ -19,6 +19,8 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
     private Settings _shown = new();
     private bool _syncing;
     private bool _capturingHotkey;
+    private bool _brightnessProbed;
+    private BrightnessInfo? _brightnessInfo;
     private int _lastViewportWidth = -1;
     private int _currentDpi;
     private readonly HotkeyBinding _displayHotkey, _cycleModeHotkey, _quickPanelHotkey;
@@ -31,15 +33,15 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
     internal const int ProgramNameMaxWidth = 150;
     internal const int ModeBoxMaxWidth = 130;
 
-    internal readonly CheckBox Pill, ModeOsd, Startup, AutoCool, AutoOn, AutoRefreshRate, AutoClamshell, History, CheckUpdates, UpdateBeta;
+    internal readonly CheckBox Pill, ModeOsd, Startup, AutoCool, AutoOn, AutoRefreshRate, AutoBrightness, AutoClamshell, History, CheckUpdates, UpdateBeta;
     internal readonly CheckBox ProgramKeepAwake, ProgramKeepScreenOn;
-    internal readonly Label UpdateStatus, RefreshRateStatus, ClamshellStatus;
+    internal readonly Label UpdateStatus, RefreshRateStatus, BrightnessStatus, ClamshellStatus;
     internal readonly UpdateProgressBar UpdateProgress;
     internal readonly Button CheckNow, UpdateNow;
     internal readonly ComboBox OnBattery, OnAc, ProgramName, ProgramMode;
     internal readonly ListBox Programs;
     internal readonly Button ProgramAdd, ProgramRemove, ProgramMoveUp, ProgramMoveDown;
-    internal readonly NumericUpDown AlertCelsius, AlertSeconds;
+    internal readonly NumericUpDown AlertCelsius, AlertSeconds, AutoBrightnessBattery, AutoBrightnessAc;
     internal readonly HotkeyCaptureBox Hotkey, CycleModeHotkey, QuickPanelHotkey;
     internal readonly Button HotkeyApply, HotkeyClear, HotkeyReset;
     internal readonly Button CycleModeHotkeyApply, CycleModeHotkeyClear, CycleModeHotkeyReset;
@@ -255,6 +257,18 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
         AutoRefreshRate = AddCheck("Trocar taxa da tela automaticamente (60 Hz na bateria, máxima na tomada)");
         AutoRefreshRate.CheckedChanged += (_, _) => Change(s => s with { AutoRefreshRate = AutoRefreshRate.Checked });
         RefreshRateStatus = AddNote("Usa 60 Hz na bateria e a taxa máxima na tomada. Trocar à mão no painel rápido vale até a energia mudar.");
+        AutoBrightness = AddCheck("Ajustar brilho da tela interna automaticamente");
+        AutoBrightness.CheckedChanged += (_, _) => Change(s => s with { AutoBrightness = AutoBrightness.Checked });
+        AutoBrightnessBattery = Theme.Number(DisplayService.MinBrightnessPercent, DisplayService.MaxBrightnessPercent);
+        AutoBrightnessBattery.AccessibleName = "Brilho na bateria em porcentagem";
+        AutoBrightnessAc = Theme.Number(DisplayService.MinBrightnessPercent, DisplayService.MaxBrightnessPercent);
+        AutoBrightnessAc.AccessibleName = "Brilho na tomada em porcentagem";
+        AutoBrightnessBattery.ValueChanged += (_, _) => Change(s => s with { AutoBrightnessBattery = (int)AutoBrightnessBattery.Value });
+        AutoBrightnessAc.ValueChanged += (_, _) => Change(s => s with { AutoBrightnessAc = (int)AutoBrightnessAc.Value });
+        AddWrapRow(
+            Theme.Caption("Na bateria:"), AutoBrightnessBattery, Theme.Caption("%"),
+            Theme.Caption("Na tomada:"), AutoBrightnessAc, Theme.Caption("%"));
+        BrightnessStatus = AddNote(FormatBrightnessStatus(null, _shown.AutoBrightnessBattery, _shown.AutoBrightnessAc, probed: false));
         AutoClamshell = AddCheck("Modo tampa fechada automático (monitor externo na tomada)");
         AutoClamshell.CheckedChanged += (_, _) => Change(s => s with { AutoClamshell = AutoClamshell.Checked });
         ClamshellStatus = AddNote("Quando há monitor externo ativo e o notebook está na tomada, fechar a tampa não suspende. Só altera a tomada; na bateria segue o padrão do Windows.");
@@ -381,6 +395,10 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
             var rules = s.Auto ?? AutoRules.Default;
             AutoOn.Checked = rules.Enabled;
             AutoRefreshRate.Checked = s.AutoRefreshRate;
+            AutoBrightness.Checked = s.AutoBrightness;
+            AutoBrightnessBattery.Value = Math.Clamp(s.AutoBrightnessBattery, AutoBrightnessBattery.Minimum, AutoBrightnessBattery.Maximum);
+            AutoBrightnessAc.Value = Math.Clamp(s.AutoBrightnessAc, AutoBrightnessAc.Minimum, AutoBrightnessAc.Maximum);
+            BrightnessStatus.Text = FormatBrightnessStatus(_brightnessInfo, s.AutoBrightnessBattery, s.AutoBrightnessAc, _brightnessProbed);
             AutoClamshell.Checked = s.AutoClamshell;
             var allModes = PowerService.AllModes(s.CustomProfiles);
             SyncModeBox(OnBattery, includeNone: true, allModes, rules.OnBattery);
@@ -427,6 +445,17 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
             return $"O monitor atual só suporta {rates.CurrentHz} Hz nesta resolução; nenhuma troca será feita.";
         return $"Monitor atual: {rates.CurrentHz} Hz (alterna entre {rates.LowHz} Hz na bateria e {rates.HighHz} Hz na tomada). Trocar à mão no painel rápido vale até a energia mudar.";
     }
+
+    /// <summary>Atualiza a nota de status do brilho automático conforme o painel interno lido via WMI.</summary>
+    public void ShowBrightnessStatus(BrightnessInfo? info)
+    {
+        _brightnessProbed = true;
+        _brightnessInfo = info;
+        BrightnessStatus.Text = FormatBrightnessStatus(info, _shown.AutoBrightnessBattery, _shown.AutoBrightnessAc, probed: true);
+    }
+
+    internal static string FormatBrightnessStatus(BrightnessInfo? info, int batteryPercent, int acPercent, bool probed = true) =>
+        DisplayService.FormatBrightnessStatus(info, batteryPercent, acPercent, probed);
 
     /// <summary>Atualiza a nota de status em tempo real do modo tampa fechada automático.</summary>
     public void ShowClamshellStatus(ClamshellStatus status) =>
