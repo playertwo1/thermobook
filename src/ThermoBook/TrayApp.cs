@@ -316,7 +316,8 @@ internal sealed class TrayApp : ApplicationContext
         _modeState.Changed += OnModeStateChanged; // antes da primeira leitura: todas as janelas recebem o estado inicial
         SyncCustomProfiles();
         ReapplySavedProfile();
-        if (BackgroundMode.IsExpired(_settings)) ExpireBackgroundIfDue(notify: false);
+        if (BackgroundMode.IsAutoLease(_settings)) DisableBackground(); // lease automático não sobrevive a queda ou reinício
+        else if (BackgroundMode.IsExpired(_settings)) ExpireBackgroundIfDue(notify: false);
         else if (BackgroundMode.IsOn(_settings)) ReapplyBackground(); // continua ligado depois de fechar o app ou reiniciar o PC
         EvaluateClamshell(notifyOsd: false, reapply: true);
         _hotkeyWindow = new HotkeyWindow(new Dictionary<HotkeyAction, Action>
@@ -520,11 +521,11 @@ internal sealed class TrayApp : ApplicationContext
     }
 
     /// <summary>Liga no plano ativo com a duração informada (null = indefinido), preservando snapshots existentes.</summary>
-    private void ApplyBackground(TimeSpan? duration = null)
+    private void ApplyBackground(TimeSpan? duration = null, bool isAutoLease = false)
     {
         try
         {
-            _settings = BackgroundMode.Enable(_settings, PowerService.ActivePlan(), PowerService.ReadPlan, PowerService.WritePlan, PersistSettings, duration, commit: PowerService.Commit);
+            _settings = BackgroundMode.Enable(_settings, PowerService.ActivePlan(), PowerService.ReadPlan, PowerService.WritePlan, PersistSettings, duration, commit: PowerService.Commit, isAutoLease: isAutoLease);
         }
         catch (Exception ex) { ShowError($"Não consegui ligar o modo segundo plano: {ex.Message}"); }
         finally
@@ -555,12 +556,12 @@ internal sealed class TrayApp : ApplicationContext
         UpdateIcon(force: true);
     }
 
-    /// <summary>Reaplica no plano ativo mantendo o prazo UTC salvo.</summary>
+    /// <summary>Reaplica no plano ativo mantendo o prazo UTC salvo e o marcador de lease automático.</summary>
     private void ReapplyBackground()
     {
         try
         {
-            _settings = BackgroundMode.EnableUntil(_settings, PowerService.ActivePlan(), PowerService.ReadPlan, PowerService.WritePlan, PersistSettings, _settings.BackgroundUntilUtc, commit: PowerService.Commit);
+            _settings = BackgroundMode.EnableUntil(_settings, PowerService.ActivePlan(), PowerService.ReadPlan, PowerService.WritePlan, PersistSettings, _settings.BackgroundUntilUtc, commit: PowerService.Commit, isAutoLease: _settings.BackgroundAutoLease);
         }
         catch (Exception ex) { ShowError($"Não consegui ligar o modo segundo plano: {ex.Message}"); }
         finally
@@ -1614,7 +1615,7 @@ internal sealed class TrayApp : ApplicationContext
         {
             case BackgroundLeaseAction.ActivateAutoLease:
                 _displayLockSuspendedForTurnOff = false;
-                ApplyBackground(duration: null);
+                ApplyBackground(duration: null, isAutoLease: true);
                 SyncKeepAwakeLock();
                 RefreshPowerState();
                 UpdateIcon(force: true);
@@ -2080,6 +2081,17 @@ internal sealed class TrayApp : ApplicationContext
         updateClamshellViews(onAc, hasExternal);
     }
 
+    private void RestoreAutoLeaseOnExit()
+    {
+        if (!_backgroundLease.IsAutoLeaseActive && !BackgroundMode.IsAutoLease(_settings)) return;
+        try
+        {
+            _settings = BackgroundMode.Disable(_settings, PowerService.WritePlan, PersistSettings, commit: PowerService.Commit);
+            _backgroundLease.NotifySessionStopped();
+        }
+        catch (Exception ex) { Debug.WriteLine(ex); }
+    }
+
     private void RestoreClamshellOnExit()
     {
         if (!ClamshellMode.IsActive(_settings)) return;
@@ -2496,6 +2508,7 @@ internal sealed class TrayApp : ApplicationContext
             timers: [_processTimer, _updateTimer, _backgroundExpiryTimer],
             waitHandles: [_openPanelWait],
             totalTimeoutMs: BackgroundTimers.ShutdownDrainTimeoutMs);
+        RestoreAutoLeaseOnExit();
         RestoreClamshellOnExit();
         int remainingMs = (int)Math.Max(0, BackgroundTimers.ShutdownDrainTimeoutMs - drainSw.ElapsedMilliseconds);
         bool updateCheckDrained = WaitTask(Volatile.Read(ref _updateCheckTask), remainingMs);
