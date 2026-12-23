@@ -317,4 +317,43 @@ public class CustomPowerProfileTests
         Assert.Contains("(Programação)", form.CurrentPowerText);
         Assert.Equal(Theme.Accent, form.CustomProfileButtons[mode].BackColor);
     }
+
+    [Fact]
+    public void MainForm_SetCustomProfiles_descarta_todos_os_controles_anteriores_em_reconstrucoes_repetidas()
+    {
+        using var form = new MainForm(
+            _ => { },
+            (_, _) => { },
+            openFan: null,
+            new Panel(),
+            new Panel(),
+            _ => [],
+            saveCustomProfile: (_, _, _, _) => null,
+            deleteCustomProfile: _ => { });
+
+        var firstBatch = new[]
+        {
+            new CustomPowerProfile("Programação", 3, 80),
+            new CustomPowerProfile("Render", 2, 95),
+        };
+        form.SetCustomProfiles(firstBatch);
+        var firstControls = form.CustomProfilesTable.Controls.Cast<Control>().ToArray();
+        Assert.Equal(8, firstControls.Length);
+        Assert.All(firstControls, c => Assert.False(c.IsDisposed));
+
+        var secondBatch = new[]
+        {
+            new CustomPowerProfile("Compilação", 4, 85),
+        };
+        form.SetCustomProfiles(secondBatch);
+        Assert.All(firstControls, c => Assert.True(c.IsDisposed));
+
+        var secondControls = form.CustomProfilesTable.Controls.Cast<Control>().ToArray();
+        Assert.Equal(4, secondControls.Length);
+        Assert.All(secondControls, c => Assert.False(c.IsDisposed));
+
+        form.SetCustomProfiles([]);
+        Assert.All(secondControls, c => Assert.True(c.IsDisposed));
+        Assert.Empty(form.CustomProfilesTable.Controls);
+    }
 }

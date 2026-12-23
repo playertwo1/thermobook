@@ -27,5 +27,9 @@ jobs:
           key: ${{ runner.os }}-nuget-${{ hashFiles('**/*.csproj') }}
           restore-keys: |
             ${{ runner.os }}-nuget-
-      - run: dotnet build -c Release
-      - run: dotnet test -c Release --no-build
+      - name: Verificar formatação
+        run: dotnet format ThermoBook.slnx --verify-no-changes
+      - name: Compilar
+        run: dotnet build -c Release
+      - name: Executar testes
+        run: dotnet test -c Release --no-build

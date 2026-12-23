@@ -1528,7 +1528,8 @@ public class ScheduledCleanupTests
         var backend = new ComScheduler();
         string pasta = @"\ThermoBookTeste" + Guid.NewGuid().ToString("N")[..6];
         var def = ScheduledCleanup.Definition(new(ScheduleFrequency.Weekly, 3, 9, 15), @"C:\Windows\System32\cmd.exe",
-            System.Security.Principal.WindowsIdentity.GetCurrent().Name) with { Folder = pasta, Highest = false };
+            System.Security.Principal.WindowsIdentity.GetCurrent().Name) with
+        { Folder = pasta, Highest = false };
         try
         {
             backend.Register(def);

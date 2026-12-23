@@ -1067,7 +1067,7 @@ public class SettingsPageTests
         pagina.PerformLayout();
         pagina.ListPanel.PerformLayout();
 
-        Assert.Equal(6, pagina.WrapRows.Count); // 3 linhas de opções + 3 linhas de captura de atalhos (Desligar a tela, Alternar modo, Painel rápido)
+        Assert.Equal(7, pagina.WrapRows.Count); // 4 linhas de opções (alerta, tomada/bateria, programa, manter acordado) + 3 linhas de captura de atalhos (Desligar a tela, Alternar modo, Painel rápido)
         int viewportW = pagina.ListPanel.ClientSize.Width;
         foreach (var row in pagina.WrapRows)
         {

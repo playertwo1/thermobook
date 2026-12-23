@@ -96,6 +96,9 @@ internal sealed class MainForm : Form
     private readonly FlowLayoutPanel _modesStatusFlow, _modesActionsFlow;
     private bool _backgroundActive;
     private DateTime? _backgroundUntilUtc;
+    private bool _backgroundKeepScreenOn;
+    private bool _backgroundAutoLease;
+    private string? _backgroundAutoProcess;
     private string? _editingCustomProfileName;
     private PowerMode? _lastShownMode;
     private readonly Button[] _tabButtons = new Button[TabNames.Length];
@@ -380,6 +383,8 @@ internal sealed class MainForm : Form
         Func<string, uint, uint, string?, string?>? saveCustomProfile = null,
         Action<string>? deleteCustomProfile = null,
         Action<TimeSpan>? extendBackground = null,
+        Action? customBackground = null,
+        Action? toggleKeepScreenOn = null,
         Func<string, CustomProfileAutoImpact>? getCustomProfileAutoImpact = null,
         Func<string, bool>? confirm = null)
     {
@@ -512,7 +517,9 @@ internal sealed class MainForm : Form
             duration => enableBackground?.Invoke(duration),
             extendBackground ?? (extra => enableBackground?.Invoke(extra)),
             () => disableBackground?.Invoke(),
-            includeOffWhenInactive: false);
+            includeOffWhenInactive: false,
+            onCustomTimer: customBackground,
+            onToggleKeepScreenOn: toggleKeepScreenOn);
         _backgroundMenuItems.Sync(isOn: false, untilUtc: null);
 
         _backgroundButton = Theme.Button("Modo segundo plano");
@@ -521,7 +528,7 @@ internal sealed class MainForm : Form
         UpdateBackgroundToolTip(background: false, backgroundUntilUtc: null, nowUtc: null);
         _backgroundButton.Click += (_, _) =>
         {
-            _backgroundMenuItems.Sync(_backgroundActive, _backgroundUntilUtc);
+            _backgroundMenuItems.Sync(_backgroundActive, _backgroundUntilUtc, keepScreenOn: _backgroundKeepScreenOn, isAutoProcessLease: _backgroundAutoLease, autoProcessName: _backgroundAutoProcess);
             _backgroundMenu.Show(_backgroundButton, new Point(0, _backgroundButton.Height));
         };
 
@@ -559,8 +566,11 @@ internal sealed class MainForm : Form
         modes.Controls.Add(advancedNote);
         _turbo = new ComboBox
         {
-            DropDownStyle = ComboBoxStyle.DropDownList, BackColor = CardBg, ForeColor = Fg,
-            Width = 190, Margin = new Padding(4, 8, 14, 0),
+            DropDownStyle = ComboBoxStyle.DropDownList,
+            BackColor = CardBg,
+            ForeColor = Fg,
+            Width = 190,
+            Margin = new Padding(4, 8, 14, 0),
             AccessibleName = "Turbo Boost",
         };
         // Tema escuro nativo só nos controles que precisam: o modo escuro global do WinForms apaga as cores das bordas dos perfis.
@@ -568,12 +578,20 @@ internal sealed class MainForm : Form
         foreach (var t in TurboOrder)
         {
             string name = PowerService.TurboNames[t];
-            _turbo.Items.Add(char.ToUpper(name[0]) + name[1..]);
+            _turbo.Items.Add(char.ToUpper(name[0], System.Globalization.CultureInfo.CurrentCulture) + name[1..]);
         }
         _limit = new TrackBar
         {
-            Minimum = 50, Maximum = 100, SmallChange = 5, LargeChange = 10, TickFrequency = 10,
-            AutoSize = false, Width = 200, Height = 34, BackColor = Bg, Margin = new Padding(4, 6, 0, 0),
+            Minimum = 50,
+            Maximum = 100,
+            SmallChange = 5,
+            LargeChange = 10,
+            TickFrequency = 10,
+            AutoSize = false,
+            Width = 200,
+            Height = 34,
+            BackColor = Bg,
+            Margin = new Padding(4, 6, 0, 0),
             AccessibleName = "Limite da CPU em porcentagem",
         };
         _limitLabel = Lbl("100%", Fg);
@@ -707,8 +725,14 @@ internal sealed class MainForm : Form
 
         _status = new Label
         {
-            Dock = DockStyle.Bottom, AutoSize = true, AutoEllipsis = true, Padding = new Padding(12, 4, 12, 4),
-            TextAlign = ContentAlignment.MiddleLeft, BackColor = Bg, ForeColor = Dim, Text = "Coletando dados...",
+            Dock = DockStyle.Bottom,
+            AutoSize = true,
+            AutoEllipsis = true,
+            Padding = new Padding(12, 4, 12, 4),
+            TextAlign = ContentAlignment.MiddleLeft,
+            BackColor = Bg,
+            ForeColor = Dim,
+            Text = "Coletando dados...",
         };
 
         var nav = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, Padding = new Padding(12, 8, 12, 4), BackColor = Bg };
@@ -1234,21 +1258,43 @@ internal sealed class MainForm : Form
     }
 
     /// <summary>Formata o rótulo do botão de modo segundo plano na aba Modos.</summary>
-    internal static string FormatBackgroundButtonText(bool background, DateTime? backgroundUntilUtc, DateTime? nowUtc = null)
+    internal static string FormatBackgroundButtonText(
+        bool background,
+        DateTime? backgroundUntilUtc,
+        DateTime? nowUtc = null,
+        bool keepScreenOn = false,
+        bool isAutoProcessLease = false)
     {
         if (!background) return "Modo segundo plano";
-        if (backgroundUntilUtc is not { } until) return "Modo segundo plano: ligado";
+        string suffix = keepScreenOn ? " · tela ligada" : "";
+        if (backgroundUntilUtc is not { } until)
+            return isAutoProcessLease ? $"Modo segundo plano: automático{suffix}" : $"Modo segundo plano: ligado{suffix}";
         var rem = BackgroundMode.Remaining(until, nowUtc) ?? TimeSpan.Zero;
-        return $"Modo segundo plano: {BackgroundMode.FormatRemaining(rem)}";
+        return $"Modo segundo plano: {BackgroundMode.FormatRemaining(rem)}{suffix}";
     }
 
     /// <summary>Formata o indicador de estado do modo segundo plano na barra de status da aba Modos.</summary>
-    internal static string FormatBackgroundBadgeText(bool background, DateTime? backgroundUntilUtc, DateTime? nowUtc = null)
+    internal static string FormatBackgroundBadgeText(
+        bool background,
+        DateTime? backgroundUntilUtc,
+        DateTime? nowUtc = null,
+        bool keepScreenOn = false,
+        bool isAutoProcessLease = false,
+        string? autoProcessName = null)
     {
         if (!background) return "";
-        if (backgroundUntilUtc is not { } until) return "Segundo plano ativo";
+        string screenSuffix = keepScreenOn ? " · tela ligada" : "";
+        if (backgroundUntilUtc is not { } until)
+        {
+            if (isAutoProcessLease)
+            {
+                string proc = string.IsNullOrWhiteSpace(autoProcessName) ? "automático" : $"automático ({autoProcessName})";
+                return $"Segundo plano · {proc}{screenSuffix}";
+            }
+            return $"Segundo plano ativo{screenSuffix}";
+        }
         var rem = BackgroundMode.Remaining(until, nowUtc) ?? TimeSpan.Zero;
-        return $"Segundo plano · {BackgroundMode.FormatRemaining(rem)}";
+        return $"Segundo plano · {BackgroundMode.FormatRemaining(rem)}{screenSuffix}";
     }
 
     /// <summary>Atualiza a lista de perfis personalizados na aba Modos.</summary>
@@ -1447,18 +1493,22 @@ internal sealed class MainForm : Form
 
     /// <param name="syncControls">false durante a leitura periódica, para não desfazer o que o usuário está escolhendo.</param>
     public void ShowPower(uint turbo, uint limit, PowerMode? current, bool syncControls,
-        bool auto = false, bool background = false, DateTime? backgroundUntilUtc = null, DateTime? nowUtc = null)
+        bool auto = false, bool background = false, DateTime? backgroundUntilUtc = null, DateTime? nowUtc = null,
+        bool backgroundKeepScreenOn = false, bool backgroundAutoLease = false, string? backgroundAutoProcess = null)
     {
         _lastShownMode = current;
         foreach (var (p, b) in _profileButtons) Theme.Highlight(b, p == current);
         foreach (var (p, b) in _customProfileButtons) Theme.Highlight(b, p == current);
         _current.ForeColor = Fg;
-        _current.Text = $"Ativo agora: turbo {PowerService.TurboNames.GetValueOrDefault(turbo, turbo.ToString())}, limite {limit}%"
+        _current.Text = $"Ativo agora: turbo {PowerService.TurboNames.GetValueOrDefault(turbo, turbo.ToString(System.Globalization.CultureInfo.InvariantCulture))}, limite {limit}%"
             + $" ({current?.Name ?? "Personalizado"})";
         _autoBadge.Visible = auto;
 
         _backgroundActive = background;
         _backgroundUntilUtc = background ? backgroundUntilUtc : null;
+        _backgroundKeepScreenOn = backgroundKeepScreenOn;
+        _backgroundAutoLease = background && backgroundAutoLease;
+        _backgroundAutoProcess = _backgroundAutoLease ? backgroundAutoProcess : null;
         ApplyBackgroundVisuals(background, _backgroundUntilUtc, nowUtc);
 
         if (syncControls || _turbo.SelectedIndex < 0)
@@ -1474,25 +1524,25 @@ internal sealed class MainForm : Form
     public void RefreshBackgroundCountdown(DateTime? nowUtc = null)
     {
         if (!_backgroundActive || _backgroundUntilUtc is null) return;
-        string nextButton = FormatBackgroundButtonText(true, _backgroundUntilUtc, nowUtc);
+        string nextButton = FormatBackgroundButtonText(true, _backgroundUntilUtc, nowUtc, _backgroundKeepScreenOn, _backgroundAutoLease);
         if (!string.Equals(_backgroundButton.Text, nextButton, StringComparison.Ordinal))
         {
             _backgroundButton.Text = nextButton;
             Theme.Highlight(_backgroundButton, true);
         }
-        string nextBadge = FormatBackgroundBadgeText(true, _backgroundUntilUtc, nowUtc);
+        string nextBadge = FormatBackgroundBadgeText(true, _backgroundUntilUtc, nowUtc, _backgroundKeepScreenOn, _backgroundAutoLease, _backgroundAutoProcess);
         if (!string.Equals(_backgroundBadge.Text, nextBadge, StringComparison.Ordinal))
         {
             _backgroundBadge.Text = nextBadge;
             _backgroundBadge.AccessibleName = nextBadge;
         }
         UpdateBackgroundToolTip(true, _backgroundUntilUtc, nowUtc);
-        _backgroundMenuItems.Sync(true, _backgroundUntilUtc, nowUtc);
+        _backgroundMenuItems.Sync(true, _backgroundUntilUtc, nowUtc, keepScreenOn: _backgroundKeepScreenOn, isAutoProcessLease: _backgroundAutoLease, autoProcessName: _backgroundAutoProcess);
     }
 
     private void UpdateBackgroundToolTip(bool background, DateTime? backgroundUntilUtc, DateTime? nowUtc)
     {
-        string tip = BackgroundMode.FormatToolTip(background, backgroundUntilUtc, nowUtc);
+        string tip = BackgroundMode.FormatToolTip(background, backgroundUntilUtc, nowUtc, keepScreenOn: _backgroundKeepScreenOn, isAutoProcessLease: _backgroundAutoLease, autoProcessName: _backgroundAutoProcess);
         if (!ShouldUpdateToolTip(ref _lastBackgroundToolTip, tip)) return;
         _tip.SetToolTip(_backgroundButton, tip);
         _backgroundButton.AccessibleDescription = tip.Replace('\n', ' ');
@@ -1501,12 +1551,12 @@ internal sealed class MainForm : Form
 
     private void ApplyBackgroundVisuals(bool background, DateTime? backgroundUntilUtc, DateTime? nowUtc)
     {
-        _backgroundButton.Text = FormatBackgroundButtonText(background, backgroundUntilUtc, nowUtc);
+        _backgroundButton.Text = FormatBackgroundButtonText(background, backgroundUntilUtc, nowUtc, _backgroundKeepScreenOn, _backgroundAutoLease);
         Theme.Highlight(_backgroundButton, background);
-        _backgroundMenuItems.Sync(background, backgroundUntilUtc, nowUtc);
+        _backgroundMenuItems.Sync(background, backgroundUntilUtc, nowUtc, keepScreenOn: _backgroundKeepScreenOn, isAutoProcessLease: _backgroundAutoLease, autoProcessName: _backgroundAutoProcess);
         UpdateBackgroundToolTip(background, backgroundUntilUtc, nowUtc);
 
-        string badgeText = FormatBackgroundBadgeText(background, backgroundUntilUtc, nowUtc);
+        string badgeText = FormatBackgroundBadgeText(background, backgroundUntilUtc, nowUtc, _backgroundKeepScreenOn, _backgroundAutoLease, _backgroundAutoProcess);
         _backgroundBadge.Visible = background;
         if (background)
         {
@@ -1848,7 +1898,7 @@ internal sealed class MainForm : Form
             _dayFont = new Font("Segoe UI", 8f);
             _detail = new Label { Dock = DockStyle.Top, AutoSize = true, Padding = new Padding(0, 0, 0, 2), ForeColor = Dim, Text = "...", AutoEllipsis = true };
             _value = new Label { Dock = DockStyle.Top, AutoSize = true, Padding = new Padding(0, 2, 0, 2), Font = _valueFont, ForeColor = color, Text = "--" };
-            _titleLabel = new Label { Dock = DockStyle.Fill, AutoSize = true, Padding = new Padding(0, 0, 0, 2), Font = _titleFont, ForeColor = Dim, Text = title.ToUpper() };
+            _titleLabel = new Label { Dock = DockStyle.Fill, AutoSize = true, Padding = new Padding(0, 0, 0, 2), Font = _titleFont, ForeColor = Dim, Text = title.ToUpper(System.Globalization.CultureInfo.CurrentCulture) };
             _liveBadge = new Label
             {
                 Dock = DockStyle.Right,

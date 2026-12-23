@@ -1,5 +1,7 @@
 ; Instalador do ThermoBook (Inno Setup 6). Instala só para o usuário atual, sem UAC.
-; Antes: dotnet publish src/ThermoBook -c Release -r win-x64 --self-contained -p:PublishSingleFile=true -o publish
+; Antes:
+;   dotnet publish src/ThermoBook -c Release -r win-x64 --self-contained -p:PublishSingleFile=true -o publish
+;   dotnet publish src/ThermoBook.Cli -c Release -r win-x64 --self-contained -p:PublishSingleFile=true -o publish
 ; Depois: ISCC installer\ThermoBook.iss /DMyAppVersion=0.1.0
 
 #ifndef MyAppVersion
@@ -19,6 +21,7 @@ DisableDirPage=yes
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
+ChangesEnvironment=yes
 OutputDir=Output
 OutputBaseFilename=ThermoBook-Setup-{#MyAppVersion}
 SetupIconFile=..\assets\thermobook.ico
@@ -31,8 +34,12 @@ SolidCompression=yes
 [Languages]
 Name: "brazilianportuguese"; MessagesFile: "compiler:Languages\BrazilianPortuguese.isl"
 
+[Tasks]
+Name: "addtopath"; Description: "Adicionar thermobook-cli ao PATH do usuário atual"; Flags: unchecked
+
 [Files]
 Source: "{#PublishDir}\ThermoBook.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#PublishDir}\thermobook-cli.exe"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\ThermoBook"; Filename: "{app}\ThermoBook.exe"
@@ -54,3 +61,59 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{userappdata}\ThermoBook"
+
+[Code]
+const
+  UserEnvSubkey = 'Environment';
+
+function PathContainsDir(const Paths, Dir: string): Boolean;
+begin
+  Result := Pos(';' + Uppercase(Dir) + ';', ';' + Uppercase(Paths) + ';') > 0;
+end;
+
+procedure AddDirToUserPath(const Dir: string);
+var
+  Paths: string;
+begin
+  if not RegQueryStringValue(HKEY_CURRENT_USER, UserEnvSubkey, 'Path', Paths) then
+    Paths := '';
+  if PathContainsDir(Paths, Dir) then
+    Exit;
+  if (Paths <> '') and (Paths[Length(Paths)] <> ';') then
+    Paths := Paths + ';';
+  Paths := Paths + Dir;
+  RegWriteExpandStringValue(HKEY_CURRENT_USER, UserEnvSubkey, 'Path', Paths);
+end;
+
+procedure RemoveDirFromUserPath(const Dir: string);
+var
+  Paths, UpperPaths, UpperDir, Updated: string;
+  P: Integer;
+begin
+  if not RegQueryStringValue(HKEY_CURRENT_USER, UserEnvSubkey, 'Path', Paths) then
+    Exit;
+  UpperPaths := ';' + Uppercase(Paths) + ';';
+  UpperDir := ';' + Uppercase(Dir) + ';';
+  P := Pos(UpperDir, UpperPaths);
+  if P = 0 then
+    Exit;
+  Updated := Copy(Paths, 1, P - 1) + Copy(Paths, P + Length(Dir) + 1, MaxInt);
+  while (Length(Updated) > 0) and (Updated[1] = ';') do
+    Delete(Updated, 1, 1);
+  while (Length(Updated) > 0) and (Updated[Length(Updated)] = ';') do
+    Delete(Updated, Length(Updated), 1);
+  StringChangeEx(Updated, ';;', ';', True);
+  RegWriteExpandStringValue(HKEY_CURRENT_USER, UserEnvSubkey, 'Path', Updated);
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if (CurStep = ssPostInstall) and WizardIsTaskSelected('addtopath') then
+    AddDirToUserPath(ExpandConstant('{app}'));
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usPostUninstall then
+    RemoveDirFromUserPath(ExpandConstant('{app}'));
+end;

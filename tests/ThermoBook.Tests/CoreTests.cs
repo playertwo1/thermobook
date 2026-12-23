@@ -925,12 +925,15 @@ public class QuickPanelTests
         var duracoes = new List<TimeSpan?>();
         using var painel = AbrirComPresets(ativar: duracoes.Add);
         var menu = Assert.IsType<ContextMenuStrip>(painel.BackgroundMenu);
+        // Sem fechamento automático: o motivo do fechamento vem só do teste, não de uma troca de foco do SO.
+        menu.AutoClose = false;
         painel.ActiveControl = Botao(painel, "Frio");
 
         Segundo(painel).PerformClick();
         Application.DoEvents();
         var primeiroItem = menu.Items.OfType<ToolStripMenuItem>().First();
-        menu.Close(ToolStripDropDownCloseReason.ItemClicked);
+        painel.HandleBackgroundMenuClosed(ToolStripDropDownCloseReason.ItemClicked, containsFocus: false, pointerInsidePanel: false);
+        menu.Close(ToolStripDropDownCloseReason.CloseCalled);
         primeiroItem.PerformClick();
         Application.DoEvents();
 

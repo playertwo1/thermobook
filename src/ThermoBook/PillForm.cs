@@ -243,7 +243,7 @@ internal sealed class PillForm : FloatingForm
         for (int i = 0; i < values.Length; i++)
         {
             var item = _items[i];
-            string text = values[i] is { } v ? (i == PillLayout.Temp ? $"{v}°" : v.ToString()) : "–";
+            string text = values[i] is { } v ? (i == PillLayout.Temp ? $"{v}°" : v.ToString(System.Globalization.CultureInfo.InvariantCulture)) : "–";
             var brush = BrushFor(values[i] is null ? Muted : i == PillLayout.Temp ? colors[i] : Fg);
             g.DrawString(text, Font, brush, item.Value, _fmt);
             if (item.Meter is { } m) DrawMeter(g, m, values[i], colors[i]);

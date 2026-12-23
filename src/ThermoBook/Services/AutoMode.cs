@@ -1,7 +1,10 @@
 namespace ThermoBook.Services;
 
-/// <summary>Programa que, aberto, pede um modo. <paramref name="Process"/> é o nome do executável, com ou sem ".exe".</summary>
-internal sealed record ProgramRule(string Process, string Mode);
+/// <summary>Programa que, aberto, pede um modo de energia e/ou mantém o PC acordado. <paramref name="Process"/> é o nome do executável, com ou sem ".exe".</summary>
+internal sealed record ProgramRule(string Process, string? Mode, bool KeepAwake = false, bool KeepScreenOn = false);
+
+/// <summary>Resultado da avaliação de regras de manter acordado por processo aberto.</summary>
+internal readonly record struct KeepAwakeDecision(bool KeepAwake, bool KeepScreenOn, string? ProcessName = null);
 
 /// <summary>Regras do modo automático (fase 13). Nome de modo nulo ou desconhecido = sem regra para aquela condição.</summary>
 /// <param name="Programs">Em ordem de prioridade: vale o primeiro programa da lista que estiver aberto.</param>
@@ -102,7 +105,7 @@ internal sealed class AutoMode
         if (hot) return PowerService.ModeByName("Frio");
         if (rules.Programs is { Count: > 0 } programs)
             foreach (var rule in programs)
-                if (running.Contains(Normalize(rule.Process)) && PowerService.ModeByName(rule.Mode, customProfiles) is { } mode) return mode;
+                if (!string.IsNullOrWhiteSpace(rule.Mode) && running.Contains(Normalize(rule.Process)) && PowerService.ModeByName(rule.Mode, customProfiles) is { } mode) return mode;
         return PowerService.ModeByName(onAc ? rules.OnAc : rules.OnBattery, customProfiles);
     }
 
@@ -126,9 +129,100 @@ internal sealed class AutoMode
         return changed ? target : null;
     }
 
+    /// <summary>Avalia se algum programa aberto solicita manter o sistema (e opcionalmente a tela) acordado.</summary>
+    public static KeepAwakeDecision EvaluateKeepAwake(AutoRules? rules, IReadOnlySet<string> running)
+    {
+        if (rules is not { Enabled: true, Programs: { Count: > 0 } programs })
+            return default;
+
+        string? matchedProcess = null;
+        bool keepScreenOn = false;
+        foreach (var rule in programs)
+        {
+            if (!rule.KeepAwake || string.IsNullOrWhiteSpace(rule.Process))
+                continue;
+
+            if (!running.Contains(Normalize(rule.Process)))
+                continue;
+
+            matchedProcess ??= rule.Process.Trim();
+            if (rule.KeepScreenOn)
+                keepScreenOn = true;
+        }
+
+        return matchedProcess is not null
+            ? new KeepAwakeDecision(KeepAwake: true, KeepScreenOn: keepScreenOn, ProcessName: matchedProcess)
+            : default;
+    }
+
     private static string Normalize(string name)
     {
         name = name.Trim();
         return name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? name[..^4] : name;
+    }
+}
+
+/// <summary>Ação de transição solicitada pela coordenação entre sessões manuais e leases automáticos por processo.</summary>
+internal enum BackgroundLeaseAction
+{
+    None,
+    ActivateAutoLease,
+    ReleaseAutoLease,
+}
+
+/// <summary>
+/// Coordena sessões manuais de modo segundo plano e leases automáticos acionados por processos do Modo automático.
+/// Uma sessão manual ativa nunca é sobrescrita nem encerrada por um lease automático.
+/// </summary>
+internal sealed class BackgroundLeaseCoordinator
+{
+    public bool IsAutoLeaseActive { get; private set; }
+    public string? AutoProcessName { get; private set; }
+    public bool AutoKeepScreenOn { get; private set; }
+
+    /// <summary>Registra que o usuário iniciou ou alterou manualmente uma sessão de segundo plano.</summary>
+    public void NotifyManualSessionStarted()
+    {
+        IsAutoLeaseActive = false;
+        AutoProcessName = null;
+        AutoKeepScreenOn = false;
+    }
+
+    /// <summary>Registra que o modo segundo plano foi desligado manualmente ou por expiração.</summary>
+    public void NotifySessionStopped()
+    {
+        IsAutoLeaseActive = false;
+        AutoProcessName = null;
+        AutoKeepScreenOn = false;
+    }
+
+    /// <summary>Avalia o estado atual de processos e indica se o lease automático deve ligar ou desligar o modo segundo plano.</summary>
+    public BackgroundLeaseAction Reconcile(bool backgroundCurrentlyOn, KeepAwakeDecision decision)
+    {
+        if (decision.KeepAwake)
+        {
+            // Se já existe uma sessão manual ativa (não iniciada por lease), preserva integralmente a sessão manual.
+            if (backgroundCurrentlyOn && !IsAutoLeaseActive)
+                return BackgroundLeaseAction.None;
+
+            AutoProcessName = decision.ProcessName;
+            AutoKeepScreenOn = decision.KeepScreenOn;
+            if (!IsAutoLeaseActive || !backgroundCurrentlyOn)
+            {
+                IsAutoLeaseActive = true;
+                return BackgroundLeaseAction.ActivateAutoLease;
+            }
+            return BackgroundLeaseAction.None;
+        }
+
+        if (IsAutoLeaseActive)
+        {
+            IsAutoLeaseActive = false;
+            AutoProcessName = null;
+            AutoKeepScreenOn = false;
+            return backgroundCurrentlyOn ? BackgroundLeaseAction.ReleaseAutoLease : BackgroundLeaseAction.None;
+        }
+
+        return BackgroundLeaseAction.None;
     }
 }

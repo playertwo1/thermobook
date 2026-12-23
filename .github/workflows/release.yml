@@ -33,11 +33,15 @@ jobs:
           "VERSION=$version" >> $env:GITHUB_ENV
           "version=$version" >> $env:GITHUB_OUTPUT
           dotnet publish src/ThermoBook -c Release -r win-x64 --self-contained -p:PublishSingleFile=true -p:Version=$version -o publish
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          dotnet publish src/ThermoBook.Cli -c Release -r win-x64 --self-contained -p:PublishSingleFile=true -p:Version=$version -o publish
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
       - name: Gerar o instalador
         shell: pwsh
         run: |
-          choco install innosetup -y --no-progress
+          choco install innosetup --version 6.4.3 --exact -y --no-progress
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /DMyAppVersion=$env:VERSION installer\ThermoBook.iss
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
@@ -53,12 +57,28 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - name: Baixar artefato do instalador
         uses: actions/download-artifact@v4
         with:
           name: thermobook-installer
           path: artifacts
+
+      - name: Gerar atestado de proveniência do instalador
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: artifacts/ThermoBook-Setup-${{ needs.build.outputs.version }}.exe
+
+      - name: Gerar SHA256SUMS.txt
+        shell: bash
+        working-directory: artifacts
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          sha256sum "ThermoBook-Setup-${VERSION}.exe" > SHA256SUMS.txt
 
       - name: Criar a release
         shell: pwsh
@@ -69,11 +89,16 @@ jobs:
           VERSION: ${{ needs.build.outputs.version }}
         run: |
           $installer = Join-Path 'artifacts' "ThermoBook-Setup-$env:VERSION.exe"
+          $checksums = Join-Path 'artifacts' 'SHA256SUMS.txt'
           if (-not (Test-Path -LiteralPath $installer)) {
             Write-Error "Instalador não encontrado: $installer"
+            exit 1
+          }
+          if (-not (Test-Path -LiteralPath $checksums)) {
+            Write-Error "Arquivo de checksums não encontrado: $checksums"
             exit 1
           }
           # Tag com hífen (ex.: v0.2.0-beta.1) sai como pré-lançamento.
           $extra = @()
           if ($env:VERSION.Contains('-')) { $extra += '--prerelease' }
-          gh release create $env:RELEASE_TAG $installer --title "ThermoBook $env:VERSION" --generate-notes @extra
+          gh release create $env:RELEASE_TAG $installer $checksums --title "ThermoBook $env:VERSION" --generate-notes @extra

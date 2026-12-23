@@ -16,9 +16,23 @@ Antes de mexer em qualquer coisa, leia nesta ordem:
 ## Comandos
 
 ```
+dotnet format ThermoBook.slnx --verify-no-changes
 dotnet build -c Release
-dotnet test -c Release
+dotnet test -c Release --no-build
 dotnet run --project src/ThermoBook -- --diagnostico
+```
+
+Para corrigir formatação automaticamente antes do commit:
+
+```
+dotnet format ThermoBook.slnx
+```
+
+Hooks locais opcionais com `pre-commit` (`.pre-commit-config.yaml`):
+
+```
+pip install pre-commit
+pre-commit install
 ```
 
 Higiene de tamanho de arquivos rastreados (mesmo limite de 500 KB / 512.000 bytes do `.github/workflows/hygiene.yml`):
@@ -31,6 +45,7 @@ Instalador (precisa do Inno Setup 6):
 
 ```
 dotnet publish src/ThermoBook -c Release -r win-x64 --self-contained -p:PublishSingleFile=true -o publish
+dotnet publish src/ThermoBook.Cli -c Release -r win-x64 --self-contained -p:PublishSingleFile=true -o publish
 ISCC installer\ThermoBook.iss
 ```
 
