@@ -31,7 +31,7 @@ internal static class FlyoutText
     }
 
     public static List<FlyoutLine> Lines(Snapshot s, PowerMode? mode, bool background, bool auto = false, TopApps? top = null,
-        string? sensorError = null, DateTime? backgroundUntilUtc = null, DateTime? nowUtc = null)
+        string? sensorError = null, DateTime? backgroundUntilUtc = null, DateTime? nowUtc = null, bool clamshell = false)
     {
         var l = new List<FlyoutLine>();
         if (s.TempMax is null) l.Add(new("Temperatura: indisponível"));
@@ -55,6 +55,8 @@ internal static class FlyoutText
                 ? $"ligado ({BackgroundMode.FormatRemaining(BackgroundMode.Remaining(until, nowUtc) ?? TimeSpan.Zero)} restantes)"
                 : "ligado";
         l.Add(new($"Segundo plano: {bgText}"));
+        if (clamshell)
+            l.Add(new("Tampa fechada: ativa (automático)"));
         if (!string.IsNullOrWhiteSpace(sensorError))
             l.Add(new($"Sensores: erro na leitura ({sensorError.Trim()})", IsWarning: true));
         l.AddRange(AppLines(top));
@@ -221,6 +223,7 @@ internal sealed class PillFlyout : IDisposable
     private PowerMode? _renderedMode;
     private bool _renderedBackground;
     private bool _renderedAuto;
+    private bool _renderedClamshell;
     private string? _renderedBackgroundCountdown;
     private bool _hasRendered;
     private bool _wasActive;
@@ -336,7 +339,8 @@ internal sealed class PillFlyout : IDisposable
         PowerMode? mode, PowerMode? renderedMode,
         bool background, bool renderedBackground,
         bool auto, bool renderedAuto,
-        string? backgroundCountdown = null, string? renderedBackgroundCountdown = null) =>
+        string? backgroundCountdown = null, string? renderedBackgroundCountdown = null,
+        bool clamshell = false, bool renderedClamshell = false) =>
         !hasRendered
         || !ReferenceEquals(latest, renderedSnapshot)
         || !string.Equals(sensorError, renderedError, StringComparison.Ordinal)
@@ -344,6 +348,7 @@ internal sealed class PillFlyout : IDisposable
         || mode != renderedMode
         || background != renderedBackground
         || auto != renderedAuto
+        || clamshell != renderedClamshell
         || !string.Equals(backgroundCountdown, renderedBackgroundCountdown, StringComparison.Ordinal);
 
     private void Refresh(bool force = false)
@@ -353,13 +358,14 @@ internal sealed class PillFlyout : IDisposable
         var mode = _pill.Mode;
         bool background = _pill.Background;
         bool auto = _pill.Auto;
+        bool clamshell = _pill.Clamshell;
         DateTime? backgroundUntilUtc = background ? _pill.BackgroundUntilUtc : null;
         string? backgroundCountdown = backgroundUntilUtc is { } until
             ? BackgroundMode.FormatRemaining(BackgroundMode.Remaining(until) ?? TimeSpan.Zero)
             : null;
         if (!force && !NeedsRefresh(_hasRendered, _latest, _renderedSnapshot, _sensorError, _renderedError,
                 topApps, _renderedTopApps, mode, _renderedMode, background, _renderedBackground, auto, _renderedAuto,
-                backgroundCountdown, _renderedBackgroundCountdown))
+                backgroundCountdown, _renderedBackgroundCountdown, clamshell, _renderedClamshell))
             return;
 
         _hasRendered = true;
@@ -369,6 +375,7 @@ internal sealed class PillFlyout : IDisposable
         _renderedMode = mode;
         _renderedBackground = background;
         _renderedAuto = auto;
+        _renderedClamshell = clamshell;
         _renderedBackgroundCountdown = backgroundCountdown;
         RefreshCount++;
 
@@ -376,7 +383,7 @@ internal sealed class PillFlyout : IDisposable
         var area = Screen.FromControl(_pill).WorkingArea;
         int maxWidth = FlyoutForm.ComputeMaxWidth(scale, area.Width);
         List<FlyoutLine> lines = _latest is not null
-            ? FlyoutText.Lines(_latest, mode, background, auto, topApps, _sensorError, backgroundUntilUtc)
+            ? FlyoutText.Lines(_latest, mode, background, auto, topApps, _sensorError, backgroundUntilUtc, clamshell: clamshell)
             : [new($"Sensores: erro na leitura ({_sensorError!.Trim()})", IsWarning: true)];
         _form.SetLines(lines, scale, maxWidth);
         _form.Location = FlyoutPlacement.Place(_pill.Bounds, _pill.PillOrientation, _form.Size, area, (int)Math.Round(GapLogical * scale));

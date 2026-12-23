@@ -42,8 +42,10 @@ internal sealed class PillForm : FloatingForm
     private PowerMode? _mode;
     internal PowerMode? Mode => _mode;
     internal bool Background => _background;
+    internal bool Clamshell => _clamshell;
     internal DateTime? BackgroundUntilUtc => _backgroundUntilUtc;
     private bool _background;
+    private bool _clamshell;
     private DateTime? _backgroundUntilUtc;
     private Orientation _orientation = Orientation.Vertical;
     private PillItem[] _items = [];
@@ -187,14 +189,15 @@ internal sealed class PillForm : FloatingForm
         ClientSize = size;
     }
 
-    /// <summary>Modo atual (null = Personalizado), se o segundo plano está ligado e se o modo veio do modo automático.</summary>
-    public void SetMode(PowerMode? mode, bool background, bool auto = false, DateTime? backgroundUntilUtc = null)
+    /// <summary>Modo atual (null = Personalizado), se o segundo plano ou a tampa fechada automática estão ligados e se o modo veio do modo automático.</summary>
+    public void SetMode(PowerMode? mode, bool background, bool auto = false, DateTime? backgroundUntilUtc = null, bool clamshell = false)
     {
         Auto = auto; // só texto (flyout e leitor de tela): não muda o desenho
         _backgroundUntilUtc = background ? backgroundUntilUtc : null;
-        if (_mode == mode && _background == background) return;
+        if (_mode == mode && _background == background && _clamshell == clamshell) return;
         _mode = mode;
         _background = background;
+        _clamshell = clamshell;
         Invalidate();
     }
 
@@ -266,8 +269,8 @@ internal sealed class PillForm : FloatingForm
     private void DrawModeDot(Graphics g, Rectangle dot)
     {
         g.FillEllipse(BrushFor(_mode is null ? Muted : ModeColor(_mode)), dot);
-        if (!_background) return;
-        // Anel ao redor: lembrete de que a tampa não suspende.
+        if (!_background && !_clamshell) return;
+        // Anel ao redor: lembrete de que a tampa não suspende (segundo plano ou tampa fechada automática).
         int grow = (int)Math.Round(3 * _scale);
         var ring = Rectangle.Inflate(dot, grow, grow);
         g.DrawEllipse(RingPen(), ring);
@@ -290,7 +293,7 @@ internal sealed class PillForm : FloatingForm
 
     /// <summary>Texto lido pelo leitor de tela para cada linha.</summary>
     internal static string RowName(int index, PillState? st, PowerMode? mode, bool background, bool auto = false,
-        DateTime? backgroundUntilUtc = null, DateTime? nowUtc = null)
+        DateTime? backgroundUntilUtc = null, DateTime? nowUtc = null, bool clamshell = false)
     {
         if (index < 0 || index >= RowNames.Length) return string.Empty;
         int? v = index switch { PillLayout.Temp => st?.Temp, PillLayout.Cpu => st?.Cpu, PillLayout.Gpu => st?.Gpu, PillLayout.Ram => st?.Ram, PillLayout.Disk => st?.Disk, _ => null };
@@ -301,10 +304,11 @@ internal sealed class PillForm : FloatingForm
                 ? $", segundo plano ligado ({BackgroundMode.FormatRemaining(BackgroundMode.Remaining(until, nowUtc) ?? TimeSpan.Zero)} restantes)"
                 : ", segundo plano ligado";
         }
+        string clamshellSuffix = clamshell ? ", modo tampa fechada automático ativo" : "";
         return index switch
         {
             PillLayout.Temp => $"Temperatura: {(v is { } t ? $"{t} graus" : "indisponível")}",
-            PillLayout.Mode => $"Modo de energia: {mode?.Name ?? "Personalizado"}{(auto ? ", automático" : "")}{backgroundSuffix}",
+            PillLayout.Mode => $"Modo de energia: {mode?.Name ?? "Personalizado"}{(auto ? ", automático" : "")}{backgroundSuffix}{clamshellSuffix}",
             _ => $"{RowNames[index]}: {(v is { } p ? $"{p} por cento" : "indisponível")}",
         };
     }
@@ -322,7 +326,7 @@ internal sealed class PillForm : FloatingForm
                 var parts = new string[PillLayout.ItemCount + 1];
                 parts[0] = title;
                 for (int i = 0; i < PillLayout.ItemCount; i++)
-                    parts[i + 1] = RowName(i, form._state, form._mode, form._background, form.Auto, form._backgroundUntilUtc);
+                    parts[i + 1] = RowName(i, form._state, form._mode, form._background, form.Auto, form._backgroundUntilUtc, clamshell: form._clamshell);
                 return string.Join(". ", parts);
             }
             set { }
@@ -334,7 +338,7 @@ internal sealed class PillForm : FloatingForm
 
     private sealed class RowAccessible(AccessibleObject parent, PillForm form, int index) : AccessibleObject
     {
-        public override string? Name { get => RowName(index, form._state, form._mode, form._background, form.Auto, form._backgroundUntilUtc); set { } }
+        public override string? Name { get => RowName(index, form._state, form._mode, form._background, form.Auto, form._backgroundUntilUtc, clamshell: form._clamshell); set { } }
         public override AccessibleRole Role => AccessibleRole.StaticText;
         public override AccessibleObject Parent => parent;
         public override Rectangle Bounds => !form.IsDisposed && index >= 0 && index < form._items.Length

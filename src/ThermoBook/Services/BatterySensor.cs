@@ -80,6 +80,8 @@ internal sealed class BatterySensor
     private readonly Func<DateTime> _utcNow;
     private readonly Dictionary<string, CachedStatic> _staticCache = new(StringComparer.OrdinalIgnoreCase);
     private IReadOnlyList<string>? _cachedPaths;
+    private long _cacheGeneration;
+    private long _observedGeneration;
 
     public BatterySensor() : this(Win32BatteryApi.Instance, DefaultStaticRefreshInterval, () => DateTime.UtcNow) { }
 
@@ -90,21 +92,22 @@ internal sealed class BatterySensor
         _utcNow = utcNow ?? (() => DateTime.UtcNow);
     }
 
-    /// <summary>Limpa o cache de caminhos de dispositivos e propriedades estáticas (ex.: após retomada ou troca de energia).</summary>
-    public void InvalidateDeviceCache()
-    {
-        lock (_gate)
-        {
-            _cachedPaths = null;
-            _staticCache.Clear();
-        }
-    }
+    /// <summary>Marca o cache de caminhos de dispositivos e propriedades estáticas como inválido sem bloquear a thread da UI.</summary>
+    public void InvalidateDeviceCache() => Interlocked.Increment(ref _cacheGeneration);
 
     /// <summary>Coleta uma leitura completa de bateria. Nunca lança exceções nativas.</summary>
     public BatteryTelemetry Read()
     {
         lock (_gate)
         {
+            long generation = Volatile.Read(ref _cacheGeneration);
+            if (generation != _observedGeneration)
+            {
+                _cachedPaths = null;
+                _staticCache.Clear();
+                _observedGeneration = generation;
+            }
+
             var fallback = ReadFallbackSafe();
             if (!fallback.HasBattery)
             {

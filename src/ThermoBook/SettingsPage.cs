@@ -15,6 +15,7 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
     private readonly FlowLayoutPanel _list;
     private readonly List<Label> _wrapLabels = [];
     private readonly List<FlowLayoutPanel> _wrapRows = [];
+    private readonly List<CheckBox> _wrapChecks = [];
     private Settings _shown = new();
     private bool _syncing;
     private bool _capturingHotkey;
@@ -24,7 +25,11 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
     private readonly HotkeyBinding[] _hotkeyBindings;
 
     internal const int ProgramsMaxWidth = 330;
+    internal const int ProgramsLogicalHeight = 84;
     internal const int UpdateProgressMaxWidth = 420;
+    internal const int HotkeyInputMaxWidth = 200;
+    internal const int ProgramNameMaxWidth = 150;
+    internal const int ModeBoxMaxWidth = 130;
 
     internal readonly CheckBox Pill, ModeOsd, Startup, AutoCool, AutoOn, AutoRefreshRate, AutoClamshell, History, CheckUpdates, UpdateBeta;
     internal readonly CheckBox ProgramKeepAwake, ProgramKeepScreenOn;
@@ -43,6 +48,7 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
     internal Font HeaderFont => _fonts.Get(Theme.FontRole.Header);
     internal FlowLayoutPanel ListPanel => _list;
     internal IReadOnlyList<FlowLayoutPanel> WrapRows => _wrapRows;
+    internal IReadOnlyList<CheckBox> WrapChecks => _wrapChecks;
     internal int CurrentDpi => _currentDpi;
 
     /// <param name="change">Aplica uma mudança nas configurações; devolve a mensagem de erro, ou null.</param>
@@ -78,6 +84,14 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
             return note;
         }
 
+        CheckBox AddCheck(string text)
+        {
+            var check = Theme.Check(text);
+            _wrapChecks.Add(check);
+            _list.Controls.Add(check);
+            return check;
+        }
+
         FlowLayoutPanel AddWrapRow(params Control[] controls)
         {
             var row = Theme.WrapRow(controls);
@@ -87,14 +101,12 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
         }
 
         _list.Controls.Add(Theme.Header("Pílula", _fonts));
-        Pill = Theme.Check("Mostrar a pílula flutuante");
+        Pill = AddCheck("Mostrar a pílula flutuante");
         Pill.CheckedChanged += (_, _) => Change(s => s with { ShowPill = Pill.Checked });
-        _list.Controls.Add(Pill);
         AddNote("Some sozinha quando um app está em tela cheia. Arraste para mudar de borda.");
-        ModeOsd = Theme.Check("Mostrar aviso na tela ao trocar de modo");
+        ModeOsd = AddCheck("Mostrar aviso na tela ao trocar de modo");
         ModeOsd.CheckedChanged += (_, _) => Change(s => s with { ShowModeOsd = ModeOsd.Checked });
-        _list.Controls.Add(ModeOsd);
-        AddNote("Exibe brevemente o nome do modo ativo ao alternar por atalho ou no modo automático.");
+        AddNote("Exibe brevemente o aviso na tela ao alternar de modo por atalho, no modo automático ou ao ativar/desativar o modo tampa fechada automático.");
 
         _list.Controls.Add(Theme.Header("Atalhos globais", _fonts));
 
@@ -106,10 +118,12 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
             Func<Settings, string> get,
             Func<Settings, string, Settings> set)
         {
-            _list.Controls.Add(new Label { Text = caption, AutoSize = true, ForeColor = Theme.Fg, Margin = new Padding(12, 6, 3, 0) });
+            var captionLabel = new Label { Text = caption, AutoSize = true, ForeColor = Theme.Fg, Margin = new Padding(12, 6, 3, 0) };
+            _wrapLabels.Add(captionLabel);
+            _list.Controls.Add(captionLabel);
             var input = new HotkeyCaptureBox
             {
-                Width = 200,
+                Width = HotkeyInputMaxWidth,
                 Margin = new Padding(12, 4, 4, 3),
                 AccessibleName = accessibleName,
                 AccessibleDescription = "Foque o campo e pressione a combinação de teclas (Ctrl, Alt, Shift ou Win + letra, número ou F1–F24). Enter aplica, Esc cancela, Tab avança.",
@@ -169,14 +183,12 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
         AlertCelsius.ValueChanged += (_, _) => Change(s => s with { AlertCelsius = (double)AlertCelsius.Value });
         AlertSeconds.ValueChanged += (_, _) => Change(s => s with { AlertSeconds = (int)AlertSeconds.Value });
         AddWrapRow(Theme.Caption("Avisar acima de"), AlertCelsius, Theme.Caption("°C por"), AlertSeconds, Theme.Caption("segundos seguidos"));
-        AutoCool = Theme.Check("No aviso, trocar sozinho para o modo Frio");
+        AutoCool = AddCheck("No aviso, trocar sozinho para o modo Frio");
         AutoCool.CheckedChanged += (_, _) => Change(s => s with { AutoCool = AutoCool.Checked });
-        _list.Controls.Add(AutoCool);
 
         _list.Controls.Add(Theme.Header("Modo automático", _fonts));
-        AutoOn = Theme.Check("Trocar de modo sozinho");
+        AutoOn = AddCheck("Trocar de modo sozinho");
         AutoOn.CheckedChanged += (_, _) => ChangeRules(r => r with { Enabled = AutoOn.Checked });
-        _list.Controls.Add(AutoOn);
         OnBattery = ModeBox(true);
         OnBattery.AccessibleName = "Modo na bateria";
         OnAc = ModeBox(true);
@@ -184,7 +196,7 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
         OnBattery.SelectedIndexChanged += (_, _) => ChangeRules(r => r with { OnBattery = ModeOf(OnBattery) });
         OnAc.SelectedIndexChanged += (_, _) => ChangeRules(r => r with { OnAc = ModeOf(OnAc) });
         AddWrapRow(Theme.Caption("Na bateria:"), OnBattery, Theme.Caption("Na tomada:"), OnAc);
-        Programs = new ListBox { Width = ProgramsMaxWidth, Height = 84, BackColor = Theme.Raised, ForeColor = Theme.Fg, BorderStyle = BorderStyle.FixedSingle, Margin = new Padding(12, 6, 3, 3), AccessibleName = "Regras por programa" };
+        Programs = new ListBox { Width = ProgramsMaxWidth, Height = ProgramsLogicalHeight, BackColor = Theme.Raised, ForeColor = Theme.Fg, BorderStyle = BorderStyle.FixedSingle, Margin = new Padding(12, 6, 3, 3), AccessibleName = "Regras por programa" };
         Theme.ApplyDarkExplorer(Programs);
         Programs.SelectedIndexChanged += (_, _) => SyncProgramButtons();
         Programs.KeyDown += (_, e) =>
@@ -207,7 +219,7 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
             }
         };
         _list.Controls.Add(Programs);
-        ProgramName = new ComboBox { Width = 150, BackColor = Theme.Raised, ForeColor = Theme.Fg, FlatStyle = FlatStyle.Flat, Margin = new Padding(12, 6, 4, 3), AccessibleName = "Nome do programa" };
+        ProgramName = new ComboBox { Width = ProgramNameMaxWidth, BackColor = Theme.Raised, ForeColor = Theme.Fg, FlatStyle = FlatStyle.Flat, Margin = new Padding(12, 6, 4, 3), AccessibleName = "Nome do programa" };
         Theme.ApplyDarkComboBox(ProgramName);
         ProgramName.DropDown += (_, _) => FillRunning();
         ProgramName.TextChanged += (_, _) => SyncProgramButtons();
@@ -240,27 +252,23 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
         AddWrapRow(ProgramName, Theme.Caption("→"), ProgramMode, ProgramAdd, ProgramRemove, ProgramMoveUp, ProgramMoveDown);
         AddWrapRow(ProgramKeepAwake, ProgramKeepScreenOn);
         AddNote("Programa aberto vence tomada/bateria; o primeiro da lista vale. Escreva o nome do .exe ou abra a lista para escolher um processo aberto. Trocar o modo à mão vale até as regras pedirem outro.");
-        AutoRefreshRate = Theme.Check("Trocar taxa da tela automaticamente (60 Hz na bateria, máxima na tomada)");
+        AutoRefreshRate = AddCheck("Trocar taxa da tela automaticamente (60 Hz na bateria, máxima na tomada)");
         AutoRefreshRate.CheckedChanged += (_, _) => Change(s => s with { AutoRefreshRate = AutoRefreshRate.Checked });
-        _list.Controls.Add(AutoRefreshRate);
         RefreshRateStatus = AddNote("Usa 60 Hz na bateria e a taxa máxima na tomada. Trocar à mão no painel rápido vale até a energia mudar.");
-        AutoClamshell = Theme.Check("Modo tampa fechada automático (monitor externo na tomada)");
+        AutoClamshell = AddCheck("Modo tampa fechada automático (monitor externo na tomada)");
         AutoClamshell.CheckedChanged += (_, _) => Change(s => s with { AutoClamshell = AutoClamshell.Checked });
-        _list.Controls.Add(AutoClamshell);
         ClamshellStatus = AddNote("Quando há monitor externo ativo e o notebook está na tomada, fechar a tampa não suspende. Só altera a tomada; na bateria segue o padrão do Windows.");
 
         _list.Controls.Add(Theme.Header("Histórico", _fonts));
-        History = Theme.Check("Gravar o histórico (um minuto por linha, 30 dias)");
+        History = AddCheck("Gravar o histórico (um minuto por linha, 30 dias)");
         History.CheckedChanged += (_, _) => Change(s => s with { History = History.Checked });
-        _list.Controls.Add(History);
         AddNote("Arquivos CSV em %AppData%\\ThermoBook\\historico, um por dia. Abrem direto no Excel.");
 
         _list.Controls.Add(Theme.Header("Atualizações", _fonts));
-        CheckUpdates = Theme.Check("Procurar versão nova ao abrir e uma vez por dia");
+        CheckUpdates = AddCheck("Procurar versão nova ao abrir e uma vez por dia");
         CheckUpdates.CheckedChanged += (_, _) => Change(s => s with { CheckUpdates = CheckUpdates.Checked });
-        UpdateBeta = Theme.Check("Receber também versões beta (pré-lançamento)");
+        UpdateBeta = AddCheck("Receber também versões beta (pré-lançamento)");
         UpdateBeta.CheckedChanged += (_, _) => Change(s => s with { UpdateBeta = UpdateBeta.Checked });
-        _list.Controls.AddRange([CheckUpdates, UpdateBeta]);
         UpdateStatus = new Label { AutoSize = true, MaximumSize = new Size(640, 0), ForeColor = Theme.Muted, Margin = new Padding(12, 4, 3, 2) };
         _wrapLabels.Add(UpdateStatus);
         UpdateProgress = new UpdateProgressBar
@@ -275,14 +283,14 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
         CheckNow.Click += (_, _) => checkUpdate?.Invoke();
         UpdateNow = Theme.Button("Atualizar agora");
         UpdateNow.Click += (_, _) => installUpdate?.Invoke();
-        _list.Controls.AddRange([UpdateStatus, UpdateProgress, Theme.Row(CheckNow, UpdateNow)]);
+        _list.Controls.AddRange([UpdateStatus, UpdateProgress]);
+        AddWrapRow(CheckNow, UpdateNow);
         AddNote("Só consulta a página de Releases do GitHub, sem enviar dado seu. Nada é baixado sem o seu clique; o instalador é conferido pelo SHA-256 da Release.");
         ShowUpdate(UpdateUiState.Idle());
 
         _list.Controls.Add(Theme.Header("Inicialização", _fonts));
-        Startup = Theme.Check("Iniciar com o Windows");
+        Startup = AddCheck("Iniciar com o Windows");
         Startup.CheckedChanged += (_, _) => { if (!_syncing) setStartup(Startup.Checked); };
-        _list.Controls.Add(Startup);
 
         _list.SizeChanged += (_, _) => UpdateWrap();
         VisibleChanged += (_, _) =>
@@ -303,20 +311,42 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
 
     internal void UpdateWrap(bool force = false)
     {
+        if (IsDisposed || Disposing) return;
+
         int viewportW = _list.ClientSize.Width > 0 ? _list.ClientSize.Width : ClientSize.Width;
         if (viewportW <= 0 || (!force && viewportW == _lastViewportWidth)) return;
         _lastViewportWidth = viewportW;
 
+        int padH = _list.Padding.Horizontal;
         _list.SuspendLayout();
         foreach (var label in _wrapLabels)
-            label.MaximumSize = new Size(ComputeWrapWidth(viewportW, _list.Padding.Horizontal, label.Margin.Horizontal), 0);
+            label.MaximumSize = new Size(ComputeWrapWidth(viewportW, padH, label.Margin.Horizontal), 0);
+        foreach (var check in _wrapChecks)
+            check.MaximumSize = new Size(ComputeWrapWidth(viewportW, padH, check.Margin.Horizontal), 0);
         foreach (var row in _wrapRows)
-            row.MaximumSize = new Size(ComputeWrapWidth(viewportW, _list.Padding.Horizontal, row.Margin.Horizontal), 0);
+            row.MaximumSize = new Size(ComputeWrapWidth(viewportW, padH, row.Margin.Horizontal), 0);
         int programsMax = Theme.Scale(ProgramsMaxWidth, _currentDpi);
         int progressMax = Theme.Scale(UpdateProgressMaxWidth, _currentDpi);
-        Programs.Width = Math.Min(programsMax, ComputeWrapWidth(viewportW, _list.Padding.Horizontal, Programs.Margin.Horizontal));
-        UpdateProgress.Width = Math.Min(progressMax, ComputeWrapWidth(viewportW, _list.Padding.Horizontal, UpdateProgress.Margin.Horizontal));
+        Programs.Width = Math.Min(programsMax, ComputeWrapWidth(viewportW, padH, Programs.Margin.Horizontal));
+        Programs.Height = Theme.Scale(ProgramsLogicalHeight, _currentDpi);
+        UpdateProgress.Width = Math.Min(progressMax, ComputeWrapWidth(viewportW, padH, UpdateProgress.Margin.Horizontal));
+        ClampRowInputWidth(Hotkey, HotkeyInputMaxWidth, viewportW, padH);
+        ClampRowInputWidth(CycleModeHotkey, HotkeyInputMaxWidth, viewportW, padH);
+        ClampRowInputWidth(QuickPanelHotkey, HotkeyInputMaxWidth, viewportW, padH);
+        ClampRowInputWidth(ProgramName, ProgramNameMaxWidth, viewportW, padH);
+        ClampRowInputWidth(OnBattery, ModeBoxMaxWidth, viewportW, padH);
+        ClampRowInputWidth(OnAc, ModeBoxMaxWidth, viewportW, padH);
+        ClampRowInputWidth(ProgramMode, ModeBoxMaxWidth, viewportW, padH);
         _list.ResumeLayout(true);
+    }
+
+    private void ClampRowInputWidth(Control control, int logicalMaxWidth, int viewportW, int listPaddingH)
+    {
+        int scaledMax = Theme.Scale(logicalMaxWidth, _currentDpi);
+        int extraH = control.Parent is FlowLayoutPanel parent && parent != _list
+            ? parent.Margin.Horizontal + parent.Padding.Horizontal
+            : 0;
+        control.Width = Math.Min(scaledMax, ComputeWrapWidth(viewportW, listPaddingH, control.Margin.Horizontal + extraH));
     }
 
     public void RescaleDpi(int oldDpi, int newDpi)
@@ -570,7 +600,7 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
     /// <summary>Caixa de modos; com <paramref name="none"/>, o primeiro item é "(nenhum)" (sem regra).</summary>
     private static ComboBox ModeBox(bool none)
     {
-        var box = Theme.Combo(130);
+        var box = Theme.Combo(ModeBoxMaxWidth);
         if (none) box.Items.Add("(nenhum)");
         foreach (var m in PowerService.Modes) box.Items.Add(m.Name);
         return box;

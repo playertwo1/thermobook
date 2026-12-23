@@ -89,7 +89,7 @@ internal sealed class MainForm : Form
     private readonly Button _cancelEditProfile;
     private readonly Label _customProfileStatus;
     private readonly Label _current, _status;
-    private readonly Label _autoBadge, _backgroundBadge;
+    private readonly Label _autoBadge, _backgroundBadge, _clamshellBadge;
     private readonly Button _backgroundButton, _displayOffButton;
     private readonly ContextMenuStrip _backgroundMenu;
     private readonly BackgroundMenuItems _backgroundMenuItems;
@@ -157,7 +157,9 @@ internal sealed class MainForm : Form
     internal int BatteryHistoryCount => _bat.HistoryCount;
     internal string TempValueText => _temp.ValueText;
     internal string TempDetailText => _temp.DetailText;
+    internal string TempStatsText => _temp.StatsText;
     internal string CpuValueText => _cpu.ValueText;
+    internal string CpuStatsText => _cpu.StatsText;
     internal string RamValueText => _ram.ValueText;
     internal string RamDetailText => _ram.DetailText;
     internal string DiskValueText => _disk.ValueText;
@@ -183,6 +185,9 @@ internal sealed class MainForm : Form
     internal bool BackgroundBadgeVisible => _backgroundBadge.Visible;
     internal string BackgroundBadgeText => _backgroundBadge.Text;
     internal Label BackgroundBadge => _backgroundBadge;
+    internal bool ClamshellBadgeVisible => _clamshellBadge.Visible;
+    internal string ClamshellBadgeText => _clamshellBadge.Text;
+    internal Label ClamshellBadge => _clamshellBadge;
     internal Button BackgroundButton => _backgroundButton;
     internal Button DisplayOffButton => _displayOffButton;
     internal ContextMenuStrip BackgroundMenu => _backgroundMenu;
@@ -488,6 +493,22 @@ internal sealed class MainForm : Form
         };
         _tip.SetToolTip(_backgroundBadge, backgroundBadgeTip);
 
+        const string clamshellBadgeTip = "Monitor externo na tomada: fechar a tampa não suspende o PC.";
+        _clamshellBadge = new Label
+        {
+            AutoSize = true,
+            BackColor = Theme.Border,
+            ForeColor = Theme.Accent,
+            Padding = new Padding(8, 2, 8, 2),
+            Margin = new Padding(0, 1, 6, 2),
+            Text = "Tampa fechada ativa",
+            TextAlign = ContentAlignment.MiddleCenter,
+            Visible = false,
+            AccessibleName = "Tampa fechada ativa",
+            AccessibleDescription = clamshellBadgeTip,
+        };
+        _tip.SetToolTip(_clamshellBadge, clamshellBadgeTip);
+
         _modesStatusFlow = new FlowLayoutPanel
         {
             AutoSize = true,
@@ -497,7 +518,7 @@ internal sealed class MainForm : Form
             Margin = Padding.Empty,
             Padding = Padding.Empty,
         };
-        _modesStatusFlow.Controls.AddRange([_current, _autoBadge, _backgroundBadge]);
+        _modesStatusFlow.Controls.AddRange([_current, _autoBadge, _backgroundBadge, _clamshellBadge]);
         var statusContainer = new Panel
         {
             AutoSize = true,
@@ -1494,7 +1515,8 @@ internal sealed class MainForm : Form
     /// <param name="syncControls">false durante a leitura periódica, para não desfazer o que o usuário está escolhendo.</param>
     public void ShowPower(uint turbo, uint limit, PowerMode? current, bool syncControls,
         bool auto = false, bool background = false, DateTime? backgroundUntilUtc = null, DateTime? nowUtc = null,
-        bool backgroundKeepScreenOn = false, bool backgroundAutoLease = false, string? backgroundAutoProcess = null)
+        bool backgroundKeepScreenOn = false, bool backgroundAutoLease = false, string? backgroundAutoProcess = null,
+        bool clamshell = false)
     {
         _lastShownMode = current;
         foreach (var (p, b) in _profileButtons) Theme.Highlight(b, p == current);
@@ -1503,6 +1525,7 @@ internal sealed class MainForm : Form
         _current.Text = $"Ativo agora: turbo {PowerService.TurboNames.GetValueOrDefault(turbo, turbo.ToString(System.Globalization.CultureInfo.InvariantCulture))}, limite {limit}%"
             + $" ({current?.Name ?? "Personalizado"})";
         _autoBadge.Visible = auto;
+        _clamshellBadge.Visible = clamshell;
 
         _backgroundActive = background;
         _backgroundUntilUtc = background ? backgroundUntilUtc : null;
@@ -1654,6 +1677,232 @@ internal sealed class MainForm : Form
             liveOnlyInDayMode: liveOnlyInDayMode,
             emptyMessage: emptyMessage);
 
+    /// <summary>Estatísticas mín/máx/atual calculadas para o resumo acessível e o selo visível do cartão.</summary>
+    internal readonly record struct GraphStats(bool HasData, double Min, double Max, double Last, int Count);
+
+    /// <summary>Geometria da área de plotagem descontando as margens reservadas dos eixos Y e X.</summary>
+    internal readonly record struct GraphLayout(RectangleF PlotRect, float LeftGutter, float BottomGutter, float TopPadding, float RightPadding);
+
+    /// <summary>Amostra resolvida sob o cursor do mouse para desenhar a mira e a pílula de leitura.</summary>
+    internal readonly record struct HoverSample(int SampleIndex, float X, float Y, double Value, DateTime Timestamp, bool IsDayMode);
+
+    internal static readonly (double Value, Color Color, string Label)[] TempThresholds =
+    [
+        (75, Theme.TempWarm, "75°"),
+        (90, Theme.TempHot, "90°"),
+    ];
+
+    internal static GraphStats ComputeLiveStats(IReadOnlyList<double> live)
+    {
+        double min = double.PositiveInfinity, max = double.NegativeInfinity, last = double.NaN;
+        int count = 0;
+        for (int i = 0; i < live.Count; i++)
+        {
+            double v = live[i];
+            if (!double.IsFinite(v)) continue;
+            if (v < min) min = v;
+            if (v > max) max = v;
+            last = v;
+            count++;
+        }
+        return count == 0
+            ? new GraphStats(false, double.NaN, double.NaN, double.NaN, 0)
+            : new GraphStats(true, min, max, last, count);
+    }
+
+    internal static GraphStats ComputeDayStats(IReadOnlyList<IReadOnlyList<(DateTime Time, double Value)>>? daySegments)
+    {
+        double min = double.PositiveInfinity, max = double.NegativeInfinity, last = double.NaN;
+        int count = 0;
+        if (daySegments is not null)
+        {
+            for (int s = 0; s < daySegments.Count; s++)
+            {
+                var seg = daySegments[s];
+                for (int i = 0; i < seg.Count; i++)
+                {
+                    double v = seg[i].Value;
+                    if (!double.IsFinite(v)) continue;
+                    if (v < min) min = v;
+                    if (v > max) max = v;
+                    last = v;
+                    count++;
+                }
+            }
+        }
+        return count == 0
+            ? new GraphStats(false, double.NaN, double.NaN, double.NaN, 0)
+            : new GraphStats(true, min, max, last, count);
+    }
+
+    /// <summary>Formata o texto visível de mínimo e máximo exibido no cabeçalho de cada cartão.</summary>
+    internal static string? FormatMinMaxBadge(GraphStats stats, string unit) =>
+        stats.HasData ? $"Mín {stats.Min:0}{unit} · Máx {stats.Max:0}{unit}" : null;
+
+    /// <summary>Calcula o retângulo interno de plotagem reservando calhas para eixo Y à esquerda e eixo X embaixo.</summary>
+    internal static GraphLayout ComputeGraphLayout(float width, float height, float leftGutter, float bottomGutter, float topPadding = 4f, float rightPadding = 4f)
+    {
+        float safeLeft = Math.Clamp(leftGutter, 0f, Math.Max(0f, width - rightPadding - 10f));
+        float safeBottom = Math.Clamp(bottomGutter, 0f, Math.Max(0f, height - topPadding - 10f));
+        float plotW = Math.Max(1f, width - safeLeft - rightPadding);
+        float plotH = Math.Max(1f, height - topPadding - safeBottom);
+        return new GraphLayout(new RectangleF(safeLeft, topPadding, plotW, plotH), safeLeft, safeBottom, topPadding, rightPadding);
+    }
+
+    /// <summary>Mapeia um valor de métrica para a coordenada Y dentro do retângulo de plotagem.</summary>
+    internal static float ValueToPlotY(double value, double min, double max, RectangleF plotRect)
+    {
+        double range = max - min;
+        double norm = range > 0 ? Math.Clamp((value - min) / range, 0, 1) : 0;
+        float usableH = Math.Max(1f, plotRect.Height - 2f);
+        return (float)(plotRect.Bottom - 1f - norm * usableH);
+    }
+
+    /// <summary>Constrói os marcadores do eixo X para o modo 24 h (início, marcações intermediárias e agora).</summary>
+    internal static (string Label, float Ratio)[] BuildDayXAxisLabels(DateTime from, DateTime now, float plotWidth)
+    {
+        if (plotWidth >= 260f)
+        {
+            return
+            [
+                ("24 h atrás", 0f),
+                (from.AddHours(6).ToString("HH:mm", System.Globalization.CultureInfo.CurrentCulture), 0.25f),
+                (from.AddHours(12).ToString("HH:mm", System.Globalization.CultureInfo.CurrentCulture), 0.5f),
+                (from.AddHours(18).ToString("HH:mm", System.Globalization.CultureInfo.CurrentCulture), 0.75f),
+                ("agora", 1f),
+            ];
+        }
+        if (plotWidth >= 140f)
+        {
+            return
+            [
+                ("24 h atrás", 0f),
+                ("-12 h", 0.5f),
+                ("agora", 1f),
+            ];
+        }
+        return
+        [
+            ("24 h atrás", 0f),
+            ("agora", 1f),
+        ];
+    }
+
+    /// <summary>Localiza a amostra mais próxima no gráfico ao vivo (1 min) para a posição atual do ponteiro.</summary>
+    internal static HoverSample? HitTestLive(
+        IReadOnlyList<double> history,
+        IReadOnlyList<DateTime> timestamps,
+        RectangleF plotRect,
+        double min,
+        double max,
+        float mouseX,
+        float mouseY)
+    {
+        int n = history.Count;
+        if (n < 2 || plotRect.Width <= 1f || plotRect.Height <= 1f) return null;
+        if (mouseX < plotRect.Left || mouseX > plotRect.Right || mouseY < plotRect.Top || mouseY > plotRect.Bottom)
+            return null;
+
+        float step = plotRect.Width / (HistoryLength - 1);
+        int bestIdx = -1;
+        float bestDist = float.PositiveInfinity;
+        float bestX = 0f;
+        for (int i = 0; i < n; i++)
+        {
+            if (!double.IsFinite(history[i])) continue;
+            float x = plotRect.Right - (n - 1 - i) * step;
+            float dist = Math.Abs(x - mouseX);
+            if (dist < bestDist)
+            {
+                bestDist = dist;
+                bestIdx = i;
+                bestX = x;
+            }
+        }
+        if (bestIdx < 0) return null;
+        double val = history[bestIdx];
+        float y = ValueToPlotY(val, min, max, plotRect);
+        DateTime ts = bestIdx < timestamps.Count ? timestamps[bestIdx] : default;
+        return new HoverSample(bestIdx, bestX, y, val, ts, IsDayMode: false);
+    }
+
+    /// <summary>Localiza a amostra mais próxima nos segmentos de 24 h para a posição atual do ponteiro.</summary>
+    internal static HoverSample? HitTestDay(
+        IReadOnlyList<IReadOnlyList<(DateTime Time, double Value)>>? segments,
+        DateTime from,
+        RectangleF plotRect,
+        double min,
+        double max,
+        float mouseX,
+        float mouseY)
+    {
+        if (segments is null || segments.Count == 0 || plotRect.Width <= 1f || plotRect.Height <= 1f) return null;
+        if (mouseX < plotRect.Left || mouseX > plotRect.Right || mouseY < plotRect.Top || mouseY > plotRect.Bottom)
+            return null;
+
+        int flatIdx = 0;
+        int bestIdx = -1;
+        float bestDist = float.PositiveInfinity;
+        float bestX = 0f;
+        double bestVal = 0;
+        DateTime bestTime = default;
+
+        for (int s = 0; s < segments.Count; s++)
+        {
+            var seg = segments[s];
+            for (int i = 0; i < seg.Count; i++, flatIdx++)
+            {
+                var p = seg[i];
+                if (!double.IsFinite(p.Value)) continue;
+                float x = plotRect.Left + (float)(Math.Clamp((p.Time - from).TotalMinutes / (24 * 60.0), 0, 1) * plotRect.Width);
+                float dist = Math.Abs(x - mouseX);
+                if (dist < bestDist)
+                {
+                    bestDist = dist;
+                    bestIdx = flatIdx;
+                    bestX = x;
+                    bestVal = p.Value;
+                    bestTime = p.Time;
+                }
+            }
+        }
+
+        if (bestIdx < 0) return null;
+        float y = ValueToPlotY(bestVal, min, max, plotRect);
+        return new HoverSample(bestIdx, bestX, y, bestVal, bestTime, IsDayMode: true);
+    }
+
+    /// <summary>Formata o texto da pílula de leitura ao passar o mouse sobre o gráfico.</summary>
+    internal static string FormatHoverReadout(HoverSample sample, string unit, DateTime now)
+    {
+        string valueText = $"{sample.Value:0}{unit}";
+        if (sample.IsDayMode)
+            return $"{valueText} · {sample.Timestamp:HH:mm}";
+
+        if (sample.Timestamp == default)
+            return valueText;
+
+        int ageSec = (int)Math.Round(Math.Max(0, (now - sample.Timestamp).TotalSeconds));
+        string timeText = ageSec < 1 ? "agora" : $"-{ageSec} s";
+        return $"{valueText} · {timeText}";
+    }
+
+    /// <summary>Posiciona a pílula de leitura próxima ao ponto destacado mantendo-a totalmente dentro dos limites do gráfico.</summary>
+    internal static RectangleF ComputeReadoutPillRect(PointF anchor, SizeF pillSize, RectangleF bounds, float margin)
+    {
+        float x = anchor.X + margin;
+        if (x + pillSize.Width > bounds.Right - margin)
+            x = anchor.X - margin - pillSize.Width;
+        x = Math.Clamp(x, bounds.Left + margin, Math.Max(bounds.Left + margin, bounds.Right - pillSize.Width - margin));
+
+        float y = anchor.Y - pillSize.Height - margin;
+        if (y < bounds.Top + margin)
+            y = anchor.Y + margin;
+        y = Math.Clamp(y, bounds.Top + margin, Math.Max(bounds.Top + margin, bounds.Bottom - pillSize.Height - margin));
+
+        return new RectangleF(x, y, pillSize.Width, pillSize.Height);
+    }
+
     private static string FormatGraphSummaryCore(
         string title,
         string unit,
@@ -1671,44 +1920,18 @@ internal sealed class MainForm : Form
 
         if (useDayMode)
         {
-            double min = double.PositiveInfinity, max = double.NegativeInfinity;
-            int count = 0;
-            if (daySegments is not null)
-            {
-                for (int s = 0; s < daySegments.Count; s++)
-                {
-                    var seg = daySegments[s];
-                    for (int i = 0; i < seg.Count; i++)
-                    {
-                        double v = seg[i].Value;
-                        if (!double.IsFinite(v)) continue;
-                        if (v < min) min = v;
-                        if (v > max) max = v;
-                        count++;
-                    }
-                }
-            }
-            return count == 0
+            var dayStats = ComputeDayStats(daySegments);
+            return !dayStats.HasData
                 ? $"{title}, últimas 24 horas: sem histórico disponível"
-                : $"{title}, últimas 24 horas: mínimo {min:0}{unit}, máximo {max:0}{unit} ({count} leituras)";
+                : $"{title}, últimas 24 horas: mínimo {dayStats.Min:0}{unit}, máximo {dayStats.Max:0}{unit} ({dayStats.Count} leituras)";
         }
 
-        double liveMin = double.PositiveInfinity, liveMax = double.NegativeInfinity, last = double.NaN;
-        int liveCount = 0;
-        for (int i = 0; i < live.Count; i++)
-        {
-            double v = live[i];
-            if (!double.IsFinite(v)) continue;
-            if (v < liveMin) liveMin = v;
-            if (v > liveMax) liveMax = v;
-            last = v;
-            liveCount++;
-        }
+        var liveStats = ComputeLiveStats(live);
         string scope = liveOnlyInDayMode ? "ao vivo (último minuto, sem histórico de 24 h)" : "último minuto";
         string empty = string.IsNullOrWhiteSpace(emptyMessage) ? "aguardando leituras" : emptyMessage.Trim();
-        return liveCount == 0
+        return !liveStats.HasData
             ? $"{title}, {scope}: {empty}"
-            : $"{title}, {scope}: atual {last:0}{unit}, mínimo {liveMin:0}{unit}, máximo {liveMax:0}{unit} ({liveCount} leituras)";
+            : $"{title}, {scope}: atual {liveStats.Last:0}{unit}, mínimo {liveStats.Min:0}{unit}, máximo {liveStats.Max:0}{unit} ({liveStats.Count} leituras)";
     }
 
     /// <summary>Balde por coluna de pixel usado na decimação min/máx de 24 h.</summary>
@@ -1728,19 +1951,26 @@ internal sealed class MainForm : Form
     /// <summary>Preenche os buffers reutilizáveis de linha e polígono para o gráfico ao vivo (1 min).</summary>
     internal static void FillLiveBuffers(
         IReadOnlyList<double> history, float width, float height, double min, double max,
+        PointF[] lineBuf, PointF[] polyBuf) =>
+        FillLiveBuffers(history, new RectangleF(0, 0, width, height), min, max, lineBuf, polyBuf);
+
+    /// <summary>Preenche os buffers reutilizáveis de linha e polígono dentro do retângulo de plotagem.</summary>
+    internal static void FillLiveBuffers(
+        IReadOnlyList<double> history, RectangleF plotRect, double min, double max,
         PointF[] lineBuf, PointF[] polyBuf)
     {
         int n = history.Count;
-        float step = width / (HistoryLength - 1);
+        float step = plotRect.Width / (HistoryLength - 1);
         for (int i = 0; i < n; i++)
         {
-            double v = Math.Clamp((history[i] - min) / (max - min), 0, 1);
-            var pt = new PointF(width - (n - 1 - i) * step, (float)(height - 1 - v * (height - 3)));
+            float x = plotRect.Right - (n - 1 - i) * step;
+            float y = ValueToPlotY(history[i], min, max, plotRect);
+            var pt = new PointF(x, y);
             lineBuf[i] = pt;
             polyBuf[i] = pt;
         }
-        polyBuf[n] = new PointF(lineBuf[n - 1].X, height);
-        polyBuf[n + 1] = new PointF(lineBuf[0].X, height);
+        polyBuf[n] = new PointF(lineBuf[n - 1].X, plotRect.Bottom);
+        polyBuf[n + 1] = new PointF(lineBuf[0].X, plotRect.Bottom);
     }
 
     /// <summary>
@@ -1755,21 +1985,32 @@ internal sealed class MainForm : Form
         double min,
         double max,
         ref DayBucket[] buckets,
+        ref PointF[] output) =>
+        DecimateDaySegment(segment, from, new RectangleF(0, 0, width, height), min, max, ref buckets, ref output);
+
+    /// <summary>Decima um segmento de 24 h em baldes por coluna de pixel dentro do retângulo de plotagem.</summary>
+    internal static int DecimateDaySegment(
+        IReadOnlyList<(DateTime Time, double Value)> segment,
+        DateTime from,
+        RectangleF plotRect,
+        double min,
+        double max,
+        ref DayBucket[] buckets,
         ref PointF[] output)
     {
         if (segment.Count == 0) return 0;
-        int pixelWidth = Math.Max(1, (int)width);
+        int pixelWidth = Math.Max(1, (int)plotRect.Width);
         if (buckets.Length < pixelWidth) buckets = new DayBucket[pixelWidth];
         Array.Clear(buckets, 0, pixelWidth);
 
-        double range = max - min;
         for (int i = 0; i < segment.Count; i++)
         {
             var p = segment[i];
             if (!double.IsFinite(p.Value)) continue;
-            float x = (float)(Math.Clamp((p.Time - from).TotalMinutes / (24 * 60.0), 0, 1) * width);
-            float y = (float)(height - 1 - Math.Clamp((p.Value - min) / range, 0, 1) * (height - 3));
-            int col = Math.Clamp((int)x, 0, pixelWidth - 1);
+            float relX = (float)(Math.Clamp((p.Time - from).TotalMinutes / (24 * 60.0), 0, 1) * plotRect.Width);
+            float x = plotRect.Left + relX;
+            float y = ValueToPlotY(p.Value, min, max, plotRect);
+            int col = Math.Clamp((int)relX, 0, pixelWidth - 1);
             ref var b = ref buckets[col];
             if (!b.HasValue)
             {
@@ -1854,16 +2095,27 @@ internal sealed class MainForm : Form
     /// <summary>Cartão com título, valor grande, linha de detalhe e gráfico do último minuto.</summary>
     private sealed class Card : Panel
     {
-        private static readonly float[] GridRatios = [0.25f, 0.5f, 0.75f];
+        private static readonly float[] GridRatios = [0f, 0.25f, 0.5f, 0.75f, 1f];
+        private static readonly float[] LabelRatios = [0f, 0.5f, 1f];
 
         private readonly string _title, _unit;
-        private readonly Label _titleLabel, _value, _detail, _liveBadge;
+        private readonly bool _isTemperature;
+        private readonly Label _titleLabel, _value, _detail, _liveBadge, _statsLabel;
         private readonly Graph _graph;
         private readonly List<double> _history = [];
+        private readonly List<DateTime> _historyTimes = [];
         private readonly double _min, _max;
         private Font _valueFont, _titleFont, _dayFont;
-        private readonly Pen _gridPen = new(Color.FromArgb(55, 55, 62));
+        private readonly Pen _gridPen = new(Color.FromArgb(45, 55, 55, 62));
+        private readonly Pen _crosshairPen = new(Color.FromArgb(140, 244, 244, 246)) { DashStyle = DashStyle.Dot };
+        private readonly Pen _pillBorderPen = new(Theme.Border);
+        private readonly Pen _warmThresholdPen = new(Color.FromArgb(150, Theme.TempWarm)) { DashStyle = DashStyle.Dash };
+        private readonly Pen _hotThresholdPen = new(Color.FromArgb(175, Theme.TempHot)) { DashStyle = DashStyle.Dash };
         private readonly SolidBrush _dimBrush = new(Dim);
+        private readonly SolidBrush _fgBrush = new(Fg);
+        private readonly SolidBrush _pillBgBrush = new(Color.FromArgb(235, 20, 20, 20));
+        private readonly SolidBrush _warmBrush = new(Color.FromArgb(200, Theme.TempWarm));
+        private readonly SolidBrush _hotBrush = new(Color.FromArgb(220, Theme.TempHot));
         private readonly SolidBrush _errorBrush = new(Theme.TempHot);
         private readonly StringFormat _centerFormat = new()
         {
@@ -1880,11 +2132,14 @@ internal sealed class MainForm : Form
         private DayBucket[] _dayBuckets = [];
         private readonly List<(PointF[] Line, PointF[] Poly)> _dayBufs = [];
         private string? _liveEmptyMessage;
+        private HoverSample? _hover;
+        private GraphLayout _lastLayout;
 
         public Card(string title, Color color, double min = 0, double max = 100)
         {
             (_title, _color, _min, _max) = (title, color, min, max);
-            _unit = title == "Temperatura" ? " °C" : "%";
+            _isTemperature = title == "Temperatura";
+            _unit = _isTemperature ? " °C" : "%";
             _graph = new Graph(FormatCurrentGraphSummary) { Dock = DockStyle.Fill };
             Dock = DockStyle.Fill;
             BackColor = CardBg;
@@ -1899,6 +2154,17 @@ internal sealed class MainForm : Form
             _detail = new Label { Dock = DockStyle.Top, AutoSize = true, Padding = new Padding(0, 0, 0, 2), ForeColor = Dim, Text = "...", AutoEllipsis = true };
             _value = new Label { Dock = DockStyle.Top, AutoSize = true, Padding = new Padding(0, 2, 0, 2), Font = _valueFont, ForeColor = color, Text = "--" };
             _titleLabel = new Label { Dock = DockStyle.Fill, AutoSize = true, Padding = new Padding(0, 0, 0, 2), Font = _titleFont, ForeColor = Dim, Text = title.ToUpper(System.Globalization.CultureInfo.CurrentCulture) };
+            _statsLabel = new Label
+            {
+                Dock = DockStyle.Right,
+                AutoSize = true,
+                Font = _dayFont,
+                ForeColor = Dim,
+                Padding = new Padding(6, 2, 0, 0),
+                Text = "",
+                TextAlign = ContentAlignment.MiddleRight,
+                Visible = false,
+            };
             _liveBadge = new Label
             {
                 Dock = DockStyle.Right,
@@ -1913,8 +2179,10 @@ internal sealed class MainForm : Form
                 AccessibleName = "Ao vivo (1 min)",
             };
             var header = new Panel { Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, BackColor = CardBg };
-            header.Controls.AddRange([_titleLabel, _liveBadge]);
+            header.Controls.AddRange([_titleLabel, _statsLabel, _liveBadge]);
             _graph.Paint += DrawGraph;
+            _graph.MouseMove += OnGraphMouseMove;
+            _graph.MouseLeave += OnGraphMouseLeave;
             Controls.AddRange([_graph, _detail, _value, header]);
         }
 
@@ -1926,6 +2194,7 @@ internal sealed class MainForm : Form
         public int HistoryCount => _history.Count;
         public string ValueText => _value.Text;
         public string DetailText => _detail.Text;
+        public string StatsText => _statsLabel.Text;
         public int GraphInvalidationCount => _graph.InvalidationCount;
         public int SummaryFormatCount { get; private set; }
         public Control GraphControl => _graph;
@@ -1950,6 +2219,22 @@ internal sealed class MainForm : Form
         public void SetLiveEmptyMessage(string? message) =>
             _liveEmptyMessage = string.IsNullOrWhiteSpace(message) ? null : message.Trim();
 
+        private void RefreshStatsLabel()
+        {
+            string? text = _dayState switch
+            {
+                CardDayState.Loading or CardDayState.Error => null,
+                CardDayState.Loaded => FormatMinMaxBadge(ComputeDayStats(_daySeries.Segments), _unit),
+                _ => FormatMinMaxBadge(ComputeLiveStats(_history), _unit),
+            };
+            bool visible = !string.IsNullOrEmpty(text);
+            if (_statsLabel.Visible != visible) _statsLabel.Visible = visible;
+            if (visible && !string.Equals(_statsLabel.Text, text, StringComparison.Ordinal))
+                _statsLabel.Text = text;
+            else if (!visible && _statsLabel.Text.Length > 0)
+                _statsLabel.Text = "";
+        }
+
         public void RescaleDpi(int oldDpi, int newDpi)
         {
             float factor = Theme.DpiFontSet.ScaleFactor(oldDpi, newDpi);
@@ -1970,11 +2255,13 @@ internal sealed class MainForm : Form
             _value.Font = nextValue;
             _titleLabel.Font = nextTitle;
             _liveBadge.Font = nextDay;
+            _statsLabel.Font = nextDay;
 
             prevValue.Dispose();
             prevTitle.Dispose();
             prevDay.Dispose();
 
+            _hover = null;
             _graph.InvalidateGraph();
         }
 
@@ -1984,11 +2271,19 @@ internal sealed class MainForm : Form
             return FormatGraphSummary(_title, _unit, _history, _daySeries.Segments, _dayState == CardDayState.Loaded, _dayState, _liveBadge.Visible, _liveEmptyMessage);
         }
 
-        public void Record(double v)
+        public void Record(double v) => Record(v, DateTime.Now);
+
+        public void Record(double v, DateTime timestamp)
         {
             if (!double.IsFinite(v)) return;
             _history.Add(v);
-            if (_history.Count > HistoryLength) _history.RemoveAt(0);
+            _historyTimes.Add(timestamp);
+            if (_history.Count > HistoryLength)
+            {
+                _history.RemoveAt(0);
+                _historyTimes.RemoveAt(0);
+            }
+            if (_dayState == CardDayState.Live) RefreshStatsLabel();
         }
 
         public void Render(string value, string detail, Color? color = null, string? liveEmptyMessage = null)
@@ -2025,6 +2320,8 @@ internal sealed class MainForm : Form
             _daySeries.Update(null, default);
             _dayNow = default;
             _dayBufs.Clear();
+            _hover = null;
+            RefreshStatsLabel();
             if (changed) _graph.InvalidateGraph();
         }
 
@@ -2035,6 +2332,8 @@ internal sealed class MainForm : Form
             _daySeries.Update(null, default);
             _dayNow = default;
             _dayBufs.Clear();
+            _hover = null;
+            RefreshStatsLabel();
             _graph.InvalidateGraph();
         }
 
@@ -2045,6 +2344,8 @@ internal sealed class MainForm : Form
             _daySeries.Update(null, default);
             _dayNow = default;
             _dayBufs.Clear();
+            _hover = null;
+            RefreshStatsLabel();
             _graph.InvalidateGraph();
         }
 
@@ -2059,9 +2360,31 @@ internal sealed class MainForm : Form
             _dayState = CardDayState.Loaded;
             _daySeries.Update(points, metric);
             _dayNow = now;
+            _hover = null;
             int segCount = _daySeries.Segments.Count;
             if (_dayBufs.Count > segCount)
                 _dayBufs.RemoveRange(segCount, _dayBufs.Count - segCount);
+            RefreshStatsLabel();
+            _graph.InvalidateGraph();
+        }
+
+        private void OnGraphMouseMove(object? sender, MouseEventArgs e)
+        {
+            HoverSample? next = _dayState switch
+            {
+                CardDayState.Live => HitTestLive(_history, _historyTimes, _lastLayout.PlotRect, _min, _max, e.X, e.Y),
+                CardDayState.Loaded => HitTestDay(_daySeries.Segments, _dayNow.AddHours(-24), _lastLayout.PlotRect, _min, _max, e.X, e.Y),
+                _ => null,
+            };
+            if (_hover == next) return;
+            _hover = next;
+            _graph.InvalidateGraph();
+        }
+
+        private void OnGraphMouseLeave(object? sender, EventArgs e)
+        {
+            if (_hover is null) return;
+            _hover = null;
             _graph.InvalidateGraph();
         }
 
@@ -2082,29 +2405,127 @@ internal sealed class MainForm : Form
             return (_seriesPen, _seriesFill);
         }
 
-        private void DrawDay(Graphics g, float w, float h)
+        private GraphLayout MeasureLayout(Graphics g, float w, float h)
         {
+            string maxLabel = $"{_max:0}{_unit}";
+            float yLabelW = g.MeasureString(maxLabel, _dayFont).Width;
+            float leftGutter = yLabelW + Math.Max(4f, LogicalToDeviceUnits(4));
+            float bottomGutter = _dayFont.Height + Math.Max(3f, LogicalToDeviceUnits(3));
+            float topPad = Math.Max(3f, LogicalToDeviceUnits(3));
+            float rightPad = Math.Max(4f, LogicalToDeviceUnits(4));
+            return ComputeGraphLayout(w, h, leftGutter, bottomGutter, topPad, rightPad);
+        }
+
+        private void DrawYAxisAndGrid(Graphics g, GraphLayout layout)
+        {
+            var plot = layout.PlotRect;
+            for (int i = 0; i < GridRatios.Length; i++)
+            {
+                float y = plot.Top + plot.Height * GridRatios[i];
+                g.DrawLine(_gridPen, plot.Left, y, plot.Right, y);
+            }
+
+            float labelGap = Math.Max(3f, LogicalToDeviceUnits(3));
+            for (int i = 0; i < LabelRatios.Length; i++)
+            {
+                float ratio = LabelRatios[i];
+                double val = _max - ratio * (_max - _min);
+                string text = $"{val:0}{_unit}";
+                SizeF sz = g.MeasureString(text, _dayFont);
+                float lineY = plot.Top + plot.Height * ratio;
+                float textY = Math.Clamp(lineY - sz.Height / 2f, 0f, Math.Max(0f, plot.Bottom - sz.Height));
+                float textX = Math.Max(0f, plot.Left - sz.Width - labelGap);
+                g.DrawString(text, _dayFont, _dimBrush, textX, textY);
+            }
+        }
+
+        private void DrawTempThresholds(Graphics g, RectangleF plot)
+        {
+            if (!_isTemperature || plot.Width < 20f || plot.Height < 20f) return;
+            float labelPad = Math.Max(2f, LogicalToDeviceUnits(2));
+            for (int i = 0; i < TempThresholds.Length; i++)
+            {
+                var (val, _, label) = TempThresholds[i];
+                if (val <= _min || val >= _max) continue;
+                float y = ValueToPlotY(val, _min, _max, plot);
+                var pen = i == 0 ? _warmThresholdPen : _hotThresholdPen;
+                var brush = i == 0 ? _warmBrush : _hotBrush;
+                g.DrawLine(pen, plot.Left, y, plot.Right, y);
+                SizeF sz = g.MeasureString(label, _dayFont);
+                float textY = Math.Max(plot.Top, y - sz.Height);
+                g.DrawString(label, _dayFont, brush, Math.Max(plot.Left, plot.Right - sz.Width - labelPad), textY);
+            }
+        }
+
+        private void DrawXAxisLabels(Graphics g, GraphLayout layout, (string Label, float Ratio)[] labels)
+        {
+            var plot = layout.PlotRect;
+            float y = plot.Bottom + Math.Max(1f, LogicalToDeviceUnits(2));
+            for (int i = 0; i < labels.Length; i++)
+            {
+                var (label, ratio) = labels[i];
+                SizeF sz = g.MeasureString(label, _dayFont);
+                float x = ratio <= 0.001f
+                    ? plot.Left
+                    : ratio >= 0.999f
+                        ? plot.Right - sz.Width
+                        : plot.Left + plot.Width * ratio - sz.Width / 2f;
+                x = Math.Clamp(x, plot.Left, Math.Max(plot.Left, plot.Right - sz.Width));
+                g.DrawString(label, _dayFont, _dimBrush, x, y);
+            }
+        }
+
+        private void DrawHoverOverlay(Graphics g, GraphLayout layout, float w, float h)
+        {
+            if (_hover is not { } sample) return;
+            var plot = layout.PlotRect;
+            float stroke = Math.Max(1f, LogicalToDeviceUnits(1));
+            _crosshairPen.Width = stroke;
+            g.DrawLine(_crosshairPen, sample.X, plot.Top, sample.X, plot.Bottom);
+
+            float r = Math.Max(3f, LogicalToDeviceUnits(3));
+            using (var dotBrush = new SolidBrush(_color))
+                g.FillEllipse(dotBrush, sample.X - r, sample.Y - r, r * 2, r * 2);
+            using (var ringPen = new Pen(Fg, Math.Max(1f, stroke)))
+                g.DrawEllipse(ringPen, sample.X - r, sample.Y - r, r * 2, r * 2);
+
+            string text = FormatHoverReadout(sample, _unit, DateTime.Now);
+            SizeF textSz = g.MeasureString(text, _dayFont);
+            float padX = Math.Max(5f, LogicalToDeviceUnits(5));
+            float padY = Math.Max(2f, LogicalToDeviceUnits(2));
+            float margin = Math.Max(6f, LogicalToDeviceUnits(6));
+            var pillSize = new SizeF(textSz.Width + padX * 2, textSz.Height + padY * 2);
+            var pillRect = ComputeReadoutPillRect(new PointF(sample.X, sample.Y), pillSize, new RectangleF(0, 0, w, h), margin);
+            g.FillRectangle(_pillBgBrush, pillRect);
+            g.DrawRectangle(_pillBorderPen, pillRect.X, pillRect.Y, pillRect.Width, pillRect.Height);
+            g.DrawString(text, _dayFont, _fgBrush, pillRect.X + padX, pillRect.Y + padY);
+        }
+
+        private void DrawDay(Graphics g, GraphLayout layout, float w, float h)
+        {
+            var plot = layout.PlotRect;
             if (_dayState is CardDayState.Loading or CardDayState.Error)
             {
                 if (DayOverlayText is { } overlay)
                 {
                     var brush = _dayState == CardDayState.Error ? _errorBrush : _dimBrush;
-                    g.DrawString(overlay, _dayFont, brush, new RectangleF(4, 0, Math.Max(1, w - 8), h), _centerFormat);
+                    g.DrawString(overlay, _dayFont, brush, plot, _centerFormat);
                 }
                 return;
             }
 
             var from = _dayNow.AddHours(-24);
-            g.DrawString("24 h atrás", _dayFont, _dimBrush, 2, h - _dayFont.Height - 1);
-            const string now = "agora";
-            g.DrawString(now, _dayFont, _dimBrush, w - g.MeasureString(now, _dayFont).Width - 2, h - _dayFont.Height - 1);
             var segments = _daySeries.Segments;
             if (segments.Count == 0)
             {
+                DrawXAxisLabels(g, layout, BuildDayXAxisLabels(from, _dayNow, plot.Width));
                 const string none = "Sem histórico nas últimas 24 h";
-                g.DrawString(none, _dayFont, _dimBrush, new RectangleF(4, 0, Math.Max(1, w - 8), Math.Max(1, h - _dayFont.Height - 2)), _centerFormat);
+                g.DrawString(none, _dayFont, _dimBrush, plot, _centerFormat);
                 return;
             }
+
+            var state = g.Save();
+            g.SetClip(plot);
             var (pen, fill) = SeriesTools();
             for (int segIdx = 0; segIdx < segments.Count; segIdx++)
             {
@@ -2112,7 +2533,7 @@ internal sealed class MainForm : Form
                 if (seg.Count == 0) continue;
                 while (_dayBufs.Count <= segIdx) _dayBufs.Add(([], []));
                 var (lineBuf, polyBuf) = _dayBufs[segIdx];
-                int count = DecimateDaySegment(seg, from, w, h, _min, _max, ref _dayBuckets, ref lineBuf);
+                int count = DecimateDaySegment(seg, from, plot, _min, _max, ref _dayBuckets, ref lineBuf);
                 if (count == 0) continue;
                 if (count == 1)
                 {
@@ -2122,12 +2543,17 @@ internal sealed class MainForm : Form
                 }
                 if (polyBuf.Length != count + 2) polyBuf = new PointF[count + 2];
                 Array.Copy(lineBuf, polyBuf, count);
-                polyBuf[count] = new PointF(lineBuf[count - 1].X, h);
-                polyBuf[count + 1] = new PointF(lineBuf[0].X, h);
+                polyBuf[count] = new PointF(lineBuf[count - 1].X, plot.Bottom);
+                polyBuf[count + 1] = new PointF(lineBuf[0].X, plot.Bottom);
                 _dayBufs[segIdx] = (lineBuf, polyBuf);
                 g.FillPolygon(fill, polyBuf);
                 g.DrawLines(pen, lineBuf);
             }
+            DrawTempThresholds(g, plot);
+            g.Restore(state);
+
+            DrawXAxisLabels(g, layout, BuildDayXAxisLabels(from, _dayNow, plot.Width));
+            DrawHoverOverlay(g, layout, w, h);
         }
 
         private void DrawGraph(object? sender, PaintEventArgs e)
@@ -2136,22 +2562,35 @@ internal sealed class MainForm : Form
             float w = _graph.ClientSize.Width, h = _graph.ClientSize.Height;
             if (w < 10 || h < 10) return;
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            for (int i = 0; i < GridRatios.Length; i++) g.DrawLine(_gridPen, 0, h * GridRatios[i], w, h * GridRatios[i]);
-            if (_dayState != CardDayState.Live) { DrawDay(g, w, h); return; }
+            var layout = MeasureLayout(g, w, h);
+            _lastLayout = layout;
+            DrawYAxisAndGrid(g, layout);
+            if (_dayState != CardDayState.Live) { DrawDay(g, layout, w, h); return; }
+
+            var plot = layout.PlotRect;
+            DrawXAxisLabels(g, layout, [("-60 s", 0f), ("agora", 1f)]);
 
             int n = _history.Count;
             if (n < 2)
             {
+                DrawTempThresholds(g, plot);
                 string empty = LiveEmptyDisplayText;
-                g.DrawString(empty, _dayFont, _dimBrush, (w - g.MeasureString(empty, _dayFont).Width) / 2, h / 2 - _dayFont.Height / 2);
+                g.DrawString(empty, _dayFont, _dimBrush, plot, _centerFormat);
                 return;
             }
             if (_liveLineBuf.Length != n) _liveLineBuf = new PointF[n];
             if (_livePolyBuf.Length != n + 2) _livePolyBuf = new PointF[n + 2];
-            FillLiveBuffers(_history, w, h, _min, _max, _liveLineBuf, _livePolyBuf);
+            FillLiveBuffers(_history, plot, _min, _max, _liveLineBuf, _livePolyBuf);
+
+            var state = g.Save();
+            g.SetClip(plot);
             var (pen, fill) = SeriesTools();
             g.FillPolygon(fill, _livePolyBuf);
             g.DrawLines(pen, _liveLineBuf);
+            DrawTempThresholds(g, plot);
+            g.Restore(state);
+
+            DrawHoverOverlay(g, layout, w, h);
         }
 
         protected override void Dispose(bool disposing)
@@ -2163,7 +2602,15 @@ internal sealed class MainForm : Form
             _seriesFill?.Dispose();
             _seriesFill = null;
             _gridPen.Dispose();
+            _crosshairPen.Dispose();
+            _pillBorderPen.Dispose();
+            _warmThresholdPen.Dispose();
+            _hotThresholdPen.Dispose();
             _dimBrush.Dispose();
+            _fgBrush.Dispose();
+            _pillBgBrush.Dispose();
+            _warmBrush.Dispose();
+            _hotBrush.Dispose();
             _errorBrush.Dispose();
             _centerFormat.Dispose();
             _dayFont.Dispose();

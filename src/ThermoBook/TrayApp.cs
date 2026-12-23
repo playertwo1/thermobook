@@ -87,6 +87,7 @@ internal sealed class TrayApp : ApplicationContext
         public string? LastError;
         public double? LastTemp;
         public double? LastBatteryPercent;
+        public bool LastClamshell;
         public long LastUpdateMs;
         public bool HasUpdated;
     }
@@ -122,6 +123,7 @@ internal sealed class TrayApp : ApplicationContext
     private readonly DisplayStateCache _displayCache = new();
     private Icon _icon;
     private double? _shownTemp;
+    private bool _shownLidProtection;
     private string? _shownStatus;
     private TrayTooltipThrottleState _trayTipState;
     private string _profileLabel = "?";
@@ -1128,12 +1130,13 @@ internal sealed class TrayApp : ApplicationContext
                 bool keepScreenOn = background ? EffectiveKeepScreenOn : _settings.BackgroundKeepScreenOn;
                 bool autoLease = background && _backgroundLease.IsAutoLeaseActive;
                 string? autoProcess = autoLease ? _backgroundLease.AutoProcessName : null;
+                bool clamshell = ClamshellMode.IsActive(_settings);
                 SyncKeepAwakeLock();
-                _modeState.Set(new ModeState(power.Mode, power.Turbo, power.Limit, background, auto, backgroundUntilUtc, keepScreenOn, autoLease, autoProcess));
+                _modeState.Set(new ModeState(power.Mode, power.Turbo, power.Limit, background, auto, backgroundUntilUtc, keepScreenOn, autoLease, autoProcess, clamshell));
                 // Sem mudança o evento não dispara; ao abrir o painel, depois de aplicar ou ao recuperar de erro, o painel precisa acompanhar mesmo assim.
                 if (syncControls || recovered)
                     _panel.ShowPower(power.Turbo, power.Limit, power.Mode, syncControls, auto, background, backgroundUntilUtc,
-                        backgroundKeepScreenOn: keepScreenOn, backgroundAutoLease: autoLease, backgroundAutoProcess: autoProcess);
+                        backgroundKeepScreenOn: keepScreenOn, backgroundAutoLease: autoLease, backgroundAutoProcess: autoProcess, clamshell: clamshell);
             },
             error =>
             {
@@ -1154,10 +1157,10 @@ internal sealed class TrayApp : ApplicationContext
         _turbo = s.Turbo;
         _modeName = s.Mode?.Name ?? "Personalizado";
         _panel.ShowPower(s.Turbo, s.Limit, s.Mode, syncControls: false, s.Auto, s.Background, s.BackgroundUntilUtc,
-            backgroundKeepScreenOn: s.BackgroundKeepScreenOn, backgroundAutoLease: s.BackgroundAutoLease, backgroundAutoProcess: s.BackgroundAutoProcess);
-        _pill.SetMode(s.Mode, s.Background, s.Auto, s.BackgroundUntilUtc);
+            backgroundKeepScreenOn: s.BackgroundKeepScreenOn, backgroundAutoLease: s.BackgroundAutoLease, backgroundAutoProcess: s.BackgroundAutoProcess, clamshell: s.Clamshell);
+        _pill.SetMode(s.Mode, s.Background, s.Auto, s.BackgroundUntilUtc, clamshell: s.Clamshell);
         _quick.SetState(s.Mode, s.Background, s.Auto, s.BackgroundUntilUtc,
-            backgroundKeepScreenOn: s.BackgroundKeepScreenOn, backgroundAutoLease: s.BackgroundAutoLease, backgroundAutoProcess: s.BackgroundAutoProcess);
+            backgroundKeepScreenOn: s.BackgroundKeepScreenOn, backgroundAutoLease: s.BackgroundAutoLease, backgroundAutoProcess: s.BackgroundAutoProcess, clamshell: s.Clamshell);
         _flyout.RefreshCountdown();
     }
 
@@ -2041,6 +2044,16 @@ internal sealed class TrayApp : ApplicationContext
             },
             updateClamshellViews: (ac, external) => UpdateClamshellViews(ac, external));
 
+        bool clamshellActive = ClamshellMode.IsActive(_settings);
+        if (_modeState.State is { } currentState && currentState.Clamshell != clamshellActive)
+            _modeState.Set(currentState with { Clamshell = clamshellActive });
+        else if (transition != ClamshellTransition.None)
+            RefreshPowerState();
+
+        bool lidProtection = BackgroundMode.IsOn(_settings) || clamshellActive;
+        if (transition != ClamshellTransition.None || lidProtection != _shownLidProtection)
+            UpdateIcon(force: true);
+
         if (notifyOsd && transition != ClamshellTransition.None)
             ShowClamshellToast(transition);
     }
@@ -2337,19 +2350,22 @@ internal sealed class TrayApp : ApplicationContext
     {
         var s = snapshot ?? _sensors.Latest;
         var error = _sensors.LastError;
+        bool clamshell = ClamshellMode.IsActive(_settings);
+        bool lidProtection = BackgroundMode.IsOn(_settings) || clamshell;
 
         double? temp = s?.TempMax is { } t ? Math.Round(t) : null;
-        if (force || temp != _shownTemp)
+        if (force || temp != _shownTemp || lidProtection != _shownLidProtection)
         {
             var old = _icon;
-            _icon = TrayIconRenderer.Render(temp, IconSize, BackgroundMode.IsOn(_settings));
+            _icon = TrayIconRenderer.Render(temp, IconSize, lidProtection);
             _tray.Icon = _icon;
             old.Dispose();
             _shownTemp = temp;
+            _shownLidProtection = lidProtection;
         }
 
         var (statusChanged, summary, tipChanged, tip) = PrepareTrayText(
-            s, _profileLabel, error, force, Environment.TickCount64, ref _shownStatus, ref _trayTipState);
+            s, _profileLabel, error, force, Environment.TickCount64, ref _shownStatus, ref _trayTipState, clamshell);
         if (statusChanged) _status.Text = summary;
         if (tipChanged) _tray.Text = tip;
     }
@@ -2357,9 +2373,9 @@ internal sealed class TrayApp : ApplicationContext
     /// <summary>Formata o status e o tooltip da bandeja (limitado a 127 caracteres) cobrindo sensores ausentes/erros WMI e indica o que mudou em relação ao que já está exibido.</summary>
     internal static (bool StatusChanged, string Summary, bool TipChanged, string Tip) PrepareTrayText(
         Snapshot? s, string profileLabel, string? sensorError,
-        ref string? shownStatus, ref string? shownTip)
+        ref string? shownStatus, ref string? shownTip, bool clamshell = false)
     {
-        var (summary, tip) = FormatTrayStatus(s, profileLabel, sensorError);
+        var (summary, tip) = FormatTrayStatus(s, profileLabel, sensorError, clamshell);
 
         bool statusChanged = !string.Equals(shownStatus, summary, StringComparison.Ordinal);
         if (statusChanged) shownStatus = summary;
@@ -2372,14 +2388,14 @@ internal sealed class TrayApp : ApplicationContext
 
     /// <summary>
     /// Formata o status e o tooltip da bandeja aplicando intervalo mínimo de <see cref="TrayTooltipMinIntervalMs"/>
-    /// para atualizações não forçadas de <c>NotifyIcon.Text</c>, salvo mudança de erro, temperatura ou percentual da bateria.
+    /// para atualizações não forçadas de <c>NotifyIcon.Text</c>, salvo mudança de erro, temperatura, bateria ou tampa fechada.
     /// </summary>
     internal static (bool StatusChanged, string Summary, bool TipChanged, string Tip) PrepareTrayText(
         Snapshot? s, string profileLabel, string? sensorError,
         bool force, long nowMs,
-        ref string? shownStatus, ref TrayTooltipThrottleState tipState)
+        ref string? shownStatus, ref TrayTooltipThrottleState tipState, bool clamshell = false)
     {
-        var (summary, tip) = FormatTrayStatus(s, profileLabel, sensorError);
+        var (summary, tip) = FormatTrayStatus(s, profileLabel, sensorError, clamshell);
 
         bool statusChanged = !string.Equals(shownStatus, summary, StringComparison.Ordinal);
         if (statusChanged) shownStatus = summary;
@@ -2398,6 +2414,7 @@ internal sealed class TrayApp : ApplicationContext
             || !string.Equals(normalizedError, tipState.LastError, StringComparison.Ordinal)
             || temp != tipState.LastTemp
             || batteryPct != tipState.LastBatteryPercent
+            || clamshell != tipState.LastClamshell
             || nowMs - tipState.LastUpdateMs >= TrayTooltipMinIntervalMs;
 
         if (!urgent)
@@ -2407,28 +2424,30 @@ internal sealed class TrayApp : ApplicationContext
         tipState.LastError = normalizedError;
         tipState.LastTemp = temp;
         tipState.LastBatteryPercent = batteryPct;
+        tipState.LastClamshell = clamshell;
         tipState.LastUpdateMs = nowMs;
         tipState.HasUpdated = true;
         return (statusChanged, summary, TipChanged: true, tip);
     }
 
     /// <summary>Monta o resumo do menu e o tooltip da bandeja (máx. 127 caracteres), cobrindo sensores ausentes e erros WMI.</summary>
-    internal static (string StatusText, string TooltipText) FormatTrayStatus(Snapshot? s, string profileLabel, string? sensorError)
+    internal static (string StatusText, string TooltipText) FormatTrayStatus(Snapshot? s, string profileLabel, string? sensorError, bool clamshell = false)
     {
         bool hasError = !string.IsNullOrWhiteSpace(sensorError);
         string status, tip;
+        string clamshellSuffix = clamshell ? " · Tampa fechada" : "";
 
         if (s is null)
         {
             if (hasError)
             {
                 status = "Erro ao ler sensores (WMI)";
-                tip = $"ThermoBook - Erro nos sensores\n{sensorError!.Trim()}\nPerfil: {profileLabel}";
+                tip = $"ThermoBook - Erro nos sensores\n{sensorError!.Trim()}\nPerfil: {profileLabel}{clamshellSuffix}";
             }
             else
             {
                 status = "Lendo sensores...";
-                tip = "ThermoBook";
+                tip = clamshell ? "ThermoBook\nTampa fechada ativa" : "ThermoBook";
             }
         }
         else
@@ -2439,8 +2458,8 @@ internal sealed class TrayApp : ApplicationContext
             status = hasError ? $"{summary} · Erro WMI" : summary;
             string batLine = s.Battery is { HasBattery: true } bat ? $"\n{BatteryFormatter.FormatTraySegment(bat)}" : "";
             tip = hasError
-                ? $"ThermoBook - {tempText}\nCPU {s.CpuUse:0}% · GPU {s.Gpu:0}% · RAM {ramText}{batLine}\nAviso: erro nos sensores\nPerfil: {profileLabel}"
-                : $"ThermoBook - {tempText}\nCPU {s.CpuUse:0}% · GPU {s.Gpu:0}% · RAM {ramText}{batLine}\nPerfil: {profileLabel}";
+                ? $"ThermoBook - {tempText}\nCPU {s.CpuUse:0}% · GPU {s.Gpu:0}% · RAM {ramText}{batLine}\nAviso: erro nos sensores\nPerfil: {profileLabel}{clamshellSuffix}"
+                : $"ThermoBook - {tempText}\nCPU {s.CpuUse:0}% · GPU {s.Gpu:0}% · RAM {ramText}{batLine}\nPerfil: {profileLabel}{clamshellSuffix}";
         }
 
         if (tip.Length > 127) tip = tip[..127]; // limite do Windows para o tooltip

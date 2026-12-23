@@ -732,6 +732,129 @@ public sealed class BatterySensorTests
         var forced = TrayApp.PrepareTrayText(Snap(66, 35, 81, -14.8), "Frio", null, force: true, nowMs, ref shownStatus, ref tipState);
         Assert.True(forced.TipChanged);
     }
+
+    [Fact]
+    public async Task InvalidateDeviceCache_retorna_sem_bloquear_durante_Read_e_forca_reenumeracao_na_proxima_leitura()
+    {
+        using var entered = new ManualResetEventSlim(false);
+        using var release = new ManualResetEventSlim(false);
+        int openAttempt = 0;
+
+        var api = new FakeBatteryApi
+        {
+            DevicePaths = ["bat0"],
+            Fallback = new(HasBattery: true, Percent: 75, Plugged: false, Charging: false, SecondsLeft: 5000),
+            OpenDeviceFunc = _ =>
+            {
+                if (Interlocked.Increment(ref openAttempt) == 1)
+                {
+                    entered.Set();
+                    release.Wait(TimeSpan.FromSeconds(10));
+                }
+                return new FakeBatteryDevice(
+                    getTag: () => 1,
+                    getInfo: _ => new BatteryStaticInfo(0x80000000, DesignedCapacity: 70000, FullChargedCapacity: 63000, CycleCount: 12),
+                    getStatus: _ => new BatteryDynamicStatus(BatterySensor.BatteryDischarging, Capacity: 48000, Voltage: 15000, Rate: -11000));
+            }
+        };
+
+        var sensor = new BatterySensor(api);
+        var readTask = Task.Run(() => sensor.Read());
+        try
+        {
+            Assert.True(entered.Wait(TimeSpan.FromSeconds(10)));
+
+            // InvalidateDeviceCache não pode bloquear em _gate enquanto Read() está preso no IOCTL Win32.
+            var invalidateTask = Task.Run(() => sensor.InvalidateDeviceCache());
+            var completed = await Task.WhenAny(invalidateTask, Task.Delay(TimeSpan.FromSeconds(5)));
+            Assert.Same(invalidateTask, completed);
+            await invalidateTask;
+            Assert.False(readTask.IsCompleted);
+        }
+        finally
+        {
+            release.Set();
+        }
+
+        await readTask;
+        Assert.Equal(1, api.EnumerateCalls);
+
+        // A leitura seguinte observa a geração incrementada e re-enumera os dispositivos.
+        sensor.Read();
+        Assert.Equal(2, api.EnumerateCalls);
+    }
+
+    [Fact]
+    public async Task SensorService_InvalidateBatteryCache_durante_leitura_em_andamento_nao_grava_telemetria_obsoleta_no_cooldown()
+    {
+        var nowUtc = new DateTime(2026, 4, 18, 12, 0, 0, DateTimeKind.Utc);
+        DateTime ReadNowUtc() => nowUtc;
+
+        using var enteredFirstRead = new ManualResetEventSlim(false);
+        using var releaseFirstRead = new ManualResetEventSlim(false);
+        int openAttempt = 0;
+        uint powerState = BatterySensor.BatteryDischarging;
+        int rateMw = -10000;
+
+        var api = new FakeBatteryApi
+        {
+            DevicePaths = ["bat0"],
+            Fallback = new(HasBattery: true, Percent: 80, Plugged: false, Charging: false, SecondsLeft: 6000),
+            OpenDeviceFunc = _ =>
+            {
+                int call = Interlocked.Increment(ref openAttempt);
+                if (call == 1)
+                {
+                    enteredFirstRead.Set();
+                    releaseFirstRead.Wait(TimeSpan.FromSeconds(10));
+                    return new FakeBatteryDevice(
+                        getTag: () => 1,
+                        getInfo: _ => new BatteryStaticInfo(0x80000000, DesignedCapacity: 70000, FullChargedCapacity: 63000, CycleCount: 15),
+                        getStatus: _ => new BatteryDynamicStatus(BatterySensor.BatteryDischarging, Capacity: 50000, Voltage: 15000, Rate: -10000));
+                }
+
+                return new FakeBatteryDevice(
+                    getTag: () => 1,
+                    getInfo: _ => new BatteryStaticInfo(0x80000000, DesignedCapacity: 70000, FullChargedCapacity: 63000, CycleCount: 15),
+                    getStatus: _ => new BatteryDynamicStatus(Volatile.Read(ref powerState), Capacity: 50000, Voltage: 15000, Rate: Volatile.Read(ref rateMw)));
+            }
+        };
+
+        using var service = new SensorService(
+            readSnapshot: (_, _) => BaseSnapshot(battery: null),
+            nvidia: new NvidiaSensor(() => null),
+            joinTimeoutMs: 5000,
+            initialDemand: SensorDemand.ActiveCadence,
+            battery: new BatterySensor(api, utcNow: ReadNowUtc),
+            batteryBackgroundCooldown: TimeSpan.FromSeconds(30),
+            utcNow: ReadNowUtc);
+
+        try
+        {
+            Assert.True(enteredFirstRead.Wait(TimeSpan.FromSeconds(10)));
+
+            // Evento de energia chega enquanto a leitura antiga ainda está em andamento:
+            // InvalidateBatteryCache deve retornar sem bloquear e impedir que a leitura antiga preencha o cooldown.
+            Volatile.Write(ref powerState, BatterySensor.BatteryPowerOnLine | BatterySensor.BatteryCharging);
+            Volatile.Write(ref rateMw, 24000);
+
+            var invalidateTask = Task.Run(() => service.InvalidateBatteryCache());
+            var completed = await Task.WhenAny(invalidateTask, Task.Delay(TimeSpan.FromSeconds(5)));
+            Assert.Same(invalidateTask, completed);
+            await invalidateTask;
+        }
+        finally
+        {
+            releaseFirstRead.Set();
+        }
+
+        // O ciclo acordado pela invalidação não pode reutilizar -10 W em cache; precisa buscar +24 W e re-enumerar.
+        Assert.True(SpinWait.SpinUntil(() => service.Latest?.Battery?.PowerWatts == 24.0, TimeSpan.FromSeconds(10)));
+        Assert.True(api.OpenDeviceCalls >= 2);
+        Assert.True(api.EnumerateCalls >= 2);
+        Assert.True(service.Latest!.Battery!.Plugged);
+        Assert.True(service.Latest!.Battery!.Charging);
+    }
 }
 
 public partial class SensorServiceTests

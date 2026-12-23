@@ -1067,7 +1067,8 @@ public class SettingsPageTests
         pagina.PerformLayout();
         pagina.ListPanel.PerformLayout();
 
-        Assert.Equal(7, pagina.WrapRows.Count); // 4 linhas de opções (alerta, tomada/bateria, programa, manter acordado) + 3 linhas de captura de atalhos (Desligar a tela, Alternar modo, Painel rápido)
+        Assert.Equal(8, pagina.WrapRows.Count); // 4 linhas de opções (alerta, tomada/bateria, programa, manter acordado) + 3 linhas de captura de atalhos + 1 linha de botões de atualização
+        Assert.Equal(10, pagina.WrapChecks.Count);
         int viewportW = pagina.ListPanel.ClientSize.Width;
         foreach (var row in pagina.WrapRows)
         {
@@ -1076,6 +1077,8 @@ public class SettingsPageTests
             Assert.Equal(AutoSizeMode.GrowAndShrink, row.AutoSizeMode);
             Assert.InRange(row.MaximumSize.Width, 120, viewportW);
         }
+        foreach (var check in pagina.WrapChecks)
+            Assert.InRange(check.MaximumSize.Width, 120, viewportW);
         int programsCapInicial = Theme.Scale(SettingsPage.ProgramsMaxWidth, pagina.CurrentDpi);
         int progressCapInicial = Theme.Scale(SettingsPage.UpdateProgressMaxWidth, pagina.CurrentDpi);
         Assert.InRange(pagina.Programs.Width, 120, Math.Min(programsCapInicial, viewportW));
@@ -1088,6 +1091,8 @@ public class SettingsPageTests
         int viewportAfterDpi = pagina.ListPanel.ClientSize.Width;
         foreach (var row in pagina.WrapRows)
             Assert.InRange(row.MaximumSize.Width, 120, viewportAfterDpi);
+        foreach (var check in pagina.WrapChecks)
+            Assert.InRange(check.MaximumSize.Width, 120, viewportAfterDpi);
         int programsCap144 = Theme.Scale(SettingsPage.ProgramsMaxWidth, 144);
         int progressCap144 = Theme.Scale(SettingsPage.UpdateProgressMaxWidth, 144);
         Assert.Equal(
@@ -1098,7 +1103,17 @@ public class SettingsPageTests
             pagina.UpdateProgress.Width);
         Assert.False(pagina.ListPanel.HorizontalScroll.Visible);
 
-        // Em viewport estreito, Programs e UpdateProgress encolhem abaixo dos limites escalados pelo DPI.
+        pagina.RescaleDpi(144, 192);
+        pagina.PerformLayout();
+        pagina.ListPanel.PerformLayout();
+        int viewportAfter192 = pagina.ListPanel.ClientSize.Width;
+        foreach (var row in pagina.WrapRows)
+            Assert.InRange(row.MaximumSize.Width, 120, viewportAfter192);
+        foreach (var check in pagina.WrapChecks)
+            Assert.InRange(check.MaximumSize.Width, 120, viewportAfter192);
+        Assert.False(pagina.ListPanel.HorizontalScroll.Visible);
+
+        // Em viewport estreito, Programs, UpdateProgress e entradas com largura fixa encolhem abaixo dos limites escalados pelo DPI.
         using var paginaEstreita = Pagina(salvas);
         paginaEstreita.Size = new Size(280, 600);
         paginaEstreita.ListPanel.Size = new Size(280, 600);
@@ -1115,6 +1130,21 @@ public class SettingsPageTests
         Assert.True(paginaEstreita.UpdateProgress.Width < progressCapEstreito);
         foreach (var row in paginaEstreita.WrapRows)
             Assert.True(row.MaximumSize.Width <= paginaEstreita.ListPanel.ClientSize.Width);
+        foreach (var check in paginaEstreita.WrapChecks)
+            Assert.True(check.MaximumSize.Width <= paginaEstreita.ListPanel.ClientSize.Width);
+        foreach (Control input in new Control[]
+        {
+            paginaEstreita.Hotkey,
+            paginaEstreita.CycleModeHotkey,
+            paginaEstreita.QuickPanelHotkey,
+            paginaEstreita.ProgramName,
+            paginaEstreita.OnBattery,
+            paginaEstreita.OnAc,
+            paginaEstreita.ProgramMode,
+        })
+        {
+            Assert.True(input.Width <= paginaEstreita.ListPanel.ClientSize.Width);
+        }
     }
 
     [Fact]
@@ -1124,20 +1154,37 @@ public class SettingsPageTests
         using var pagina = Pagina(salvas);
         pagina.Size = new Size(1000, 600);
         pagina.ListPanel.Size = new Size(1000, 600);
+        pagina.UpdateWrap(force: true);
+        int height96 = pagina.Programs.Height;
 
         pagina.RescaleDpi(96, 144);
         Assert.Equal(144, pagina.CurrentDpi);
         Assert.Equal(495, pagina.Programs.Width);
+        Assert.True(pagina.Programs.Height > height96);
+        int height144 = pagina.Programs.Height;
         Assert.Equal(630, pagina.UpdateProgress.Width);
+        Assert.Equal(Theme.Scale(SettingsPage.HotkeyInputMaxWidth, 144), pagina.Hotkey.Width);
+        Assert.Equal(Theme.Scale(SettingsPage.HotkeyInputMaxWidth, 144), pagina.CycleModeHotkey.Width);
+        Assert.Equal(Theme.Scale(SettingsPage.HotkeyInputMaxWidth, 144), pagina.QuickPanelHotkey.Width);
+        Assert.Equal(Theme.Scale(SettingsPage.ProgramNameMaxWidth, 144), pagina.ProgramName.Width);
+        Assert.Equal(Theme.Scale(SettingsPage.ModeBoxMaxWidth, 144), pagina.OnBattery.Width);
+        Assert.Equal(Theme.Scale(SettingsPage.ModeBoxMaxWidth, 144), pagina.OnAc.Width);
+        Assert.Equal(Theme.Scale(SettingsPage.ModeBoxMaxWidth, 144), pagina.ProgramMode.Width);
 
         pagina.RescaleDpi(144, 192);
         Assert.Equal(192, pagina.CurrentDpi);
         Assert.Equal(660, pagina.Programs.Width);
+        Assert.True(pagina.Programs.Height > height144);
         Assert.Equal(840, pagina.UpdateProgress.Width);
+        Assert.Equal(Theme.Scale(SettingsPage.HotkeyInputMaxWidth, 192), pagina.Hotkey.Width);
+        Assert.Equal(Theme.Scale(SettingsPage.ProgramNameMaxWidth, 192), pagina.ProgramName.Width);
+        Assert.Equal(Theme.Scale(SettingsPage.ModeBoxMaxWidth, 192), pagina.OnBattery.Width);
+        Assert.Equal(Theme.Scale(SettingsPage.ModeBoxMaxWidth, 192), pagina.OnAc.Width);
+        Assert.Equal(Theme.Scale(SettingsPage.ModeBoxMaxWidth, 192), pagina.ProgramMode.Width);
 
-        // Quando o viewport fica menor que os tetos escalados, ambos encolhem para não criar rolagem horizontal.
-        pagina.Size = new Size(500, 600);
-        pagina.ListPanel.Size = new Size(500, 600);
+        // Quando o viewport fica menor que os tetos escalados, os controles encolhem para não criar rolagem horizontal.
+        pagina.Size = new Size(260, 600);
+        pagina.ListPanel.Size = new Size(260, 600);
         pagina.UpdateWrap(force: true);
         int limiteViewport = SettingsPage.ComputeWrapWidth(
             pagina.ListPanel.ClientSize.Width,
@@ -1145,5 +1192,8 @@ public class SettingsPageTests
             pagina.Programs.Margin.Horizontal);
         Assert.Equal(limiteViewport, pagina.Programs.Width);
         Assert.Equal(limiteViewport, pagina.UpdateProgress.Width);
+        Assert.True(pagina.Hotkey.Width < Theme.Scale(SettingsPage.HotkeyInputMaxWidth, 192));
+        Assert.True(pagina.ProgramName.Width < Theme.Scale(SettingsPage.ProgramNameMaxWidth, 192));
+        Assert.True(pagina.OnBattery.Width < Theme.Scale(SettingsPage.ModeBoxMaxWidth, 192));
     }
 }

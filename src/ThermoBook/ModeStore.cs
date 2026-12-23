@@ -8,6 +8,7 @@ namespace ThermoBook;
 /// <param name="BackgroundKeepScreenOn">Indica se a tela está travada ligada enquanto o modo segundo plano está ativo.</param>
 /// <param name="BackgroundAutoLease">Indica se o modo segundo plano atual é mantido automaticamente por um processo.</param>
 /// <param name="BackgroundAutoProcess">Nome do processo que acionou o lease automático de segundo plano.</param>
+/// <param name="Clamshell">Indica se o modo tampa fechada automático está ativo (monitor externo na tomada).</param>
 internal readonly record struct ModeState(
     PowerMode? Mode,
     uint Turbo,
@@ -17,7 +18,8 @@ internal readonly record struct ModeState(
     DateTime? BackgroundUntilUtc = null,
     bool BackgroundKeepScreenOn = false,
     bool BackgroundAutoLease = false,
-    string? BackgroundAutoProcess = null);
+    string? BackgroundAutoProcess = null,
+    bool Clamshell = false);
 
 /// <summary>
 /// Único lugar do estado do modo. Só o <c>TrayApp</c> lê o sistema e grava aqui; bandeja, pílula, painel rápido e painel completo
