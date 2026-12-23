@@ -1,3 +1,4 @@
+using System.Drawing;
 using System.Windows.Forms;
 using ThermoBook;
 using ThermoBook.Services;
@@ -123,6 +124,9 @@ public class ClamshellUiPropagationTests
     public void QuickPanel_SetState_exibe_e_oculta_selo_clamshell_somente_leitura()
     {
         using var quick = new QuickPanel(_ => { }, () => { }, () => { }, () => { }, () => { });
+        quick.Location = new Point(-3000, -3000);
+        quick.Show();
+        Application.DoEvents();
         var mode = PowerService.ModeByName("Frio");
 
         Assert.False(quick.ClamshellBadgeVisible);
@@ -144,6 +148,8 @@ public class ClamshellUiPropagationTests
     public void MainForm_ShowPower_exibe_selo_clamshell_na_aba_Modos_junto_com_auto_e_segundo_plano()
     {
         using var form = new MainForm(_ => { }, (_, _) => { }, openFan: null, new Panel(), new Panel());
+        form.Show();
+        form.ShowTab(PanelTab.Modes);
         var mode = PowerService.ModeByName("Equilibrado");
 
         Assert.False(form.ClamshellBadgeVisible);
