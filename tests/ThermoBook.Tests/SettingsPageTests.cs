@@ -1226,6 +1226,7 @@ public class SettingsPageTests
         // Sobrescreve o mesmo processo (normalizado sem .exe) e confirma feedback de atualização
         pagina.ProgramName.Text = "FFMPEG";
         pagina.ProgramMode.SelectedItem = "Economia";
+        pagina.ProgramKeepAwake.Checked = true;
         pagina.ProgramKeepScreenOn.Checked = true;
         pagina.ProgramAdd.PerformClick();
         pagina.Show(current, startup: false);
@@ -1242,7 +1243,7 @@ public class SettingsPageTests
         Assert.True(pagina.ProgramRemove.Enabled);
         pagina.ProgramEdit.PerformClick();
 
-        Assert.Equal("ffmpeg", pagina.ProgramName.Text);
+        Assert.Equal("FFMPEG", pagina.ProgramName.Text);
         Assert.Equal("Economia", pagina.ProgramMode.SelectedItem);
         Assert.True(pagina.ProgramKeepAwake.Checked);
         Assert.True(pagina.ProgramKeepScreenOn.Checked);

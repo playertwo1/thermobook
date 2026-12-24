@@ -1594,8 +1594,8 @@ internal sealed class MainForm : Form
         if (state == AutoModeState.Overridden)
         {
             _autoBadge.ForeColor = Theme.TempWarm;
-            _autoBadge.Text = "Automático (substituído)";
-            _autoBadge.AccessibleName = "Automático (substituído)";
+            _autoBadge.Text = "Automático (pausado)";
+            _autoBadge.AccessibleName = "Automático (pausado)";
             string wantedPart = wantedMode is not null ? $" Sugestão atual: {wantedMode.Name}" : "";
             string reasonPart = !string.IsNullOrWhiteSpace(reason) ? $" ({reason})" : "";
             string tip = $"Modo escolhido manualmente; o modo automático está pausado até mudar o contexto ou retomar.{wantedPart}{reasonPart}.";
@@ -1606,8 +1606,8 @@ internal sealed class MainForm : Form
         }
 
         _autoBadge.ForeColor = Theme.Accent;
-        _autoBadge.Text = "Modo automático";
-        _autoBadge.AccessibleName = "Modo automático";
+        _autoBadge.Text = string.IsNullOrWhiteSpace(reason) ? "Modo automático" : $"Modo automático ({reason})";
+        _autoBadge.AccessibleName = _autoBadge.Text;
         string activeTip = string.IsNullOrWhiteSpace(reason)
             ? "O modo atual está sendo controlado pelas regras do modo automático."
             : $"Modo automático ativo: {reason}.";

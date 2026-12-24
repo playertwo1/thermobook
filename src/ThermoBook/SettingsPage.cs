@@ -762,6 +762,7 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
         ProgramKeepAwake.Checked = rule.KeepAwake;
         ProgramKeepScreenOn.Enabled = rule.KeepAwake;
         ProgramKeepScreenOn.Checked = rule.KeepAwake && rule.KeepScreenOn;
+        SetProgramStatus($"Editando regra de {rule.Process}.");
         SyncProgramButtons();
         ProgramMode.Focus();
     }

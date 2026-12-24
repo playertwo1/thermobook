@@ -14,6 +14,7 @@ internal sealed class QuickPanel : FloatingForm
     private readonly Action? _resumeAutoMode;
     private readonly Dictionary<PowerMode, Button> _modeButtons = [];
     private readonly TableLayoutPanel _modeGridPanel;
+    private Button[] _modeGrid = [];
     private Button[][] _navRows = [];
     private readonly Button _resumeAuto;
     private readonly Button _background;
@@ -299,23 +300,30 @@ internal sealed class QuickPanel : FloatingForm
             _refreshRate.TabIndex = tabIndex++;
             _full.TabIndex = tabIndex;
 
-            List<Button[]> nav = [];
-            for (int i = 0; i < modeGrid.Length; i += 3)
-            {
-                int len = Math.Min(3, modeGrid.Length - i);
-                nav.Add(modeGrid[i..(i + len)]);
-            }
-            nav.Add([_resumeAuto]);
-            nav.Add([_background, _screen, _tools]);
-            nav.Add([_refreshRate]);
-            nav.Add([_full]);
-            _navRows = [.. nav];
+            _modeGrid = modeGrid;
+            RebuildNavRows();
         }
         finally
         {
             _modeGridPanel.ResumeLayout(true);
             ResumeLayout(true);
         }
+    }
+
+    private void RebuildNavRows()
+    {
+        List<Button[]> nav = [];
+        for (int i = 0; i < _modeGrid.Length; i += 3)
+        {
+            int len = Math.Min(3, _modeGrid.Length - i);
+            nav.Add(_modeGrid[i..(i + len)]);
+        }
+        if (_autoState == AutoModeState.Overridden)
+            nav.Add([_resumeAuto]);
+        nav.Add([_background, _screen, _tools]);
+        nav.Add([_refreshRate]);
+        nav.Add([_full]);
+        _navRows = [.. nav];
     }
 
     protected override void OnDpiChanged(DpiChangedEventArgs e)
@@ -513,6 +521,9 @@ internal sealed class QuickPanel : FloatingForm
         _resumeAuto.Visible = showResume;
         if (showResume)
         {
+            _resumeAuto.Text = autoWantedMode is not null
+                ? $"Retomar automático ({autoWantedMode.Name})"
+                : "Retomar automático";
             string tip = autoWantedMode is not null
                 ? (!string.IsNullOrWhiteSpace(autoReason)
                     ? $"Retomar modo automático: aplicar {autoWantedMode.Name} ({autoReason})."
@@ -521,6 +532,11 @@ internal sealed class QuickPanel : FloatingForm
             _tip.SetToolTip(_resumeAuto, tip);
             _resumeAuto.AccessibleDescription = tip;
         }
+        else
+        {
+            _resumeAuto.Text = "Retomar automático";
+        }
+        RebuildNavRows();
         foreach (var (m, b) in _modeButtons) Theme.Highlight(b, m == current);
         _backgroundUiSync.Apply(
             BackgroundUiState.Normalize(background, backgroundUntilUtc, backgroundKeepScreenOn, backgroundAutoLease, backgroundAutoProcess),
