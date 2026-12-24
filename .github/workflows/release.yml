@@ -40,7 +40,7 @@ jobs:
       - name: Gerar o instalador
         shell: pwsh
         run: |
-          choco install innosetup --version 6.4.3 --exact -y --no-progress
+          choco install innosetup -y --no-progress
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /DMyAppVersion=$env:VERSION installer\ThermoBook.iss
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
