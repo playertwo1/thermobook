@@ -213,4 +213,88 @@ public class MonitorChartTests
         Assert.True(bottomLeft.Top >= bounds.Top + 4f);
         Assert.True(bottomLeft.Bottom <= bounds.Bottom - 4f);
     }
+
+    [Fact]
+    public void HitTestDay_busca_binaria_bate_exatamente_com_varredura_linear_em_lacunas_NaN_e_empates()
+    {
+        var plot = new RectangleF(40f, 4f, 240f, 80f);
+        var from = new DateTime(2026, 4, 17, 12, 0, 0);
+
+        IReadOnlyList<(DateTime Time, double Value)>[] segments =
+        [
+            [],
+            [
+                (from.AddMinutes(-30), 40), // clamped para plot.Left
+                (from.AddMinutes(-10), 42), // mesmo X clamped: empate deve escolher índice 0
+                (from.AddHours(2), double.NaN),
+                (from.AddHours(4), 55),
+                (from.AddHours(6), double.NaN),
+            ],
+            [
+                (from.AddHours(10), 68),
+                (from.AddHours(12), 75),
+                (from.AddHours(12), 80), // mesmo timestamp: empate deve escolher o primeiro (75)
+                (from.AddHours(18), double.NaN),
+                (from.AddHours(22), 91),
+                (from.AddHours(25), 95), // clamped para plot.Right
+            ],
+        ];
+
+        MainForm.HoverSample? LinearHitTest(float mx, float my)
+        {
+            if (mx < plot.Left || mx > plot.Right || my < plot.Top || my > plot.Bottom) return null;
+            int flat = 0, bestIdx = -1;
+            float bestDist = float.PositiveInfinity, bestX = 0;
+            double bestVal = 0;
+            DateTime bestTime = default;
+            foreach (var seg in segments)
+            {
+                for (int i = 0; i < seg.Count; i++, flat++)
+                {
+                    var p = seg[i];
+                    if (!double.IsFinite(p.Value)) continue;
+                    float x = plot.Left + (float)(Math.Clamp((p.Time - from).TotalMinutes / (24 * 60.0), 0, 1) * plot.Width);
+                    float dist = Math.Abs(x - mx);
+                    if (dist < bestDist)
+                    {
+                        bestDist = dist;
+                        bestIdx = flat;
+                        bestX = x;
+                        bestVal = p.Value;
+                        bestTime = p.Time;
+                    }
+                }
+            }
+            return bestIdx < 0 ? null : new MainForm.HoverSample(bestIdx, bestX, MainForm.ValueToPlotY(bestVal, 30, 100, plot), bestVal, bestTime, true);
+        }
+
+        // Testa 49 posições X cobrindo bordas, lacunas, pontos NaN e empates exatos
+        for (int step = 0; step <= 48; step++)
+        {
+            float mx = plot.Left + plot.Width * (step / 48f);
+            var expected = LinearHitTest(mx, plot.Top + 20f);
+            var actual = MainForm.HitTestDay(segments, from, plot, 30, 100, mx, plot.Top + 20f);
+            Assert.Equal(expected, actual);
+        }
+    }
+
+    [Fact]
+    public void MainForm_Push_oculto_adia_atualizacao_de_StatsText_ate_RefreshMonitor()
+    {
+        using var form = new MainForm(_ => { }, (_, _) => { }, openFan: null, new System.Windows.Forms.Panel(), new System.Windows.Forms.Panel(), _ => []);
+        var snap1 = new Snapshot(25, 2.5, 60, 10, 8, 2, 1_000_000, 8_000_000_000, 16_000_000_000, 10, 0, 0, 100_000_000_000, [55]);
+        var snap2 = new Snapshot(40, 3.0, 80, 20, 15, 5, 1_000_000, 8_000_000_000, 16_000_000_000, 10, 0, 0, 100_000_000_000, [72]);
+
+        // Formulário oculto: Push grava histórico numérico mas não atualiza StatsText
+        form.Push(snap1);
+        form.Push(snap2);
+        Assert.Equal(2, form.TempHistoryCount);
+        Assert.Equal("", form.TempStatsText);
+
+        // Ao exibir a aba Monitor, RefreshMonitor renderiza e atualiza StatsText
+        form.Show();
+        form.ShowTab(PanelTab.Monitor);
+        form.RefreshMonitor();
+        Assert.Equal("Mín 55 °C · Máx 72 °C", form.TempStatsText);
+    }
 }

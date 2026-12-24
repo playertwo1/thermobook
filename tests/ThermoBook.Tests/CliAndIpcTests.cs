@@ -1,5 +1,7 @@
 extern alias Cli;
 
+using System.IO.Pipes;
+using System.Text;
 using ThermoBook.Services;
 using CliProgram = Cli::ThermoBook.Cli.Program;
 
@@ -136,5 +138,166 @@ public sealed class CliAndIpcTests
 
         Assert.Equal(IpcExitCodes.Timeout, code);
         Assert.Contains("Tempo esgotado", stderr.ToString(), StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task NamedPipe_servidor_encerra_cliente_travado_sem_quebra_de_linha_por_timeout()
+    {
+        string pipeName = $"ThermoBook.Test.Stalled.{Guid.NewGuid():N}";
+        using var server = new IpcCommandServer(
+            (_, _) => Task.FromResult(new IpcResponse(true, IpcExitCodes.Ok, "OK")),
+            pipeName,
+            readTimeoutMs: 200);
+
+        using (var stalledClient = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly))
+        {
+            await stalledClient.ConnectAsync(3000);
+            byte[] partial = Encoding.UTF8.GetBytes("{\"command\":\"status\"");
+            await stalledClient.WriteAsync(partial);
+            await stalledClient.FlushAsync();
+
+            using var reader = new StreamReader(stalledClient, Encoding.UTF8, detectEncodingFromByteOrderMarks: false, bufferSize: 1024, leaveOpen: true);
+            using var readCts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+            string? line = await reader.ReadLineAsync(readCts.Token);
+
+            Assert.NotNull(line);
+            IpcResponse? response = IpcProtocol.DeserializeResponse(line);
+            Assert.NotNull(response);
+            Assert.False(response.Ok);
+            Assert.Equal(IpcExitCodes.Timeout, response.ExitCode);
+        }
+
+        // O servidor deve continuar saudável para atender requisições seguintes.
+        using var stdout = new StringWriter();
+        using var stderr = new StringWriter();
+        int code = await CliProgram.RunAsync(["status"], stdout, stderr, pipeName, connectTimeoutMs: 3000, commandTimeoutMs: 3000);
+
+        Assert.Equal(IpcExitCodes.Ok, code);
+        Assert.Equal("OK", stdout.ToString().Trim());
+    }
+
+    [Fact]
+    public async Task NamedPipe_servidor_rejeita_requisicao_acima_do_limite_de_bytes()
+    {
+        string pipeName = $"ThermoBook.Test.Oversized.{Guid.NewGuid():N}";
+        bool handlerInvoked = false;
+        using var server = new IpcCommandServer(
+            (_, _) =>
+            {
+                handlerInvoked = true;
+                return Task.FromResult(new IpcResponse(true, IpcExitCodes.Ok, "OK"));
+            },
+            pipeName,
+            readTimeoutMs: 2000,
+            maxRequestBytes: 128);
+
+        using var client = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+        await client.ConnectAsync(3000);
+
+        string oversizedJson = IpcProtocol.SerializeRequest(new IpcRequest("mode.set", Mode: new string('A', 256))) + "\n";
+        byte[] payload = Encoding.UTF8.GetBytes(oversizedJson);
+        try
+        {
+            await client.WriteAsync(payload);
+            await client.FlushAsync();
+        }
+        catch (IOException)
+        {
+            // O servidor pode encerrar a leitura e fechar o pipe assim que detecta o excesso de bytes,
+            // deixando a resposta de erro no buffer de saída do pipe para leitura abaixo.
+        }
+
+        using var reader = new StreamReader(client, Encoding.UTF8, detectEncodingFromByteOrderMarks: false, bufferSize: 1024, leaveOpen: true);
+        using var readCts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+        string? line = await reader.ReadLineAsync(readCts.Token);
+
+        Assert.NotNull(line);
+        IpcResponse? response = IpcProtocol.DeserializeResponse(line);
+        Assert.NotNull(response);
+        Assert.False(response.Ok);
+        Assert.Equal(IpcExitCodes.InvalidArguments, response.ExitCode);
+        Assert.False(handlerInvoked);
+    }
+
+    [Fact]
+    public async Task NamedPipe_servidor_decodifica_utf8_multibyte_fragmentado_com_crlf()
+    {
+        string pipeName = $"ThermoBook.Test.Utf8Split.{Guid.NewGuid():N}";
+        const string expectedMode = "Estudo Silencioso — ação ótima";
+        string? receivedMode = null;
+
+        using var server = new IpcCommandServer(
+            (req, _) =>
+            {
+                receivedMode = req.Mode;
+                return Task.FromResult(new IpcResponse(true, IpcExitCodes.Ok, req.Mode ?? string.Empty));
+            },
+            pipeName,
+            readTimeoutMs: 2000,
+            maxRequestBytes: 256);
+
+        using var client = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+        await client.ConnectAsync(3000);
+
+        byte[] payload = Encoding.UTF8.GetBytes(IpcProtocol.SerializeRequest(new IpcRequest("mode.set", Mode: expectedMode)) + "\r\n");
+        // Envia byte a byte para dividir sequências UTF-8 multibyte e o par \r\n entre leituras.
+        for (int i = 0; i < payload.Length; i++)
+        {
+            await client.WriteAsync(payload.AsMemory(i, 1));
+            await client.FlushAsync();
+        }
+
+        using var reader = new StreamReader(client, Encoding.UTF8, detectEncodingFromByteOrderMarks: false, bufferSize: 1024, leaveOpen: true);
+        using var readCts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+        string? line = await reader.ReadLineAsync(readCts.Token);
+
+        Assert.NotNull(line);
+        IpcResponse? response = IpcProtocol.DeserializeResponse(line);
+        Assert.NotNull(response);
+        Assert.True(response.Ok);
+        Assert.Equal(expectedMode, receivedMode);
+        Assert.Equal(expectedMode, response.Message);
+    }
+
+    [Fact]
+    public async Task NamedPipe_dispose_aguarda_handler_ativo_e_evita_ObjectDisposedException_no_ct_register()
+    {
+        string pipeName = $"ThermoBook.Test.DisposeRace.{Guid.NewGuid():N}";
+        var handlerEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Exception? registrationException = null;
+
+        var server = new IpcCommandServer(
+            async (_, ct) =>
+            {
+                handlerEntered.TrySetResult();
+                // Aguarda um breve intervalo enquanto Dispose cancela _cts e encerra _listenTask,
+                // reproduzindo o cenário em que TrayApp.HandleIpcRequestAsync chama ct.Register.
+                await Task.Delay(100);
+                try
+                {
+                    using CancellationTokenRegistration reg = ct.Register(() => { });
+                }
+                catch (Exception ex)
+                {
+                    registrationException = ex;
+                }
+                return new IpcResponse(false, IpcExitCodes.Timeout, "ThermoBook está encerrando.");
+            },
+            pipeName,
+            readTimeoutMs: 2000);
+
+        using var client = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+        await client.ConnectAsync(3000);
+
+        byte[] requestBytes = Encoding.UTF8.GetBytes(IpcProtocol.SerializeRequest(new IpcRequest("status")) + "\n");
+        await client.WriteAsync(requestBytes);
+        await client.FlushAsync();
+
+        await handlerEntered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+
+        Task disposeTask = Task.Run(() => server.Dispose());
+        await disposeTask.WaitAsync(TimeSpan.FromSeconds(3));
+
+        Assert.Null(registrationException);
     }
 }
