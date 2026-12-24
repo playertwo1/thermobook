@@ -12,19 +12,28 @@ internal sealed class IpcCommandServer : IDisposable
 {
     private readonly string _pipeName;
     private readonly Func<IpcRequest, CancellationToken, Task<IpcResponse>> _handleRequest;
+    private readonly int _readTimeoutMs;
+    private readonly int _maxRequestBytes;
     private readonly CancellationTokenSource _cts = new();
     private readonly Lock _sync = new();
-    private readonly HashSet<NamedPipeServerStream> _activeClients = [];
+    private readonly Dictionary<NamedPipeServerStream, Task> _activeClients = [];
     private readonly Task _listenTask;
     private NamedPipeServerStream? _listeningServer;
     private bool _disposed;
 
     public IpcCommandServer(
         Func<IpcRequest, CancellationToken, Task<IpcResponse>> handleRequest,
-        string pipeName = IpcProtocol.DefaultPipeName)
+        string pipeName = IpcProtocol.DefaultPipeName,
+        int readTimeoutMs = IpcProtocol.DefaultCommandTimeoutMs,
+        int maxRequestBytes = IpcProtocol.MaxRequestBytes)
     {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(readTimeoutMs);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxRequestBytes);
+
         _handleRequest = handleRequest;
         _pipeName = pipeName;
+        _readTimeoutMs = readTimeoutMs;
+        _maxRequestBytes = maxRequestBytes;
         NamedPipeServerStream? initialServer = null;
         try
         {
@@ -81,18 +90,18 @@ internal sealed class IpcCommandServer : IDisposable
                         _listeningServer = null;
                     accepted = !_disposed && !ct.IsCancellationRequested;
                     if (accepted)
-                        _activeClients.Add(server);
+                    {
+                        NamedPipeServerStream connected = server;
+                        server = null;
+                        _activeClients[connected] = Task.Run(() => HandleClientAsync(connected, ct), CancellationToken.None);
+                    }
                 }
 
                 if (!accepted)
                 {
-                    server.Dispose();
+                    server?.Dispose();
                     break;
                 }
-
-                var connected = server;
-                server = null;
-                _ = Task.Run(() => HandleClientAsync(connected, ct), CancellationToken.None);
             }
             catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException)
             {
@@ -128,6 +137,64 @@ internal sealed class IpcCommandServer : IDisposable
         catch { }
     }
 
+    private readonly record struct BoundedLineResult(string? Line, bool TooLarge);
+
+    private static async Task<BoundedLineResult> ReadBoundedLineAsync(
+        Stream stream,
+        int maxRequestBytes,
+        CancellationToken ct)
+    {
+        // Permite 1 byte extra temporariamente caso um payload no limite termine com \r\n dividido entre leituras.
+        int maxBufferBytes = maxRequestBytes == int.MaxValue ? int.MaxValue : maxRequestBytes + 1;
+        byte[] buffer = new byte[Math.Min(1024, maxBufferBytes)];
+        using var ms = new MemoryStream(Math.Min(256, maxBufferBytes));
+
+        while (true)
+        {
+            int read = await stream.ReadAsync(buffer.AsMemory(), ct).ConfigureAwait(false);
+            if (read == 0)
+            {
+                if (ms.Length == 0)
+                    return new BoundedLineResult(null, TooLarge: false);
+
+                if (ms.Length > maxRequestBytes)
+                    return new BoundedLineResult(null, TooLarge: true);
+
+                return new BoundedLineResult(Encoding.UTF8.GetString(ms.GetBuffer(), 0, (int)ms.Length), TooLarge: false);
+            }
+
+            int newlineIndex = Array.IndexOf(buffer, (byte)'\n', 0, read);
+            if (newlineIndex >= 0)
+            {
+                long totalLen = ms.Length + newlineIndex;
+                if (totalLen > maxBufferBytes)
+                    return new BoundedLineResult(null, TooLarge: true);
+
+                if (newlineIndex > 0)
+                    ms.Write(buffer, 0, newlineIndex);
+
+                int lineLen = (int)ms.Length;
+                byte[] raw = ms.GetBuffer();
+                if (lineLen > 0 && raw[lineLen - 1] == (byte)'\r')
+                    lineLen--;
+
+                if (lineLen > maxRequestBytes)
+                    return new BoundedLineResult(null, TooLarge: true);
+
+                return new BoundedLineResult(Encoding.UTF8.GetString(raw, 0, lineLen), TooLarge: false);
+            }
+
+            if (ms.Length + read > maxBufferBytes)
+                return new BoundedLineResult(null, TooLarge: true);
+
+            ms.Write(buffer, 0, read);
+
+            // Se atingiu maxRequestBytes + 1 sem '\n', só pode caber se o último byte for '\r' seguido de '\n'.
+            if (ms.Length == maxBufferBytes && ms.GetBuffer()[ms.Length - 1] != (byte)'\r')
+                return new BoundedLineResult(null, TooLarge: true);
+        }
+    }
+
     private async Task HandleClientAsync(NamedPipeServerStream stream, CancellationToken ct)
     {
         try
@@ -137,15 +204,21 @@ internal sealed class IpcCommandServer : IDisposable
                 IpcResponse response;
                 try
                 {
-                    using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: false, bufferSize: 1024, leaveOpen: true);
-                    string? line = await reader.ReadLineAsync(ct).ConfigureAwait(false);
-                    if (string.IsNullOrWhiteSpace(line))
+                    using var readCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    readCts.CancelAfter(_readTimeoutMs);
+
+                    BoundedLineResult readResult = await ReadBoundedLineAsync(stream, _maxRequestBytes, readCts.Token).ConfigureAwait(false);
+                    if (readResult.TooLarge)
+                    {
+                        response = new IpcResponse(false, IpcExitCodes.InvalidArguments, $"Requisição IPC excede o limite de {_maxRequestBytes} bytes.");
+                    }
+                    else if (string.IsNullOrWhiteSpace(readResult.Line))
                     {
                         response = new IpcResponse(false, IpcExitCodes.InvalidArguments, "Requisição IPC vazia.");
                     }
                     else
                     {
-                        var request = IpcProtocol.DeserializeRequest(line);
+                        IpcRequest? request = IpcProtocol.DeserializeRequest(readResult.Line);
                         if (request is null || string.IsNullOrWhiteSpace(request.Command))
                         {
                             response = new IpcResponse(false, IpcExitCodes.InvalidArguments, "Requisição IPC inválida.");
@@ -158,6 +231,12 @@ internal sealed class IpcCommandServer : IDisposable
                 }
                 catch (OperationCanceledException)
                 {
+                    response = ct.IsCancellationRequested
+                        ? new IpcResponse(false, IpcExitCodes.Timeout, "ThermoBook está encerrando.")
+                        : new IpcResponse(false, IpcExitCodes.Timeout, "Tempo esgotado aguardando requisição IPC.");
+                }
+                catch (Exception ex) when (ct.IsCancellationRequested && ex is ObjectDisposedException or IOException)
+                {
                     response = new IpcResponse(false, IpcExitCodes.Timeout, "ThermoBook está encerrando.");
                 }
                 catch (Exception ex)
@@ -168,11 +247,13 @@ internal sealed class IpcCommandServer : IDisposable
 
                 try
                 {
+                    using var writeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    writeCts.CancelAfter(_readTimeoutMs);
                     using var writer = new StreamWriter(stream, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false), bufferSize: 1024, leaveOpen: true)
                     {
                         AutoFlush = true,
                     };
-                    await writer.WriteLineAsync(IpcProtocol.SerializeResponse(response)).ConfigureAwait(false);
+                    await writer.WriteLineAsync(IpcProtocol.SerializeResponse(response).AsMemory(), writeCts.Token).ConfigureAwait(false);
                 }
                 catch (Exception ex)
                 {
@@ -190,7 +271,7 @@ internal sealed class IpcCommandServer : IDisposable
     public void Dispose()
     {
         NamedPipeServerStream? listener;
-        NamedPipeServerStream[] activeClients;
+        NamedPipeServerStream[] activeStreams;
         lock (_sync)
         {
             if (_disposed)
@@ -198,8 +279,7 @@ internal sealed class IpcCommandServer : IDisposable
             _disposed = true;
             listener = _listeningServer;
             _listeningServer = null;
-            activeClients = [.. _activeClients];
-            _activeClients.Clear();
+            activeStreams = [.. _activeClients.Keys];
         }
 
         try { _cts.Cancel(); }
@@ -208,17 +288,46 @@ internal sealed class IpcCommandServer : IDisposable
         try { listener?.Dispose(); }
         catch { }
 
-        foreach (var client in activeClients)
+        foreach (NamedPipeServerStream client in activeStreams)
         {
             try { client.Dispose(); }
             catch { }
         }
 
-        bool completed;
-        try { completed = _listenTask.Wait(TimeSpan.FromSeconds(5)); }
-        catch { completed = true; }
+        var shutdownBudget = TimeSpan.FromSeconds(5);
+        var elapsed = Stopwatch.StartNew();
 
-        if (completed)
+        bool listenCompleted;
+        try { listenCompleted = _listenTask.Wait(shutdownBudget); }
+        catch { listenCompleted = true; }
+
+        bool clientsCompleted = false;
+        if (listenCompleted)
+        {
+            Task[] clientTasks;
+            lock (_sync)
+                clientTasks = [.. _activeClients.Values];
+
+            if (clientTasks.Length == 0)
+            {
+                clientsCompleted = true;
+            }
+            else
+            {
+                TimeSpan remaining = shutdownBudget - elapsed.Elapsed;
+                if (remaining > TimeSpan.Zero)
+                {
+                    try { clientsCompleted = Task.WaitAll(clientTasks, remaining); }
+                    catch { clientsCompleted = clientTasks.All(t => t.IsCompleted); }
+                }
+                else
+                {
+                    clientsCompleted = clientTasks.All(t => t.IsCompleted);
+                }
+            }
+        }
+
+        if (listenCompleted && clientsCompleted)
             _cts.Dispose();
     }
 }

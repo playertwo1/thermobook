@@ -1067,8 +1067,8 @@ public class SettingsPageTests
         pagina.PerformLayout();
         pagina.ListPanel.PerformLayout();
 
-        Assert.Equal(8, pagina.WrapRows.Count); // 4 linhas de opções (alerta, tomada/bateria, programa, manter acordado) + 3 linhas de captura de atalhos + 1 linha de botões de atualização
-        Assert.Equal(10, pagina.WrapChecks.Count);
+        Assert.Equal(10, pagina.WrapRows.Count); // 5 linhas de opções (alerta, tomada/bateria, brilho, programa, manter acordado) + 3 linhas de captura de atalhos + 1 linha de botões de atualização + 1 linha de backup/restauração
+        Assert.Equal(11, pagina.WrapChecks.Count);
         int viewportW = pagina.ListPanel.ClientSize.Width;
         foreach (var row in pagina.WrapRows)
         {
@@ -1256,5 +1256,38 @@ public class SettingsPageTests
         Assert.Empty(current.Auto.Programs!);
         Assert.True(pagina.ProgramsEmptyState.Visible);
         Assert.False(pagina.Programs.Visible);
+    }
+
+    [Fact]
+    public void SettingsPage_AutoBrightness_sincroniza_controles_e_status_wmi()
+    {
+        List<Settings> salvas = [];
+        using var pagina = Pagina(salvas);
+        pagina.Show(new Settings(AutoBrightness: false, AutoBrightnessBattery: 40, AutoBrightnessAc: 80), startup: false);
+
+        Assert.False(pagina.AutoBrightness.Checked);
+        Assert.Equal(40m, pagina.AutoBrightnessBattery.Value);
+        Assert.Equal(80m, pagina.AutoBrightnessAc.Value);
+        Assert.Contains(pagina.AutoBrightness, pagina.WrapChecks);
+        Assert.Contains(pagina.WrapRows, row =>
+            row.Controls.Contains(pagina.AutoBrightnessBattery)
+            && row.Controls.Contains(pagina.AutoBrightnessAc));
+
+        pagina.AutoBrightness.Checked = true;
+        Assert.True(salvas[^1].AutoBrightness);
+
+        pagina.AutoBrightnessBattery.Value = 35;
+        Assert.Equal(35, salvas[^1].AutoBrightnessBattery);
+
+        pagina.AutoBrightnessAc.Value = 90;
+        Assert.Equal(90, salvas[^1].AutoBrightnessAc);
+
+        pagina.ShowBrightnessStatus(null);
+        Assert.Contains("não expõe controle de brilho via WMI", pagina.BrightnessStatus.Text);
+
+        pagina.ShowBrightnessStatus(new BrightnessInfo(75, [0, 50, 75, 100]));
+        Assert.Contains("75%", pagina.BrightnessStatus.Text);
+        Assert.Contains("35%", pagina.BrightnessStatus.Text);
+        Assert.Contains("90%", pagina.BrightnessStatus.Text);
     }
 }

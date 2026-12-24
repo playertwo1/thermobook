@@ -288,4 +288,223 @@ public sealed class KeepAwakeAndAutoLeaseTests
         Assert.False(TrayApp.ShouldResetDisplayLockOnActivityChange(SystemActivityMode.Idle));
         Assert.False(TrayApp.ShouldResetDisplayLockOnActivityChange(SystemActivityMode.Suspended));
     }
+
+    [Fact]
+    public void AutoLease_persiste_marcador_ao_ligar_preserva_em_troca_de_plano_e_limpa_ao_desligar()
+    {
+        var p1 = Guid.Parse("11111111-1111-1111-1111-111111111111");
+        var p2 = Guid.Parse("22222222-2222-2222-2222-222222222222");
+        var sys = new FakePowerSystem(
+            (p1, PowerService.LidAction, 1, 2),
+            (p1, PowerService.StandbyIdle, 900, 300),
+            (p1, PowerService.HibernateIdle, 3600, 1800),
+            (p2, PowerService.LidAction, 3, 2),
+            (p2, PowerService.StandbyIdle, 600, 120),
+            (p2, PowerService.HibernateIdle, 1800, 900));
+
+        var s = BackgroundMode.Enable(new Settings(), p1, sys.Read, sys.Write, sys.Save, duration: null, isAutoLease: true);
+        Assert.True(BackgroundMode.IsOn(s));
+        Assert.True(BackgroundMode.IsAutoLease(s));
+        Assert.True(s.BackgroundIsAutoLease);
+        Assert.Null(s.BackgroundUntilUtc);
+        Assert.Equal((0u, 0u), sys.Values[(p1, PowerService.LidAction)]);
+        Assert.Equal((0u, 0u), sys.Values[(p1, PowerService.StandbyIdle)]);
+
+        // Reaplicar em outro plano de energia preserva o marcador BackgroundIsAutoLease
+        s = BackgroundMode.EnableUntil(s, p2, sys.Read, sys.Write, sys.Save, s.BackgroundUntilUtc, isAutoLease: s.BackgroundIsAutoLease);
+        Assert.True(BackgroundMode.IsAutoLease(s));
+        Assert.True(s.BackgroundIsAutoLease);
+        Assert.Equal(2, s.BackgroundPlans!.Count);
+        Assert.Equal((0u, 0u), sys.Values[(p2, PowerService.LidAction)]);
+
+        // Desligar restaura todos os planos e limpa BackgroundIsAutoLease
+        s = BackgroundMode.Disable(s, sys.Write, sys.Save);
+        Assert.False(BackgroundMode.IsOn(s));
+        Assert.False(BackgroundMode.IsAutoLease(s));
+        Assert.False(s.BackgroundIsAutoLease);
+        Assert.Null(s.BackgroundPlans);
+        Assert.Equal((1u, 2u), sys.Values[(p1, PowerService.LidAction)]);
+        Assert.Equal((900u, 300u), sys.Values[(p1, PowerService.StandbyIdle)]);
+        Assert.Equal((3600u, 1800u), sys.Values[(p1, PowerService.HibernateIdle)]);
+        Assert.Equal((3u, 2u), sys.Values[(p2, PowerService.LidAction)]);
+        Assert.Equal((600u, 120u), sys.Values[(p2, PowerService.StandbyIdle)]);
+        Assert.Equal((1800u, 900u), sys.Values[(p2, PowerService.HibernateIdle)]);
+    }
+
+    [Fact]
+    public void AutoLease_tomada_manual_indefinida_limpa_marcador_sem_sobrescrever_snapshot()
+    {
+        var p1 = Guid.Parse("11111111-1111-1111-1111-111111111111");
+        var sys = new FakePowerSystem(
+            (p1, PowerService.LidAction, 1, 2),
+            (p1, PowerService.StandbyIdle, 900, 300),
+            (p1, PowerService.HibernateIdle, 3600, 1800));
+
+        var auto = BackgroundMode.Enable(new Settings(), p1, sys.Read, sys.Write, sys.Save, duration: null, isAutoLease: true);
+        Assert.True(BackgroundMode.IsAutoLease(auto));
+        Assert.Single(sys.Saves);
+
+        // Usuário assume manualmente em modo indefinido (isAutoLease: false, duration: null)
+        var manual = BackgroundMode.Enable(auto, p1, sys.Read, sys.Write, sys.Save, duration: null);
+        Assert.True(BackgroundMode.IsOn(manual));
+        Assert.False(BackgroundMode.IsAutoLease(manual));
+        Assert.False(manual.BackgroundIsAutoLease);
+        Assert.Null(manual.BackgroundUntilUtc);
+        Assert.Equal(2, sys.Saves.Count);
+        Assert.False(sys.Saves[1].BackgroundIsAutoLease);
+        Assert.Equal(new PairValue(1, 2), manual.BackgroundPlans![p1.ToString()]["lid"]);
+
+        // Desligar continua restaurando os valores originais anteriores ao auto-lease
+        var off = BackgroundMode.Disable(manual, sys.Write, sys.Save);
+        Assert.False(BackgroundMode.IsOn(off));
+        Assert.Equal((1u, 2u), sys.Values[(p1, PowerService.LidAction)]);
+        Assert.Equal((900u, 300u), sys.Values[(p1, PowerService.StandbyIdle)]);
+        Assert.Equal((3600u, 1800u), sys.Values[(p1, PowerService.HibernateIdle)]);
+    }
+
+    [Fact]
+    public void Settings_json_legado_com_BackgroundPlans_desserializa_como_sessao_manual()
+    {
+        const string legacyActiveJson = """
+        {
+          "BackgroundPlans": {
+            "11111111-1111-1111-1111-111111111111": {
+              "lid": { "Ac": 1, "Dc": 2 },
+              "standby": { "Ac": 900, "Dc": 300 },
+              "hibernate": { "Ac": 3600, "Dc": 1800 }
+            }
+          }
+        }
+        """;
+
+        var loaded = JsonSerializer.Deserialize<Settings>(legacyActiveJson);
+        Assert.NotNull(loaded);
+        Assert.True(BackgroundMode.IsOn(loaded));
+        Assert.False(loaded.BackgroundIsAutoLease);
+        Assert.False(BackgroundMode.IsAutoLease(loaded));
+
+        // IsAutoLease também deve ser falso se BackgroundPlans for nulo mesmo com a flag true
+        var orphanFlag = new Settings(BackgroundPlans: null, BackgroundIsAutoLease: true);
+        Assert.False(BackgroundMode.IsOn(orphanFlag));
+        Assert.False(BackgroundMode.IsAutoLease(orphanFlag));
+    }
+
+    [Fact]
+    public void Recuperacao_apos_queda_limpa_autoLease_e_preserva_sessao_manual()
+    {
+        var p1 = Guid.Parse("11111111-1111-1111-1111-111111111111");
+        var tempDir = Path.Combine(Path.GetTempPath(), $"thermobook-autolease-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var store = new SettingsStore(Path.Combine(tempDir, "settings.json"));
+            var sys = new FakePowerSystem(
+                (p1, PowerService.LidAction, 1, 2),
+                (p1, PowerService.StandbyIdle, 900, 300),
+                (p1, PowerService.HibernateIdle, 3600, 1800));
+
+            // 1) Auto-lease gravado em disco e encerramento inesperado (sem Disable na saída)
+            BackgroundMode.Enable(new Settings(), p1, sys.Read, sys.Write, store.Save, duration: null, isAutoLease: true);
+            var reloadedAuto = store.Load();
+            Assert.True(BackgroundMode.IsAutoLease(reloadedAuto));
+
+            // Recuperação na inicialização desliga o auto-lease obsoleto
+            var afterRecovery = BackgroundMode.IsAutoLease(reloadedAuto)
+                ? BackgroundMode.Disable(reloadedAuto, sys.Write, store.Save)
+                : reloadedAuto;
+            Assert.False(BackgroundMode.IsOn(afterRecovery));
+            Assert.False(afterRecovery.BackgroundIsAutoLease);
+            Assert.Equal((1u, 2u), sys.Values[(p1, PowerService.LidAction)]);
+            Assert.Equal((900u, 300u), sys.Values[(p1, PowerService.StandbyIdle)]);
+
+            // Novo coordenador após reinício consegue readquirir imediatamente se o processo ainda estiver aberto
+            var freshCoord = new BackgroundLeaseCoordinator();
+            var reacquire = freshCoord.Reconcile(BackgroundMode.IsOn(afterRecovery), new KeepAwakeDecision(true, false, "ffmpeg"));
+            Assert.Equal(BackgroundLeaseAction.ActivateAutoLease, reacquire);
+
+            // 2) Sessão manual gravada em disco sobrevive ao reinício
+            BackgroundMode.Enable(afterRecovery, p1, sys.Read, sys.Write, store.Save, duration: null, isAutoLease: false);
+            var reloadedManual = store.Load();
+            Assert.True(BackgroundMode.IsOn(reloadedManual));
+            Assert.False(BackgroundMode.IsAutoLease(reloadedManual));
+
+            var reappliedManual = BackgroundMode.EnableUntil(reloadedManual, p1, sys.Read, sys.Write, store.Save, reloadedManual.BackgroundUntilUtc, isAutoLease: reloadedManual.BackgroundIsAutoLease);
+            Assert.True(BackgroundMode.IsOn(reappliedManual));
+            Assert.False(reappliedManual.BackgroundIsAutoLease);
+            Assert.Equal((0u, 0u), sys.Values[(p1, PowerService.LidAction)]);
+
+            // Coordenador novo preserva a sessão manual sem liberar quando não há processo
+            var coordAfterManualRestart = new BackgroundLeaseCoordinator();
+            Assert.Equal(BackgroundLeaseAction.None, coordAfterManualRestart.Reconcile(BackgroundMode.IsOn(reappliedManual), default));
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+                Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void Saida_com_autoLease_antes_de_clamshell_restaura_tampa_ac_corretamente()
+    {
+        var p1 = Guid.Parse("11111111-1111-1111-1111-111111111111");
+        var sys = new FakePowerSystem(
+            (p1, PowerService.LidAction, 1, 2),
+            (p1, PowerService.StandbyIdle, 900, 300),
+            (p1, PowerService.HibernateIdle, 3600, 1800));
+
+        // Clamshell ativa primeiro (salva AC=1, grava AC=0), depois auto-lease ativa no mesmo plano
+        var clamshellOn = ClamshellMode.Activate(new Settings(AutoClamshell: true), p1, sys.ReadAc, sys.WriteAc, sys.Save);
+        var bothOn = BackgroundMode.Enable(clamshellOn.Settings, p1, sys.Read, sys.Write, sys.Save, duration: null, isAutoLease: true);
+        Assert.True(ClamshellMode.IsActive(bothOn));
+        Assert.True(BackgroundMode.IsAutoLease(bothOn));
+        Assert.Equal((0u, 0u), sys.Values[(p1, PowerService.LidAction)]);
+
+        // Na saída: RestoreAutoLeaseOnExit roda antes de RestoreClamshellOnExit
+        var afterAutoDisable = BackgroundMode.Disable(bothOn, sys.Write, sys.Save);
+        Assert.False(BackgroundMode.IsOn(afterAutoDisable));
+        Assert.False(afterAutoDisable.BackgroundIsAutoLease);
+        Assert.True(ClamshellMode.IsActive(afterAutoDisable));
+        Assert.Equal((0u, 2u), sys.Values[(p1, PowerService.LidAction)]); // AC preservado em 0 até o clamshell restaurar
+
+        var afterClamshellExit = ClamshellMode.Deactivate(afterAutoDisable, sys.WriteAc, sys.Save);
+        Assert.False(ClamshellMode.IsActive(afterClamshellExit.Settings));
+        Assert.Equal((1u, 2u), sys.Values[(p1, PowerService.LidAction)]);
+        Assert.Equal((900u, 300u), sys.Values[(p1, PowerService.StandbyIdle)]);
+        Assert.Equal((3600u, 1800u), sys.Values[(p1, PowerService.HibernateIdle)]);
+    }
+
+    private sealed class FakePowerSystem
+    {
+        public readonly Dictionary<(Guid Plan, Guid Setting), (uint Ac, uint Dc)> Values = new();
+        public readonly List<Settings> Saves = new();
+
+        public FakePowerSystem(params (Guid Plan, Guid Setting, uint Ac, uint Dc)[] initial)
+        {
+            foreach (var (plan, setting, ac, dc) in initial)
+                Values[(plan, setting)] = (ac, dc);
+        }
+
+        public (uint Ac, uint Dc)? Read(Guid plan, Guid sub, Guid setting) =>
+            Values.TryGetValue((plan, setting), out var v) ? v : null;
+
+        public bool Write(Guid plan, Guid sub, Guid setting, uint ac, uint dc)
+        {
+            if (!Values.ContainsKey((plan, setting))) return false;
+            Values[(plan, setting)] = (ac, dc);
+            return true;
+        }
+
+        public uint? ReadAc(Guid plan, Guid sub, Guid setting) =>
+            Values.TryGetValue((plan, setting), out var v) ? v.Ac : null;
+
+        public bool WriteAc(Guid plan, Guid sub, Guid setting, uint ac)
+        {
+            if (!Values.TryGetValue((plan, setting), out var v)) return false;
+            Values[(plan, setting)] = (ac, v.Dc);
+            return true;
+        }
+
+        public void Save(Settings s) => Saves.Add(s);
+    }
 }

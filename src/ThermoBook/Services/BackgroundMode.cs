@@ -57,6 +57,8 @@ internal static class BackgroundMode
 
     public static bool IsOn(Settings s) => s.BackgroundPlans is { Count: > 0 };
 
+    public static bool IsAutoLease(Settings s) => IsOn(s) && s.BackgroundIsAutoLease;
+
     public static bool IsExpired(Settings s, DateTime? nowUtc = null) =>
         IsOn(s) && s.BackgroundUntilUtc is { } until && ToUtc(nowUtc ?? DateTime.UtcNow) >= ToUtc(until);
 

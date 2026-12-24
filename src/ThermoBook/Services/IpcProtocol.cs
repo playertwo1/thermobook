@@ -68,6 +68,7 @@ internal static class IpcProtocol
     public const string DefaultPipeName = "ThermoBook.Ipc";
     public const int DefaultConnectTimeoutMs = 1500;
     public const int DefaultCommandTimeoutMs = 5000;
+    public const int MaxRequestBytes = 16 * 1024;
 
     internal static readonly JsonSerializerOptions JsonOptions = new()
     {

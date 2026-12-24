@@ -70,6 +70,9 @@ internal sealed class AutoMode
     private RefreshRateTarget? _lastRefreshRate;
     private string? _lastRefreshRateTopology;
     private bool _refreshRateActive;
+    private int? _lastBrightness;
+    private bool _lastBrightnessOnAc;
+    private bool _brightnessActive;
 
     /// <summary>O modo que as regras querem desde a última <see cref="Decide"/>; null se desligado ou sem regra.</summary>
     public PowerMode? Wanted => _active ? _last : null;
@@ -79,6 +82,9 @@ internal sealed class AutoMode
 
     /// <summary>O alvo de taxa de atualização desde a última <see cref="DecideRefreshRate"/>; null se desligado.</summary>
     public RefreshRateTarget? WantedRefreshRate => _refreshRateActive ? _lastRefreshRate : null;
+
+    /// <summary>O brilho alvo (0..100%) desde a última <see cref="DecideBrightness"/>; null se desligado.</summary>
+    public int? WantedBrightness => _brightnessActive ? _lastBrightness : null;
 
     /// <summary>Deriva o estado visível do modo automático a partir da configuração, do modo atual e do alvo desejado.</summary>
     public static AutoModeState ResolveState(bool enabled, PowerMode? currentMode, PowerMode? wantedMode)
@@ -106,6 +112,36 @@ internal sealed class AutoMode
         _refreshRateActive = false;
         _lastRefreshRateTopology = null;
         return hadWanted;
+    }
+
+    /// <summary>Desativa o estado interno de brilho automático; ao religar, aplica de novo. Devolve true se <see cref="WantedBrightness"/> estava definido.</summary>
+    public bool ResetBrightness()
+    {
+        bool hadWanted = WantedBrightness is not null;
+        _brightnessActive = false;
+        _lastBrightness = null;
+        return hadWanted;
+    }
+
+    /// <summary>Brilho alvo (0..100%) para a fonte de energia atual.</summary>
+    public static int BrightnessForPower(bool onAc, int batteryPercent, int acPercent) =>
+        DisplayService.ClampBrightness(onAc ? acPercent : batteryPercent);
+
+    /// <returns>O brilho alvo (0..100%) a aplicar agora, ou null se desligado ou sem mudança na fonte de energia nem no alvo ativo.</returns>
+    public int? DecideBrightness(bool enabled, bool onAc, int batteryPercent, int acPercent)
+    {
+        if (!enabled)
+        {
+            _brightnessActive = false; // ao religar, aplica de novo o alvo da fonte de energia atual
+            _lastBrightness = null;
+            return null;
+        }
+        int target = BrightnessForPower(onAc, batteryPercent, acPercent);
+        bool changed = !_brightnessActive || onAc != _lastBrightnessOnAc || target != _lastBrightness;
+        _brightnessActive = true;
+        _lastBrightnessOnAc = onAc;
+        _lastBrightness = target;
+        return changed ? target : null;
     }
 
     /// <summary>Alvo de taxa de atualização para a fonte de energia atual: máxima na tomada, baixa (60 Hz) na bateria.</summary>

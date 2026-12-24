@@ -99,7 +99,7 @@ internal sealed class TrayApp : ApplicationContext
     private TempAlert _alert;
     private readonly MainForm _panel;
     private readonly SettingsPage _settingsPage;
-    private readonly ToolStripMenuItem _pillItem, _startupItem, _autoCoolItem, _autoModeItem, _autoRefreshRateItem, _autoClamshellItem, _displayOffItem, _quickPanelItem;
+    private readonly ToolStripMenuItem _pillItem, _startupItem, _autoCoolItem, _autoModeItem, _autoRefreshRateItem, _autoBrightnessItem, _autoClamshellItem, _displayOffItem, _quickPanelItem;
     private readonly ToolStripMenuItem _customProfilesMenu, _resumeAutoModeItem, _automationMenu, _preferencesMenu;
     private readonly RegisteredWaitHandle _openPanelWait;
     private readonly NotifyIcon _tray;
@@ -124,6 +124,9 @@ internal sealed class TrayApp : ApplicationContext
     private readonly System.Windows.Forms.Timer _timer = new() { Interval = SensorService.ActivePollIntervalMs };
     private readonly DisplaySyncDebouncer _displaySyncDebouncer;
     private readonly DisplayStateCache _displayCache = new();
+    private readonly object _brightnessWorkLock = new();
+    private Task _brightnessWorkTask = Task.CompletedTask;
+    private long _brightnessGeneration;
     private Icon _icon;
     private double? _shownTemp;
     private bool _shownLidProtection;
@@ -183,7 +186,9 @@ internal sealed class TrayApp : ApplicationContext
             StartInstallUpdate,
             () => StartUpdateCheck(manual: true, supersede: true),
             applyHotkey: (action, edit) => ChangeSettings(edit, action),
-            onHotkeyCaptureChanged: OnHotkeyCaptureChanged);
+            onHotkeyCaptureChanged: OnHotkeyCaptureChanged,
+            exportSettings: ExportSettingsToFile,
+            importSettings: ImportSettingsFromFile);
         _updateState = InitialUpdateState(_settings, DateTime.Now, Application.ProductVersion);
         _panel = new MainForm(
             m => ApplyMode(m),
@@ -269,6 +274,12 @@ internal sealed class TrayApp : ApplicationContext
             ToolTipText = "Usa 60 Hz na bateria e a taxa máxima na tomada. Trocar à mão no painel rápido vale até a energia mudar.",
         };
         _autoRefreshRateItem.Click += (_, _) => ChangeSettings(s => s with { AutoRefreshRate = _autoRefreshRateItem.Checked });
+        _autoBrightnessItem = new ToolStripMenuItem("Brilho automático da tela")
+        {
+            CheckOnClick = true,
+            ToolTipText = "Ajusta o brilho do painel interno automaticamente na bateria e na tomada (valores em Configurações).",
+        };
+        _autoBrightnessItem.Click += (_, _) => ChangeSettings(s => s with { AutoBrightness = _autoBrightnessItem.Checked });
         _autoClamshellItem = new ToolStripMenuItem("Tampa fechada automática")
         {
             CheckOnClick = true,
@@ -277,10 +288,10 @@ internal sealed class TrayApp : ApplicationContext
         _autoClamshellItem.Click += (_, _) => ChangeSettings(s => s with { AutoClamshell = _autoClamshellItem.Checked });
         _automationMenu = new ToolStripMenuItem("Automação")
         {
-            ToolTipText = "Controles automáticos de modo, temperatura, taxa da tela e tampa fechada.",
+            ToolTipText = "Controles automáticos de modo, temperatura, taxa da tela, brilho e tampa fechada.",
         };
         StyleSubMenu(_automationMenu);
-        _automationMenu.DropDownItems.AddRange([_autoModeItem, _autoCoolItem, _autoRefreshRateItem, _autoClamshellItem]);
+        _automationMenu.DropDownItems.AddRange([_autoModeItem, _autoCoolItem, _autoRefreshRateItem, _autoBrightnessItem, _autoClamshellItem]);
         _menu.Items.Add(_automationMenu);
 
         _quickPanelItem = new ToolStripMenuItem("Painel rápido", null, (_, _) => ToggleQuickPanel()) { ToolTipText = QuickPanelMenuTip };
@@ -522,6 +533,8 @@ internal sealed class TrayApp : ApplicationContext
 
         if (current == SystemActivityMode.Active)
         {
+            if (previous == SystemActivityMode.Suspended)
+                _auto.ResetBrightness();
             if (ShouldResetDisplayLockOnActivityChange(current))
                 _displayLockSuspendedForTurnOff = false;
             _displaySyncDebouncer.Cancel();
@@ -1037,6 +1050,8 @@ internal sealed class TrayApp : ApplicationContext
             {
                 if (committed.AlertCelsius != previous.AlertCelsius || committed.AlertSeconds != previous.AlertSeconds)
                     _alert = new TempAlert(committed.AlertCelsius, TimeSpan.FromSeconds(committed.AlertSeconds));
+                if (!CustomProfilesEqual(previous.CustomProfiles, committed.CustomProfiles) || !Equals(previous.Auto, committed.Auto))
+                    _auto.Reset();
                 if (invalidateUpdate)
                     InvalidateUpdateCheck();
                 _update = nextUpdate;
@@ -1054,12 +1069,110 @@ internal sealed class TrayApp : ApplicationContext
                     if (ActivityMode == SystemActivityMode.Active) SyncDisplayState();
                     else if (!committed.AutoRefreshRate) _auto.ResetRefreshRate();
                 }
+                if (committed.AutoBrightness != previous.AutoBrightness
+                    || committed.AutoBrightnessBattery != previous.AutoBrightnessBattery
+                    || committed.AutoBrightnessAc != previous.AutoBrightnessAc)
+                {
+                    if (!committed.AutoBrightness)
+                        _auto.ResetBrightness();
+                    else if (ActivityMode == SystemActivityMode.Active)
+                        RunAutoBrightness();
+                }
                 if (committed.AutoClamshell != previous.AutoClamshell)
                     EvaluateClamshell(notifyOsd: true, reportError: true);
                 if (triggerUpdateCheck) StartUpdateCheck(manual: false, supersede: true);
             },
-            syncViews: SyncSettingsViews,
+            syncViews: () =>
+            {
+                if (!CustomProfilesEqual(previous.CustomProfiles, _settings.CustomProfiles))
+                    SyncCustomProfiles();
+                SyncSettingsViews();
+            },
             retryHotkey: retryHotkey);
+    }
+
+    private static bool CustomProfilesEqual(List<CustomPowerProfile>? a, List<CustomPowerProfile>? b)
+    {
+        if (ReferenceEquals(a, b)) return true;
+        int countA = a?.Count ?? 0;
+        int countB = b?.Count ?? 0;
+        if (countA != countB) return false;
+        for (int i = 0; i < countA; i++)
+        {
+            if (a![i] != b![i]) return false;
+        }
+        return true;
+    }
+
+    /// <summary>Exporta as configurações portáveis atuais para um arquivo JSON escolhido pelo usuário.</summary>
+    private SettingsBackupResult ExportSettingsToFile(string path)
+    {
+        try
+        {
+            SettingsStore.ExportPortable(path, _settings, Application.ProductVersion);
+            return new SettingsBackupResult(true, $"Configurações exportadas para {Path.GetFileName(path)}.");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return new SettingsBackupResult(false, $"Não consegui exportar as configurações: {ex.Message}");
+        }
+    }
+
+    /// <summary>Importa um arquivo JSON de backup portável e aplica todas as configurações válidas via <see cref="ChangeSettings"/>.</summary>
+    private SettingsImportResult ImportSettingsFromFile(string path) =>
+        ImportSettingsCore(
+            path,
+            () => _settings,
+            edit =>
+            {
+                bool saved = false;
+                string? error = ChangeSettings(s =>
+                {
+                    var next = edit(s);
+                    saved = true;
+                    return next;
+                });
+                // Detecta se a gravação falhou: ChangeSettingsCore inclui a mensagem fixa de erro de gravação.
+                bool saveFailed = error is not null && error.Contains("Não consegui salvar as configurações.", StringComparison.Ordinal);
+                return (saved && !saveFailed, error);
+            });
+
+    /// <summary>Núcleo testável de importação de backup: valida, aplica via <see cref="ChangeSettingsCore"/> e coleta eventuais conflitos de atalho.</summary>
+    internal static SettingsImportResult ImportSettingsCore(
+        string path,
+        Func<Settings> getCurrent,
+        Func<Func<Settings, Settings>, (bool Committed, string? Error)> applyChange)
+    {
+        var previous = getCurrent();
+        if (!SettingsStore.TryImportPortableFile(path, previous, out var merged, out var parseError))
+            return new SettingsImportResult(false, parseError ?? "Não foi possível importar o arquivo selecionado.");
+
+        var (committed, changeError) = applyChange(_ => merged);
+        if (!committed)
+            return new SettingsImportResult(false, changeError ?? "Não consegui salvar as configurações importadas.");
+
+        if (string.IsNullOrWhiteSpace(changeError))
+            return new SettingsImportResult(true, "Configurações importadas com sucesso.");
+
+        var current = getCurrent();
+        var hotkeyWarnings = new Dictionary<HotkeyAction, string>();
+        foreach (var slot in HotkeySlots)
+        {
+            string requested = slot.Get(merged) ?? "";
+            string actual = slot.Get(current) ?? "";
+            if (!string.IsNullOrWhiteSpace(requested) && !HotkeyService.SameBinding(requested, actual))
+            {
+                hotkeyWarnings[slot.Action] = string.IsNullOrWhiteSpace(actual)
+                    ? $"Não consegui registrar {requested} (já em uso ou inválido). O atalho ficou desativado."
+                    : $"Não consegui registrar {requested} (já em uso ou inválido). Ficou o atalho anterior.";
+            }
+        }
+
+        return new SettingsImportResult(
+            Success: true,
+            Message: $"Configurações importadas com aviso nos atalhos: {changeError}",
+            IsWarning: true,
+            HotkeyWarnings: hotkeyWarnings.Count > 0 ? hotkeyWarnings : null);
     }
 
     private void OnHotkeyCaptureChanged(bool capturing)
@@ -1196,6 +1309,8 @@ internal sealed class TrayApp : ApplicationContext
         _autoCoolItem.Checked = _settings.AutoCool;
         _autoModeItem.Checked = _settings.Auto is { Enabled: true };
         _autoRefreshRateItem.Checked = _settings.AutoRefreshRate;
+        _autoBrightnessItem.Checked = _settings.AutoBrightness;
+        _autoBrightnessItem.Text = $"Brilho automático ({DisplayService.ClampBrightness(_settings.AutoBrightnessBattery)}% / {DisplayService.ClampBrightness(_settings.AutoBrightnessAc)}%)";
         _autoClamshellItem.Checked = _settings.AutoClamshell;
         UpdateClamshellMenuText();
         if (_updateItem is not null) ShowUpdate(); // ligar/desligar a procura esconde ou mostra o aviso na hora
@@ -1783,6 +1898,7 @@ internal sealed class TrayApp : ApplicationContext
 
         RunAutoKeepAwake();
         RunAutoRefreshRate();
+        RunAutoBrightness();
     }
 
     private void RunAutoKeepAwake()
@@ -1952,6 +2068,7 @@ internal sealed class TrayApp : ApplicationContext
     {
         if (IsExiting || _panel.IsDisposed || !_panel.IsSettingsVisible) return;
         UpdateClamshellViews();
+        RefreshBrightnessStatusAsync();
     }
 
     /// <summary>Evento do Windows disparado fora da thread da interface ao conectar/desconectar monitores ou mudar resolução/taxa.</summary>
@@ -1995,7 +2112,8 @@ internal sealed class TrayApp : ApplicationContext
         setRefreshRate: DisplayService.SetRefreshRate,
         updateViews: ApplyDisplayViews,
         onError: ShowError,
-        onTopologyObserved: _displayCache.ObserveTopology);
+        onTopologyObserved: _displayCache.ObserveTopology,
+        syncBrightness: RunAutoBrightness);
 
     /// <summary>
     /// Núcleo testável da sincronização de tela: lê o monitor principal, reavalia <see cref="AutoMode.DecideRefreshRate"/>
@@ -2010,9 +2128,12 @@ internal sealed class TrayApp : ApplicationContext
         Func<int, RefreshRateChangeResult> setRefreshRate,
         Action<RefreshRateInfo?, bool> updateViews,
         Action<string>? onError = null,
-        Action<string?>? onTopologyObserved = null)
+        Action<string?>? onTopologyObserved = null,
+        Action? syncBrightness = null)
     {
         if (!canRun) return;
+
+        syncBrightness?.Invoke();
 
         var info = queryPrimary();
         if (info is null)
@@ -2088,6 +2209,110 @@ internal sealed class TrayApp : ApplicationContext
         if (result.Changed)
             info = _displayCache.GetOrQueryPrimary(DisplayService.QueryPrimary, forceRefresh: true);
         UpdateDisplayViews(info);
+    }
+
+    /// <summary>Núcleo testável da decisão de brilho automático: só retorna alvo quando a regra deve escrever no painel interno.</summary>
+    internal static int? EvaluateAutoBrightnessCore(
+        bool canRun,
+        bool autoEnabled,
+        bool onAc,
+        int batteryPercent,
+        int acPercent,
+        AutoMode auto)
+    {
+        if (!autoEnabled)
+        {
+            auto.ResetBrightness();
+            return null;
+        }
+        if (!canRun) return null;
+        return auto.DecideBrightness(enabled: true, onAc, batteryPercent, acPercent);
+    }
+
+    /// <summary>Avalia a regra de brilho automático em memória e despacha a escrita WMI fora da thread da interface.</summary>
+    private void RunAutoBrightness()
+    {
+        var target = EvaluateAutoBrightnessCore(
+            canRun: CanSyncDisplay(),
+            autoEnabled: _settings.AutoBrightness,
+            onAc: IsOnAcPower(),
+            batteryPercent: _settings.AutoBrightnessBattery,
+            acPercent: _settings.AutoBrightnessAc,
+            auto: _auto);
+        if (target is { } percent)
+            EnqueueBrightnessWrite(percent);
+    }
+
+    private void EnqueueBrightnessWrite(int targetPercent)
+    {
+        long generation = Interlocked.Increment(ref _brightnessGeneration);
+        lock (_brightnessWorkLock)
+        {
+            _brightnessWorkTask = _brightnessWorkTask.ContinueWith(
+                _ => ExecuteBrightnessWrite(targetPercent, generation),
+                CancellationToken.None,
+                TaskContinuationOptions.None,
+                TaskScheduler.Default);
+        }
+    }
+
+    private void ExecuteBrightnessWrite(int targetPercent, long generation)
+    {
+        if (IsExiting || Volatile.Read(ref _brightnessGeneration) != generation)
+            return;
+
+        var result = DisplayService.SetBrightness(targetPercent);
+        if (IsExiting || Volatile.Read(ref _brightnessGeneration) != generation)
+            return;
+
+        if (!result.Supported)
+        {
+            PostToUi(() =>
+            {
+                if (!IsExiting && !_panel.IsDisposed && Volatile.Read(ref _brightnessGeneration) == generation)
+                    _settingsPage.ShowBrightnessStatus(null);
+            });
+            return;
+        }
+
+        if (!result.Succeeded && result.Error is not null)
+            Debug.WriteLine(result.Error);
+
+        BrightnessInfo? info = DisplayService.QueryBrightness();
+        if (IsExiting || Volatile.Read(ref _brightnessGeneration) != generation)
+            return;
+
+        PostToUi(() =>
+        {
+            if (!IsExiting && !_panel.IsDisposed && Volatile.Read(ref _brightnessGeneration) == generation)
+                _settingsPage.ShowBrightnessStatus(info);
+        });
+    }
+
+    /// <summary>Consulta o suporte e o brilho atual do painel interno fora da thread da interface quando Configurações abre.</summary>
+    private void RefreshBrightnessStatusAsync()
+    {
+        long generation = Interlocked.Increment(ref _brightnessGeneration);
+        lock (_brightnessWorkLock)
+        {
+            _brightnessWorkTask = _brightnessWorkTask.ContinueWith(
+                _ =>
+                {
+                    if (IsExiting || Volatile.Read(ref _brightnessGeneration) != generation)
+                        return;
+                    BrightnessInfo? info = DisplayService.QueryBrightness();
+                    if (IsExiting || Volatile.Read(ref _brightnessGeneration) != generation)
+                        return;
+                    PostToUi(() =>
+                    {
+                        if (!IsExiting && !_panel.IsDisposed && Volatile.Read(ref _brightnessGeneration) == generation)
+                            _settingsPage.ShowBrightnessStatus(info);
+                    });
+                },
+                CancellationToken.None,
+                TaskContinuationOptions.None,
+                TaskScheduler.Default);
+        }
     }
 
     /// <summary>Alterna manualmente entre a taxa baixa (60 Hz) e a máxima no painel rápido; vale até a próxima troca tomada/bateria.</summary>
@@ -2201,7 +2426,15 @@ internal sealed class TrayApp : ApplicationContext
     {
         if (IsExiting) return;
         if (e.Mode is PowerModes.StatusChange or PowerModes.Resume)
-            PostToUi(_displaySyncDebouncer.Schedule);
+        {
+            bool isResume = e.Mode == PowerModes.Resume;
+            PostToUi(() =>
+            {
+                if (isResume)
+                    _auto.ResetBrightness();
+                _displaySyncDebouncer.Schedule();
+            });
+        }
     }
 
     /// <summary>Concilia o modo tampa fechada automático com o estado atual de tomada (AC) e monitor externo.</summary>

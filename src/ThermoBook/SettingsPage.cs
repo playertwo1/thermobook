@@ -2,6 +2,16 @@ using ThermoBook.Services;
 
 namespace ThermoBook;
 
+/// <summary>Resultado de uma operação de exportação de backup de configurações.</summary>
+internal sealed record SettingsBackupResult(bool Success, string Message);
+
+/// <summary>Resultado de uma operação de importação de backup de configurações, incluindo eventuais avisos por slot de atalho.</summary>
+internal sealed record SettingsImportResult(
+    bool Success,
+    string Message,
+    bool IsWarning = false,
+    IReadOnlyDictionary<TrayApp.HotkeyAction, string>? HotkeyWarnings = null);
+
 /// <summary>
 /// Aba Configurações: pílula, atalho, alerta e iniciar com o Windows. Não guarda estado: cada mudança vai para o TrayApp,
 /// que salva e devolve o resultado por <see cref="Show"/> (o mesmo caminho do menu da bandeja).
@@ -11,6 +21,10 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
     private readonly Func<Func<Settings, Settings>, string?> _change;
     private readonly Func<TrayApp.HotkeyAction, Func<Settings, Settings>, string?>? _applyHotkey;
     private readonly Action<bool>? _onHotkeyCaptureChanged;
+    private readonly Func<string, SettingsBackupResult>? _exportSettings;
+    private readonly Func<string, SettingsImportResult>? _importSettings;
+    private readonly Func<string?> _pickExportPath;
+    private readonly Func<string?> _pickImportPath;
     private readonly Theme.DpiFontSet _fonts = new();
     private readonly ToolTip _tip = new();
     private readonly FlowLayoutPanel _list;
@@ -20,6 +34,8 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
     private Settings _shown = new();
     private bool _syncing;
     private bool _capturingHotkey;
+    private bool _brightnessProbed;
+    private BrightnessInfo? _brightnessInfo;
     private int _lastViewportWidth = -1;
     private int _currentDpi;
     private string? _lastProgramToolTip;
@@ -33,16 +49,16 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
     internal const int ProgramNameMaxWidth = 150;
     internal const int ModeBoxMaxWidth = 130;
 
-    internal readonly CheckBox Pill, ModeOsd, Startup, AutoCool, AutoOn, AutoRefreshRate, AutoClamshell, History, CheckUpdates, UpdateBeta;
+    internal readonly CheckBox Pill, ModeOsd, Startup, AutoCool, AutoOn, AutoRefreshRate, AutoBrightness, AutoClamshell, History, CheckUpdates, UpdateBeta;
     internal readonly CheckBox ProgramKeepAwake, ProgramKeepScreenOn;
-    internal readonly Label UpdateStatus, RefreshRateStatus, ClamshellStatus;
+    internal readonly Label UpdateStatus, RefreshRateStatus, BrightnessStatus, ClamshellStatus, BackupStatus;
     internal readonly UpdateProgressBar UpdateProgress;
-    internal readonly Button CheckNow, UpdateNow;
+    internal readonly Button CheckNow, UpdateNow, ExportSettings, ImportSettings;
     internal readonly ComboBox OnBattery, OnAc, ProgramName, ProgramMode;
     internal readonly ListBox Programs;
     internal readonly Label ProgramsEmptyState, ProgramStatus;
     internal readonly Button ProgramAdd, ProgramEdit, ProgramRemove, ProgramMoveUp, ProgramMoveDown;
-    internal readonly NumericUpDown AlertCelsius, AlertSeconds;
+    internal readonly NumericUpDown AlertCelsius, AlertSeconds, AutoBrightnessBattery, AutoBrightnessAc;
     internal readonly HotkeyCaptureBox Hotkey, CycleModeHotkey, QuickPanelHotkey;
     internal readonly Button HotkeyApply, HotkeyClear, HotkeyReset;
     internal readonly Button CycleModeHotkeyApply, CycleModeHotkeyClear, CycleModeHotkeyReset;
@@ -61,17 +77,29 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
     /// <param name="checkUpdate">Dispara uma verificação manual de atualização ignorando o intervalo diário.</param>
     /// <param name="applyHotkey">Aplica uma mudança de atalho indicando qual ação foi acionada (permite tentar novamente um atalho não registrado).</param>
     /// <param name="onHotkeyCaptureChanged">Notifica o TrayApp para suspender/retomar atalhos globais durante a captura.</param>
+    /// <param name="exportSettings">Exporta as configurações portáveis para o caminho escolhido.</param>
+    /// <param name="importSettings">Importa configurações portáveis do caminho escolhido.</param>
+    /// <param name="pickExportPath">Seletor de arquivo para exportação (padrão: <see cref="SaveFileDialog"/>).</param>
+    /// <param name="pickImportPath">Seletor de arquivo para importação (padrão: <see cref="OpenFileDialog"/>).</param>
     public SettingsPage(
         Func<Func<Settings, Settings>, string?> change,
         Action<bool> setStartup,
         Action? installUpdate = null,
         Action? checkUpdate = null,
         Func<TrayApp.HotkeyAction, Func<Settings, Settings>, string?>? applyHotkey = null,
-        Action<bool>? onHotkeyCaptureChanged = null)
+        Action<bool>? onHotkeyCaptureChanged = null,
+        Func<string, SettingsBackupResult>? exportSettings = null,
+        Func<string, SettingsImportResult>? importSettings = null,
+        Func<string?>? pickExportPath = null,
+        Func<string?>? pickImportPath = null)
     {
         _change = change;
         _applyHotkey = applyHotkey;
         _onHotkeyCaptureChanged = onHotkeyCaptureChanged;
+        _exportSettings = exportSettings;
+        _importSettings = importSettings;
+        _pickExportPath = pickExportPath ?? ShowExportFileDialog;
+        _pickImportPath = pickImportPath ?? ShowImportFileDialog;
         _currentDpi = Math.Max(96, DeviceDpi);
         SuspendLayout();
         BackColor = Theme.Bg;
@@ -297,6 +325,18 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
         AutoRefreshRate = AddCheck("Trocar taxa da tela automaticamente (60 Hz na bateria, máxima na tomada)");
         AutoRefreshRate.CheckedChanged += (_, _) => Change(s => s with { AutoRefreshRate = AutoRefreshRate.Checked });
         RefreshRateStatus = AddNote("Usa 60 Hz na bateria e a taxa máxima na tomada. Trocar à mão no painel rápido vale até a energia mudar.");
+        AutoBrightness = AddCheck("Ajustar brilho da tela interna automaticamente");
+        AutoBrightness.CheckedChanged += (_, _) => Change(s => s with { AutoBrightness = AutoBrightness.Checked });
+        AutoBrightnessBattery = Theme.Number(DisplayService.MinBrightnessPercent, DisplayService.MaxBrightnessPercent);
+        AutoBrightnessBattery.AccessibleName = "Brilho na bateria em porcentagem";
+        AutoBrightnessAc = Theme.Number(DisplayService.MinBrightnessPercent, DisplayService.MaxBrightnessPercent);
+        AutoBrightnessAc.AccessibleName = "Brilho na tomada em porcentagem";
+        AutoBrightnessBattery.ValueChanged += (_, _) => Change(s => s with { AutoBrightnessBattery = (int)AutoBrightnessBattery.Value });
+        AutoBrightnessAc.ValueChanged += (_, _) => Change(s => s with { AutoBrightnessAc = (int)AutoBrightnessAc.Value });
+        AddWrapRow(
+            Theme.Caption("Na bateria:"), AutoBrightnessBattery, Theme.Caption("%"),
+            Theme.Caption("Na tomada:"), AutoBrightnessAc, Theme.Caption("%"));
+        BrightnessStatus = AddNote(FormatBrightnessStatus(null, _shown.AutoBrightnessBattery, _shown.AutoBrightnessAc, probed: false));
         AutoClamshell = AddCheck("Modo tampa fechada automático (monitor externo na tomada)");
         AutoClamshell.CheckedChanged += (_, _) => Change(s => s with { AutoClamshell = AutoClamshell.Checked });
         ClamshellStatus = AddNote("Quando há monitor externo ativo e o notebook está na tomada, fechar a tampa não suspende. Só altera a tomada; na bateria segue o padrão do Windows.");
@@ -333,6 +373,27 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
         _list.Controls.Add(Theme.Header("Inicialização", _fonts));
         Startup = AddCheck("Iniciar com o Windows");
         Startup.CheckedChanged += (_, _) => { if (!_syncing) setStartup(Startup.Checked); };
+
+        _list.Controls.Add(Theme.Header("Backup e restauração", _fonts));
+        ExportSettings = Theme.Button("Exportar configurações...");
+        ExportSettings.AccessibleName = "Exportar configurações";
+        ExportSettings.Click += (_, _) => ExportSettingsClick();
+        ImportSettings = Theme.Button("Importar configurações...");
+        ImportSettings.AccessibleName = "Importar configurações";
+        ImportSettings.Click += (_, _) => ImportSettingsClick();
+        AddWrapRow(ExportSettings, ImportSettings);
+        BackupStatus = new Label
+        {
+            AutoSize = true,
+            MaximumSize = new Size(640, 0),
+            ForeColor = Theme.Muted,
+            Margin = new Padding(12, 4, 3, 2),
+            Visible = false,
+            AccessibleName = "Status do backup e restauração",
+        };
+        _wrapLabels.Add(BackupStatus);
+        _list.Controls.Add(BackupStatus);
+        AddNote("Salva perfis personalizados, modo automático, atalhos e alertas em um arquivo JSON portável. Snapshots desta máquina (energia, registro e posição da pílula) são preservados ao importar.");
 
         _list.SizeChanged += (_, _) => UpdateWrap();
         VisibleChanged += (_, _) =>
@@ -427,6 +488,10 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
             var rules = s.Auto ?? AutoRules.Default;
             AutoOn.Checked = rules.Enabled;
             AutoRefreshRate.Checked = s.AutoRefreshRate;
+            AutoBrightness.Checked = s.AutoBrightness;
+            AutoBrightnessBattery.Value = Math.Clamp(s.AutoBrightnessBattery, AutoBrightnessBattery.Minimum, AutoBrightnessBattery.Maximum);
+            AutoBrightnessAc.Value = Math.Clamp(s.AutoBrightnessAc, AutoBrightnessAc.Minimum, AutoBrightnessAc.Maximum);
+            BrightnessStatus.Text = FormatBrightnessStatus(_brightnessInfo, s.AutoBrightnessBattery, s.AutoBrightnessAc, _brightnessProbed);
             AutoClamshell.Checked = s.AutoClamshell;
             var allModes = PowerService.AllModes(s.CustomProfiles);
             SyncModeBox(OnBattery, includeNone: true, allModes, rules.OnBattery);
@@ -477,6 +542,17 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
             return $"O monitor atual só suporta {rates.CurrentHz} Hz nesta resolução; nenhuma troca será feita.";
         return $"Monitor atual: {rates.CurrentHz} Hz (alterna entre {rates.LowHz} Hz na bateria e {rates.HighHz} Hz na tomada). Trocar à mão no painel rápido vale até a energia mudar.";
     }
+
+    /// <summary>Atualiza a nota de status do brilho automático conforme o painel interno lido via WMI.</summary>
+    public void ShowBrightnessStatus(BrightnessInfo? info)
+    {
+        _brightnessProbed = true;
+        _brightnessInfo = info;
+        BrightnessStatus.Text = FormatBrightnessStatus(info, _shown.AutoBrightnessBattery, _shown.AutoBrightnessAc, probed: true);
+    }
+
+    internal static string FormatBrightnessStatus(BrightnessInfo? info, int batteryPercent, int acPercent, bool probed = true) =>
+        DisplayService.FormatBrightnessStatus(info, batteryPercent, acPercent, probed);
 
     /// <summary>Atualiza a nota de status em tempo real do modo tampa fechada automático.</summary>
     public void ShowClamshellStatus(ClamshellStatus status) =>
@@ -1077,4 +1153,72 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
     internal void ClearHotkey() => ClearHotkeyBinding(_displayHotkey);
 
     internal void ResetHotkey() => ResetHotkeyBinding(_displayHotkey);
+
+    internal void ExportSettingsClick()
+    {
+        if (_exportSettings is null) return;
+        string? path = _pickExportPath();
+        if (string.IsNullOrWhiteSpace(path)) return;
+
+        var result = _exportSettings(path);
+        SetBackupStatus(result.Message, isError: !result.Success, isWarning: false);
+    }
+
+    internal void ImportSettingsClick()
+    {
+        if (_importSettings is null) return;
+        string? path = _pickImportPath();
+        if (string.IsNullOrWhiteSpace(path)) return;
+
+        var result = _importSettings(path);
+        SetBackupStatus(result.Message, isError: !result.Success, isWarning: result.IsWarning);
+
+        if (result.HotkeyWarnings is { Count: > 0 })
+        {
+            foreach (var (action, warning) in result.HotkeyWarnings)
+            {
+                var binding = _hotkeyBindings.FirstOrDefault(b => b.Action == action);
+                if (binding is not null)
+                    SetHotkeyStatus(binding, warning, isError: true);
+            }
+        }
+    }
+
+    private void SetBackupStatus(string text, bool isError, bool isWarning)
+    {
+        BackupStatus.Text = text;
+        BackupStatus.ForeColor = isError
+            ? Theme.TempHot
+            : isWarning
+                ? Theme.TempWarm
+                : Theme.TempOk;
+        BackupStatus.Visible = !string.IsNullOrWhiteSpace(text);
+    }
+
+    private string? ShowExportFileDialog()
+    {
+        using var dialog = new SaveFileDialog
+        {
+            Title = "Exportar configurações do ThermoBook",
+            Filter = "Backup do ThermoBook (*.json)|*.json|Todos os arquivos (*.*)|*.*",
+            DefaultExt = "json",
+            AddExtension = true,
+            OverwritePrompt = true,
+            FileName = $"thermobook-backup-{DateTime.Now:yyyyMMdd}.json",
+        };
+        return dialog.ShowDialog(FindForm()) == DialogResult.OK ? dialog.FileName : null;
+    }
+
+    private string? ShowImportFileDialog()
+    {
+        using var dialog = new OpenFileDialog
+        {
+            Title = "Importar configurações do ThermoBook",
+            Filter = "Backup do ThermoBook (*.json)|*.json|Todos os arquivos (*.*)|*.*",
+            DefaultExt = "json",
+            CheckFileExists = true,
+            Multiselect = false,
+        };
+        return dialog.ShowDialog(FindForm()) == DialogResult.OK ? dialog.FileName : null;
+    }
 }
