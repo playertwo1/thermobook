@@ -1,10 +1,42 @@
+using System.Globalization;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace ThermoBook.Services;
 
 /// <summary>Perfil personalizado salvo pelo usuário com nome único, Turbo Boost (0..4) e limite máximo da CPU (50..100).</summary>
 internal sealed record CustomPowerProfile(string Name, uint Turbo, uint CpuMax);
+
+/// <summary>Subconjunto portável das preferências do usuário exportado e importado entre instalações e dispositivos.</summary>
+internal sealed record PortableSettings(
+    string? Profile = null,
+    List<CustomPowerProfile>? CustomProfiles = null,
+    AutoRules? Auto = null,
+    string Hotkey = HotkeyService.Default,
+    string CycleModeHotkey = HotkeyService.DefaultCycleMode,
+    string QuickPanelHotkey = HotkeyService.DefaultQuickPanel,
+    bool ShowPill = true,
+    bool ShowModeOsd = true,
+    double AlertCelsius = 90,
+    int AlertSeconds = 30,
+    bool AutoCool = false,
+    bool AutoRefreshRate = false,
+    bool AutoBrightness = false,
+    int AutoBrightnessBattery = DisplayService.DefaultBatteryBrightnessPercent,
+    int AutoBrightnessAc = DisplayService.DefaultAcBrightnessPercent,
+    bool AutoClamshell = false,
+    bool History = true,
+    bool CheckUpdates = true,
+    bool UpdateBeta = false,
+    bool BackgroundKeepScreenOn = false);
+
+/// <summary>Envelope versionado de backup portável das configurações do ThermoBook.</summary>
+internal sealed record PortableSettingsBackup(
+    [property: JsonPropertyName("schemaVersion")] int SchemaVersion,
+    [property: JsonPropertyName("appVersion")] string AppVersion,
+    [property: JsonPropertyName("exportedAtUtc")] DateTime ExportedAtUtc,
+    [property: JsonPropertyName("settings")] PortableSettings Settings);
 
 /// <param name="Profile">Perfil reaplicado ao iniciar; null quando a última escolha foi uma combinação personalizada não salva.</param>
 /// <param name="AlertCelsius">Avisa quando a temperatura passar disto...</param>
@@ -32,6 +64,10 @@ internal sealed record CustomPowerProfile(string Name, uint Turbo, uint CpuMax);
 /// <param name="AutoClamshell">Ativa o modo tampa fechada automaticamente quando há monitor externo ativo e o notebook está na tomada.</param>
 /// <param name="ClamshellPlans">Snapshot isolado do modo tampa fechada: por plano (GUID), o valor AC original da ação da tampa.</param>
 /// <param name="BackgroundKeepScreenOn">Mantém a tela ligada via SetThreadExecutionState enquanto o modo segundo plano estiver ativo.</param>
+/// <param name="BackgroundIsAutoLease">Indica que a sessão atual de segundo plano foi ativada automaticamente por regra de processo.</param>
+/// <param name="AutoBrightness">Ajusta automaticamente o brilho do painel interno via WMI ao alternar entre bateria e tomada.</param>
+/// <param name="AutoBrightnessBattery">Percentual de brilho alvo na bateria (0 a 100).</param>
+/// <param name="AutoBrightnessAc">Percentual de brilho alvo na tomada (0 a 100).</param>
 internal sealed record Settings(string? Profile = null, double AlertCelsius = 90, int AlertSeconds = 30, bool AutoCool = false, string Hotkey = HotkeyService.Default,
     Dictionary<string, Dictionary<string, PairValue>>? BackgroundPlans = null,
     string? PillMonitor = null, Dictionary<string, PillPosition>? PillPositions = null,
@@ -42,30 +78,317 @@ internal sealed record Settings(string? Profile = null, double AlertCelsius = 90
     DateTime? BackgroundUntilUtc = null, bool ShowModeOsd = true, bool AutoRefreshRate = false,
     List<CustomPowerProfile>? CustomProfiles = null,
     bool AutoClamshell = false, Dictionary<string, uint>? ClamshellPlans = null,
-    bool BackgroundKeepScreenOn = false);
+    bool BackgroundKeepScreenOn = false, bool BackgroundIsAutoLease = false,
+    bool AutoBrightness = false,
+    int AutoBrightnessBattery = DisplayService.DefaultBatteryBrightnessPercent,
+    int AutoBrightnessAc = DisplayService.DefaultAcBrightnessPercent);
 
 /// <summary>Guarda as configurações em %AppData%\ThermoBook\settings.json.</summary>
 internal sealed class SettingsStore(string path)
 {
+    internal const int CurrentBackupSchemaVersion = 1;
+    internal const double MinAlertCelsius = 60;
+    internal const double MaxAlertCelsius = 105;
+    internal const int MinAlertSeconds = 5;
+    internal const int MaxAlertSeconds = 600;
+
     private static readonly JsonSerializerOptions IndentedJson = new() { WriteIndented = true };
+    private static readonly JsonSerializerOptions CaseInsensitiveJson = new() { PropertyNameCaseInsensitive = true };
 
     public static string DefaultPath =>
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "ThermoBook", "settings.json");
 
     public Settings Load()
     {
+        if (!File.Exists(path))
+            return new();
+
         try
         {
-            return File.Exists(path) ? JsonSerializer.Deserialize<Settings>(File.ReadAllText(path)) ?? new() : new();
+            var loaded = JsonSerializer.Deserialize<Settings>(File.ReadAllText(path));
+            if (loaded is not null)
+                return loaded;
+
+            TryBackupCorruptFile();
+            return new();
         }
         catch (Exception e) when (e is JsonException or IOException or UnauthorizedAccessException)
         {
-            return new(); // arquivo corrompido ou ilegível: volta ao padrão em vez de travar a inicialização
+            TryBackupCorruptFile();
+            return new(); // arquivo corrompido ou ilegível: preserva cópia .bak e volta ao padrão em vez de travar a inicialização
         }
     }
 
     public void Save(Settings settings) =>
         WriteAtomic(path, JsonSerializer.Serialize(settings, IndentedJson));
+
+    /// <summary>Extrai apenas os campos portáveis de <see cref="Settings"/>, excluindo snapshots e metadados locais.</summary>
+    internal static PortableSettings ToPortable(Settings settings) => new(
+        Profile: settings.Profile,
+        CustomProfiles: settings.CustomProfiles,
+        Auto: settings.Auto,
+        Hotkey: settings.Hotkey,
+        CycleModeHotkey: settings.CycleModeHotkey,
+        QuickPanelHotkey: settings.QuickPanelHotkey,
+        ShowPill: settings.ShowPill,
+        ShowModeOsd: settings.ShowModeOsd,
+        AlertCelsius: settings.AlertCelsius,
+        AlertSeconds: settings.AlertSeconds,
+        AutoCool: settings.AutoCool,
+        AutoRefreshRate: settings.AutoRefreshRate,
+        AutoBrightness: settings.AutoBrightness,
+        AutoBrightnessBattery: settings.AutoBrightnessBattery,
+        AutoBrightnessAc: settings.AutoBrightnessAc,
+        AutoClamshell: settings.AutoClamshell,
+        History: settings.History,
+        CheckUpdates: settings.CheckUpdates,
+        UpdateBeta: settings.UpdateBeta,
+        BackgroundKeepScreenOn: settings.BackgroundKeepScreenOn);
+
+    /// <summary>Cria o envelope versionado de backup portável com metadados de versão e data UTC.</summary>
+    internal static PortableSettingsBackup CreatePortableBackup(Settings settings, string appVersion, DateTime? exportedAtUtc = null)
+    {
+        string cleanVersion = string.IsNullOrWhiteSpace(appVersion)
+            ? "0.0.0"
+            : AppVersion.Parse(appVersion)?.ToString() ?? appVersion.Trim();
+        DateTime utc = exportedAtUtc.HasValue
+            ? DateTime.SpecifyKind(exportedAtUtc.Value.ToUniversalTime(), DateTimeKind.Utc)
+            : DateTime.UtcNow;
+        return new PortableSettingsBackup(CurrentBackupSchemaVersion, cleanVersion, utc, ToPortable(settings));
+    }
+
+    /// <summary>Serializa o backup portável em JSON UTF-8 indentado.</summary>
+    internal static string SerializePortableBackup(Settings settings, string appVersion, DateTime? exportedAtUtc = null) =>
+        JsonSerializer.Serialize(CreatePortableBackup(settings, appVersion, exportedAtUtc), IndentedJson);
+
+    /// <summary>Exporta as configurações portáveis em JSON formatado usando gravação atômica.</summary>
+    internal static void ExportPortable(string exportPath, Settings settings, string appVersion, DateTime? exportedAtUtc = null) =>
+        WriteAtomic(exportPath, SerializePortableBackup(settings, appVersion, exportedAtUtc));
+
+    /// <summary>Valida e analisa o JSON de um arquivo de backup portável.</summary>
+    internal static bool TryParsePortableBackup(string json, out PortableSettingsBackup? backup, out string? error)
+    {
+        backup = null;
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            error = "O arquivo de backup está vazio ou inválido.";
+            return false;
+        }
+
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+            {
+                error = "O arquivo selecionado não contém um backup válido do ThermoBook.";
+                return false;
+            }
+
+            if (!TryGetPropertyIgnoreCase(root, "schemaVersion", out var versionProp)
+                || versionProp.ValueKind != JsonValueKind.Number
+                || !versionProp.TryGetInt32(out int schemaVersion)
+                || schemaVersion < 1)
+            {
+                error = "O arquivo não é um backup válido do ThermoBook (versão do formato ausente ou inválida).";
+                return false;
+            }
+
+            if (schemaVersion > CurrentBackupSchemaVersion)
+            {
+                error = $"Este backup usa um formato mais recente (v{schemaVersion}) não suportado por esta versão do ThermoBook.";
+                return false;
+            }
+
+            if (!TryGetPropertyIgnoreCase(root, "settings", out var settingsProp)
+                || settingsProp.ValueKind != JsonValueKind.Object)
+            {
+                error = "O arquivo de backup não contém a seção de configurações.";
+                return false;
+            }
+
+            var portable = JsonSerializer.Deserialize<PortableSettings>(settingsProp.GetRawText(), CaseInsensitiveJson);
+            if (portable is null)
+            {
+                error = "O arquivo de backup não contém configurações válidas.";
+                return false;
+            }
+
+            string appVersion = TryGetPropertyIgnoreCase(root, "appVersion", out var appVersionProp)
+                && appVersionProp.ValueKind == JsonValueKind.String
+                ? appVersionProp.GetString() ?? ""
+                : "";
+
+            DateTime exportedAtUtc = TryGetPropertyIgnoreCase(root, "exportedAtUtc", out var exportedProp)
+                && exportedProp.ValueKind == JsonValueKind.String
+                && exportedProp.TryGetDateTime(out var parsedUtc)
+                ? DateTime.SpecifyKind(parsedUtc.ToUniversalTime(), DateTimeKind.Utc)
+                : DateTime.UtcNow;
+
+            backup = new PortableSettingsBackup(schemaVersion, appVersion, exportedAtUtc, portable);
+            error = null;
+            return true;
+        }
+        catch (JsonException)
+        {
+            error = "O arquivo selecionado não contém um JSON válido.";
+            return false;
+        }
+    }
+
+    /// <summary>Normaliza e higieniza os valores importados antes de aplicá-los ao estado local.</summary>
+    internal static PortableSettings SanitizePortableSettings(PortableSettings raw)
+    {
+        var normalizedProfiles = PowerService.NormalizeCustomProfiles(raw.CustomProfiles);
+        List<CustomPowerProfile>? customProfiles = normalizedProfiles.Count > 0 ? normalizedProfiles : null;
+
+        string? profile = string.IsNullOrWhiteSpace(raw.Profile)
+            ? null
+            : PowerService.ModeByName(raw.Profile, customProfiles)?.Name;
+
+        AutoRules? auto = null;
+        if (raw.Auto is { } rawAuto)
+        {
+            string? onBattery = string.IsNullOrWhiteSpace(rawAuto.OnBattery)
+                ? null
+                : PowerService.ModeByName(rawAuto.OnBattery, customProfiles)?.Name;
+            string? onAc = string.IsNullOrWhiteSpace(rawAuto.OnAc)
+                ? null
+                : PowerService.ModeByName(rawAuto.OnAc, customProfiles)?.Name;
+
+            List<ProgramRule>? programs = rawAuto.Programs is null
+                ? null
+                : rawAuto.Programs
+                    .Where(p => p is not null && !string.IsNullOrWhiteSpace(p.Process))
+                    .Select(p =>
+                    {
+                        string process = p.Process.Trim();
+                        string? mode = string.IsNullOrWhiteSpace(p.Mode)
+                            ? null
+                            : PowerService.ModeByName(p.Mode, customProfiles)?.Name;
+                        bool keepScreenOn = p.KeepAwake && p.KeepScreenOn;
+                        return new ProgramRule(process, mode, p.KeepAwake, keepScreenOn);
+                    })
+                    .Where(p => p.Mode is not null || p.KeepAwake)
+                    .ToList();
+
+            auto = new AutoRules(rawAuto.Enabled, onBattery, onAc, programs);
+        }
+
+        double alertCelsius = double.IsFinite(raw.AlertCelsius)
+            ? Math.Clamp(raw.AlertCelsius, MinAlertCelsius, MaxAlertCelsius)
+            : 90;
+        int alertSeconds = Math.Clamp(raw.AlertSeconds, MinAlertSeconds, MaxAlertSeconds);
+        int autoBrightnessBattery = DisplayService.ClampBrightness(raw.AutoBrightnessBattery);
+        int autoBrightnessAc = DisplayService.ClampBrightness(raw.AutoBrightnessAc);
+
+        return new PortableSettings(
+            Profile: profile,
+            CustomProfiles: customProfiles,
+            Auto: auto,
+            Hotkey: raw.Hotkey?.Trim() ?? "",
+            CycleModeHotkey: raw.CycleModeHotkey?.Trim() ?? "",
+            QuickPanelHotkey: raw.QuickPanelHotkey?.Trim() ?? "",
+            ShowPill: raw.ShowPill,
+            ShowModeOsd: raw.ShowModeOsd,
+            AlertCelsius: alertCelsius,
+            AlertSeconds: alertSeconds,
+            AutoCool: raw.AutoCool,
+            AutoRefreshRate: raw.AutoRefreshRate,
+            AutoBrightness: raw.AutoBrightness,
+            AutoBrightnessBattery: autoBrightnessBattery,
+            AutoBrightnessAc: autoBrightnessAc,
+            AutoClamshell: raw.AutoClamshell,
+            History: raw.History,
+            CheckUpdates: raw.CheckUpdates,
+            UpdateBeta: raw.UpdateBeta,
+            BackgroundKeepScreenOn: raw.BackgroundKeepScreenOn);
+    }
+
+    /// <summary>Aplica as configurações portáveis higienizadas preservando todos os snapshots e campos locais da máquina.</summary>
+    internal static Settings MergePortableSettings(Settings current, PortableSettings imported)
+    {
+        var clean = SanitizePortableSettings(imported);
+        return current with
+        {
+            Profile = clean.Profile,
+            CustomProfiles = clean.CustomProfiles,
+            Auto = clean.Auto,
+            Hotkey = clean.Hotkey,
+            CycleModeHotkey = clean.CycleModeHotkey,
+            QuickPanelHotkey = clean.QuickPanelHotkey,
+            ShowPill = clean.ShowPill,
+            ShowModeOsd = clean.ShowModeOsd,
+            AlertCelsius = clean.AlertCelsius,
+            AlertSeconds = clean.AlertSeconds,
+            AutoCool = clean.AutoCool,
+            AutoRefreshRate = clean.AutoRefreshRate,
+            AutoBrightness = clean.AutoBrightness,
+            AutoBrightnessBattery = clean.AutoBrightnessBattery,
+            AutoBrightnessAc = clean.AutoBrightnessAc,
+            AutoClamshell = clean.AutoClamshell,
+            History = clean.History,
+            CheckUpdates = clean.CheckUpdates,
+            UpdateBeta = clean.UpdateBeta,
+            BackgroundKeepScreenOn = clean.BackgroundKeepScreenOn,
+        };
+    }
+
+    /// <summary>Lê, valida e mescla um arquivo de backup portável sobre as configurações atuais.</summary>
+    internal static bool TryImportPortableFile(string importPath, Settings current, out Settings merged, out string? error)
+    {
+        merged = current;
+        string json;
+        try
+        {
+            json = File.ReadAllText(importPath, Encoding.UTF8);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            error = $"Não consegui ler o arquivo de backup: {e.Message}";
+            return false;
+        }
+
+        if (!TryParsePortableBackup(json, out var backup, out error) || backup is null)
+            return false;
+
+        merged = MergePortableSettings(current, backup.Settings);
+        error = null;
+        return true;
+    }
+
+    private static bool TryGetPropertyIgnoreCase(JsonElement obj, string name, out JsonElement value)
+    {
+        if (obj.TryGetProperty(name, out value))
+            return true;
+        foreach (var prop in obj.EnumerateObject())
+        {
+            if (string.Equals(prop.Name, name, StringComparison.OrdinalIgnoreCase))
+            {
+                value = prop.Value;
+                return true;
+            }
+        }
+        value = default;
+        return false;
+    }
+
+    private void TryBackupCorruptFile()
+    {
+        try
+        {
+            if (!File.Exists(path)) return;
+            string timestamp = DateTime.UtcNow.ToString("yyyyMMdd-HHmmss-fff", CultureInfo.InvariantCulture);
+            string backupPath = $"{path}.corrupt.{timestamp}.bak";
+            if (File.Exists(backupPath))
+                backupPath = $"{path}.corrupt.{timestamp}-{Guid.NewGuid():N}.bak";
+            File.Copy(path, backupPath, overwrite: false);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            // melhor esforço: não impede a recuperação para padrões se o arquivo estiver bloqueado ou sem permissão
+        }
+    }
 
     /// <summary>Grava o texto em arquivo temporário na mesma pasta, descarrega em disco e substitui o destino de forma atômica.</summary>
     internal static void WriteAtomic(string path, string content)

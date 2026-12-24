@@ -196,8 +196,16 @@ public sealed class CliAndIpcTests
 
         string oversizedJson = IpcProtocol.SerializeRequest(new IpcRequest("mode.set", Mode: new string('A', 256))) + "\n";
         byte[] payload = Encoding.UTF8.GetBytes(oversizedJson);
-        await client.WriteAsync(payload);
-        await client.FlushAsync();
+        try
+        {
+            await client.WriteAsync(payload);
+            await client.FlushAsync();
+        }
+        catch (IOException)
+        {
+            // O servidor pode encerrar a leitura e fechar o pipe assim que detecta o excesso de bytes,
+            // deixando a resposta de erro no buffer de saída do pipe para leitura abaixo.
+        }
 
         using var reader = new StreamReader(client, Encoding.UTF8, detectEncodingFromByteOrderMarks: false, bufferSize: 1024, leaveOpen: true);
         using var readCts = new CancellationTokenSource(TimeSpan.FromSeconds(3));

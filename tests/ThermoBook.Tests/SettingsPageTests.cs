@@ -1067,8 +1067,8 @@ public class SettingsPageTests
         pagina.PerformLayout();
         pagina.ListPanel.PerformLayout();
 
-        Assert.Equal(8, pagina.WrapRows.Count); // 4 linhas de opções (alerta, tomada/bateria, programa, manter acordado) + 3 linhas de captura de atalhos + 1 linha de botões de atualização
-        Assert.Equal(10, pagina.WrapChecks.Count);
+        Assert.Equal(10, pagina.WrapRows.Count); // 5 linhas de opções (alerta, tomada/bateria, brilho, programa, manter acordado) + 3 linhas de captura de atalhos + 1 linha de botões de atualização + 1 linha de backup/restauração
+        Assert.Equal(11, pagina.WrapChecks.Count);
         int viewportW = pagina.ListPanel.ClientSize.Width;
         foreach (var row in pagina.WrapRows)
         {
@@ -1195,5 +1195,99 @@ public class SettingsPageTests
         Assert.True(pagina.Hotkey.Width < Theme.Scale(SettingsPage.HotkeyInputMaxWidth, 192));
         Assert.True(pagina.ProgramName.Width < Theme.Scale(SettingsPage.ProgramNameMaxWidth, 192));
         Assert.True(pagina.OnBattery.Width < Theme.Scale(SettingsPage.ModeBoxMaxWidth, 192));
+    }
+
+    [Fact]
+    public void Regras_de_programa_suportam_edicao_feedback_estado_vazio_rolagem_horizontal_e_tooltip()
+    {
+        var current = new Settings(Auto: new AutoRules(Programs: []));
+        using var pagina = new SettingsPage(edit => { current = edit(current); return null; }, _ => { });
+
+        // Estado vazio visível quando não há regras cadastradas
+        pagina.Show(current, startup: false);
+        Assert.True(pagina.ProgramsEmptyState.Visible);
+        Assert.False(pagina.Programs.Visible);
+        Assert.True(pagina.Programs.HorizontalScrollbar);
+        Assert.False(pagina.ProgramEdit.Enabled);
+        Assert.False(pagina.ProgramRemove.Enabled);
+
+        // Adiciona uma regra e verifica saída do estado vazio e feedback
+        pagina.ProgramName.Text = "ffmpeg.exe";
+        pagina.ProgramMode.SelectedItem = "Frio";
+        pagina.ProgramKeepAwake.Checked = true;
+        pagina.ProgramAdd.PerformClick();
+        pagina.Show(current, startup: false);
+
+        Assert.False(pagina.ProgramsEmptyState.Visible);
+        Assert.True(pagina.Programs.Visible);
+        Assert.Single(pagina.Programs.Items);
+        Assert.Contains("adicionada", pagina.ProgramStatus.Text, StringComparison.OrdinalIgnoreCase);
+
+        // Sobrescreve o mesmo processo (normalizado sem .exe) e confirma feedback de atualização
+        pagina.ProgramName.Text = "FFMPEG";
+        pagina.ProgramMode.SelectedItem = "Economia";
+        pagina.ProgramKeepAwake.Checked = true;
+        pagina.ProgramKeepScreenOn.Checked = true;
+        pagina.ProgramAdd.PerformClick();
+        pagina.Show(current, startup: false);
+
+        Assert.Single(pagina.Programs.Items);
+        Assert.Contains("atualizada", pagina.ProgramStatus.Text, StringComparison.OrdinalIgnoreCase);
+        Assert.Single(current.Auto!.Programs!);
+        Assert.Equal("Economia", current.Auto.Programs![0].Mode);
+        Assert.True(current.Auto.Programs[0].KeepScreenOn);
+
+        // Seleciona a regra e carrega para edição
+        pagina.Programs.SelectedIndex = 0;
+        Assert.True(pagina.ProgramEdit.Enabled);
+        Assert.True(pagina.ProgramRemove.Enabled);
+        pagina.ProgramEdit.PerformClick();
+
+        Assert.Equal("FFMPEG", pagina.ProgramName.Text);
+        Assert.Equal("Economia", pagina.ProgramMode.SelectedItem);
+        Assert.True(pagina.ProgramKeepAwake.Checked);
+        Assert.True(pagina.ProgramKeepScreenOn.Checked);
+        Assert.Contains("Editando", pagina.ProgramStatus.Text, StringComparison.OrdinalIgnoreCase);
+
+        // Remove a única regra e verifica retorno ao estado vazio
+        pagina.Programs.SelectedIndex = 0;
+        pagina.ProgramRemove.PerformClick();
+        pagina.Show(current, startup: false);
+        Assert.Empty(current.Auto.Programs!);
+        Assert.True(pagina.ProgramsEmptyState.Visible);
+        Assert.False(pagina.Programs.Visible);
+    }
+
+    [Fact]
+    public void SettingsPage_AutoBrightness_sincroniza_controles_e_status_wmi()
+    {
+        List<Settings> salvas = [];
+        using var pagina = Pagina(salvas);
+        pagina.Show(new Settings(AutoBrightness: false, AutoBrightnessBattery: 40, AutoBrightnessAc: 80), startup: false);
+
+        Assert.False(pagina.AutoBrightness.Checked);
+        Assert.Equal(40m, pagina.AutoBrightnessBattery.Value);
+        Assert.Equal(80m, pagina.AutoBrightnessAc.Value);
+        Assert.Contains(pagina.AutoBrightness, pagina.WrapChecks);
+        Assert.Contains(pagina.WrapRows, row =>
+            row.Controls.Contains(pagina.AutoBrightnessBattery)
+            && row.Controls.Contains(pagina.AutoBrightnessAc));
+
+        pagina.AutoBrightness.Checked = true;
+        Assert.True(salvas[^1].AutoBrightness);
+
+        pagina.AutoBrightnessBattery.Value = 35;
+        Assert.Equal(35, salvas[^1].AutoBrightnessBattery);
+
+        pagina.AutoBrightnessAc.Value = 90;
+        Assert.Equal(90, salvas[^1].AutoBrightnessAc);
+
+        pagina.ShowBrightnessStatus(null);
+        Assert.Contains("não expõe controle de brilho via WMI", pagina.BrightnessStatus.Text);
+
+        pagina.ShowBrightnessStatus(new BrightnessInfo(75, [0, 50, 75, 100]));
+        Assert.Contains("75%", pagina.BrightnessStatus.Text);
+        Assert.Contains("35%", pagina.BrightnessStatus.Text);
+        Assert.Contains("90%", pagina.BrightnessStatus.Text);
     }
 }
