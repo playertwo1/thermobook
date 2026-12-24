@@ -1,6 +1,22 @@
+using System.Management;
 using System.Runtime.InteropServices;
 
 namespace ThermoBook.Services;
+
+/// <summary>Informações de brilho do painel interno lidas via WMI (<c>WmiMonitorBrightness</c>).</summary>
+internal readonly record struct BrightnessInfo(int CurrentPercent, IReadOnlyList<int> SupportedLevels)
+{
+    /// <summary>Indica se o monitor expõe ao menos um nível de brilho suportado via WMI.</summary>
+    public bool IsSupported => SupportedLevels.Count > 0;
+}
+
+/// <summary>Resultado de uma tentativa de ajuste de brilho do painel interno via WMI.</summary>
+internal readonly record struct BrightnessChangeResult(
+    bool Succeeded,
+    bool Changed,
+    int AppliedPercent,
+    bool Supported = true,
+    string? Error = null);
 
 /// <summary>Informações de taxa de atualização suportadas no monitor principal para a resolução atual.</summary>
 internal readonly record struct RefreshRateInfo(
@@ -56,6 +72,14 @@ internal static partial class DisplayService
 {
     internal const int DelayMs = 500; // o soltar do clique/tecla não pode religar a tela na hora
     internal const int PreferredLowHz = 60;
+    internal const int MinBrightnessPercent = 0;
+    internal const int MaxBrightnessPercent = 100;
+    internal const int DefaultBatteryBrightnessPercent = 40;
+    internal const int DefaultAcBrightnessPercent = 80;
+    private const string WmiNamespace = @"root\wmi";
+    private const string BrightnessQuery = "SELECT CurrentBrightness, Level FROM WmiMonitorBrightness";
+    private const string BrightnessMethodsQuery = "SELECT * FROM WmiMonitorBrightnessMethods";
+    private const uint BrightnessTimeoutSeconds = 1;
     private const uint QDC_ONLY_ACTIVE_PATHS = 0x00000002;
     private const uint DISPLAYCONFIG_PATH_ACTIVE = 0x00000001;
     private const uint DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME = 2;
@@ -308,6 +332,144 @@ internal static partial class DisplayService
         DISP_CHANGE_FAILED => "o driver de vídeo recusou a mudança",
         _ => $"código {code}",
     };
+
+    /// <summary>Limita o brilho alvo ao intervalo válido de 0% a 100%.</summary>
+    public static int ClampBrightness(int percent) => Math.Clamp(percent, MinBrightnessPercent, MaxBrightnessPercent);
+
+    /// <summary>Formata a nota de status do brilho automático em português do Brasil.</summary>
+    internal static string FormatBrightnessStatus(BrightnessInfo? info, int batteryPercent, int acPercent, bool probed = true)
+    {
+        int bat = ClampBrightness(batteryPercent);
+        int ac = ClampBrightness(acPercent);
+        if (!probed)
+            return $"Ajusta o brilho do painel interno via WMI ({bat}% na bateria e {ac}% na tomada). Mudanças manuais valem até a próxima troca de energia.";
+        if (info is not { IsSupported: true } brightness)
+            return "Este monitor não expõe controle de brilho via WMI (disponível apenas para o painel interno de notebooks). Nenhuma alteração será feita.";
+        return $"Painel interno atual: {brightness.CurrentPercent}% (aplica {bat}% na bateria e {ac}% na tomada). Mudanças manuais valem até a próxima troca de energia.";
+    }
+
+    /// <summary>Seleciona o nível suportado pelo painel interno mais próximo do percentual desejado.</summary>
+    internal static int ResolveSupportedLevel(int targetPercent, IReadOnlyList<int> supportedLevels)
+    {
+        int clamped = ClampBrightness(targetPercent);
+        if (supportedLevels.Count == 0)
+            return clamped;
+
+        int closest = supportedLevels[0];
+        int minDistance = Math.Abs(closest - clamped);
+        for (int i = 1; i < supportedLevels.Count; i++)
+        {
+            int level = supportedLevels[i];
+            int distance = Math.Abs(level - clamped);
+            if (distance < minDistance)
+            {
+                closest = level;
+                minDistance = distance;
+            }
+        }
+        return closest;
+    }
+
+    /// <summary>Monta <see cref="BrightnessInfo"/> validado a partir dos valores crus retornados pelo WMI; retorna null se sem níveis suportados.</summary>
+    internal static BrightnessInfo? ParseBrightnessInfo(int? currentLevel, IEnumerable<byte>? supportedLevels)
+    {
+        if (supportedLevels is null)
+            return null;
+
+        SortedSet<int> unique = [];
+        foreach (byte level in supportedLevels)
+        {
+            if (level <= MaxBrightnessPercent)
+                unique.Add(level);
+        }
+        if (unique.Count == 0)
+            return null;
+
+        int[] sorted = [.. unique];
+        int current = currentLevel is { } cur ? ClampBrightness(cur) : sorted[0];
+        return new BrightnessInfo(current, sorted);
+    }
+
+    /// <summary>Lê o brilho atual e os níveis suportados do painel interno via WMI (<c>root\wmi\WmiMonitorBrightness</c>), sem administrador.</summary>
+    public static BrightnessInfo? QueryBrightness()
+    {
+        try
+        {
+            using var searcher = new ManagementObjectSearcher(WmiNamespace, BrightnessQuery);
+            using var results = searcher.Get();
+            foreach (ManagementBaseObject raw in results)
+            {
+                using (raw)
+                {
+                    int? current = raw["CurrentBrightness"] is not null
+                        ? Convert.ToInt32(raw["CurrentBrightness"], System.Globalization.CultureInfo.InvariantCulture)
+                        : null;
+                    byte[]? levels = raw["Level"] as byte[];
+                    if (ParseBrightnessInfo(current, levels) is { } info)
+                        return info;
+                }
+            }
+            return null;
+        }
+        catch (Exception ex) when (ex is ManagementException or COMException or UnauthorizedAccessException or PlatformNotSupportedException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>Aplica o brilho alvo (0..100%) ao painel interno via WMI (<c>WmiMonitorBrightnessMethods.WmiSetBrightness</c>), sem administrador.</summary>
+    public static BrightnessChangeResult SetBrightness(int targetPercent) =>
+        ApplyBrightnessCore(targetPercent, QueryBrightness, InvokeWmiSetBrightness);
+
+    /// <summary>Lógica pura de ajuste de brilho: valida suporte, limita 0..100%, evita escrita redundante e trata falha de WMI.</summary>
+    internal static BrightnessChangeResult ApplyBrightnessCore(
+        int targetPercent,
+        Func<BrightnessInfo?> queryBrightness,
+        Func<byte, bool> setWmiBrightness)
+    {
+        int clamped = ClampBrightness(targetPercent);
+        if (queryBrightness() is not { IsSupported: true } brightness)
+            return new BrightnessChangeResult(Succeeded: false, Changed: false, AppliedPercent: 0, Supported: false);
+
+        int resolved = ResolveSupportedLevel(clamped, brightness.SupportedLevels);
+        if (brightness.CurrentPercent == resolved)
+            return new BrightnessChangeResult(Succeeded: true, Changed: false, AppliedPercent: resolved, Supported: true);
+
+        if (!setWmiBrightness((byte)resolved))
+            return new BrightnessChangeResult(
+                Succeeded: false,
+                Changed: false,
+                AppliedPercent: brightness.CurrentPercent,
+                Supported: true,
+                Error: "Não consegui ajustar o brilho do painel interno via WMI.");
+
+        return new BrightnessChangeResult(Succeeded: true, Changed: true, AppliedPercent: resolved, Supported: true);
+    }
+
+    private static bool InvokeWmiSetBrightness(byte level)
+    {
+        try
+        {
+            using var searcher = new ManagementObjectSearcher(WmiNamespace, BrightnessMethodsQuery);
+            using var results = searcher.Get();
+            bool applied = false;
+            foreach (ManagementBaseObject raw in results)
+            {
+                using (raw)
+                {
+                    if (raw is not ManagementObject obj)
+                        continue;
+                    obj.InvokeMethod("WmiSetBrightness", [BrightnessTimeoutSeconds, level]);
+                    applied = true;
+                }
+            }
+            return applied;
+        }
+        catch (Exception ex) when (ex is ManagementException or COMException or UnauthorizedAccessException or PlatformNotSupportedException)
+        {
+            return false;
+        }
+    }
 
     /// <summary>Indica se a tecnologia de saída corresponde ao painel interno embutido do notebook.</summary>
     internal static bool IsInternalTechnology(DisplayOutputTechnology technology) => technology is

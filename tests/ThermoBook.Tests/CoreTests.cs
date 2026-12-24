@@ -820,7 +820,7 @@ public class QuickPanelTests
         Assert.Equal(botoes.Count, botoes.Select(b => b.TabIndex).Distinct().Count()); // TabIndex definido, não empatado
 
         var esperado = PowerService.Modes.Select(m => m.Name)
-            .Concat(new[] { "Segundo plano", "Desligar tela", "Ferramentas", "Tela: -- Hz", "Abrir painel completo" });
+            .Concat(new[] { "Retomar automático", "Segundo plano", "Desligar tela", "Ferramentas", "Tela: -- Hz", "Abrir painel completo" });
         Assert.Equal(esperado, botoes.OrderBy(b => b.TabIndex).Select(b => b.Text));
     }
 

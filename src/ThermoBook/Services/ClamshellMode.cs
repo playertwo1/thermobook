@@ -113,6 +113,8 @@ internal static class ClamshellMode
             {
                 if (writeAc(otherPlan, PowerService.SubButtons, PowerService.LidAction, originalAc))
                     restoredOtherPlans.Add((key, otherPlan, originalAc));
+                else
+                    nextPlans[key] = originalAc;
             }
         }
         bool restoredOtherPlan = restoredOtherPlans.Count > 0;
@@ -124,13 +126,19 @@ internal static class ClamshellMode
             uint? resolvedOriginal = ResolveOriginalAcLid(s, activePlan, activeKey, readAc);
             if (resolvedOriginal is not { } original)
             {
-                // Hardware/plano sem configuração de tampa: limpa planos antigos (se houver) sem ativar.
+                // Hardware/plano sem configuração de tampa: limpa apenas os planos antigos restaurados e mantém os pendentes.
                 if (wasActive || restoredOtherPlan)
                 {
                     if (restoredOtherPlan) commit?.Invoke();
-                    var cleaned = s with { ClamshellPlans = null };
+                    Dictionary<string, uint>? remainingPlans = nextPlans.Count > 0 ? nextPlans : null;
+                    if (remainingPlans is not null && AreSamePlans(s.ClamshellPlans, remainingPlans))
+                        return new ClamshellResult(s, ClamshellTransition.None);
+
+                    var cleaned = s with { ClamshellPlans = remainingPlans };
                     save(cleaned);
-                    return new ClamshellResult(cleaned, wasActive ? ClamshellTransition.Deactivated : ClamshellTransition.None);
+                    return new ClamshellResult(
+                        cleaned,
+                        wasActive && remainingPlans is null ? ClamshellTransition.Deactivated : ClamshellTransition.None);
                 }
                 return new ClamshellResult(s, ClamshellTransition.None);
             }
@@ -155,11 +163,15 @@ internal static class ClamshellMode
             if (!wroteActive)
             {
                 if (restoredOtherPlan) commit?.Invoke();
-                var fallback = previous with { ClamshellPlans = null };
-                if (wasActive || restoredOtherPlan) save(fallback);
-                else save(previous);
-                return new ClamshellResult(wasActive || restoredOtherPlan ? fallback : previous,
-                    wasActive ? ClamshellTransition.Deactivated : ClamshellTransition.None);
+                var fallbackPlans = new Dictionary<string, uint>(nextPlans, StringComparer.OrdinalIgnoreCase);
+                if (capturedNewPlan)
+                    fallbackPlans.Remove(activeKey);
+                Dictionary<string, uint>? remainingPlans = fallbackPlans.Count > 0 ? fallbackPlans : null;
+                var fallback = previous with { ClamshellPlans = remainingPlans };
+                save(fallback);
+                return new ClamshellResult(
+                    fallback,
+                    wasActive && remainingPlans is null ? ClamshellTransition.Deactivated : ClamshellTransition.None);
             }
             commit?.Invoke();
         }
@@ -237,19 +249,28 @@ internal static class ClamshellMode
             return new ClamshellResult(s, ClamshellTransition.None);
 
         bool wroteAny = false;
+        var remainingPlans = new Dictionary<string, uint>(StringComparer.OrdinalIgnoreCase);
         foreach (var (key, originalAc) in s.ClamshellPlans!)
         {
             if (!Guid.TryParse(key, out var plan)) continue;
             if (IsLidOwnedByBackground(s, key)) continue;
             if (writeAc(plan, PowerService.SubButtons, PowerService.LidAction, originalAc))
                 wroteAny = true;
+            else
+                remainingPlans.TryAdd(key, originalAc);
         }
         if (wroteAny)
             commit?.Invoke();
 
-        var updated = s with { ClamshellPlans = null };
+        Dictionary<string, uint>? nextPlans = remainingPlans.Count > 0 ? remainingPlans : null;
+        if (nextPlans is not null && AreSamePlans(s.ClamshellPlans, nextPlans))
+            return new ClamshellResult(s, ClamshellTransition.None);
+
+        var updated = s with { ClamshellPlans = nextPlans };
         save(updated);
-        return new ClamshellResult(updated, ClamshellTransition.Deactivated);
+        return new ClamshellResult(
+            updated,
+            nextPlans is null ? ClamshellTransition.Deactivated : ClamshellTransition.None);
     }
 
     /// <summary>Formata a nota de status em tempo real para a aba Configurações.</summary>
@@ -293,5 +314,18 @@ internal static class ClamshellMode
         }
         pair = default!;
         return false;
+    }
+
+    private static bool AreSamePlans(Dictionary<string, uint>? current, Dictionary<string, uint> next)
+    {
+        if (current is null || current.Count != next.Count)
+            return false;
+
+        foreach (var (key, value) in current)
+        {
+            if (!next.TryGetValue(key, out uint nextValue) || nextValue != value)
+                return false;
+        }
+        return true;
     }
 }

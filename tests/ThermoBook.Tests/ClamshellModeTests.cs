@@ -757,7 +757,7 @@ public class ClamshellModeTests
             ClamshellPlans: new Dictionary<string, uint> { [PlanA.ToString()] = 1 });
         int commits = 0;
 
-        // PlanA ausente (writeAc retorna false) e PlanB sem configuração de tampa: não deve chamar commit.
+        // PlanA não restaurado (writeAc retorna false) e PlanB sem configuração de tampa: mantém PlanA e não faz commit.
         var noLid = ClamshellMode.Activate(
             persisted, PlanB,
             readAc: (_, _, _) => null,
@@ -765,8 +765,12 @@ public class ClamshellModeTests
             save: s => persisted = s,
             commit: () => commits++);
 
-        Assert.Equal(ClamshellTransition.Deactivated, noLid.Transition);
-        Assert.Null(persisted.ClamshellPlans);
+        Assert.Equal(ClamshellTransition.None, noLid.Transition);
+        Assert.NotNull(noLid.Settings.ClamshellPlans);
+        Assert.Single(noLid.Settings.ClamshellPlans!);
+        Assert.Equal(1u, noLid.Settings.ClamshellPlans![PlanA.ToString()]);
+        Assert.NotNull(persisted.ClamshellPlans);
+        Assert.Equal(1u, persisted.ClamshellPlans![PlanA.ToString()]);
         Assert.Equal(0, commits);
 
         // PlanA ausente (writeAc retorna false) e PlanB falha no commit: não tenta reaplicar 0 no PlanA.
@@ -789,6 +793,217 @@ public class ClamshellModeTests
         Assert.Equal([1u], planAWrites);
         Assert.Equal(3u, acLid[PlanB]);
         Assert.Equal(1u, persisted.ClamshellPlans![PlanA.ToString()]);
+    }
+
+    [Fact]
+    public void ClamshellMode_Activate_troca_de_plano_mantem_plano_anterior_quando_writeAc_retorna_false_e_retenta_depois()
+    {
+        var acLid = new Dictionary<Guid, uint> { [PlanA] = 0, [PlanB] = 3 };
+        Settings persisted = new(
+            AutoClamshell: true,
+            ClamshellPlans: new Dictionary<string, uint> { [PlanA.ToString()] = 1 });
+        bool failPlanA = true;
+        int commits = 0;
+
+        // Troca para PlanB enquanto PlanA retorna false no writeAc: ativa PlanB e mantém PlanA pendente.
+        var switched = ClamshellMode.Reconcile(
+            persisted, onAc: true, hasExternalDisplay: true, PlanB,
+            readAc: (p, _, _) => acLid[p],
+            writeAc: (p, _, _, v) =>
+            {
+                if (p == PlanA && failPlanA) return false;
+                acLid[p] = v;
+                return true;
+            },
+            save: s => persisted = s,
+            commit: () => commits++);
+
+        Assert.Equal(ClamshellTransition.None, switched.Transition);
+        Assert.Equal(0u, acLid[PlanA]);
+        Assert.Equal(0u, acLid[PlanB]);
+        Assert.Equal(1, commits);
+        Assert.NotNull(persisted.ClamshellPlans);
+        Assert.Equal(2, persisted.ClamshellPlans!.Count);
+        Assert.Equal(1u, persisted.ClamshellPlans![PlanA.ToString()]);
+        Assert.Equal(3u, persisted.ClamshellPlans![PlanB.ToString()]);
+
+        // Próxima conciliação docado no PlanB: retenta restaurar PlanA e remove-o do snapshot.
+        failPlanA = false;
+        var retried = ClamshellMode.Reconcile(
+            switched.Settings, onAc: true, hasExternalDisplay: true, PlanB,
+            readAc: (p, _, _) => acLid[p],
+            writeAc: (p, _, _, v) => { acLid[p] = v; return true; },
+            save: s => persisted = s,
+            commit: () => commits++);
+
+        Assert.Equal(ClamshellTransition.None, retried.Transition);
+        Assert.Equal(1u, acLid[PlanA]);
+        Assert.Equal(0u, acLid[PlanB]);
+        Assert.Equal(2, commits);
+        Assert.Single(persisted.ClamshellPlans!);
+        Assert.Equal(3u, persisted.ClamshellPlans![PlanB.ToString()]);
+    }
+
+    [Fact]
+    public void ClamshellMode_Activate_fallback_quando_writeAc_do_plano_ativo_retorna_false_preserva_planos_pendentes()
+    {
+        var acLid = new Dictionary<Guid, uint> { [PlanA] = 0, [PlanB] = 3 };
+
+        // Caso 1: ativação inicial no PlanB retorna false -> mantém ClamshellPlans null.
+        Settings fresh = new(AutoClamshell: true);
+        int commits = 0;
+        var freshResult = ClamshellMode.Activate(
+            fresh, PlanB,
+            readAc: (p, _, _) => acLid[p],
+            writeAc: (_, _, _, _) => false,
+            save: s => fresh = s,
+            commit: () => commits++);
+
+        Assert.Equal(ClamshellTransition.None, freshResult.Transition);
+        Assert.Null(fresh.ClamshellPlans);
+        Assert.Equal(0, commits);
+
+        // Caso 2: troca PlanA -> PlanB, PlanA restaurado (true) e PlanB retorna false -> desativa e faz commit do PlanA.
+        Settings switchRestored = new(
+            AutoClamshell: true,
+            ClamshellPlans: new Dictionary<string, uint> { [PlanA.ToString()] = 1 });
+        commits = 0;
+        var switchRestoredResult = ClamshellMode.Activate(
+            switchRestored, PlanB,
+            readAc: (p, _, _) => acLid[p],
+            writeAc: (p, _, _, v) =>
+            {
+                if (p == PlanB) return false;
+                acLid[p] = v;
+                return true;
+            },
+            save: s => switchRestored = s,
+            commit: () => commits++);
+
+        Assert.Equal(ClamshellTransition.Deactivated, switchRestoredResult.Transition);
+        Assert.Equal(1u, acLid[PlanA]);
+        Assert.Null(switchRestored.ClamshellPlans);
+        Assert.Equal(1, commits);
+
+        // Caso 3: troca PlanA -> PlanB, ambos retornam false -> PlanA permanece no snapshot, PlanB é descartado.
+        acLid[PlanA] = 0;
+        Settings switchUnrestored = new(
+            AutoClamshell: true,
+            ClamshellPlans: new Dictionary<string, uint> { [PlanA.ToString()] = 1 });
+        commits = 0;
+        var switchUnrestoredResult = ClamshellMode.Activate(
+            switchUnrestored, PlanB,
+            readAc: (p, _, _) => acLid[p],
+            writeAc: (_, _, _, _) => false,
+            save: s => switchUnrestored = s,
+            commit: () => commits++);
+
+        Assert.Equal(ClamshellTransition.None, switchUnrestoredResult.Transition);
+        Assert.NotNull(switchUnrestored.ClamshellPlans);
+        Assert.Single(switchUnrestored.ClamshellPlans!);
+        Assert.Equal(1u, switchUnrestored.ClamshellPlans![PlanA.ToString()]);
+        Assert.Equal(0, commits);
+
+        // Caso 4: PlanB já estava em ClamshellPlans (capturedNewPlan == false), PlanA restaura e PlanB retorna false -> PlanB é mantido.
+        Settings alreadyCaptured = new(
+            AutoClamshell: true,
+            ClamshellPlans: new Dictionary<string, uint>
+            {
+                [PlanA.ToString()] = 1,
+                [PlanB.ToString()] = 3,
+            });
+        commits = 0;
+        var alreadyCapturedResult = ClamshellMode.Activate(
+            alreadyCaptured, PlanB,
+            readAc: (p, _, _) => acLid[p],
+            writeAc: (p, _, _, v) =>
+            {
+                if (p == PlanB) return false;
+                acLid[p] = v;
+                return true;
+            },
+            save: s => alreadyCaptured = s,
+            commit: () => commits++);
+
+        Assert.Equal(ClamshellTransition.None, alreadyCapturedResult.Transition);
+        Assert.Equal(1u, acLid[PlanA]);
+        Assert.NotNull(alreadyCaptured.ClamshellPlans);
+        Assert.Single(alreadyCaptured.ClamshellPlans!);
+        Assert.Equal(3u, alreadyCaptured.ClamshellPlans![PlanB.ToString()]);
+        Assert.Equal(1, commits);
+    }
+
+    [Fact]
+    public void ClamshellMode_Deactivate_retem_planos_quando_writeAc_retorna_false_e_restaura_em_conciliacao_futura()
+    {
+        var acLid = new Dictionary<Guid, uint> { [PlanA] = 0, [PlanB] = 0 };
+        var planC = Guid.Parse("33333333-3333-3333-3333-333333333333");
+        Settings current = new(
+            AutoClamshell: true,
+            ClamshellPlans: new Dictionary<string, uint>
+            {
+                [PlanA.ToString()] = 1,
+                [PlanB.ToString()] = 2,
+                [planC.ToString()] = 3,
+                ["guid-invalido"] = 1,
+            },
+            BackgroundPlans: new Dictionary<string, Dictionary<string, PairValue>>
+            {
+                [planC.ToString()] = new() { ["lid"] = new PairValue(3, 1) },
+            });
+
+        // Falha parcial: PlanA restaura, PlanB retorna false; guid-invalido e planC (BackgroundPlans) são descartados.
+        int saves = 0;
+        int commits = 0;
+        var partial = ClamshellMode.Reconcile(
+            current, onAc: false, hasExternalDisplay: false, PlanA,
+            readAc: (p, _, _) => acLid[p],
+            writeAc: (p, _, _, v) =>
+            {
+                if (p == PlanB) return false;
+                acLid[p] = v;
+                return true;
+            },
+            save: s => { saves++; current = s; },
+            commit: () => commits++);
+
+        Assert.Equal(ClamshellTransition.None, partial.Transition);
+        Assert.Equal(1u, acLid[PlanA]);
+        Assert.Equal(0u, acLid[PlanB]);
+        Assert.Equal(1, commits);
+        Assert.Equal(1, saves);
+        Assert.NotNull(current.ClamshellPlans);
+        Assert.Single(current.ClamshellPlans!);
+        Assert.Equal(2u, current.ClamshellPlans![PlanB.ToString()]);
+
+        // Falha total em nova tentativa: PlanB segue retornando false -> não faz save redundante nem commit.
+        saves = 0;
+        commits = 0;
+        var stillPending = ClamshellMode.Deactivate(
+            current,
+            writeAc: (_, _, _, _) => false,
+            save: s => { saves++; current = s; },
+            commit: () => commits++);
+
+        Assert.Equal(ClamshellTransition.None, stillPending.Transition);
+        Assert.Equal(0, saves);
+        Assert.Equal(0, commits);
+        Assert.Single(current.ClamshellPlans!);
+        Assert.Equal(2u, current.ClamshellPlans![PlanB.ToString()]);
+
+        // Conciliação futura consegue gravar PlanB -> restaura 2, limpa snapshot e desativa.
+        var recovered = ClamshellMode.Reconcile(
+            stillPending.Settings, onAc: false, hasExternalDisplay: false, PlanA,
+            readAc: (p, _, _) => acLid[p],
+            writeAc: (p, _, _, v) => { acLid[p] = v; return true; },
+            save: s => { saves++; current = s; },
+            commit: () => commits++);
+
+        Assert.Equal(ClamshellTransition.Deactivated, recovered.Transition);
+        Assert.Equal(2u, acLid[PlanB]);
+        Assert.Equal(1, commits);
+        Assert.Equal(1, saves);
+        Assert.Null(current.ClamshellPlans);
     }
 
     [Theory]

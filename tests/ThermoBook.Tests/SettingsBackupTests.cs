@@ -1,6 +1,4 @@
-using System.Drawing;
 using System.Text.Json;
-using System.Windows.Forms;
 using ThermoBook.Services;
 
 namespace ThermoBook.Tests;
@@ -40,10 +38,14 @@ public class SettingsBackupTests
         CustomProfiles: [new("MeuModo", Turbo: 2, CpuMax: 85)],
         AutoClamshell: true,
         ClamshellPlans: new() { ["plan-guid"] = 1u },
-        BackgroundKeepScreenOn: true);
+        BackgroundKeepScreenOn: true,
+        BackgroundIsAutoLease: true,
+        AutoBrightness: true,
+        AutoBrightnessBattery: 35,
+        AutoBrightnessAc: 85);
 
     [Fact]
-    public void ExportPortable_grava_todos_17_campos_portaveis_metadados_e_nenhum_snapshot_local()
+    public void ExportPortable_grava_todos_campos_portaveis_metadados_e_nenhum_snapshot_local()
     {
         var dir = TempDir();
         var exportPath = Path.Combine(dir, "backup.json");
@@ -68,7 +70,8 @@ public class SettingsBackupTests
             [
                 "Profile", "CustomProfiles", "Auto", "Hotkey", "CycleModeHotkey", "QuickPanelHotkey",
                 "ShowPill", "ShowModeOsd", "AlertCelsius", "AlertSeconds", "AutoCool",
-                "AutoRefreshRate", "AutoClamshell", "History", "CheckUpdates", "UpdateBeta",
+                "AutoRefreshRate", "AutoBrightness", "AutoBrightnessBattery", "AutoBrightnessAc",
+                "AutoClamshell", "History", "CheckUpdates", "UpdateBeta",
                 "BackgroundKeepScreenOn",
             ];
             foreach (string field in expectedPortableFields)
@@ -78,6 +81,7 @@ public class SettingsBackupTests
             [
                 "BackgroundPlans", "ClamshellPlans", "TweakBackup", "PillMonitor", "PillPositions",
                 "CleanupAuto", "LastUpdateCheck", "NotifiedVersion", "BackgroundUntilUtc",
+                "BackgroundIsAutoLease",
             ];
             foreach (string field in excludedLocalFields)
             {
@@ -111,14 +115,15 @@ public class SettingsBackupTests
                 CleanupAuto: new CleanupSchedule(ScheduleFrequency.Monthly, 15, 2, 0),
                 LastUpdateCheck: new DateTime(2026, 12, 20, 8, 0, 0, DateTimeKind.Utc),
                 NotifiedVersion: "0.3.9",
-                BackgroundUntilUtc: new DateTime(2026, 12, 25, 18, 0, 0, DateTimeKind.Utc));
+                BackgroundUntilUtc: new DateTime(2026, 12, 25, 18, 0, 0, DateTimeKind.Utc),
+                BackgroundIsAutoLease: true);
 
             bool ok = SettingsStore.TryImportPortableFile(exportPath, localMachine, out var merged, out var error);
 
             Assert.True(ok, error);
             Assert.Null(error);
 
-            // Todos os 17 campos portáveis foram importados
+            // Todos os campos portáveis foram importados
             Assert.Equal(source.Profile, merged.Profile);
             Assert.Equal(source.CustomProfiles, merged.CustomProfiles);
             Assert.Equal(source.Auto!.Enabled, merged.Auto!.Enabled);
@@ -134,13 +139,16 @@ public class SettingsBackupTests
             Assert.Equal(source.AlertSeconds, merged.AlertSeconds);
             Assert.Equal(source.AutoCool, merged.AutoCool);
             Assert.Equal(source.AutoRefreshRate, merged.AutoRefreshRate);
+            Assert.Equal(source.AutoBrightness, merged.AutoBrightness);
+            Assert.Equal(source.AutoBrightnessBattery, merged.AutoBrightnessBattery);
+            Assert.Equal(source.AutoBrightnessAc, merged.AutoBrightnessAc);
             Assert.Equal(source.AutoClamshell, merged.AutoClamshell);
             Assert.Equal(source.History, merged.History);
             Assert.Equal(source.CheckUpdates, merged.CheckUpdates);
             Assert.Equal(source.UpdateBeta, merged.UpdateBeta);
             Assert.Equal(source.BackgroundKeepScreenOn, merged.BackgroundKeepScreenOn);
 
-            // Todos os 9 campos locais da máquina foram preservados intactos
+            // Todos os campos locais da máquina foram preservados intactos
             Assert.Same(localMachine.BackgroundPlans, merged.BackgroundPlans);
             Assert.Same(localMachine.ClamshellPlans, merged.ClamshellPlans);
             Assert.Same(localMachine.TweakBackup, merged.TweakBackup);
@@ -150,6 +158,7 @@ public class SettingsBackupTests
             Assert.Equal(localMachine.LastUpdateCheck, merged.LastUpdateCheck);
             Assert.Equal(localMachine.NotifiedVersion, merged.NotifiedVersion);
             Assert.Equal(localMachine.BackgroundUntilUtc, merged.BackgroundUntilUtc);
+            Assert.Equal(localMachine.BackgroundIsAutoLease, merged.BackgroundIsAutoLease);
         }
         finally
         {
@@ -185,13 +194,13 @@ public class SettingsBackupTests
             [
                 new("  ", 2, 80),
                 new("Frio", 2, 80), // nome reservado
-                new(" Silencioso ", 9, 20), // turbo > 4 e cpuMax < 50
-                new("silencioso", 1, 90), // duplicado
+                new(" Leitura ", 9, 20), // turbo > 4 e cpuMax < 50
+                new("leitura", 1, 90), // duplicado
             ],
             Auto: new AutoRules(
                 Enabled: true,
                 OnBattery: "ModoInexistente",
-                OnAc: "silencioso",
+                OnAc: "leitura",
                 Programs:
                 [
                     new("   ", "Frio"),
@@ -200,22 +209,26 @@ public class SettingsBackupTests
                     new("invalido", "Inexistente", KeepAwake: false, KeepScreenOn: false),
                 ]),
             AlertCelsius: 200,
-            AlertSeconds: 1);
+            AlertSeconds: 1,
+            AutoBrightnessBattery: -10,
+            AutoBrightnessAc: 150);
 
         var clean = SettingsStore.SanitizePortableSettings(raw);
 
         Assert.Null(clean.Profile);
         var profile = Assert.Single(clean.CustomProfiles!);
-        Assert.Equal("Silencioso", profile.Name);
+        Assert.Equal("Leitura", profile.Name);
         Assert.Equal(4u, profile.Turbo);
         Assert.Equal(50u, profile.CpuMax);
 
         Assert.Equal(105, clean.AlertCelsius);
         Assert.Equal(5, clean.AlertSeconds);
+        Assert.Equal(0, clean.AutoBrightnessBattery);
+        Assert.Equal(100, clean.AutoBrightnessAc);
 
         Assert.NotNull(clean.Auto);
         Assert.Null(clean.Auto!.OnBattery);
-        Assert.Equal("Silencioso", clean.Auto.OnAc);
+        Assert.Equal("Leitura", clean.Auto.OnAc);
         Assert.Equal(2, clean.Auto.Programs!.Count);
         Assert.Equal(new ProgramRule("ffmpeg.exe", "Frio", KeepAwake: false, KeepScreenOn: false), clean.Auto.Programs[0]);
         Assert.Equal(new ProgramRule("obs64", null, KeepAwake: true, KeepScreenOn: true), clean.Auto.Programs[1]);

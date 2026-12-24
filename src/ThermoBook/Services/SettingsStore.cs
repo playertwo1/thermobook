@@ -22,6 +22,9 @@ internal sealed record PortableSettings(
     int AlertSeconds = 30,
     bool AutoCool = false,
     bool AutoRefreshRate = false,
+    bool AutoBrightness = false,
+    int AutoBrightnessBattery = DisplayService.DefaultBatteryBrightnessPercent,
+    int AutoBrightnessAc = DisplayService.DefaultAcBrightnessPercent,
     bool AutoClamshell = false,
     bool History = true,
     bool CheckUpdates = true,
@@ -61,6 +64,10 @@ internal sealed record PortableSettingsBackup(
 /// <param name="AutoClamshell">Ativa o modo tampa fechada automaticamente quando há monitor externo ativo e o notebook está na tomada.</param>
 /// <param name="ClamshellPlans">Snapshot isolado do modo tampa fechada: por plano (GUID), o valor AC original da ação da tampa.</param>
 /// <param name="BackgroundKeepScreenOn">Mantém a tela ligada via SetThreadExecutionState enquanto o modo segundo plano estiver ativo.</param>
+/// <param name="BackgroundIsAutoLease">Indica que a sessão atual de segundo plano foi ativada automaticamente por regra de processo.</param>
+/// <param name="AutoBrightness">Ajusta automaticamente o brilho do painel interno via WMI ao alternar entre bateria e tomada.</param>
+/// <param name="AutoBrightnessBattery">Percentual de brilho alvo na bateria (0 a 100).</param>
+/// <param name="AutoBrightnessAc">Percentual de brilho alvo na tomada (0 a 100).</param>
 internal sealed record Settings(string? Profile = null, double AlertCelsius = 90, int AlertSeconds = 30, bool AutoCool = false, string Hotkey = HotkeyService.Default,
     Dictionary<string, Dictionary<string, PairValue>>? BackgroundPlans = null,
     string? PillMonitor = null, Dictionary<string, PillPosition>? PillPositions = null,
@@ -71,7 +78,10 @@ internal sealed record Settings(string? Profile = null, double AlertCelsius = 90
     DateTime? BackgroundUntilUtc = null, bool ShowModeOsd = true, bool AutoRefreshRate = false,
     List<CustomPowerProfile>? CustomProfiles = null,
     bool AutoClamshell = false, Dictionary<string, uint>? ClamshellPlans = null,
-    bool BackgroundKeepScreenOn = false);
+    bool BackgroundKeepScreenOn = false, bool BackgroundIsAutoLease = false,
+    bool AutoBrightness = false,
+    int AutoBrightnessBattery = DisplayService.DefaultBatteryBrightnessPercent,
+    int AutoBrightnessAc = DisplayService.DefaultAcBrightnessPercent);
 
 /// <summary>Guarda as configurações em %AppData%\ThermoBook\settings.json.</summary>
 internal sealed class SettingsStore(string path)
@@ -112,7 +122,7 @@ internal sealed class SettingsStore(string path)
     public void Save(Settings settings) =>
         WriteAtomic(path, JsonSerializer.Serialize(settings, IndentedJson));
 
-    /// <summary>Extrai apenas os 17 campos portáveis de <see cref="Settings"/>, excluindo snapshots e metadados locais.</summary>
+    /// <summary>Extrai apenas os campos portáveis de <see cref="Settings"/>, excluindo snapshots e metadados locais.</summary>
     internal static PortableSettings ToPortable(Settings settings) => new(
         Profile: settings.Profile,
         CustomProfiles: settings.CustomProfiles,
@@ -126,6 +136,9 @@ internal sealed class SettingsStore(string path)
         AlertSeconds: settings.AlertSeconds,
         AutoCool: settings.AutoCool,
         AutoRefreshRate: settings.AutoRefreshRate,
+        AutoBrightness: settings.AutoBrightness,
+        AutoBrightnessBattery: settings.AutoBrightnessBattery,
+        AutoBrightnessAc: settings.AutoBrightnessAc,
         AutoClamshell: settings.AutoClamshell,
         History: settings.History,
         CheckUpdates: settings.CheckUpdates,
@@ -266,6 +279,8 @@ internal sealed class SettingsStore(string path)
             ? Math.Clamp(raw.AlertCelsius, MinAlertCelsius, MaxAlertCelsius)
             : 90;
         int alertSeconds = Math.Clamp(raw.AlertSeconds, MinAlertSeconds, MaxAlertSeconds);
+        int autoBrightnessBattery = DisplayService.ClampBrightness(raw.AutoBrightnessBattery);
+        int autoBrightnessAc = DisplayService.ClampBrightness(raw.AutoBrightnessAc);
 
         return new PortableSettings(
             Profile: profile,
@@ -280,6 +295,9 @@ internal sealed class SettingsStore(string path)
             AlertSeconds: alertSeconds,
             AutoCool: raw.AutoCool,
             AutoRefreshRate: raw.AutoRefreshRate,
+            AutoBrightness: raw.AutoBrightness,
+            AutoBrightnessBattery: autoBrightnessBattery,
+            AutoBrightnessAc: autoBrightnessAc,
             AutoClamshell: raw.AutoClamshell,
             History: raw.History,
             CheckUpdates: raw.CheckUpdates,
@@ -305,6 +323,9 @@ internal sealed class SettingsStore(string path)
             AlertSeconds = clean.AlertSeconds,
             AutoCool = clean.AutoCool,
             AutoRefreshRate = clean.AutoRefreshRate,
+            AutoBrightness = clean.AutoBrightness,
+            AutoBrightnessBattery = clean.AutoBrightnessBattery,
+            AutoBrightnessAc = clean.AutoBrightnessAc,
             AutoClamshell = clean.AutoClamshell,
             History = clean.History,
             CheckUpdates = clean.CheckUpdates,

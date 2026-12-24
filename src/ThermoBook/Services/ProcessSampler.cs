@@ -142,20 +142,6 @@ internal sealed class ProcessSampler : IDisposable
 
         if (timer is null) return true;
 
-        var done = new ManualResetEvent(false);
-        if (!timer.Dispose(done))
-        {
-            done.Dispose();
-            return true;
-        }
-
-        if (done.WaitOne(drainTimeoutMs))
-        {
-            done.Dispose();
-            return true;
-        }
-
-        // Se o callback ainda roda após o limite, não descartamos o evento para evitar ObjectDisposedException na thread pool.
-        return false;
+        return BackgroundTimers.DrainAll([timer], [], drainTimeoutMs);
     }
 }
