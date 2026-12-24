@@ -100,6 +100,7 @@ internal sealed class TrayApp : ApplicationContext
     private readonly MainForm _panel;
     private readonly SettingsPage _settingsPage;
     private readonly ToolStripMenuItem _pillItem, _startupItem, _autoCoolItem, _autoModeItem, _autoRefreshRateItem, _autoClamshellItem, _displayOffItem, _quickPanelItem;
+    private readonly ToolStripMenuItem _customProfilesMenu, _resumeAutoModeItem, _automationMenu, _preferencesMenu;
     private readonly RegisteredWaitHandle _openPanelWait;
     private readonly NotifyIcon _tray;
     private readonly ContextMenuStrip _menu = new();
@@ -107,6 +108,8 @@ internal sealed class TrayApp : ApplicationContext
     private readonly ToolStripMenuItem _status;
     private readonly ToolStripSeparator _profileStartSeparator = new();
     private readonly Dictionary<PowerMode, ToolStripMenuItem> _profileItems = [];
+    private readonly List<ToolStripMenuItem> _builtInProfileItems = [];
+    private readonly List<ToolStripMenuItem> _customProfileItems = [];
     private readonly ToolStripMenuItem _background;
     private readonly BackgroundMenuItems _backgroundMenuItems;
     private readonly PillForm _pill = new();
@@ -194,9 +197,12 @@ internal sealed class TrayApp : ApplicationContext
             saveCustomProfile: SaveCustomProfile,
             deleteCustomProfile: DeleteCustomProfile,
             extendBackground: extra => ExtendBackground(extra),
-            customBackground: ShowCustomBackgroundDialog,
+            customBackground: () => ShowCustomBackgroundDialog(
+                owner: _panel is { Visible: true } p && p.WindowState != FormWindowState.Minimized ? p : null,
+                anchorWorkArea: _panel is { Visible: true } panel ? Screen.FromControl(panel).WorkingArea : Screen.FromPoint(Cursor.Position).WorkingArea),
             toggleKeepScreenOn: ToggleKeepScreenOn,
-            getCustomProfileAutoImpact: name => PowerService.GetCustomProfileAutoImpact(_settings, name));
+            getCustomProfileAutoImpact: name => PowerService.GetCustomProfileAutoImpact(_settings, name),
+            resumeAutoMode: ResumeAutoMode);
         _panel.MonitorVisibilityChanged += SyncSensorPolling;
         _panel.SettingsVisibilityChanged += OnSettingsVisibilityChanged;
         _history.WriteStatusChanged += OnHistoryWriteStatusChanged;
@@ -205,85 +211,122 @@ internal sealed class TrayApp : ApplicationContext
             (_, _) => PostToUi(() => ShowPanel()), null, Timeout.Infinite, executeOnlyOnce: false);
 
         Theme.StyleMenu(_menu);
+        _menuBoldFont = new Font(_menu.Font, FontStyle.Bold);
+
+        // Grupo 1: status ao vivo
         _status = new ToolStripMenuItem("Lendo sensores...") { Enabled = false };
         _menu.Items.Add(_status);
-        _menu.Items.Add(new ToolStripSeparator());
-        _menuBoldFont = new Font(_menu.Font, FontStyle.Bold);
-        _menu.Items.Add(new ToolStripMenuItem("Abrir painel", null, (_, _) => ShowPanel()) { Font = _menuBoldFont });
-        _quickPanelItem = new ToolStripMenuItem("Painel rápido", null, (_, _) => ToggleQuickPanel()) { ToolTipText = QuickPanelMenuTip };
-        _menu.Items.Add(_quickPanelItem);
         _menu.Items.Add(_profileStartSeparator);
+
+        // Grupo 2: modos de energia (6 integrados + submenu de perfis personalizados + retomar automático)
+        _customProfilesMenu = new ToolStripMenuItem("Perfis personalizados")
+        {
+            Visible = false,
+            ToolTipText = "Perfis personalizados criados na aba Modos.",
+        };
+        StyleSubMenu(_customProfilesMenu);
+        _resumeAutoModeItem = new ToolStripMenuItem("Retomar modo automático", null, (_, _) => ResumeAutoMode())
+        {
+            Visible = false,
+            ToolTipText = "Volta imediatamente para o controle automático de energia.",
+        };
+        _menu.Items.Add(_customProfilesMenu);
+        _menu.Items.Add(_resumeAutoModeItem);
         RebuildProfileMenu();
+
+        // Grupo 3: ações diárias
         _menu.Items.Add(new ToolStripSeparator());
-        _displayOffItem = new ToolStripMenuItem("Desligar a tela", null, (_, _) => TurnOffDisplay())
-        { ToolTipText = DisplayOffMenuTip };
-        _menu.Items.Add(_displayOffItem);
-        _menu.Items.Add(new ToolStripMenuItem("Ferramentas...", null, (_, _) => ShowPanel(PanelTab.Tools))
-        { ToolTipText = "Limpeza e otimização do Windows (abre o painel na aba Ferramentas)." });
-        _flyout = new PillFlyout(_pill);
-        _flyout.ActivityChanged += SyncSensorPolling;
-        _quick = new QuickPanel(m => ApplyMode(m), duration => SetBackground(enable: true, duration), () => SetBackground(enable: false),
-            TurnOffDisplay, () => ShowPanel(), () => ShowPanel(PanelTab.Tools), ToggleRefreshRate, extra => ExtendBackground(extra),
-            customBackground: ShowCustomBackgroundDialog, toggleKeepScreenOn: ToggleKeepScreenOn);
-        _quick.DpiChanged += (_, _) => { if (_quick.Visible) PositionQuickPanel(); };
-        _quick.VisibleChanged += OnQuickVisibilityChanged;
-        _pill.Clicked += ToggleQuickPanel;
-        _pill.Restore(_settings.PillMonitor, _settings.PillPositions);
-        _pill.PlacementChanged += (key, pos) =>
-            TrySaveSettings(_settings with { PillMonitor = key, PillPositions = new(_settings.PillPositions ?? []) { [key] = pos } });
-        _pillItem = new ToolStripMenuItem("Mostrar pílula") { CheckOnClick = true };
-        _pillItem.Click += (_, _) => ChangeSettings(s => s with { ShowPill = _pillItem.Checked });
-        _menu.Items.Add(_pillItem);
-        _pill.ContextMenuStrip = _menu; // botão direito na pílula abre o mesmo menu da bandeja
         _background = new ToolStripMenuItem("Modo segundo plano")
         {
             Checked = BackgroundMode.IsOn(_settings),
             ToolTipText = "Tampa fechada e inatividade não suspendem o PC. Ao desligar, volta ao que estava antes.",
         };
-        _background.DropDown.BackColor = Theme.Bg;
-        _background.DropDown.ForeColor = Theme.Fg;
+        StyleSubMenu(_background);
         _backgroundMenuItems = new BackgroundMenuItems(
             _background.DropDownItems,
             duration => SetBackground(enable: true, duration),
             extra => ExtendBackground(extra),
             () => SetBackground(enable: false),
             includeOffWhenInactive: true,
-            onCustomTimer: ShowCustomBackgroundDialog,
+            onCustomTimer: () => ShowCustomBackgroundDialog(owner: null, anchorWorkArea: Screen.FromPoint(Cursor.Position).WorkingArea),
             onToggleKeepScreenOn: ToggleKeepScreenOn);
         UpdateBackgroundMenu(BackgroundMode.IsOn(_settings), _settings.BackgroundUntilUtc);
         _menu.Items.Add(_background);
+
+        _displayOffItem = new ToolStripMenuItem("Desligar a tela", null, (_, _) => TurnOffDisplay())
+        { ToolTipText = DisplayOffMenuTip };
+        _menu.Items.Add(_displayOffItem);
+
+        // Grupo 4: submenus de Automação e Preferências
+        _menu.Items.Add(new ToolStripSeparator());
         _autoModeItem = new ToolStripMenuItem("Modo automático") { CheckOnClick = true, ToolTipText = "Troca o modo pela tomada/bateria e por programas abertos (regras em Configurações)." };
         _autoModeItem.Click += (_, _) => ChangeSettings(s => s with { Auto = (s.Auto ?? AutoRules.Default) with { Enabled = _autoModeItem.Checked } });
-        _menu.Items.Add(_autoModeItem);
+        _autoCoolItem = new ToolStripMenuItem { CheckOnClick = true };
+        _autoCoolItem.Click += (_, _) => ChangeSettings(s => s with { AutoCool = _autoCoolItem.Checked });
         _autoRefreshRateItem = new ToolStripMenuItem("Taxa da tela automática (60 Hz / máx.)")
         {
             CheckOnClick = true,
             ToolTipText = "Usa 60 Hz na bateria e a taxa máxima na tomada. Trocar à mão no painel rápido vale até a energia mudar.",
         };
         _autoRefreshRateItem.Click += (_, _) => ChangeSettings(s => s with { AutoRefreshRate = _autoRefreshRateItem.Checked });
-        _menu.Items.Add(_autoRefreshRateItem);
         _autoClamshellItem = new ToolStripMenuItem("Tampa fechada automática")
         {
             CheckOnClick = true,
             ToolTipText = "Com monitor externo na tomada, fechar a tampa não suspende o PC. Ao desconectar, restaura a ação anterior.",
         };
         _autoClamshellItem.Click += (_, _) => ChangeSettings(s => s with { AutoClamshell = _autoClamshellItem.Checked });
-        _menu.Items.Add(_autoClamshellItem);
-        _updateItem = new ToolStripMenuItem("Atualizar", null, (_, _) => StartInstallUpdate()) { Visible = false, Font = _menuBoldFont };
-        _menu.Items.Add(_updateItem);
-        if (openFan is not null)
-            _menu.Items.Add("Ventoinha (Configurações Samsung)...", null, (_, _) => openFan());
+        _automationMenu = new ToolStripMenuItem("Automação")
+        {
+            ToolTipText = "Controles automáticos de modo, temperatura, taxa da tela e tampa fechada.",
+        };
+        StyleSubMenu(_automationMenu);
+        _automationMenu.DropDownItems.AddRange([_autoModeItem, _autoCoolItem, _autoRefreshRateItem, _autoClamshellItem]);
+        _menu.Items.Add(_automationMenu);
 
+        _quickPanelItem = new ToolStripMenuItem("Painel rápido", null, (_, _) => ToggleQuickPanel()) { ToolTipText = QuickPanelMenuTip };
+        _pillItem = new ToolStripMenuItem("Mostrar pílula") { CheckOnClick = true };
+        _pillItem.Click += (_, _) => ChangeSettings(s => s with { ShowPill = _pillItem.Checked });
+        var toolsItem = new ToolStripMenuItem("Ferramentas...", null, (_, _) => ShowPanel(PanelTab.Tools))
+        { ToolTipText = "Limpeza e otimização do Windows (abre o painel na aba Ferramentas)." };
         _startupItem = new ToolStripMenuItem("Iniciar com o Windows") { CheckOnClick = true };
         _startupItem.Click += (_, _) => SetStartup(_startupItem.Checked);
-        _menu.Items.Add(_startupItem);
+        _preferencesMenu = new ToolStripMenuItem("Preferências")
+        {
+            ToolTipText = "Painel rápido, pílula flutuante, ferramentas e inicialização.",
+        };
+        StyleSubMenu(_preferencesMenu);
+        _preferencesMenu.DropDownItems.AddRange([_quickPanelItem, _pillItem, toolsItem, _startupItem]);
+        if (openFan is not null)
+            _preferencesMenu.DropDownItems.Add(new ToolStripMenuItem("Ventoinha (Configurações Samsung)...", null, (_, _) => openFan()));
+        _menu.Items.Add(_preferencesMenu);
 
-        _autoCoolItem = new ToolStripMenuItem { CheckOnClick = true };
-        _autoCoolItem.Click += (_, _) => ChangeSettings(s => s with { AutoCool = _autoCoolItem.Checked });
-        _menu.Items.Add(_autoCoolItem);
-        SyncSettingsViews();
+        // Grupo 5: ciclo de vida do aplicativo
         _menu.Items.Add(new ToolStripSeparator());
+        _updateItem = new ToolStripMenuItem("Atualizar", null, (_, _) => StartInstallUpdate()) { Visible = false, Font = _menuBoldFont };
+        _menu.Items.Add(_updateItem);
+        _menu.Items.Add(new ToolStripMenuItem("Abrir painel", null, (_, _) => ShowPanel()) { Font = _menuBoldFont });
         _menu.Items.Add("Sair", null, (_, _) => ExitThread());
+
+        _flyout = new PillFlyout(_pill);
+        _flyout.ActivityChanged += SyncSensorPolling;
+        _quick = new QuickPanel(m => ApplyMode(m), duration => SetBackground(enable: true, duration), () => SetBackground(enable: false),
+            TurnOffDisplay, () => ShowPanel(), () => ShowPanel(PanelTab.Tools), ToggleRefreshRate, extra => ExtendBackground(extra),
+            customBackground: () =>
+            {
+                var area = _quick is { Visible: true } quick ? Screen.FromControl(quick).WorkingArea : Screen.FromPoint(Cursor.Position).WorkingArea;
+                if (_quick is { Visible: true } q) q.Hide();
+                ShowCustomBackgroundDialog(owner: null, anchorWorkArea: area);
+            },
+            toggleKeepScreenOn: ToggleKeepScreenOn,
+            resumeAutoMode: ResumeAutoMode);
+        _quick.DpiChanged += (_, _) => { if (_quick.Visible) PositionQuickPanel(); };
+        _quick.VisibleChanged += OnQuickVisibilityChanged;
+        _pill.Clicked += ToggleQuickPanel;
+        _pill.Restore(_settings.PillMonitor, _settings.PillPositions);
+        _pill.PlacementChanged += (key, pos) =>
+            TrySaveSettings(_settings with { PillMonitor = key, PillPositions = new(_settings.PillPositions ?? []) { [key] = pos } });
+        _pill.ContextMenuStrip = _menu; // botão direito na pílula abre o mesmo menu da bandeja
+        SyncSettingsViews();
         _menu.ShowItemToolTips = true;
         _menu.Opening += (_, _) =>
         {
@@ -316,8 +359,11 @@ internal sealed class TrayApp : ApplicationContext
         _modeState.Changed += OnModeStateChanged; // antes da primeira leitura: todas as janelas recebem o estado inicial
         SyncCustomProfiles();
         ReapplySavedProfile();
-        if (BackgroundMode.IsExpired(_settings)) ExpireBackgroundIfDue(notify: false);
-        else if (BackgroundMode.IsOn(_settings)) ReapplyBackground(); // continua ligado depois de fechar o app ou reiniciar o PC
+        ReconcileStartupBackgroundCore(
+            _settings,
+            expireBackground: () => ExpireBackgroundIfDue(notify: false),
+            disableStaleAutoLease: DisableBackground,
+            reapplyManualBackground: ReapplyBackground);
         EvaluateClamshell(notifyOsd: false, reapply: true);
         _hotkeyWindow = new HotkeyWindow(new Dictionary<HotkeyAction, Action>
         {
@@ -476,6 +522,8 @@ internal sealed class TrayApp : ApplicationContext
 
         if (current == SystemActivityMode.Active)
         {
+            if (ShouldResetDisplayLockOnActivityChange(current))
+                _displayLockSuspendedForTurnOff = false;
             _displaySyncDebouncer.Cancel();
             _displayCache.Invalidate();
             if (!ExpireBackgroundIfDue())
@@ -486,6 +534,38 @@ internal sealed class TrayApp : ApplicationContext
             SyncDisplayState();
             _sensors.Wake();
         }
+    }
+
+    /// <summary>Indica se o bloqueio de tela suspenso por "Desligar a tela" deve ser liberado ao mudar o estado de atividade.</summary>
+    internal static bool ShouldResetDisplayLockOnActivityChange(SystemActivityMode current) =>
+        current == SystemActivityMode.Active;
+
+    /// <summary>Concilia o estado de modo segundo plano persistido na inicialização, restaurando leases automáticos órfãos.</summary>
+    internal static void ReconcileStartupBackgroundCore(
+        Settings settings,
+        Action expireBackground,
+        Action disableStaleAutoLease,
+        Action reapplyManualBackground)
+    {
+        if (BackgroundMode.IsExpired(settings))
+            expireBackground();
+        else if (BackgroundMode.IsOn(settings) && settings.BackgroundIsAutoLease)
+            disableStaleAutoLease();
+        else if (BackgroundMode.IsOn(settings))
+            reapplyManualBackground();
+    }
+
+    /// <summary>Restaura configurações de energia no encerramento se houver lease automático de segundo plano ativo.</summary>
+    internal static Settings RestoreAutoLeaseOnExitCore(
+        Settings settings,
+        bool isAutoLeaseActive,
+        BackgroundMode.WriteFn writePlan,
+        Action<Settings> save,
+        Action? commit = null)
+    {
+        if (!BackgroundMode.IsOn(settings) || (!isAutoLeaseActive && !settings.BackgroundIsAutoLease))
+            return settings;
+        return BackgroundMode.Disable(settings, writePlan, save, commit);
     }
 
     private bool EffectiveKeepScreenOn =>
@@ -502,11 +582,12 @@ internal sealed class TrayApp : ApplicationContext
         DisplayService.TurnOff();
     }
 
-    private void ShowCustomBackgroundDialog()
+    private void ShowCustomBackgroundDialog(IWin32Window? owner = null, Rectangle? anchorWorkArea = null)
     {
         if (IsExiting || _panel.IsDisposed) return;
-        using var dialog = new CustomBackgroundDialog();
-        if (dialog.ShowDialog() == DialogResult.OK && dialog.SelectedUntilUtc is { } untilUtc)
+        using var dialog = new CustomBackgroundDialog(hasOwner: owner is not null, targetWorkingArea: anchorWorkArea);
+        var result = owner is not null ? dialog.ShowDialog(owner) : dialog.ShowDialog();
+        if (result == DialogResult.OK && dialog.SelectedUntilUtc is { } untilUtc)
             SetBackgroundUntil(untilUtc);
     }
 
@@ -520,11 +601,11 @@ internal sealed class TrayApp : ApplicationContext
     }
 
     /// <summary>Liga no plano ativo com a duração informada (null = indefinido), preservando snapshots existentes.</summary>
-    private void ApplyBackground(TimeSpan? duration = null)
+    private void ApplyBackground(TimeSpan? duration = null, bool isAutoLease = false)
     {
         try
         {
-            _settings = BackgroundMode.Enable(_settings, PowerService.ActivePlan(), PowerService.ReadPlan, PowerService.WritePlan, PersistSettings, duration, commit: PowerService.Commit);
+            _settings = BackgroundMode.Enable(_settings, PowerService.ActivePlan(), PowerService.ReadPlan, PowerService.WritePlan, PersistSettings, duration, isAutoLease: isAutoLease, commit: PowerService.Commit);
         }
         catch (Exception ex) { ShowError($"Não consegui ligar o modo segundo plano: {ex.Message}"); }
         finally
@@ -541,7 +622,7 @@ internal sealed class TrayApp : ApplicationContext
         _backgroundLease.NotifyManualSessionStarted();
         try
         {
-            _settings = BackgroundMode.EnableUntil(_settings, PowerService.ActivePlan(), PowerService.ReadPlan, PowerService.WritePlan, PersistSettings, untilUtc, commit: PowerService.Commit);
+            _settings = BackgroundMode.EnableUntil(_settings, PowerService.ActivePlan(), PowerService.ReadPlan, PowerService.WritePlan, PersistSettings, untilUtc, isAutoLease: false, commit: PowerService.Commit);
         }
         catch (Exception ex) { ShowError($"Não consegui ligar o modo segundo plano: {ex.Message}"); }
         finally
@@ -560,7 +641,7 @@ internal sealed class TrayApp : ApplicationContext
     {
         try
         {
-            _settings = BackgroundMode.EnableUntil(_settings, PowerService.ActivePlan(), PowerService.ReadPlan, PowerService.WritePlan, PersistSettings, _settings.BackgroundUntilUtc, commit: PowerService.Commit);
+            _settings = BackgroundMode.EnableUntil(_settings, PowerService.ActivePlan(), PowerService.ReadPlan, PowerService.WritePlan, PersistSettings, _settings.BackgroundUntilUtc, isAutoLease: _settings.BackgroundIsAutoLease, commit: PowerService.Commit);
         }
         catch (Exception ex) { ShowError($"Não consegui ligar o modo segundo plano: {ex.Message}"); }
         finally
@@ -613,7 +694,7 @@ internal sealed class TrayApp : ApplicationContext
         if (enable)
         {
             _backgroundLease.NotifyManualSessionStarted();
-            ApplyBackground(duration);
+            ApplyBackground(duration, isAutoLease: false);
         }
         else
         {
@@ -708,30 +789,84 @@ internal sealed class TrayApp : ApplicationContext
             _background.Text = nextText;
     }
 
-    private void RebuildProfileMenu()
+    private static void StyleSubMenu(ToolStripMenuItem item)
     {
-        foreach (var old in _profileItems.Values)
+        item.DropDown.BackColor = Theme.Bg;
+        item.DropDown.ForeColor = Theme.Fg;
+    }
+
+    private void RebuildProfileMenu() => RebuildProfileMenuCore(
+        _menu.Items,
+        _profileStartSeparator,
+        _customProfilesMenu,
+        _builtInProfileItems,
+        _customProfileItems,
+        _profileItems,
+        _settings.CustomProfiles,
+        _modeState.State?.Mode,
+        mode => ApplyMode(mode));
+
+    /// <summary>Reconstrói os itens de modo de energia mantendo os 6 modos integrados na raiz e os personalizados em submenu dedicado.</summary>
+    internal static void RebuildProfileMenuCore(
+        ToolStripItemCollection rootItems,
+        ToolStripSeparator profileStartSeparator,
+        ToolStripMenuItem customProfilesMenu,
+        List<ToolStripMenuItem> builtInItems,
+        List<ToolStripMenuItem> customItems,
+        Dictionary<PowerMode, ToolStripMenuItem> profileItems,
+        IEnumerable<CustomPowerProfile>? customProfiles,
+        PowerMode? activeMode,
+        Action<PowerMode> onSelect)
+    {
+        foreach (var old in builtInItems)
         {
-            _menu.Items.Remove(old);
+            rootItems.Remove(old);
             old.Dispose();
         }
-        _profileItems.Clear();
+        builtInItems.Clear();
 
-        int insertAt = _menu.Items.IndexOf(_profileStartSeparator) + 1;
+        foreach (var old in customItems)
+        {
+            customProfilesMenu.DropDownItems.Remove(old);
+            old.Dispose();
+        }
+        customItems.Clear();
+        profileItems.Clear();
+
+        int insertAt = rootItems.IndexOf(profileStartSeparator) + 1;
         if (insertAt <= 0) return;
 
-        var active = _modeState.State?.Mode;
-        foreach (var p in PowerService.AllModes(_settings.CustomProfiles))
+        foreach (var mode in PowerService.Modes)
         {
-            var mode = p;
-            var item = new ToolStripMenuItem(mode.Name, null, (_, _) => ApplyMode(mode))
+            var m = mode;
+            var item = new ToolStripMenuItem(m.Name, null, (_, _) => onSelect(m))
             {
-                ToolTipText = mode.Description,
-                Checked = mode == active,
+                ToolTipText = m.Description,
+                Checked = m == activeMode,
             };
-            _profileItems[mode] = item;
-            _menu.Items.Insert(insertAt++, item);
+            builtInItems.Add(item);
+            profileItems[m] = item;
+            rootItems.Insert(insertAt++, item);
         }
+
+        bool activeIsCustom = false;
+        foreach (var profile in PowerService.NormalizeCustomProfiles(customProfiles))
+        {
+            var m = PowerService.ToPowerMode(profile);
+            bool isChecked = m == activeMode;
+            if (isChecked) activeIsCustom = true;
+            var item = new ToolStripMenuItem(m.Name, null, (_, _) => onSelect(m))
+            {
+                ToolTipText = m.Description,
+                Checked = isChecked,
+            };
+            customItems.Add(item);
+            profileItems[m] = item;
+            customProfilesMenu.DropDownItems.Add(item);
+        }
+
+        customProfilesMenu.Visible = customItems.Count > 0;
+        customProfilesMenu.Checked = activeIsCustom;
     }
 
     private void SyncCustomProfiles()
@@ -798,10 +933,20 @@ internal sealed class TrayApp : ApplicationContext
         if (ApplyMode(next)) ShowModeToast(next, isAuto: false);
     }
 
-    private void ShowModeToast(PowerMode mode, bool isAuto)
+    private void ShowModeToast(PowerMode mode, bool isAuto, string? reason = null)
     {
         if (IsExiting || _modeToast.IsDisposed || !_settings.ShowModeOsd) return;
-        _modeToast.ShowMode(mode.Name, isAuto, detail: isAuto ? null : mode.Description, accentColor: PillForm.ModeColor(mode));
+        string? detail = isAuto ? reason : mode.Description;
+        _modeToast.ShowMode(mode.Name, isAuto, detail: detail, accentColor: PillForm.ModeColor(mode));
+    }
+
+    private void ResumeAutoMode()
+    {
+        if (IsExiting || _panel.IsDisposed) return;
+        if (_settings.Auto is not { Enabled: true }) return;
+        _auto.Reset();
+        RunAutoMode();
+        RefreshPowerState(syncControls: true);
     }
 
     private void ShowClamshellToast(ClamshellTransition transition)
@@ -1125,18 +1270,24 @@ internal sealed class TrayApp : ApplicationContext
                 bool recovered = _powerReadFailed;
                 _powerReadFailed = false;
                 bool background = BackgroundMode.IsOn(_settings);
-                bool auto = power.Mode is not null && power.Mode == _auto.Wanted;
+                bool autoEnabled = _settings.Auto is { Enabled: true };
+                var wantedDecision = _auto.WantedDecision;
+                var autoState = AutoMode.ResolveState(autoEnabled, power.Mode, wantedDecision.Mode);
+                bool auto = autoState == AutoModeState.Active;
+                string? autoReason = autoState != AutoModeState.Disabled ? wantedDecision.FormatReason() : null;
+                PowerMode? autoWantedMode = autoState == AutoModeState.Overridden ? wantedDecision.Mode : null;
                 DateTime? backgroundUntilUtc = _settings.BackgroundUntilUtc;
                 bool keepScreenOn = background ? EffectiveKeepScreenOn : _settings.BackgroundKeepScreenOn;
                 bool autoLease = background && _backgroundLease.IsAutoLeaseActive;
                 string? autoProcess = autoLease ? _backgroundLease.AutoProcessName : null;
                 bool clamshell = ClamshellMode.IsActive(_settings);
                 SyncKeepAwakeLock();
-                _modeState.Set(new ModeState(power.Mode, power.Turbo, power.Limit, background, auto, backgroundUntilUtc, keepScreenOn, autoLease, autoProcess, clamshell));
+                _modeState.Set(new ModeState(power.Mode, power.Turbo, power.Limit, background, auto, backgroundUntilUtc, keepScreenOn, autoLease, autoProcess, clamshell, autoState, autoReason, autoWantedMode));
                 // Sem mudança o evento não dispara; ao abrir o painel, depois de aplicar ou ao recuperar de erro, o painel precisa acompanhar mesmo assim.
                 if (syncControls || recovered)
                     _panel.ShowPower(power.Turbo, power.Limit, power.Mode, syncControls, auto, background, backgroundUntilUtc,
-                        backgroundKeepScreenOn: keepScreenOn, backgroundAutoLease: autoLease, backgroundAutoProcess: autoProcess, clamshell: clamshell);
+                        backgroundKeepScreenOn: keepScreenOn, backgroundAutoLease: autoLease, backgroundAutoProcess: autoProcess, clamshell: clamshell,
+                        autoState: autoState, autoReason: autoReason, autoWantedMode: autoWantedMode);
             },
             error =>
             {
@@ -1147,20 +1298,50 @@ internal sealed class TrayApp : ApplicationContext
             });
     }
 
+    /// <summary>Formata o rótulo do perfil ativo para o tooltip da bandeja incluindo estado e motivo do modo automático.</summary>
+    internal static string FormatProfileLabel(ModeState s)
+    {
+        string baseLabel = s.Mode?.Name ?? $"Personalizado (turbo {PowerService.TurboNames.GetValueOrDefault(s.Turbo, s.Turbo.ToString(System.Globalization.CultureInfo.InvariantCulture))}, {s.Limit}%)";
+        return s.AutoState switch
+        {
+            AutoModeState.Active => string.IsNullOrWhiteSpace(s.AutoReason)
+                ? $"{baseLabel} · automático"
+                : $"{baseLabel} · automático ({s.AutoReason})",
+            AutoModeState.Overridden => $"{baseLabel} · automático substituído",
+            _ => s.Auto ? $"{baseLabel} · automático" : baseLabel,
+        };
+    }
+
     /// <summary>Todas as janelas que mostram o modo ou o segundo plano são atualizadas aqui, e só aqui.</summary>
     private void OnModeStateChanged(ModeState s)
     {
-        foreach (var (p, item) in _profileItems) item.Checked = p == s.Mode;
+        bool activeIsCustom = false;
+        foreach (var (p, item) in _profileItems)
+        {
+            bool isChecked = p == s.Mode;
+            item.Checked = isChecked;
+            if (isChecked && _customProfileItems.Contains(item))
+                activeIsCustom = true;
+        }
+        _customProfilesMenu.Checked = activeIsCustom;
+        _resumeAutoModeItem.Visible = s.AutoState == AutoModeState.Overridden;
+        if (s.AutoState == AutoModeState.Overridden)
+        {
+            _resumeAutoModeItem.Text = s.AutoWantedMode is { } wanted
+                ? $"Retomar modo automático ({wanted.Name})"
+                : "Retomar modo automático";
+        }
         UpdateBackgroundMenu(s.Background, s.BackgroundUntilUtc);
-        _profileLabel = (s.Mode?.Name ?? $"Personalizado (turbo {PowerService.TurboNames.GetValueOrDefault(s.Turbo, s.Turbo.ToString(System.Globalization.CultureInfo.InvariantCulture))}, {s.Limit}%)")
-            + (s.Auto ? " · automático" : "");
+        _profileLabel = FormatProfileLabel(s);
         _turbo = s.Turbo;
         _modeName = s.Mode?.Name ?? "Personalizado";
         _panel.ShowPower(s.Turbo, s.Limit, s.Mode, syncControls: false, s.Auto, s.Background, s.BackgroundUntilUtc,
-            backgroundKeepScreenOn: s.BackgroundKeepScreenOn, backgroundAutoLease: s.BackgroundAutoLease, backgroundAutoProcess: s.BackgroundAutoProcess, clamshell: s.Clamshell);
-        _pill.SetMode(s.Mode, s.Background, s.Auto, s.BackgroundUntilUtc, clamshell: s.Clamshell);
+            backgroundKeepScreenOn: s.BackgroundKeepScreenOn, backgroundAutoLease: s.BackgroundAutoLease, backgroundAutoProcess: s.BackgroundAutoProcess, clamshell: s.Clamshell,
+            autoState: s.AutoState, autoReason: s.AutoReason, autoWantedMode: s.AutoWantedMode);
+        _pill.SetMode(s.Mode, s.Background, s.Auto, s.BackgroundUntilUtc, clamshell: s.Clamshell, autoState: s.AutoState, autoReason: s.AutoReason);
         _quick.SetState(s.Mode, s.Background, s.Auto, s.BackgroundUntilUtc,
-            backgroundKeepScreenOn: s.BackgroundKeepScreenOn, backgroundAutoLease: s.BackgroundAutoLease, backgroundAutoProcess: s.BackgroundAutoProcess, clamshell: s.Clamshell);
+            backgroundKeepScreenOn: s.BackgroundKeepScreenOn, backgroundAutoLease: s.BackgroundAutoLease, backgroundAutoProcess: s.BackgroundAutoProcess, clamshell: s.Clamshell,
+            autoState: s.AutoState, autoReason: s.AutoReason, autoWantedMode: s.AutoWantedMode);
         _flyout.RefreshCountdown();
     }
 
@@ -1591,13 +1772,13 @@ internal sealed class TrayApp : ApplicationContext
             // Unknown (desktop sem bateria) conta como tomada.
             bool onAc = SystemInformation.PowerStatus.PowerLineStatus != PowerLineStatus.Offline;
             bool hot = _settings.AutoCool && _alert.Active;
-            var before = _auto.Wanted;
-            var mode = _auto.Decide(_settings.Auto, onAc, hot, _running, _settings.CustomProfiles);
-            if (mode is not null && _modeState.State?.Mode != mode)
+            var before = _auto.WantedDecision;
+            var decision = _auto.DecideWithReason(_settings.Auto, onAc, hot, _running, _settings.CustomProfiles);
+            if (decision.Mode is { } mode && _modeState.State?.Mode != mode)
             {
-                if (ApplyMode(mode)) ShowModeToast(mode, isAuto: true);
+                if (ApplyMode(mode)) ShowModeToast(mode, isAuto: true, reason: decision.FormatReason());
             }
-            else if (_auto.Wanted != before) RefreshPowerState(); // só o selo "automático" muda
+            else if (_auto.WantedDecision != before) RefreshPowerState(); // só o selo/motivo "automático" muda
         }
 
         RunAutoKeepAwake();
@@ -1614,7 +1795,7 @@ internal sealed class TrayApp : ApplicationContext
         {
             case BackgroundLeaseAction.ActivateAutoLease:
                 _displayLockSuspendedForTurnOff = false;
-                ApplyBackground(duration: null);
+                ApplyBackground(duration: null, isAutoLease: true);
                 SyncKeepAwakeLock();
                 RefreshPowerState();
                 UpdateIcon(force: true);
@@ -1673,7 +1854,7 @@ internal sealed class TrayApp : ApplicationContext
                 power.Turbo,
                 power.Limit,
                 BuildIpcBackgroundData(),
-                ToIpcRefreshData(DisplayService.QueryPrimary()));
+                ToIpcRefreshData(_displayCache.GetOrQueryPrimary(DisplayService.QueryPrimary)));
         },
         ListModes: () => [.. PowerService.AllModes(_settings.CustomProfiles).Select(m => m.Name)],
         GetMode: () =>
@@ -1722,31 +1903,9 @@ internal sealed class TrayApp : ApplicationContext
                 : (false, "Não consegui desligar o modo segundo plano.", data);
         },
         BackgroundStatus: BuildIpcBackgroundData,
-        GetRefresh: () => ToIpcRefreshData(DisplayService.QueryPrimary()),
-        ToggleRefresh: () =>
-        {
-            var before = DisplayService.QueryPrimary();
-            if (before is not { CanToggle: true } rates)
-                return (false, "O monitor atual não suporta alternância de taxa de atualização.", ToIpcRefreshData(before));
-            var result = DisplayService.SetRefreshRate(rates.ToggleTarget);
-            RefreshDisplayState();
-            var after = ToIpcRefreshData(DisplayService.QueryPrimary());
-            return result.Succeeded
-                ? (true, $"Taxa de atualização alterada para {rates.ToggleTarget} Hz.", after)
-                : (false, result.Error ?? "Não consegui alterar a taxa de atualização.", after);
-        },
-        SetRefresh: hz =>
-        {
-            var info = DisplayService.QueryPrimary();
-            if (info is { SupportedRates: { Count: > 0 } supported } && !supported.Contains(hz))
-                return (false, $"Taxa de {hz} Hz não suportada pelo monitor atual. Taxas disponíveis: {string.Join(", ", supported)} Hz.", ToIpcRefreshData(info));
-            var result = DisplayService.SetRefreshRate(hz);
-            RefreshDisplayState();
-            var after = ToIpcRefreshData(DisplayService.QueryPrimary());
-            return result.Succeeded
-                ? (true, $"Taxa de atualização definida para {hz} Hz.", after)
-                : (false, result.Error ?? $"Não consegui definir {hz} Hz no monitor atual.", after);
-        },
+        GetRefresh: () => ToIpcRefreshData(_displayCache.GetOrQueryPrimary(DisplayService.QueryPrimary)),
+        ToggleRefresh: () => ToggleRefreshIpcCore(_displayCache, DisplayService.QueryPrimary, DisplayService.SetRefreshRate, UpdateDisplayViews),
+        SetRefresh: hz => SetRefreshIpcCore(hz, _displayCache, DisplayService.QueryPrimary, DisplayService.SetRefreshRate, UpdateDisplayViews),
         TurnOffDisplay: () =>
         {
             TurnOffDisplay();
@@ -1943,6 +2102,47 @@ internal sealed class TrayApp : ApplicationContext
             ShowError);
     }
 
+    /// <summary>Núcleo testável da alternância de taxa via IPC: usa o cache, força atualização única quando muda e sincroniza views.</summary>
+    internal static (bool Ok, string Message, IpcRefreshData? Data) ToggleRefreshIpcCore(
+        DisplayStateCache cache,
+        Func<RefreshRateInfo?> queryPrimary,
+        Func<int, RefreshRateChangeResult> setRefreshRate,
+        Action<RefreshRateInfo?> updateDisplayViews)
+    {
+        var info = cache.GetOrQueryPrimary(queryPrimary);
+        if (info is not { CanToggle: true } rates)
+            return (false, "O monitor atual não suporta alternância de taxa de atualização.", ToIpcRefreshData(info));
+        var result = setRefreshRate(rates.ToggleTarget);
+        if (result.Changed)
+            info = cache.GetOrQueryPrimary(queryPrimary, forceRefresh: true);
+        updateDisplayViews(info);
+        var after = ToIpcRefreshData(info);
+        return result.Succeeded
+            ? (true, $"Taxa de atualização alterada para {rates.ToggleTarget} Hz.", after)
+            : (false, result.Error ?? "Não consegui alterar a taxa de atualização.", after);
+    }
+
+    /// <summary>Núcleo testável da definição de taxa via IPC: usa o cache, força atualização única quando muda e sincroniza views.</summary>
+    internal static (bool Ok, string Message, IpcRefreshData? Data) SetRefreshIpcCore(
+        int hz,
+        DisplayStateCache cache,
+        Func<RefreshRateInfo?> queryPrimary,
+        Func<int, RefreshRateChangeResult> setRefreshRate,
+        Action<RefreshRateInfo?> updateDisplayViews)
+    {
+        var info = cache.GetOrQueryPrimary(queryPrimary);
+        if (info is { SupportedRates: { Count: > 0 } supported } && !supported.Contains(hz))
+            return (false, $"Taxa de {hz} Hz não suportada pelo monitor atual. Taxas disponíveis: {string.Join(", ", supported)} Hz.", ToIpcRefreshData(info));
+        var result = setRefreshRate(hz);
+        if (result.Changed)
+            info = cache.GetOrQueryPrimary(queryPrimary, forceRefresh: true);
+        updateDisplayViews(info);
+        var after = ToIpcRefreshData(info);
+        return result.Succeeded
+            ? (true, $"Taxa de atualização definida para {hz} Hz.", after)
+            : (false, result.Error ?? $"Não consegui definir {hz} Hz no monitor atual.", after);
+    }
+
     /// <summary>Núcleo testável da alternância manual de taxa: usa o cache e só reconsulta o monitor quando a taxa realmente muda.</summary>
     internal static void ToggleRefreshRateCore(
         DisplayStateCache cache,
@@ -2078,6 +2278,18 @@ internal sealed class TrayApp : ApplicationContext
             reconcile(external);
 
         updateClamshellViews(onAc, hasExternal);
+    }
+
+    private void RestoreAutoLeaseOnExit()
+    {
+        if (!BackgroundMode.IsOn(_settings) || (!_backgroundLease.IsAutoLeaseActive && !_settings.BackgroundIsAutoLease))
+            return;
+        try
+        {
+            _settings = RestoreAutoLeaseOnExitCore(_settings, _backgroundLease.IsAutoLeaseActive, PowerService.WritePlan, PersistSettings, PowerService.Commit);
+            _backgroundLease.NotifySessionStopped();
+        }
+        catch (Exception ex) { Debug.WriteLine(ex); }
     }
 
     private void RestoreClamshellOnExit()
@@ -2496,6 +2708,7 @@ internal sealed class TrayApp : ApplicationContext
             timers: [_processTimer, _updateTimer, _backgroundExpiryTimer],
             waitHandles: [_openPanelWait],
             totalTimeoutMs: BackgroundTimers.ShutdownDrainTimeoutMs);
+        RestoreAutoLeaseOnExit();
         RestoreClamshellOnExit();
         int remainingMs = (int)Math.Max(0, BackgroundTimers.ShutdownDrainTimeoutMs - drainSw.ElapsedMilliseconds);
         bool updateCheckDrained = WaitTask(Volatile.Read(ref _updateCheckTask), remainingMs);

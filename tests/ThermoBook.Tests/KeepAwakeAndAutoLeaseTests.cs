@@ -208,10 +208,84 @@ public sealed class KeepAwakeAndAutoLeaseTests
         var loaded = JsonSerializer.Deserialize<Settings>(legacyJson);
         Assert.NotNull(loaded);
         Assert.False(loaded.BackgroundKeepScreenOn);
+        Assert.False(loaded.BackgroundIsAutoLease);
         var rule = Assert.Single(loaded.Auto!.Programs!);
         Assert.Equal("game", rule.Process);
         Assert.Equal("Máximo", rule.Mode);
         Assert.False(rule.KeepAwake);
         Assert.False(rule.KeepScreenOn);
+    }
+
+    [Fact]
+    public void BackgroundMode_persiste_BackgroundIsAutoLease_e_limpa_ao_desligar()
+    {
+        var plan = Guid.NewGuid();
+        var saved = new List<Settings>();
+        var settings = BackgroundMode.Enable(
+            new Settings(),
+            plan,
+            read: (_, _, _) => (1u, 2u),
+            write: (_, _, _, _, _) => true,
+            save: s => saved.Add(s),
+            duration: null,
+            isAutoLease: true);
+
+        Assert.True(BackgroundMode.IsOn(settings));
+        Assert.True(settings.BackgroundIsAutoLease);
+
+        // Restaura no encerramento quando é auto-lease
+        int writes = 0;
+        var afterExit = TrayApp.RestoreAutoLeaseOnExitCore(
+            settings,
+            isAutoLeaseActive: true,
+            writePlan: (_, _, _, _, _) => { writes++; return true; },
+            save: s => saved.Add(s));
+
+        Assert.False(BackgroundMode.IsOn(afterExit));
+        Assert.False(afterExit.BackgroundIsAutoLease);
+        Assert.True(writes > 0);
+    }
+
+    [Fact]
+    public void RestoreAutoLeaseOnExitCore_e_ReconcileStartupBackgroundCore_preservam_sessao_manual_e_limpam_lease_orfao()
+    {
+        var plan = Guid.NewGuid();
+        var manual = BackgroundMode.Enable(
+            new Settings(),
+            plan,
+            read: (_, _, _) => (1u, 2u),
+            write: (_, _, _, _, _) => true,
+            save: _ => { },
+            duration: null,
+            isAutoLease: false);
+
+        Assert.False(manual.BackgroundIsAutoLease);
+
+        // Sessão manual não é desligada ao encerrar
+        int exitWrites = 0;
+        var manualAfterExit = TrayApp.RestoreAutoLeaseOnExitCore(
+            manual,
+            isAutoLeaseActive: false,
+            writePlan: (_, _, _, _, _) => { exitWrites++; return true; },
+            save: _ => { });
+        Assert.True(BackgroundMode.IsOn(manualAfterExit));
+        Assert.Equal(0, exitWrites);
+
+        // Inicialização reaplica sessão manual e limpa auto-lease órfão
+        int expired = 0, disabledAuto = 0, reapplied = 0;
+        TrayApp.ReconcileStartupBackgroundCore(manual, () => expired++, () => disabledAuto++, () => reapplied++);
+        Assert.Equal((0, 0, 1), (expired, disabledAuto, reapplied));
+
+        var staleAuto = manual with { BackgroundIsAutoLease = true };
+        TrayApp.ReconcileStartupBackgroundCore(staleAuto, () => expired++, () => disabledAuto++, () => reapplied++);
+        Assert.Equal((0, 1, 1), (expired, disabledAuto, reapplied));
+    }
+
+    [Fact]
+    public void ShouldResetDisplayLockOnActivityChange_retorna_true_apenas_em_Active()
+    {
+        Assert.True(TrayApp.ShouldResetDisplayLockOnActivityChange(SystemActivityMode.Active));
+        Assert.False(TrayApp.ShouldResetDisplayLockOnActivityChange(SystemActivityMode.Idle));
+        Assert.False(TrayApp.ShouldResetDisplayLockOnActivityChange(SystemActivityMode.Suspended));
     }
 }

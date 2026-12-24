@@ -32,6 +32,7 @@ internal sealed record CustomPowerProfile(string Name, uint Turbo, uint CpuMax);
 /// <param name="AutoClamshell">Ativa o modo tampa fechada automaticamente quando há monitor externo ativo e o notebook está na tomada.</param>
 /// <param name="ClamshellPlans">Snapshot isolado do modo tampa fechada: por plano (GUID), o valor AC original da ação da tampa.</param>
 /// <param name="BackgroundKeepScreenOn">Mantém a tela ligada via SetThreadExecutionState enquanto o modo segundo plano estiver ativo.</param>
+/// <param name="BackgroundIsAutoLease">Indica que a sessão atual de segundo plano foi ativada automaticamente por regra de processo.</param>
 internal sealed record Settings(string? Profile = null, double AlertCelsius = 90, int AlertSeconds = 30, bool AutoCool = false, string Hotkey = HotkeyService.Default,
     Dictionary<string, Dictionary<string, PairValue>>? BackgroundPlans = null,
     string? PillMonitor = null, Dictionary<string, PillPosition>? PillPositions = null,
@@ -42,7 +43,7 @@ internal sealed record Settings(string? Profile = null, double AlertCelsius = 90
     DateTime? BackgroundUntilUtc = null, bool ShowModeOsd = true, bool AutoRefreshRate = false,
     List<CustomPowerProfile>? CustomProfiles = null,
     bool AutoClamshell = false, Dictionary<string, uint>? ClamshellPlans = null,
-    bool BackgroundKeepScreenOn = false);
+    bool BackgroundKeepScreenOn = false, bool BackgroundIsAutoLease = false);
 
 /// <summary>Guarda as configurações em %AppData%\ThermoBook\settings.json.</summary>
 internal sealed class SettingsStore(string path)

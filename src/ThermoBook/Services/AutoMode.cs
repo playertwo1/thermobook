@@ -15,6 +15,41 @@ internal sealed record AutoRules(bool Enabled = false, string? OnBattery = "Econ
     public static AutoRules Default => new(Programs: [new("ffmpeg", "Frio")]);
 }
 
+/// <summary>Motivo que acionou a decisão atual do modo automático.</summary>
+internal enum AutoModeTrigger
+{
+    None,
+    ThermalProtection,
+    ProcessRule,
+    AcDefault,
+    BatteryDefault,
+}
+
+/// <summary>Estado visível do modo automático nas superfícies da interface.</summary>
+internal enum AutoModeState
+{
+    Disabled,
+    Active,
+    Overridden,
+}
+
+/// <summary>Decisão estruturada do modo automático com o modo alvo e o motivo que a acionou.</summary>
+internal readonly record struct AutoModeDecision(
+    PowerMode? Mode,
+    AutoModeTrigger Trigger = AutoModeTrigger.None,
+    string? ProcessName = null)
+{
+    /// <summary>Formata o motivo em português do Brasil para toasts, selos e dicas.</summary>
+    public string? FormatReason() => Trigger switch
+    {
+        AutoModeTrigger.ThermalProtection => "proteção térmica",
+        AutoModeTrigger.ProcessRule => string.IsNullOrWhiteSpace(ProcessName) ? "programa aberto" : ProcessName.Trim(),
+        AutoModeTrigger.AcDefault => "na tomada",
+        AutoModeTrigger.BatteryDefault => "na bateria",
+        _ => null,
+    };
+}
+
 /// <summary>Alvo de taxa de atualização da tela escolhido pela fonte de energia (bateria = baixa, tomada = máxima).</summary>
 internal enum RefreshRateTarget
 {
@@ -30,6 +65,7 @@ internal enum RefreshRateTarget
 internal sealed class AutoMode
 {
     private PowerMode? _last;
+    private AutoModeDecision _lastDecision;
     private bool _active;
     private RefreshRateTarget? _lastRefreshRate;
     private string? _lastRefreshRateTopology;
@@ -38,14 +74,28 @@ internal sealed class AutoMode
     /// <summary>O modo que as regras querem desde a última <see cref="Decide"/>; null se desligado ou sem regra.</summary>
     public PowerMode? Wanted => _active ? _last : null;
 
+    /// <summary>A decisão completa (modo e motivo) desde a última avaliação; vazio se desligado.</summary>
+    public AutoModeDecision WantedDecision => _active ? _lastDecision : default;
+
     /// <summary>O alvo de taxa de atualização desde a última <see cref="DecideRefreshRate"/>; null se desligado.</summary>
     public RefreshRateTarget? WantedRefreshRate => _refreshRateActive ? _lastRefreshRate : null;
+
+    /// <summary>Deriva o estado visível do modo automático a partir da configuração, do modo atual e do alvo desejado.</summary>
+    public static AutoModeState ResolveState(bool enabled, PowerMode? currentMode, PowerMode? wantedMode)
+    {
+        if (!enabled || wantedMode is null)
+            return AutoModeState.Disabled;
+        return currentMode is not null && currentMode == wantedMode
+            ? AutoModeState.Active
+            : AutoModeState.Overridden;
+    }
 
     /// <summary>Desativa o estado interno; ao religar, aplica de novo o que as regras querem. Devolve true se <see cref="Wanted"/> estava definido.</summary>
     public bool Reset()
     {
         bool hadWanted = Wanted is not null;
         _active = false;
+        _lastDecision = default;
         return hadWanted;
     }
 
@@ -98,35 +148,60 @@ internal sealed class AutoMode
         return set;
     }
 
-    /// <summary>O modo que as regras querem agora usando processos já normalizados por <see cref="NormalizeSet"/>.</summary>
-    public static PowerMode? Target(AutoRules rules, bool onAc, bool hot, IReadOnlySet<string> running,
+    /// <summary>Decisão estruturada (modo + motivo) que as regras querem agora usando processos já normalizados por <see cref="NormalizeSet"/>.</summary>
+    public static AutoModeDecision TargetDecision(AutoRules rules, bool onAc, bool hot, IReadOnlySet<string> running,
         IEnumerable<CustomPowerProfile>? customProfiles = null)
     {
-        if (hot) return PowerService.ModeByName("Frio");
+        if (hot)
+            return new AutoModeDecision(PowerService.ModeByName("Frio"), AutoModeTrigger.ThermalProtection);
         if (rules.Programs is { Count: > 0 } programs)
+        {
             foreach (var rule in programs)
-                if (!string.IsNullOrWhiteSpace(rule.Mode) && running.Contains(Normalize(rule.Process)) && PowerService.ModeByName(rule.Mode, customProfiles) is { } mode) return mode;
-        return PowerService.ModeByName(onAc ? rules.OnAc : rules.OnBattery, customProfiles);
+            {
+                if (!string.IsNullOrWhiteSpace(rule.Mode)
+                    && running.Contains(Normalize(rule.Process))
+                    && PowerService.ModeByName(rule.Mode, customProfiles) is { } mode)
+                {
+                    return new AutoModeDecision(mode, AutoModeTrigger.ProcessRule, rule.Process.Trim());
+                }
+            }
+        }
+        var fallback = PowerService.ModeByName(onAc ? rules.OnAc : rules.OnBattery, customProfiles);
+        return fallback is not null
+            ? new AutoModeDecision(fallback, onAc ? AutoModeTrigger.AcDefault : AutoModeTrigger.BatteryDefault)
+            : default;
     }
 
-    /// <returns>O modo a aplicar agora usando processos já normalizados por <see cref="NormalizeSet"/>, ou null para não mexer.</returns>
-    public PowerMode? Decide(AutoRules? rules, bool onAc, bool hot, IReadOnlySet<string> running,
+    /// <summary>O modo que as regras querem agora usando processos já normalizados por <see cref="NormalizeSet"/>.</summary>
+    public static PowerMode? Target(AutoRules rules, bool onAc, bool hot, IReadOnlySet<string> running,
+        IEnumerable<CustomPowerProfile>? customProfiles = null) =>
+        TargetDecision(rules, onAc, hot, running, customProfiles).Mode;
+
+    /// <returns>A decisão a aplicar agora usando processos já normalizados por <see cref="NormalizeSet"/>, ou <c>default</c> para não mexer.</returns>
+    public AutoModeDecision DecideWithReason(AutoRules? rules, bool onAc, bool hot, IReadOnlySet<string> running,
         IEnumerable<CustomPowerProfile>? customProfiles = null)
     {
         if (rules is not { Enabled: true })
         {
             _active = false; // ao religar, aplica de novo o que as regras querem
-            return null;
+            _lastDecision = default;
+            return default;
         }
-        return ApplyTarget(Target(rules, onAc, hot, running, customProfiles));
+        return ApplyDecision(TargetDecision(rules, onAc, hot, running, customProfiles));
     }
 
-    private PowerMode? ApplyTarget(PowerMode? target)
+    /// <returns>O modo a aplicar agora usando processos já normalizados por <see cref="NormalizeSet"/>, ou null para não mexer.</returns>
+    public PowerMode? Decide(AutoRules? rules, bool onAc, bool hot, IReadOnlySet<string> running,
+        IEnumerable<CustomPowerProfile>? customProfiles = null) =>
+        DecideWithReason(rules, onAc, hot, running, customProfiles).Mode;
+
+    private AutoModeDecision ApplyDecision(AutoModeDecision decision)
     {
-        bool changed = !_active || target != _last;
+        bool changed = !_active || decision.Mode != _last;
         _active = true;
-        _last = target;
-        return changed ? target : null;
+        _last = decision.Mode;
+        _lastDecision = decision;
+        return changed ? decision : default;
     }
 
     /// <summary>Avalia se algum programa aberto solicita manter o sistema (e opcionalmente a tela) acordado.</summary>

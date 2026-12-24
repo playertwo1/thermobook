@@ -235,10 +235,10 @@ internal static class BackgroundMode
 
     /// <summary>Liga no plano (por tempo determinado ou indefinido). O snapshot é salvo ANTES de gravar e nunca é sobrescrito se o plano já tem um.</summary>
     public static Settings Enable(Settings s, Guid plan, ReadFn read, WriteFn write, Action<Settings> save,
-        TimeSpan? duration = null, DateTime? nowUtc = null, Action? commit = null)
+        TimeSpan? duration = null, DateTime? nowUtc = null, Action? commit = null, bool isAutoLease = false)
     {
         DateTime? untilUtc = duration is { } d ? ToUtc(nowUtc ?? DateTime.UtcNow) + d : null;
-        return EnableUntil(s, plan, read, write, save, untilUtc, commit);
+        return EnableUntil(s, plan, read, write, save, untilUtc, commit, isAutoLease);
     }
 
     /// <summary>Estende o prazo ativo somando <paramref name="extra"/> ao prazo atual sem sobrescrever snapshots salvos.</summary>
@@ -256,7 +256,7 @@ internal static class BackgroundMode
     }
 
     /// <summary>Liga ou reaplica no plano mantendo ou atualizando o prazo UTC informado sem sobrescrever snapshots existentes.</summary>
-    public static Settings EnableUntil(Settings s, Guid plan, ReadFn read, WriteFn write, Action<Settings> save, DateTime? untilUtc, Action? commit = null)
+    public static Settings EnableUntil(Settings s, Guid plan, ReadFn read, WriteFn write, Action<Settings> save, DateTime? untilUtc, Action? commit = null, bool isAutoLease = false)
     {
         var previous = s;
         DateTime? normalizedUntil = untilUtc is { } u ? ToUtc(u) : null;
@@ -272,15 +272,15 @@ internal static class BackgroundMode
                 if (ResolveOriginalPair(previous, plan, key, k, sub, setting, read) is { } pair) snap[k] = pair;
             plans[key] = snap;
             planSnapshot = snap;
-            s = s with { BackgroundPlans = plans, BackgroundUntilUtc = normalizedUntil };
+            s = s with { BackgroundPlans = plans, BackgroundUntilUtc = normalizedUntil, BackgroundIsAutoLease = isAutoLease };
             changed = true;
         }
         else
         {
             planSnapshot = plans[key];
-            if (s.BackgroundUntilUtc != normalizedUntil)
+            if (s.BackgroundUntilUtc != normalizedUntil || s.BackgroundIsAutoLease != isAutoLease)
             {
-                s = s with { BackgroundUntilUtc = normalizedUntil };
+                s = s with { BackgroundUntilUtc = normalizedUntil, BackgroundIsAutoLease = isAutoLease };
                 changed = true;
             }
         }
@@ -354,7 +354,7 @@ internal static class BackgroundMode
             }
         }
         commit?.Invoke();
-        s = s with { BackgroundPlans = null, BackgroundUntilUtc = null };
+        s = s with { BackgroundPlans = null, BackgroundUntilUtc = null, BackgroundIsAutoLease = false };
         save(s);
         return s;
     }

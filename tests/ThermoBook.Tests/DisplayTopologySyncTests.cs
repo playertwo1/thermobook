@@ -380,4 +380,76 @@ public class DisplayTopologySyncTests
         Assert.Equal(60, cache.GetOrQueryPrimary(() => { chamadas++; return snapshot60; })?.CurrentHz);
         Assert.Equal(3, chamadas);
     }
+
+    [Fact]
+    public void ToggleRefreshIpcCore_e_SetRefreshIpcCore_usam_cache_e_forcam_uma_unica_reconsulta_quando_muda()
+    {
+        var cache = new DisplayStateCache();
+        string topo = DisplayService.BuildTopologyKey(@"\\.\DISPLAY1|INT", 1920, 1080, [60, 120]);
+        var atual = DisplayService.SelectRates(120, [60, 120])!.Value with { TopologyKey = topo };
+
+        int consultas = 0;
+        RefreshRateInfo? QueryPrimary() { consultas++; return atual; }
+        RefreshRateInfo? ultimaView = null;
+
+        // Preenche o cache uma vez
+        cache.GetOrQueryPrimary(QueryPrimary);
+        Assert.Equal(1, consultas);
+
+        // Toggle com sucesso e Changed = true: usa cache antes (0) e reconsulta uma única vez depois (+1)
+        var (ok1, _, data1) = TrayApp.ToggleRefreshIpcCore(
+            cache,
+            QueryPrimary,
+            setRefreshRate: hz =>
+            {
+                atual = atual with { CurrentHz = hz };
+                return new RefreshRateChangeResult(Succeeded: true, Changed: true, AppliedHz: hz);
+            },
+            updateDisplayViews: info => ultimaView = info);
+
+        Assert.True(ok1);
+        Assert.Equal(2, consultas);
+        Assert.Equal(60, data1?.CurrentHz);
+        Assert.Equal(60, ultimaView?.CurrentHz);
+        Assert.Equal(60, cache.Primary?.CurrentHz);
+
+        // SetRefresh para taxa não suportada: rejeita usando cache (0 consultas extras)
+        var (okUnsupported, msgUnsupported, dataUnsupported) = TrayApp.SetRefreshIpcCore(
+            144,
+            cache,
+            QueryPrimary,
+            setRefreshRate: _ => throw new InvalidOperationException("Não deveria chamar SetRefreshRate"),
+            updateDisplayViews: _ => throw new InvalidOperationException("Não deveria atualizar views"));
+        Assert.False(okUnsupported);
+        Assert.Contains("144 Hz", msgUnsupported);
+        Assert.Equal(60, dataUnsupported?.CurrentHz);
+        Assert.Equal(2, consultas);
+
+        // SetRefresh no-op (Changed = false): 0 consultas extras
+        var (okNoop, _, dataNoop) = TrayApp.SetRefreshIpcCore(
+            60,
+            cache,
+            QueryPrimary,
+            setRefreshRate: hz => new RefreshRateChangeResult(Succeeded: true, Changed: false, AppliedHz: hz),
+            updateDisplayViews: info => ultimaView = info);
+        Assert.True(okNoop);
+        Assert.Equal(2, consultas);
+        Assert.Equal(60, dataNoop?.CurrentHz);
+
+        // SetRefresh com mudança (Changed = true): 1 consulta extra
+        var (okChanged, _, dataChanged) = TrayApp.SetRefreshIpcCore(
+            120,
+            cache,
+            QueryPrimary,
+            setRefreshRate: hz =>
+            {
+                atual = atual with { CurrentHz = hz };
+                return new RefreshRateChangeResult(Succeeded: true, Changed: true, AppliedHz: hz);
+            },
+            updateDisplayViews: info => ultimaView = info);
+        Assert.True(okChanged);
+        Assert.Equal(3, consultas);
+        Assert.Equal(120, dataChanged?.CurrentHz);
+        Assert.Equal(120, ultimaView?.CurrentHz);
+    }
 }

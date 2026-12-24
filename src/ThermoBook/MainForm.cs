@@ -90,16 +90,17 @@ internal sealed class MainForm : Form
     private readonly Label _customProfileStatus;
     private readonly Label _current, _status;
     private readonly Label _autoBadge, _backgroundBadge, _clamshellBadge;
+    private readonly Button _resumeAutoButton;
     private readonly Button _backgroundButton, _displayOffButton;
     private readonly ContextMenuStrip _backgroundMenu;
     private readonly BackgroundMenuItems _backgroundMenuItems;
+    private readonly BackgroundUiSync _backgroundSync;
     private readonly FlowLayoutPanel _modesStatusFlow, _modesActionsFlow;
-    private bool _backgroundActive;
-    private DateTime? _backgroundUntilUtc;
-    private bool _backgroundKeepScreenOn;
-    private bool _backgroundAutoLease;
-    private string? _backgroundAutoProcess;
     private string? _editingCustomProfileName;
+    private int _preEditTurboIndex = -1;
+    private int _preEditLimitValue = 100;
+    private string? _editingBannerText;
+    private bool _customProfileStatusIsTransient;
     private PowerMode? _lastShownMode;
     private readonly Button[] _tabButtons = new Button[TabNames.Length];
     private readonly Control[] _pages;
@@ -129,7 +130,6 @@ internal sealed class MainForm : Form
     private DateTime _latestAt;
     private string? _sensorError;
     private string? _lastStatusToolTip;
-    private string? _lastBackgroundToolTip;
     private bool _dirty;
     private bool _lastBatteryAvailable;
     private FormWindowState _lastWindowState = FormWindowState.Normal;
@@ -173,7 +173,7 @@ internal sealed class MainForm : Form
     internal Color StatusColor => _status.ForeColor;
     internal string? StatusToolTip => _tip.GetToolTip(_status);
     internal int StatusToolTipUpdateCount { get; private set; }
-    internal int BackgroundToolTipUpdateCount { get; private set; }
+    internal int BackgroundToolTipUpdateCount => _backgroundSync.ToolTipUpdateCount;
     internal int BackgroundMenuBuildCount => _backgroundMenuItems.MenuBuildCount;
     internal Size LimitLabelSize => _limitLabel.Size;
     internal Font LimitLabelFont => _limitLabel.Font;
@@ -182,6 +182,8 @@ internal sealed class MainForm : Form
     internal bool AutoModeBadgeVisible => _autoBadge.Visible;
     internal string AutoModeBadgeText => _autoBadge.Text;
     internal Label AutoModeBadge => _autoBadge;
+    internal Button ResumeAutoButton => _resumeAutoButton;
+    internal bool ResumeAutoVisible => _resumeAutoButton.Visible;
     internal bool BackgroundBadgeVisible => _backgroundBadge.Visible;
     internal string BackgroundBadgeText => _backgroundBadge.Text;
     internal Label BackgroundBadge => _backgroundBadge;
@@ -199,11 +201,14 @@ internal sealed class MainForm : Form
     internal TrackBar LimitTrackBar => _limit;
     internal TextBox CustomProfileNameBox => _profileName;
     internal Button SaveProfileButton => _saveProfile;
+    internal Button CancelEditProfileButton => _cancelEditProfile;
     internal string CustomProfileStatusText => _customProfileStatus.Text;
+    internal bool CustomProfileStatusVisible => _customProfileStatus.Visible;
     internal IReadOnlyDictionary<PowerMode, Button> CustomProfileButtons => _customProfileButtons;
     internal IReadOnlyList<CustomProfileRow> CustomProfileRows => _customRows;
     internal TableLayoutPanel CustomProfilesTable => _customTable;
     private int EffectiveDpi => Math.Max(96, _scaledDpi ?? DeviceDpi);
+    internal int TempDayDecimationCount => _temp.DayDecimationCount;
     internal int TotalGraphSummaryFormats => _temp.SummaryFormatCount + _cpu.SummaryFormatCount +
         _gpu.SummaryFormatCount + _ram.SummaryFormatCount + _disk.SummaryFormatCount + _bat.SummaryFormatCount;
     internal int TotalGraphInvalidations => _temp.GraphInvalidationCount + _cpu.GraphInvalidationCount +
@@ -391,7 +396,8 @@ internal sealed class MainForm : Form
         Action? customBackground = null,
         Action? toggleKeepScreenOn = null,
         Func<string, CustomProfileAutoImpact>? getCustomProfileAutoImpact = null,
-        Func<string, bool>? confirm = null)
+        Func<string, bool>? confirm = null,
+        Action? resumeAutoMode = null)
     {
         _applyMode = applyMode;
         _saveCustomProfile = saveCustomProfile;
@@ -477,6 +483,16 @@ internal sealed class MainForm : Form
         };
         _tip.SetToolTip(_autoBadge, autoBadgeTip);
 
+        const string resumeAutoTip = "Retoma o controle automático de energia imediatamente.";
+        _resumeAutoButton = Theme.Button("Retomar automático");
+        _resumeAutoButton.Height = 30;
+        _resumeAutoButton.Margin = new Padding(0, 0, 6, 2);
+        _resumeAutoButton.Visible = false;
+        _resumeAutoButton.AccessibleName = "Retomar modo automático";
+        _resumeAutoButton.AccessibleDescription = resumeAutoTip;
+        _tip.SetToolTip(_resumeAutoButton, resumeAutoTip);
+        _resumeAutoButton.Click += (_, _) => resumeAutoMode?.Invoke();
+
         const string backgroundBadgeTip = "Tampa fechada e inatividade não suspendem o PC.";
         _backgroundBadge = new Label
         {
@@ -518,7 +534,7 @@ internal sealed class MainForm : Form
             Margin = Padding.Empty,
             Padding = Padding.Empty,
         };
-        _modesStatusFlow.Controls.AddRange([_current, _autoBadge, _backgroundBadge, _clamshellBadge]);
+        _modesStatusFlow.Controls.AddRange([_current, _autoBadge, _resumeAutoButton, _backgroundBadge, _clamshellBadge]);
         var statusContainer = new Panel
         {
             AutoSize = true,
@@ -546,10 +562,16 @@ internal sealed class MainForm : Form
         _backgroundButton = Theme.Button("Modo segundo plano");
         _backgroundButton.Height = 34;
         _backgroundButton.AccessibleName = "Modo segundo plano";
-        UpdateBackgroundToolTip(background: false, backgroundUntilUtc: null, nowUtc: null);
+        _backgroundSync = new BackgroundUiSync(
+            _backgroundButton,
+            _tip,
+            BackgroundUiLayoutStyle.SingleLine,
+            _backgroundMenuItems,
+            _backgroundBadge);
+        _backgroundSync.UpdateToolTip();
         _backgroundButton.Click += (_, _) =>
         {
-            _backgroundMenuItems.Sync(_backgroundActive, _backgroundUntilUtc, keepScreenOn: _backgroundKeepScreenOn, isAutoProcessLease: _backgroundAutoLease, autoProcessName: _backgroundAutoProcess);
+            _backgroundSync.SyncMenu();
             _backgroundMenu.Show(_backgroundButton, new Point(0, _backgroundButton.Height));
         };
 
@@ -662,7 +684,13 @@ internal sealed class MainForm : Form
         };
         _profileName.TextChanged += (_, _) =>
         {
-            if (_customProfileStatus.Visible) SetCustomProfileStatus(null);
+            if (_customProfileStatus.Visible && _customProfileStatusIsTransient)
+            {
+                if (_editingCustomProfileName is not null && _editingBannerText is not null)
+                    SetCustomProfileStatus(_editingBannerText, isError: false, isTransient: false);
+                else
+                    SetCustomProfileStatus(null);
+            }
             SyncCustomProfileButtons();
         };
         _profileName.KeyDown += (_, e) =>
@@ -1271,12 +1299,8 @@ internal sealed class MainForm : Form
     }
 
     /// <summary>Indica se o tooltip da barra de status mudou em relação ao último texto aplicado.</summary>
-    internal static bool ShouldUpdateToolTip(ref string? appliedTip, string? nextTip)
-    {
-        if (string.Equals(appliedTip, nextTip, StringComparison.Ordinal)) return false;
-        appliedTip = nextTip;
-        return true;
-    }
+    internal static bool ShouldUpdateToolTip(ref string? appliedTip, string? nextTip) =>
+        BackgroundUiSync.ShouldUpdateToolTip(ref appliedTip, nextTip);
 
     /// <summary>Formata o rótulo do botão de modo segundo plano na aba Modos.</summary>
     internal static string FormatBackgroundButtonText(
@@ -1284,15 +1308,14 @@ internal sealed class MainForm : Form
         DateTime? backgroundUntilUtc,
         DateTime? nowUtc = null,
         bool keepScreenOn = false,
-        bool isAutoProcessLease = false)
-    {
-        if (!background) return "Modo segundo plano";
-        string suffix = keepScreenOn ? " · tela ligada" : "";
-        if (backgroundUntilUtc is not { } until)
-            return isAutoProcessLease ? $"Modo segundo plano: automático{suffix}" : $"Modo segundo plano: ligado{suffix}";
-        var rem = BackgroundMode.Remaining(until, nowUtc) ?? TimeSpan.Zero;
-        return $"Modo segundo plano: {BackgroundMode.FormatRemaining(rem)}{suffix}";
-    }
+        bool isAutoProcessLease = false) =>
+        BackgroundUiSync.FormatButtonText(
+            BackgroundUiLayoutStyle.SingleLine,
+            background,
+            backgroundUntilUtc,
+            nowUtc,
+            keepScreenOn,
+            isAutoProcessLease);
 
     /// <summary>Formata o indicador de estado do modo segundo plano na barra de status da aba Modos.</summary>
     internal static string FormatBackgroundBadgeText(
@@ -1301,22 +1324,14 @@ internal sealed class MainForm : Form
         DateTime? nowUtc = null,
         bool keepScreenOn = false,
         bool isAutoProcessLease = false,
-        string? autoProcessName = null)
-    {
-        if (!background) return "";
-        string screenSuffix = keepScreenOn ? " · tela ligada" : "";
-        if (backgroundUntilUtc is not { } until)
-        {
-            if (isAutoProcessLease)
-            {
-                string proc = string.IsNullOrWhiteSpace(autoProcessName) ? "automático" : $"automático ({autoProcessName})";
-                return $"Segundo plano · {proc}{screenSuffix}";
-            }
-            return $"Segundo plano ativo{screenSuffix}";
-        }
-        var rem = BackgroundMode.Remaining(until, nowUtc) ?? TimeSpan.Zero;
-        return $"Segundo plano · {BackgroundMode.FormatRemaining(rem)}{screenSuffix}";
-    }
+        string? autoProcessName = null) =>
+        BackgroundUiSync.FormatBadgeText(
+            background,
+            backgroundUntilUtc,
+            nowUtc,
+            keepScreenOn,
+            isAutoProcessLease,
+            autoProcessName);
 
     /// <summary>Atualiza a lista de perfis personalizados na aba Modos.</summary>
     public void SetCustomProfiles(IEnumerable<CustomPowerProfile>? customProfiles)
@@ -1449,11 +1464,17 @@ internal sealed class MainForm : Form
 
     private void BeginEditCustomProfile(PowerMode mode)
     {
+        if (_editingCustomProfileName is null)
+        {
+            _preEditTurboIndex = _turbo.SelectedIndex;
+            _preEditLimitValue = _limit.Value;
+        }
         _editingCustomProfileName = mode.Name;
+        _editingBannerText = $"Editando \"{mode.Name}\". Altere os valores ou o nome e clique em Atualizar perfil.";
         _profileName.Text = mode.Name;
         _turbo.SelectedIndex = Array.IndexOf(TurboOrder, mode.Turbo);
         _limit.Value = (int)Math.Clamp(mode.CpuMax, 50, 100);
-        SetCustomProfileStatus($"Editando \"{mode.Name}\". Altere os valores ou o nome e clique em Atualizar perfil.", isError: false);
+        SetCustomProfileStatus(_editingBannerText, isError: false, isTransient: false);
         SyncCustomProfileButtons();
         _profileName.Focus();
         _profileName.SelectAll();
@@ -1461,8 +1482,16 @@ internal sealed class MainForm : Form
 
     private void CancelEditCustomProfile()
     {
+        bool wasEditing = _editingCustomProfileName is not null;
         _editingCustomProfileName = null;
+        _editingBannerText = null;
         _profileName.Text = "";
+        if (wasEditing)
+        {
+            if (_preEditTurboIndex >= -1 && _preEditTurboIndex < _turbo.Items.Count)
+                _turbo.SelectedIndex = _preEditTurboIndex;
+            _limit.Value = Math.Clamp(_preEditLimitValue, _limit.Minimum, _limit.Maximum);
+        }
         SetCustomProfileStatus(null);
         SyncCustomProfileButtons();
     }
@@ -1470,23 +1499,30 @@ internal sealed class MainForm : Form
     private void SaveCustomProfileFromInputs()
     {
         if (_saveCustomProfile is null || _turbo.SelectedIndex < 0) return;
+        bool wasEditing = _editingCustomProfileName is not null;
+        string savedName = _profileName.Text.Trim();
         string? error = _saveCustomProfile(_profileName.Text, TurboOrder[_turbo.SelectedIndex], (uint)_limit.Value, _editingCustomProfileName);
         if (error is not null)
         {
-            SetCustomProfileStatus(error, isError: true);
+            SetCustomProfileStatus(error, isError: true, isTransient: true);
             return;
         }
         _editingCustomProfileName = null;
+        _editingBannerText = null;
         _profileName.Text = "";
-        SetCustomProfileStatus(null);
+        SetCustomProfileStatus(
+            wasEditing ? $"Perfil \"{savedName}\" atualizado." : $"Perfil \"{savedName}\" salvo.",
+            isError: false,
+            isTransient: true);
         SyncCustomProfileButtons();
     }
 
-    private void SetCustomProfileStatus(string? text, bool isError = false)
+    private void SetCustomProfileStatus(string? text, bool isError = false, bool isTransient = true)
     {
         _customProfileStatus.Text = text ?? "";
         _customProfileStatus.ForeColor = isError ? Theme.TempHot : Dim;
         _customProfileStatus.Visible = !string.IsNullOrEmpty(text);
+        _customProfileStatusIsTransient = isTransient;
     }
 
     private void SyncCustomProfileButtons()
@@ -1506,6 +1542,7 @@ internal sealed class MainForm : Form
         foreach (var (_, b) in _profileButtons) Theme.Highlight(b, false);
         foreach (var (_, b) in _customProfileButtons) Theme.Highlight(b, false);
         _autoBadge.Visible = false;
+        _resumeAutoButton.Visible = false;
         _current.ForeColor = Theme.TempWarm;
         _current.Text = $"Aviso: erro ao ler plano de energia ({normalized}).";
         _apply.Enabled = _turbo.SelectedIndex >= 0;
@@ -1516,7 +1553,8 @@ internal sealed class MainForm : Form
     public void ShowPower(uint turbo, uint limit, PowerMode? current, bool syncControls,
         bool auto = false, bool background = false, DateTime? backgroundUntilUtc = null, DateTime? nowUtc = null,
         bool backgroundKeepScreenOn = false, bool backgroundAutoLease = false, string? backgroundAutoProcess = null,
-        bool clamshell = false)
+        bool clamshell = false,
+        AutoModeState autoState = AutoModeState.Disabled, string? autoReason = null, PowerMode? autoWantedMode = null)
     {
         _lastShownMode = current;
         foreach (var (p, b) in _profileButtons) Theme.Highlight(b, p == current);
@@ -1524,15 +1562,15 @@ internal sealed class MainForm : Form
         _current.ForeColor = Fg;
         _current.Text = $"Ativo agora: turbo {PowerService.TurboNames.GetValueOrDefault(turbo, turbo.ToString(System.Globalization.CultureInfo.InvariantCulture))}, limite {limit}%"
             + $" ({current?.Name ?? "Personalizado"})";
-        _autoBadge.Visible = auto;
+        var effectiveAutoState = autoState != AutoModeState.Disabled
+            ? autoState
+            : (auto ? AutoModeState.Active : AutoModeState.Disabled);
+        ApplyAutoModeBadge(effectiveAutoState, autoReason, autoWantedMode);
         _clamshellBadge.Visible = clamshell;
 
-        _backgroundActive = background;
-        _backgroundUntilUtc = background ? backgroundUntilUtc : null;
-        _backgroundKeepScreenOn = backgroundKeepScreenOn;
-        _backgroundAutoLease = background && backgroundAutoLease;
-        _backgroundAutoProcess = _backgroundAutoLease ? backgroundAutoProcess : null;
-        ApplyBackgroundVisuals(background, _backgroundUntilUtc, nowUtc);
+        _backgroundSync.Apply(
+            new BackgroundUiState(background, backgroundUntilUtc, backgroundKeepScreenOn, backgroundAutoLease, backgroundAutoProcess),
+            nowUtc);
 
         if (syncControls || _turbo.SelectedIndex < 0)
         {
@@ -1543,50 +1581,44 @@ internal sealed class MainForm : Form
         SyncCustomProfileButtons();
     }
 
+    private void ApplyAutoModeBadge(AutoModeState state, string? reason, PowerMode? wantedMode)
+    {
+        if (state == AutoModeState.Disabled)
+        {
+            _autoBadge.Visible = false;
+            _resumeAutoButton.Visible = false;
+            return;
+        }
+
+        _autoBadge.Visible = true;
+        if (state == AutoModeState.Overridden)
+        {
+            _autoBadge.ForeColor = Theme.TempWarm;
+            _autoBadge.Text = "Automático (substituído)";
+            _autoBadge.AccessibleName = "Automático (substituído)";
+            string wantedPart = wantedMode is not null ? $" Sugestão atual: {wantedMode.Name}" : "";
+            string reasonPart = !string.IsNullOrWhiteSpace(reason) ? $" ({reason})" : "";
+            string tip = $"Modo escolhido manualmente; o modo automático está pausado até mudar o contexto ou retomar.{wantedPart}{reasonPart}.";
+            _autoBadge.AccessibleDescription = tip;
+            _tip.SetToolTip(_autoBadge, tip);
+            _resumeAutoButton.Visible = true;
+            return;
+        }
+
+        _autoBadge.ForeColor = Theme.Accent;
+        _autoBadge.Text = "Modo automático";
+        _autoBadge.AccessibleName = "Modo automático";
+        string activeTip = string.IsNullOrWhiteSpace(reason)
+            ? "O modo atual está sendo controlado pelas regras do modo automático."
+            : $"Modo automático ativo: {reason}.";
+        _autoBadge.AccessibleDescription = activeTip;
+        _tip.SetToolTip(_autoBadge, activeTip);
+        _resumeAutoButton.Visible = false;
+    }
+
     /// <summary>Atualiza a contagem regressiva do modo segundo plano na aba Modos sem alterar seleções manuais.</summary>
-    public void RefreshBackgroundCountdown(DateTime? nowUtc = null)
-    {
-        if (!_backgroundActive || _backgroundUntilUtc is null) return;
-        string nextButton = FormatBackgroundButtonText(true, _backgroundUntilUtc, nowUtc, _backgroundKeepScreenOn, _backgroundAutoLease);
-        if (!string.Equals(_backgroundButton.Text, nextButton, StringComparison.Ordinal))
-        {
-            _backgroundButton.Text = nextButton;
-            Theme.Highlight(_backgroundButton, true);
-        }
-        string nextBadge = FormatBackgroundBadgeText(true, _backgroundUntilUtc, nowUtc, _backgroundKeepScreenOn, _backgroundAutoLease, _backgroundAutoProcess);
-        if (!string.Equals(_backgroundBadge.Text, nextBadge, StringComparison.Ordinal))
-        {
-            _backgroundBadge.Text = nextBadge;
-            _backgroundBadge.AccessibleName = nextBadge;
-        }
-        UpdateBackgroundToolTip(true, _backgroundUntilUtc, nowUtc);
-        _backgroundMenuItems.Sync(true, _backgroundUntilUtc, nowUtc, keepScreenOn: _backgroundKeepScreenOn, isAutoProcessLease: _backgroundAutoLease, autoProcessName: _backgroundAutoProcess);
-    }
-
-    private void UpdateBackgroundToolTip(bool background, DateTime? backgroundUntilUtc, DateTime? nowUtc)
-    {
-        string tip = BackgroundMode.FormatToolTip(background, backgroundUntilUtc, nowUtc, keepScreenOn: _backgroundKeepScreenOn, isAutoProcessLease: _backgroundAutoLease, autoProcessName: _backgroundAutoProcess);
-        if (!ShouldUpdateToolTip(ref _lastBackgroundToolTip, tip)) return;
-        _tip.SetToolTip(_backgroundButton, tip);
-        _backgroundButton.AccessibleDescription = tip.Replace('\n', ' ');
-        BackgroundToolTipUpdateCount++;
-    }
-
-    private void ApplyBackgroundVisuals(bool background, DateTime? backgroundUntilUtc, DateTime? nowUtc)
-    {
-        _backgroundButton.Text = FormatBackgroundButtonText(background, backgroundUntilUtc, nowUtc, _backgroundKeepScreenOn, _backgroundAutoLease);
-        Theme.Highlight(_backgroundButton, background);
-        _backgroundMenuItems.Sync(background, backgroundUntilUtc, nowUtc, keepScreenOn: _backgroundKeepScreenOn, isAutoProcessLease: _backgroundAutoLease, autoProcessName: _backgroundAutoProcess);
-        UpdateBackgroundToolTip(background, backgroundUntilUtc, nowUtc);
-
-        string badgeText = FormatBackgroundBadgeText(background, backgroundUntilUtc, nowUtc, _backgroundKeepScreenOn, _backgroundAutoLease, _backgroundAutoProcess);
-        _backgroundBadge.Visible = background;
-        if (background)
-        {
-            _backgroundBadge.Text = badgeText;
-            _backgroundBadge.AccessibleName = badgeText;
-        }
-    }
+    public void RefreshBackgroundCountdown(DateTime? nowUtc = null) =>
+        _backgroundSync.RefreshCountdown(nowUtc);
 
     public static string Bytes(double b) => !double.IsFinite(b) ? "–" : b switch
     {
@@ -1826,7 +1858,7 @@ internal sealed class MainForm : Form
         return new HoverSample(bestIdx, bestX, y, val, ts, IsDayMode: false);
     }
 
-    /// <summary>Localiza a amostra mais próxima nos segmentos de 24 h para a posição atual do ponteiro.</summary>
+    /// <summary>Localiza a amostra mais próxima nos segmentos de 24 h usando busca binária por segmento.</summary>
     internal static HoverSample? HitTestDay(
         IReadOnlyList<IReadOnlyList<(DateTime Time, double Value)>>? segments,
         DateTime from,
@@ -1840,31 +1872,69 @@ internal sealed class MainForm : Form
         if (mouseX < plotRect.Left || mouseX > plotRect.Right || mouseY < plotRect.Top || mouseY > plotRect.Bottom)
             return null;
 
-        int flatIdx = 0;
+        int segStartFlatIdx = 0;
         int bestIdx = -1;
         float bestDist = float.PositiveInfinity;
         float bestX = 0f;
         double bestVal = 0;
         DateTime bestTime = default;
 
+        float PointX(DateTime t) =>
+            plotRect.Left + (float)(Math.Clamp((t - from).TotalMinutes / (24 * 60.0), 0, 1) * plotRect.Width);
+
+        void Consider(IReadOnlyList<(DateTime Time, double Value)> seg, int index, int flatIdx)
+        {
+            var p = seg[index];
+            float x = PointX(p.Time);
+            float dist = Math.Abs(x - mouseX);
+            if (dist < bestDist || (dist == bestDist && (bestIdx < 0 || flatIdx < bestIdx)))
+            {
+                bestDist = dist;
+                bestIdx = flatIdx;
+                bestX = x;
+                bestVal = p.Value;
+                bestTime = p.Time;
+            }
+        }
+
         for (int s = 0; s < segments.Count; s++)
         {
             var seg = segments[s];
-            for (int i = 0; i < seg.Count; i++, flatIdx++)
+            int count = seg.Count;
+            if (count == 0) continue;
+
+            // Busca binária do primeiro índice com X >= mouseX.
+            int lo = 0, hi = count;
+            while (lo < hi)
             {
-                var p = seg[i];
-                if (!double.IsFinite(p.Value)) continue;
-                float x = plotRect.Left + (float)(Math.Clamp((p.Time - from).TotalMinutes / (24 * 60.0), 0, 1) * plotRect.Width);
-                float dist = Math.Abs(x - mouseX);
-                if (dist < bestDist)
-                {
-                    bestDist = dist;
-                    bestIdx = flatIdx;
-                    bestX = x;
-                    bestVal = p.Value;
-                    bestTime = p.Time;
-                }
+                int mid = lo + ((hi - lo) >> 1);
+                if (PointX(seg[mid].Time) < mouseX) lo = mid + 1;
+                else hi = mid;
             }
+
+            // Candidato finito mais próximo à esquerda de lo (em empate de X, escolhe o menor índice).
+            for (int left = lo - 1; left >= 0; left--)
+            {
+                if (!double.IsFinite(seg[left].Value)) continue;
+                float targetX = PointX(seg[left].Time);
+                int earliest = left;
+                for (int prev = left - 1; prev >= 0 && PointX(seg[prev].Time) == targetX; prev--)
+                {
+                    if (double.IsFinite(seg[prev].Value)) earliest = prev;
+                }
+                Consider(seg, earliest, segStartFlatIdx + earliest);
+                break;
+            }
+
+            // Candidato finito mais próximo em lo ou à direita de lo (já é o menor índice para seu X).
+            for (int right = lo; right < count; right++)
+            {
+                if (!double.IsFinite(seg[right].Value)) continue;
+                Consider(seg, right, segStartFlatIdx + right);
+                break;
+            }
+
+            segStartFlatIdx += count;
         }
 
         if (bestIdx < 0) return null;
@@ -2124,6 +2194,8 @@ internal sealed class MainForm : Form
         };
         private Pen? _seriesPen;
         private SolidBrush? _seriesFill;
+        private SolidBrush? _hoverDotBrush;
+        private readonly Pen _hoverRingPen = new(Fg, 1f);
         private Color _seriesColor;
         private int _seriesPenWidth;
         private Color _color;
@@ -2131,6 +2203,11 @@ internal sealed class MainForm : Form
         private PointF[] _livePolyBuf = [];
         private DayBucket[] _dayBuckets = [];
         private readonly List<(PointF[] Line, PointF[] Poly)> _dayBufs = [];
+        private readonly List<int> _daySegCounts = [];
+        private long _dayDataVersion;
+        private long _cachedDayVersion = -1;
+        private RectangleF _cachedDayPlotRect;
+        private (string Label, float Ratio)[]? _cachedDayXLabels;
         private string? _liveEmptyMessage;
         private HoverSample? _hover;
         private GraphLayout _lastLayout;
@@ -2197,6 +2274,7 @@ internal sealed class MainForm : Form
         public string StatsText => _statsLabel.Text;
         public int GraphInvalidationCount => _graph.InvalidationCount;
         public int SummaryFormatCount { get; private set; }
+        public int DayDecimationCount { get; private set; }
         public Control GraphControl => _graph;
         public bool LiveBadgeVisible => _liveBadge.Visible;
         public string LiveBadgeText => _liveBadge.Text;
@@ -2262,6 +2340,7 @@ internal sealed class MainForm : Form
             prevDay.Dispose();
 
             _hover = null;
+            _dayDataVersion++;
             _graph.InvalidateGraph();
         }
 
@@ -2283,7 +2362,6 @@ internal sealed class MainForm : Form
                 _history.RemoveAt(0);
                 _historyTimes.RemoveAt(0);
             }
-            if (_dayState == CardDayState.Live) RefreshStatsLabel();
         }
 
         public void Render(string value, string detail, Color? color = null, string? liveEmptyMessage = null)
@@ -2299,6 +2377,7 @@ internal sealed class MainForm : Form
             }
             AccessibleName = $"{_title}: {value}";
             UpdateAccessibleDescription(detail);
+            if (_dayState == CardDayState.Live) RefreshStatsLabel();
             if (_dayState == CardDayState.Live || colorChanged)
                 _graph.InvalidateGraph();
         }
@@ -2320,6 +2399,8 @@ internal sealed class MainForm : Form
             _daySeries.Update(null, default);
             _dayNow = default;
             _dayBufs.Clear();
+            _daySegCounts.Clear();
+            _dayDataVersion++;
             _hover = null;
             RefreshStatsLabel();
             if (changed) _graph.InvalidateGraph();
@@ -2332,6 +2413,8 @@ internal sealed class MainForm : Form
             _daySeries.Update(null, default);
             _dayNow = default;
             _dayBufs.Clear();
+            _daySegCounts.Clear();
+            _dayDataVersion++;
             _hover = null;
             RefreshStatsLabel();
             _graph.InvalidateGraph();
@@ -2344,6 +2427,8 @@ internal sealed class MainForm : Form
             _daySeries.Update(null, default);
             _dayNow = default;
             _dayBufs.Clear();
+            _daySegCounts.Clear();
+            _dayDataVersion++;
             _hover = null;
             RefreshStatsLabel();
             _graph.InvalidateGraph();
@@ -2360,6 +2445,7 @@ internal sealed class MainForm : Form
             _dayState = CardDayState.Loaded;
             _daySeries.Update(points, metric);
             _dayNow = now;
+            _dayDataVersion++;
             _hover = null;
             int segCount = _daySeries.Segments.Count;
             if (_dayBufs.Count > segCount)
@@ -2388,21 +2474,24 @@ internal sealed class MainForm : Form
             _graph.InvalidateGraph();
         }
 
-        private (Pen Pen, SolidBrush Fill) SeriesTools()
+        private (Pen Pen, SolidBrush Fill, SolidBrush Dot) SeriesTools()
         {
             int width = LogicalToDeviceUnits(2);
-            if (_seriesPen is null || _seriesFill is null || _seriesColor != _color || _seriesPenWidth != width)
+            if (_seriesPen is null || _seriesFill is null || _hoverDotBrush is null || _seriesColor != _color || _seriesPenWidth != width)
             {
                 var nextPen = new Pen(_color, width);
                 var nextFill = new SolidBrush(Color.FromArgb(50, _color));
+                var nextDot = new SolidBrush(_color);
                 _seriesPen?.Dispose();
                 _seriesFill?.Dispose();
+                _hoverDotBrush?.Dispose();
                 _seriesPen = nextPen;
                 _seriesFill = nextFill;
+                _hoverDotBrush = nextDot;
                 _seriesColor = _color;
                 _seriesPenWidth = width;
             }
-            return (_seriesPen, _seriesFill);
+            return (_seriesPen, _seriesFill, _hoverDotBrush);
         }
 
         private GraphLayout MeasureLayout(Graphics g, float w, float h)
@@ -2484,10 +2573,10 @@ internal sealed class MainForm : Form
             g.DrawLine(_crosshairPen, sample.X, plot.Top, sample.X, plot.Bottom);
 
             float r = Math.Max(3f, LogicalToDeviceUnits(3));
-            using (var dotBrush = new SolidBrush(_color))
-                g.FillEllipse(dotBrush, sample.X - r, sample.Y - r, r * 2, r * 2);
-            using (var ringPen = new Pen(Fg, Math.Max(1f, stroke)))
-                g.DrawEllipse(ringPen, sample.X - r, sample.Y - r, r * 2, r * 2);
+            var (_, _, dotBrush) = SeriesTools();
+            g.FillEllipse(dotBrush, sample.X - r, sample.Y - r, r * 2, r * 2);
+            _hoverRingPen.Width = Math.Max(1f, stroke);
+            g.DrawEllipse(_hoverRingPen, sample.X - r, sample.Y - r, r * 2, r * 2);
 
             string text = FormatHoverReadout(sample, _unit, DateTime.Now);
             SizeF textSz = g.MeasureString(text, _dayFont);
@@ -2524,35 +2613,61 @@ internal sealed class MainForm : Form
                 return;
             }
 
+            bool cacheValid = _cachedDayVersion == _dayDataVersion
+                && _cachedDayPlotRect == plot
+                && _cachedDayXLabels is not null
+                && _daySegCounts.Count == segments.Count;
+
+            if (!cacheValid)
+            {
+                _daySegCounts.Clear();
+                for (int segIdx = 0; segIdx < segments.Count; segIdx++)
+                {
+                    var seg = segments[segIdx];
+                    if (seg.Count == 0)
+                    {
+                        _daySegCounts.Add(0);
+                        continue;
+                    }
+                    while (_dayBufs.Count <= segIdx) _dayBufs.Add(([], []));
+                    var (lineBuf, polyBuf) = _dayBufs[segIdx];
+                    int count = DecimateDaySegment(seg, from, plot, _min, _max, ref _dayBuckets, ref lineBuf);
+                    if (count >= 2)
+                    {
+                        if (polyBuf.Length != count + 2) polyBuf = new PointF[count + 2];
+                        Array.Copy(lineBuf, polyBuf, count);
+                        polyBuf[count] = new PointF(lineBuf[count - 1].X, plot.Bottom);
+                        polyBuf[count + 1] = new PointF(lineBuf[0].X, plot.Bottom);
+                    }
+                    _dayBufs[segIdx] = (lineBuf, polyBuf);
+                    _daySegCounts.Add(count);
+                }
+                _cachedDayXLabels = BuildDayXAxisLabels(from, _dayNow, plot.Width);
+                _cachedDayVersion = _dayDataVersion;
+                _cachedDayPlotRect = plot;
+                DayDecimationCount++;
+            }
+
             var state = g.Save();
             g.SetClip(plot);
-            var (pen, fill) = SeriesTools();
-            for (int segIdx = 0; segIdx < segments.Count; segIdx++)
+            var (pen, fill, _) = SeriesTools();
+            for (int segIdx = 0; segIdx < _daySegCounts.Count; segIdx++)
             {
-                var seg = segments[segIdx];
-                if (seg.Count == 0) continue;
-                while (_dayBufs.Count <= segIdx) _dayBufs.Add(([], []));
-                var (lineBuf, polyBuf) = _dayBufs[segIdx];
-                int count = DecimateDaySegment(seg, from, plot, _min, _max, ref _dayBuckets, ref lineBuf);
+                int count = _daySegCounts[segIdx];
                 if (count == 0) continue;
+                var (lineBuf, polyBuf) = _dayBufs[segIdx];
                 if (count == 1)
                 {
-                    _dayBufs[segIdx] = (lineBuf, polyBuf);
                     g.FillEllipse(fill, lineBuf[0].X - 2, lineBuf[0].Y - 2, 4, 4);
                     continue;
                 }
-                if (polyBuf.Length != count + 2) polyBuf = new PointF[count + 2];
-                Array.Copy(lineBuf, polyBuf, count);
-                polyBuf[count] = new PointF(lineBuf[count - 1].X, plot.Bottom);
-                polyBuf[count + 1] = new PointF(lineBuf[0].X, plot.Bottom);
-                _dayBufs[segIdx] = (lineBuf, polyBuf);
                 g.FillPolygon(fill, polyBuf);
                 g.DrawLines(pen, lineBuf);
             }
             DrawTempThresholds(g, plot);
             g.Restore(state);
 
-            DrawXAxisLabels(g, layout, BuildDayXAxisLabels(from, _dayNow, plot.Width));
+            DrawXAxisLabels(g, layout, _cachedDayXLabels!);
             DrawHoverOverlay(g, layout, w, h);
         }
 
@@ -2584,7 +2699,7 @@ internal sealed class MainForm : Form
 
             var state = g.Save();
             g.SetClip(plot);
-            var (pen, fill) = SeriesTools();
+            var (pen, fill, _) = SeriesTools();
             g.FillPolygon(fill, _livePolyBuf);
             g.DrawLines(pen, _liveLineBuf);
             DrawTempThresholds(g, plot);
@@ -2601,6 +2716,9 @@ internal sealed class MainForm : Form
             _seriesPen = null;
             _seriesFill?.Dispose();
             _seriesFill = null;
+            _hoverDotBrush?.Dispose();
+            _hoverDotBrush = null;
+            _hoverRingPen.Dispose();
             _gridPen.Dispose();
             _crosshairPen.Dispose();
             _pillBorderPen.Dispose();

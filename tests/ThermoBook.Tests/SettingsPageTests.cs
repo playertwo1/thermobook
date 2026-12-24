@@ -1196,4 +1196,64 @@ public class SettingsPageTests
         Assert.True(pagina.ProgramName.Width < Theme.Scale(SettingsPage.ProgramNameMaxWidth, 192));
         Assert.True(pagina.OnBattery.Width < Theme.Scale(SettingsPage.ModeBoxMaxWidth, 192));
     }
+
+    [Fact]
+    public void Regras_de_programa_suportam_edicao_feedback_estado_vazio_rolagem_horizontal_e_tooltip()
+    {
+        var current = new Settings(Auto: new AutoRules(Programs: []));
+        using var pagina = new SettingsPage(edit => { current = edit(current); return null; }, _ => { });
+
+        // Estado vazio visível quando não há regras cadastradas
+        pagina.Show(current, startup: false);
+        Assert.True(pagina.ProgramsEmptyState.Visible);
+        Assert.False(pagina.Programs.Visible);
+        Assert.True(pagina.Programs.HorizontalScrollbar);
+        Assert.False(pagina.ProgramEdit.Enabled);
+        Assert.False(pagina.ProgramRemove.Enabled);
+
+        // Adiciona uma regra e verifica saída do estado vazio e feedback
+        pagina.ProgramName.Text = "ffmpeg.exe";
+        pagina.ProgramMode.SelectedItem = "Frio";
+        pagina.ProgramKeepAwake.Checked = true;
+        pagina.ProgramAdd.PerformClick();
+        pagina.Show(current, startup: false);
+
+        Assert.False(pagina.ProgramsEmptyState.Visible);
+        Assert.True(pagina.Programs.Visible);
+        Assert.Single(pagina.Programs.Items);
+        Assert.Contains("adicionada", pagina.ProgramStatus.Text, StringComparison.OrdinalIgnoreCase);
+
+        // Sobrescreve o mesmo processo (normalizado sem .exe) e confirma feedback de atualização
+        pagina.ProgramName.Text = "FFMPEG";
+        pagina.ProgramMode.SelectedItem = "Economia";
+        pagina.ProgramKeepScreenOn.Checked = true;
+        pagina.ProgramAdd.PerformClick();
+        pagina.Show(current, startup: false);
+
+        Assert.Single(pagina.Programs.Items);
+        Assert.Contains("atualizada", pagina.ProgramStatus.Text, StringComparison.OrdinalIgnoreCase);
+        Assert.Single(current.Auto!.Programs!);
+        Assert.Equal("Economia", current.Auto.Programs![0].Mode);
+        Assert.True(current.Auto.Programs[0].KeepScreenOn);
+
+        // Seleciona a regra e carrega para edição
+        pagina.Programs.SelectedIndex = 0;
+        Assert.True(pagina.ProgramEdit.Enabled);
+        Assert.True(pagina.ProgramRemove.Enabled);
+        pagina.ProgramEdit.PerformClick();
+
+        Assert.Equal("ffmpeg", pagina.ProgramName.Text);
+        Assert.Equal("Economia", pagina.ProgramMode.SelectedItem);
+        Assert.True(pagina.ProgramKeepAwake.Checked);
+        Assert.True(pagina.ProgramKeepScreenOn.Checked);
+        Assert.Contains("Editando", pagina.ProgramStatus.Text, StringComparison.OrdinalIgnoreCase);
+
+        // Remove a única regra e verifica retorno ao estado vazio
+        pagina.Programs.SelectedIndex = 0;
+        pagina.ProgramRemove.PerformClick();
+        pagina.Show(current, startup: false);
+        Assert.Empty(current.Auto.Programs!);
+        Assert.True(pagina.ProgramsEmptyState.Visible);
+        Assert.False(pagina.Programs.Visible);
+    }
 }

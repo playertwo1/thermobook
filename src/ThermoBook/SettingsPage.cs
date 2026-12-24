@@ -12,6 +12,7 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
     private readonly Func<TrayApp.HotkeyAction, Func<Settings, Settings>, string?>? _applyHotkey;
     private readonly Action<bool>? _onHotkeyCaptureChanged;
     private readonly Theme.DpiFontSet _fonts = new();
+    private readonly ToolTip _tip = new();
     private readonly FlowLayoutPanel _list;
     private readonly List<Label> _wrapLabels = [];
     private readonly List<FlowLayoutPanel> _wrapRows = [];
@@ -21,6 +22,7 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
     private bool _capturingHotkey;
     private int _lastViewportWidth = -1;
     private int _currentDpi;
+    private string? _lastProgramToolTip;
     private readonly HotkeyBinding _displayHotkey, _cycleModeHotkey, _quickPanelHotkey;
     private readonly HotkeyBinding[] _hotkeyBindings;
 
@@ -38,7 +40,8 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
     internal readonly Button CheckNow, UpdateNow;
     internal readonly ComboBox OnBattery, OnAc, ProgramName, ProgramMode;
     internal readonly ListBox Programs;
-    internal readonly Button ProgramAdd, ProgramRemove, ProgramMoveUp, ProgramMoveDown;
+    internal readonly Label ProgramsEmptyState, ProgramStatus;
+    internal readonly Button ProgramAdd, ProgramEdit, ProgramRemove, ProgramMoveUp, ProgramMoveDown;
     internal readonly NumericUpDown AlertCelsius, AlertSeconds;
     internal readonly HotkeyCaptureBox Hotkey, CycleModeHotkey, QuickPanelHotkey;
     internal readonly Button HotkeyApply, HotkeyClear, HotkeyReset;
@@ -50,6 +53,7 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
     internal IReadOnlyList<FlowLayoutPanel> WrapRows => _wrapRows;
     internal IReadOnlyList<CheckBox> WrapChecks => _wrapChecks;
     internal int CurrentDpi => _currentDpi;
+    internal string? GetToolTip(Control control) => _tip.GetToolTip(control);
 
     /// <param name="change">Aplica uma mudança nas configurações; devolve a mensagem de erro, ou null.</param>
     /// <param name="setStartup">Liga/desliga a Run key (não fica no settings.json).</param>
@@ -196,12 +200,21 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
         OnBattery.SelectedIndexChanged += (_, _) => ChangeRules(r => r with { OnBattery = ModeOf(OnBattery) });
         OnAc.SelectedIndexChanged += (_, _) => ChangeRules(r => r with { OnAc = ModeOf(OnAc) });
         AddWrapRow(Theme.Caption("Na bateria:"), OnBattery, Theme.Caption("Na tomada:"), OnAc);
-        Programs = new ListBox { Width = ProgramsMaxWidth, Height = ProgramsLogicalHeight, BackColor = Theme.Raised, ForeColor = Theme.Fg, BorderStyle = BorderStyle.FixedSingle, Margin = new Padding(12, 6, 3, 3), AccessibleName = "Regras por programa" };
+        Programs = new ListBox { Width = ProgramsMaxWidth, Height = ProgramsLogicalHeight, HorizontalScrollbar = true, BackColor = Theme.Raised, ForeColor = Theme.Fg, BorderStyle = BorderStyle.FixedSingle, Margin = new Padding(12, 6, 3, 3), AccessibleName = "Regras por programa" };
         Theme.ApplyDarkExplorer(Programs);
         Programs.SelectedIndexChanged += (_, _) => SyncProgramButtons();
+        Programs.DoubleClick += (_, _) => LoadSelectedProgramForEdit();
+        Programs.MouseMove += (_, e) => UpdateProgramToolTipAt(Programs.IndexFromPoint(e.Location));
+        Programs.MouseLeave += (_, _) => UpdateProgramToolTipAt(-1);
         Programs.KeyDown += (_, e) =>
         {
-            if (e.KeyCode == Keys.Delete)
+            if (e.KeyCode == Keys.Enter)
+            {
+                LoadSelectedProgramForEdit();
+                e.Handled = true;
+                e.SuppressKeyPress = true;
+            }
+            else if (e.KeyCode == Keys.Delete)
             {
                 RemoveProgram();
             }
@@ -218,7 +231,22 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
                 e.SuppressKeyPress = true;
             }
         };
+        ProgramsEmptyState = new Label
+        {
+            AutoSize = false,
+            Width = ProgramsMaxWidth,
+            Height = ProgramsLogicalHeight,
+            BackColor = Theme.Raised,
+            ForeColor = Theme.Muted,
+            BorderStyle = BorderStyle.FixedSingle,
+            TextAlign = ContentAlignment.MiddleCenter,
+            Text = "Nenhuma regra por programa configurada.",
+            Margin = new Padding(12, 6, 3, 3),
+            Visible = false,
+            AccessibleName = "Nenhuma regra por programa configurada",
+        };
         _list.Controls.Add(Programs);
+        _list.Controls.Add(ProgramsEmptyState);
         ProgramName = new ComboBox { Width = ProgramNameMaxWidth, BackColor = Theme.Raised, ForeColor = Theme.Fg, FlatStyle = FlatStyle.Flat, Margin = new Padding(12, 6, 4, 3), AccessibleName = "Nome do programa" };
         Theme.ApplyDarkComboBox(ProgramName);
         ProgramName.DropDown += (_, _) => FillRunning();
@@ -240,7 +268,11 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
             SyncProgramButtons();
         };
         ProgramAdd = Theme.Button("Adicionar");
+        ProgramAdd.AccessibleName = "Adicionar regra do programa";
         ProgramAdd.Click += (_, _) => AddProgram();
+        ProgramEdit = Theme.Button("Editar");
+        ProgramEdit.AccessibleName = "Editar regra selecionada";
+        ProgramEdit.Click += (_, _) => LoadSelectedProgramForEdit();
         ProgramRemove = Theme.Button("Remover");
         ProgramRemove.Click += (_, _) => RemoveProgram();
         ProgramMoveUp = Theme.Button("Subir");
@@ -249,8 +281,18 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
         ProgramMoveDown = Theme.Button("Descer");
         ProgramMoveDown.AccessibleName = "Descer prioridade do programa";
         ProgramMoveDown.Click += (_, _) => MoveProgram(1);
-        AddWrapRow(ProgramName, Theme.Caption("→"), ProgramMode, ProgramAdd, ProgramRemove, ProgramMoveUp, ProgramMoveDown);
+        AddWrapRow(ProgramName, Theme.Caption("→"), ProgramMode, ProgramAdd, ProgramEdit, ProgramRemove, ProgramMoveUp, ProgramMoveDown);
         AddWrapRow(ProgramKeepAwake, ProgramKeepScreenOn);
+        ProgramStatus = new Label
+        {
+            AutoSize = true,
+            MaximumSize = new Size(640, 0),
+            ForeColor = Theme.Muted,
+            Margin = new Padding(12, 2, 3, 2),
+            Visible = false,
+        };
+        _wrapLabels.Add(ProgramStatus);
+        _list.Controls.Add(ProgramStatus);
         AddNote("Programa aberto vence tomada/bateria; o primeiro da lista vale. Escreva o nome do .exe ou abra a lista para escolher um processo aberto. Trocar o modo à mão vale até as regras pedirem outro.");
         AutoRefreshRate = AddCheck("Trocar taxa da tela automaticamente (60 Hz na bateria, máxima na tomada)");
         AutoRefreshRate.CheckedChanged += (_, _) => Change(s => s with { AutoRefreshRate = AutoRefreshRate.Checked });
@@ -329,6 +371,9 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
         int progressMax = Theme.Scale(UpdateProgressMaxWidth, _currentDpi);
         Programs.Width = Math.Min(programsMax, ComputeWrapWidth(viewportW, padH, Programs.Margin.Horizontal));
         Programs.Height = Theme.Scale(ProgramsLogicalHeight, _currentDpi);
+        ProgramsEmptyState.Width = Programs.Width;
+        ProgramsEmptyState.Height = Programs.Height;
+        UpdateProgramsHorizontalExtent();
         UpdateProgress.Width = Math.Min(progressMax, ComputeWrapWidth(viewportW, padH, UpdateProgress.Margin.Horizontal));
         ClampRowInputWidth(Hotkey, HotkeyInputMaxWidth, viewportW, padH);
         ClampRowInputWidth(CycleModeHotkey, HotkeyInputMaxWidth, viewportW, padH);
@@ -361,6 +406,7 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
         if (disposing) SetCaptureActive(false);
         base.Dispose(disposing);
         if (!disposing) return;
+        _tip.Dispose();
         _fonts.Dispose();
     }
 
@@ -388,6 +434,10 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
             SyncModeBox(ProgramMode, includeNone: true, allModes, ProgramMode.SelectedItem as string ?? "Frio");
             Programs.Items.Clear();
             foreach (var p in rules.Programs ?? []) Programs.Items.Add(FormatProgramRule(p));
+            bool hasPrograms = Programs.Items.Count > 0;
+            Programs.Visible = hasPrograms;
+            ProgramsEmptyState.Visible = !hasPrograms;
+            UpdateProgramsHorizontalExtent();
             AlertCelsius.Value = Math.Clamp((decimal)s.AlertCelsius, AlertCelsius.Minimum, AlertCelsius.Maximum);
             AlertSeconds.Value = Math.Clamp(s.AlertSeconds, AlertSeconds.Minimum, AlertSeconds.Maximum);
             foreach (var binding in _hotkeyBindings)
@@ -678,15 +728,66 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
             : $"{rule.Process} → {awakeSuffix}";
     }
 
+    internal void UpdateProgramsHorizontalExtent()
+    {
+        int maxWidth = 0;
+        int padding = Theme.Scale(16, _currentDpi);
+        foreach (var item in Programs.Items)
+        {
+            if (item?.ToString() is not { Length: > 0 } text) continue;
+            int w = TextRenderer.MeasureText(text, Programs.Font).Width + padding;
+            if (w > maxWidth) maxWidth = w;
+        }
+        Programs.HorizontalExtent = maxWidth;
+    }
+
+    internal void UpdateProgramToolTipAt(int index)
+    {
+        string? tip = index >= 0 && index < Programs.Items.Count
+            ? Programs.Items[index]?.ToString()
+            : null;
+        if (!BackgroundUiSync.ShouldUpdateToolTip(ref _lastProgramToolTip, tip)) return;
+        _tip.SetToolTip(Programs, tip ?? "");
+    }
+
+    internal void LoadSelectedProgramForEdit()
+    {
+        int index = Programs.SelectedIndex;
+        var programs = (_shown.Auto ?? AutoRules.Default).Programs;
+        if (programs is null || index < 0 || index >= programs.Count) return;
+
+        var rule = programs[index];
+        ProgramName.Text = rule.Process;
+        Select(ProgramMode, rule.Mode, includeNone: true);
+        ProgramKeepAwake.Checked = rule.KeepAwake;
+        ProgramKeepScreenOn.Enabled = rule.KeepAwake;
+        ProgramKeepScreenOn.Checked = rule.KeepAwake && rule.KeepScreenOn;
+        SyncProgramButtons();
+        ProgramMode.Focus();
+    }
+
     internal void SyncProgramButtons()
     {
         int index = Programs.SelectedIndex;
         int count = Programs.Items.Count;
+        string trimmedName = ProgramName.Text.Trim();
         bool hasMode = ProgramMode.SelectedIndex >= 0 && ModeOf(ProgramMode) is not null;
-        ProgramAdd.Enabled = ProgramName.Text.Trim().Length > 0 && (hasMode || ProgramKeepAwake.Checked);
+        var programs = (_shown.Auto ?? AutoRules.Default).Programs;
+        bool isUpdate = trimmedName.Length > 0 && programs is not null && programs.Any(p => SameProcess(p.Process, trimmedName));
+
+        ProgramAdd.Text = isUpdate ? "Atualizar" : "Adicionar";
+        ProgramAdd.AccessibleName = isUpdate ? "Atualizar regra do programa" : "Adicionar regra do programa";
+        ProgramAdd.Enabled = trimmedName.Length > 0 && (hasMode || ProgramKeepAwake.Checked);
+        ProgramEdit.Enabled = index >= 0 && index < count;
         ProgramRemove.Enabled = index >= 0 && index < count;
         ProgramMoveUp.Enabled = index > 0 && index < count;
         ProgramMoveDown.Enabled = index >= 0 && index < count - 1;
+    }
+
+    private void SetProgramStatus(string? text)
+    {
+        ProgramStatus.Text = text ?? "";
+        ProgramStatus.Visible = !string.IsNullOrEmpty(text);
     }
 
     internal void AddProgram()
@@ -696,6 +797,7 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
         bool keepAwake = ProgramKeepAwake.Checked;
         bool keepScreenOn = keepAwake && ProgramKeepScreenOn.Checked;
         if (name.Length == 0 || (mode is null && !keepAwake)) return;
+        bool updatedExisting = false;
         ChangeRules(r =>
         {
             var list = new List<ProgramRule>(r.Programs ?? []);
@@ -703,6 +805,7 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
             var updated = new ProgramRule(name, mode, keepAwake, keepScreenOn);
             if (existing >= 0)
             {
+                updatedExisting = true;
                 list[existing] = updated;
                 for (int i = list.Count - 1; i > existing; i--)
                     if (SameProcess(list[i].Process, name))
@@ -717,6 +820,7 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
         ProgramName.Text = "";
         ProgramKeepAwake.Checked = false;
         ProgramKeepScreenOn.Checked = false;
+        SetProgramStatus(updatedExisting ? $"Regra atualizada para {name}." : $"Regra adicionada para {name}.");
         SyncProgramButtons();
     }
 
@@ -724,8 +828,17 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
     {
         int i = Programs.SelectedIndex;
         if (i < 0) return;
-        ChangeRules(r => r with { Programs = (r.Programs ?? []).Where((_, k) => k != i).ToList() });
+        string? removedProcess = null;
+        ChangeRules(r =>
+        {
+            var list = r.Programs ?? [];
+            if (i >= 0 && i < list.Count)
+                removedProcess = list[i].Process;
+            return r with { Programs = list.Where((_, k) => k != i).ToList() };
+        });
         if (Programs.Items.Count > 0) Programs.SelectedIndex = Math.Min(i, Programs.Items.Count - 1);
+        if (!string.IsNullOrWhiteSpace(removedProcess))
+            SetProgramStatus($"Regra removida para {removedProcess}.");
         SyncProgramButtons();
     }
 
