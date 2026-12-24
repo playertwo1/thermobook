@@ -19,7 +19,7 @@
 
 Ele substitui uma pasta de scripts `.bat`/`.ps1` (modos de energia, tampa fechada sem suspender, desligar a tela, limpeza, otimização) por um app só, **sem rodar como administrador** e **sem driver de kernel**.
 
-> **Estado:** a [v0.6.0](https://github.com/playertwo1/thermobook/releases/tag/v0.6.0) é a versão atual (pílula com temperatura, apps que mais usam CPU/RAM/disco no flyout, CPU, GPU, RAM e disco, 6 modos, segundo plano, ferramentas, modo automático, limpeza agendada, histórico, GPU NVIDIA e atualização automática).
+> **Estado:** a [v0.7.0](https://github.com/playertwo1/thermobook/releases/tag/v0.7.0) é a versão atual (pílula com temperatura, apps que mais usam CPU/RAM/disco no flyout, CPU, GPU, RAM e disco, 6 modos, segundo plano, ferramentas, modo automático, limpeza agendada, histórico, GPU NVIDIA, atualização automática, modo tampa fechada automático, perfis de energia personalizados e CLI).
 
 ## Sumário
 
@@ -171,8 +171,8 @@ dotnet run --project src/ThermoBook
 Instalador (precisa do Inno Setup 6: `winget install JRSoftware.InnoSetup`):
 
 ```
-dotnet publish src/ThermoBook -c Release -r win-x64 --self-contained -p:PublishSingleFile=true -p:Version=0.6.0 -o publish
-ISCC installer\ThermoBook.iss /DMyAppVersion=0.6.0
+dotnet publish src/ThermoBook -c Release -r win-x64 --self-contained -p:PublishSingleFile=true -p:Version=0.7.0 -o publish
+ISCC installer\ThermoBook.iss /DMyAppVersion=0.7.0
 ```
 
 O instalador sai em `installer\Output\`. A publicação de novas releases é feita localmente via `git tag` e `gh release create` após rodar os testes (`dotnet test -c Release`).
