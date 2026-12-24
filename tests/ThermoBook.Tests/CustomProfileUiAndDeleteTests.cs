@@ -268,4 +268,90 @@ public class CustomProfileUiAndDeleteTests
         Assert.Equal(new Padding(Theme.Scale(4, 192)), rebuiltBtn.Padding);
         Assert.True(rebuiltBtn.AutoEllipsis);
     }
+
+    [Fact]
+    public void PowerService_DeleteCustomProfile_preserva_regras_com_KeepAwake_limpando_apenas_Mode()
+    {
+        var settings = new Settings(
+            CustomProfiles: [new CustomPowerProfile("Render", 2, 90)],
+            Auto: new AutoRules(
+                Enabled: true,
+                Programs:
+                [
+                    new ProgramRule("blender", "Render", KeepAwake: true, KeepScreenOn: false),
+                    new ProgramRule("obs64", "Render", KeepAwake: false, KeepScreenOn: true),
+                    new ProgramRule("handbrake", "Render", KeepAwake: false, KeepScreenOn: false),
+                    new ProgramRule("ffmpeg", "Frio", KeepAwake: true, KeepScreenOn: false),
+                ]));
+
+        var impact = PowerService.GetCustomProfileAutoImpact(settings, "Render");
+        Assert.True(impact.HasAny);
+        Assert.Equal(["handbrake"], impact.Programs);
+        Assert.Equal(["blender", "obs64"], impact.PreservedKeepAwakePrograms);
+
+        string prompt = PowerService.FormatDeleteCustomProfileConfirmation("Render", impact);
+        Assert.Contains("Programa: handbrake", prompt);
+        Assert.Contains("manter acordado será preservado", prompt, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("blender", prompt);
+        Assert.Contains("obs64", prompt);
+
+        var (deleted, removed) = PowerService.DeleteCustomProfile(settings, "Render");
+        Assert.True(removed);
+        Assert.Null(deleted.CustomProfiles);
+        Assert.Equal(3, deleted.Auto!.Programs!.Count);
+        Assert.Equal(new ProgramRule("blender", null, KeepAwake: true, KeepScreenOn: false), deleted.Auto.Programs[0]);
+        Assert.Equal(new ProgramRule("obs64", null, KeepAwake: false, KeepScreenOn: true), deleted.Auto.Programs[1]);
+        Assert.Equal(new ProgramRule("ffmpeg", "Frio", KeepAwake: true, KeepScreenOn: false), deleted.Auto.Programs[2]);
+    }
+
+    [Fact]
+    public void MainForm_edicao_de_perfil_mantem_banner_restaura_controles_ao_cancelar_e_confirma_ao_salvar()
+    {
+        using var form = new MainForm(
+            _ => { },
+            (_, _) => { },
+            openFan: null,
+            new Panel(),
+            new Panel(),
+            _ => [],
+            saveCustomProfile: (name, _, _, _) => string.Equals(name.Trim(), "Duplicado", StringComparison.OrdinalIgnoreCase)
+                ? "Já existe um perfil personalizado com esse nome."
+                : null,
+            deleteCustomProfile: _ => { });
+
+        form.SetCustomProfiles([new CustomPowerProfile("Programação", 3, 80)]);
+        form.Show();
+        form.ShowTab(PanelTab.Modes);
+        form.ShowPower(turbo: 0, limit: 65, current: PowerService.ModeByName("Economia"), syncControls: true);
+        int turboAntes = form.TurboCombo.SelectedIndex;
+        int limitAntes = form.LimitTrackBar.Value;
+
+        var row = Assert.Single(form.CustomProfileRows);
+        row.EditButton.PerformClick();
+        Assert.Contains("Editando \"Programação\"", form.CustomProfileStatusText);
+        Assert.True(form.CustomProfileStatusVisible);
+
+        // Digitar novo nome mantém o banner de edição visível
+        form.CustomProfileNameBox.Text = "Código";
+        Assert.Contains("Editando \"Programação\"", form.CustomProfileStatusText);
+        Assert.True(form.CustomProfileStatusVisible);
+
+        // Cancelar restaura turbo e limite anteriores à edição
+        form.CancelEditProfileButton.PerformClick();
+        Assert.Equal(turboAntes, form.TurboCombo.SelectedIndex);
+        Assert.Equal(limitAntes, form.LimitTrackBar.Value);
+        Assert.False(form.CustomProfileStatusVisible);
+
+        // Salvar novo perfil exibe confirmação
+        form.CustomProfileNameBox.Text = "Novo";
+        form.SaveProfileButton.PerformClick();
+        Assert.Contains("Perfil \"Novo\" salvo.", form.CustomProfileStatusText);
+        Assert.True(form.CustomProfileStatusVisible);
+
+        // Atualizar perfil exibe confirmação de atualização
+        row.EditButton.PerformClick();
+        form.CustomProfileNameBox.Text = "Programação 2";
+        form.SaveProfileButton.PerformClick();
+        Assert.Contains("Perfil \"Programação 2\" atualizado.", form.CustomProfileStatusText);
+    }
 }

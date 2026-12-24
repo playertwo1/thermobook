@@ -57,7 +57,7 @@ internal static class BackgroundMode
 
     public static bool IsOn(Settings s) => s.BackgroundPlans is { Count: > 0 };
 
-    public static bool IsAutoLease(Settings s) => IsOn(s) && s.BackgroundAutoLease;
+    public static bool IsAutoLease(Settings s) => IsOn(s) && s.BackgroundIsAutoLease;
 
     public static bool IsExpired(Settings s, DateTime? nowUtc = null) =>
         IsOn(s) && s.BackgroundUntilUtc is { } until && ToUtc(nowUtc ?? DateTime.UtcNow) >= ToUtc(until);
@@ -274,15 +274,15 @@ internal static class BackgroundMode
                 if (ResolveOriginalPair(previous, plan, key, k, sub, setting, read) is { } pair) snap[k] = pair;
             plans[key] = snap;
             planSnapshot = snap;
-            s = s with { BackgroundPlans = plans, BackgroundUntilUtc = normalizedUntil, BackgroundAutoLease = isAutoLease };
+            s = s with { BackgroundPlans = plans, BackgroundUntilUtc = normalizedUntil, BackgroundIsAutoLease = isAutoLease };
             changed = true;
         }
         else
         {
             planSnapshot = plans[key];
-            if (s.BackgroundUntilUtc != normalizedUntil || s.BackgroundAutoLease != isAutoLease)
+            if (s.BackgroundUntilUtc != normalizedUntil || s.BackgroundIsAutoLease != isAutoLease)
             {
-                s = s with { BackgroundUntilUtc = normalizedUntil, BackgroundAutoLease = isAutoLease };
+                s = s with { BackgroundUntilUtc = normalizedUntil, BackgroundIsAutoLease = isAutoLease };
                 changed = true;
             }
         }
@@ -356,7 +356,7 @@ internal static class BackgroundMode
             }
         }
         commit?.Invoke();
-        s = s with { BackgroundPlans = null, BackgroundUntilUtc = null, BackgroundAutoLease = false };
+        s = s with { BackgroundPlans = null, BackgroundUntilUtc = null, BackgroundIsAutoLease = false };
         save(s);
         return s;
     }

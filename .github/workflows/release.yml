@@ -7,17 +7,34 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
-  build:
+  hygiene:
+    uses: ./.github/workflows/hygiene.yml
+
+  verify:
+    uses: ./.github/workflows/build.yml
+
+  package:
+    needs: [hygiene, verify]
     runs-on: windows-latest
+    timeout-minutes: 20
     outputs:
       version: ${{ steps.publish.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: 10.0.x
-      - run: dotnet test -c Release
+      - uses: actions/cache@v6
+        with:
+          path: ~/.nuget/packages
+          key: ${{ runner.os }}-nuget-${{ hashFiles('**/*.csproj') }}
+          restore-keys: |
+            ${{ runner.os }}-nuget-
 
       - name: Publicar o exe
         id: publish
@@ -40,53 +57,57 @@ jobs:
       - name: Gerar o instalador
         shell: pwsh
         run: |
-          choco install innosetup --version 6.4.3 --exact -y --no-progress
+          choco install innosetup -y --no-progress
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /DMyAppVersion=$env:VERSION installer\ThermoBook.iss
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
       - name: Enviar artefato do instalador
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: thermobook-installer
           path: installer/Output/ThermoBook-Setup-*.exe
           if-no-files-found: error
 
   publish:
-    needs: build
+    needs: package
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
       id-token: write
       attestations: write
     steps:
       - name: Baixar artefato do instalador
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v6
         with:
           name: thermobook-installer
           path: artifacts
 
-      - name: Gerar atestado de proveniência do instalador
-        uses: actions/attest-build-provenance@v2
-        with:
-          subject-path: artifacts/ThermoBook-Setup-${{ needs.build.outputs.version }}.exe
-
-      - name: Gerar SHA256SUMS.txt
+      - name: Gerar e verificar SHA256SUMS.txt
         shell: bash
         working-directory: artifacts
         env:
-          VERSION: ${{ needs.build.outputs.version }}
+          VERSION: ${{ needs.package.outputs.version }}
         run: |
           set -euo pipefail
           sha256sum "ThermoBook-Setup-${VERSION}.exe" > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
 
-      - name: Criar a release
+      - name: Gerar atestado de proveniência do instalador e checksums
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            artifacts/ThermoBook-Setup-${{ needs.package.outputs.version }}.exe
+            artifacts/SHA256SUMS.txt
+
+      - name: Criar ou atualizar a release
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ github.ref_name }}
-          VERSION: ${{ needs.build.outputs.version }}
+          VERSION: ${{ needs.package.outputs.version }}
         run: |
           $installer = Join-Path 'artifacts' "ThermoBook-Setup-$env:VERSION.exe"
           $checksums = Join-Path 'artifacts' 'SHA256SUMS.txt'
@@ -98,7 +119,15 @@ jobs:
             Write-Error "Arquivo de checksums não encontrado: $checksums"
             exit 1
           }
-          # Tag com hífen (ex.: v0.2.0-beta.1) sai como pré-lançamento.
-          $extra = @()
-          if ($env:VERSION.Contains('-')) { $extra += '--prerelease' }
-          gh release create $env:RELEASE_TAG $installer $checksums --title "ThermoBook $env:VERSION" --generate-notes @extra
+          gh release view $env:RELEASE_TAG *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $env:RELEASE_TAG $installer $checksums --clobber
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+          else {
+            # Tag com hífen (ex.: v0.2.0-beta.1) sai como pré-lançamento.
+            $extra = @()
+            if ($env:VERSION.Contains('-')) { $extra += '--prerelease' }
+            gh release create $env:RELEASE_TAG $installer $checksums --title "ThermoBook $env:VERSION" --generate-notes @extra
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
