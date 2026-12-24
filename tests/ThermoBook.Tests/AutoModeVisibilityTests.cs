@@ -93,6 +93,7 @@ public sealed class AutoModeVisibilityTests
             () => { },
             () => { },
             resumeAutoMode: () => resumed++);
+        quick.Show();
 
         quick.SetState(frio, background: false, auto: true, autoState: AutoModeState.Active, autoReason: "na tomada", autoWantedMode: frio);
         Assert.False(quick.ResumeAutoVisible);
@@ -110,6 +111,8 @@ public sealed class AutoModeVisibilityTests
             tools: new ToolsPage(new([]), _ => { }),
             settings: new SettingsPage(_ => null, _ => { }),
             resumeAutoMode: () => resumed++);
+        main.Show();
+        main.ShowTab(PanelTab.Modes);
 
         main.ShowPower(frio.Turbo, frio.CpuMax, frio, syncControls: false, auto: true,
             autoState: AutoModeState.Active, autoReason: "ffmpeg", autoWantedMode: frio);

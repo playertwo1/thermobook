@@ -71,6 +71,6 @@ public sealed class CustomBackgroundDialogTests
         Assert.Equal(Theme.Scale(CustomBackgroundDialog.PreviewLogicalMaxWidth, 144), dialog.PreviewLabel.MaximumSize.Width);
 
         dialog.Dispose();
-        Assert.Throws<ArgumentException>(() => _ = font.Size);
+        Assert.Throws<ArgumentException>(() => _ = font.GetHeight());
     }
 }

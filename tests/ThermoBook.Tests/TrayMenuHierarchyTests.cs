@@ -34,7 +34,7 @@ public sealed class TrayMenuHierarchyTests
 
         Assert.Equal(PowerService.Modes.Length, builtInItems.Count);
         Assert.Empty(customItems);
-        Assert.False(customSubmenu.Visible);
+        Assert.False(customSubmenu.Available);
         Assert.False(customSubmenu.Checked);
         Assert.True(profileItems[PowerService.ModeByName("Frio")!].Checked);
         // Itens na raiz: status + separator + 6 integrados + customSubmenu + tailSeparator = 10
@@ -53,7 +53,7 @@ public sealed class TrayMenuHierarchyTests
 
         Assert.True(oldBuiltIn.IsDisposed);
         Assert.False(customSubmenu.IsDisposed);
-        Assert.True(customSubmenu.Visible);
+        Assert.True(customSubmenu.Available);
         Assert.True(customSubmenu.Checked);
         Assert.Equal(2, customItems.Count);
         Assert.Equal(2, customSubmenu.DropDownItems.Count);
@@ -73,7 +73,7 @@ public sealed class TrayMenuHierarchyTests
             onSelect: m => selected = m);
 
         Assert.True(oldCustom.IsDisposed);
-        Assert.False(customSubmenu.Visible);
+        Assert.False(customSubmenu.Available);
         Assert.False(customSubmenu.Checked);
         Assert.Empty(customSubmenu.DropDownItems);
     }

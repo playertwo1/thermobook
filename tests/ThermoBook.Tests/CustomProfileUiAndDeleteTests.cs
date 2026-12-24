@@ -291,7 +291,7 @@ public class CustomProfileUiAndDeleteTests
 
         string prompt = PowerService.FormatDeleteCustomProfileConfirmation("Render", impact);
         Assert.Contains("Programa: handbrake", prompt);
-        Assert.Contains("mantém segundo plano", prompt, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("manter acordado será preservado", prompt, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("blender", prompt);
         Assert.Contains("obs64", prompt);
 
