@@ -820,15 +820,15 @@ internal sealed class TrayApp : ApplicationContext
     {
         foreach (var old in builtInItems)
         {
-            rootItems.Remove(old);
             old.Dispose();
+            rootItems.Remove(old);
         }
         builtInItems.Clear();
 
         foreach (var old in customItems)
         {
-            customProfilesMenu.DropDownItems.Remove(old);
             old.Dispose();
+            customProfilesMenu.DropDownItems.Remove(old);
         }
         customItems.Clear();
         profileItems.Clear();
