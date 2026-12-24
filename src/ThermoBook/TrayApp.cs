@@ -124,9 +124,7 @@ internal sealed class TrayApp : ApplicationContext
     private readonly System.Windows.Forms.Timer _timer = new() { Interval = SensorService.ActivePollIntervalMs };
     private readonly DisplaySyncDebouncer _displaySyncDebouncer;
     private readonly DisplayStateCache _displayCache = new();
-    private readonly object _brightnessWorkLock = new();
-    private Task _brightnessWorkTask = Task.CompletedTask;
-    private long _brightnessGeneration;
+    private readonly BrightnessWorkQueue _brightnessQueue;
     private Icon _icon;
     private double? _shownTemp;
     private bool _shownLidProtection;
@@ -208,6 +206,14 @@ internal sealed class TrayApp : ApplicationContext
             toggleKeepScreenOn: ToggleKeepScreenOn,
             getCustomProfileAutoImpact: name => PowerService.GetCustomProfileAutoImpact(_settings, name),
             resumeAutoMode: ResumeAutoMode);
+        _brightnessQueue = new BrightnessWorkQueue(
+            setBrightness: DisplayService.SetBrightness,
+            queryBrightness: DisplayService.QueryBrightness,
+            showStatus: info => _settingsPage.ShowBrightnessStatus(info),
+            isExiting: () => IsExiting,
+            postToUi: PostToUi,
+            canUpdateUi: () => !IsExiting && !_panel.IsDisposed,
+            onError: error => Debug.WriteLine(error));
         _panel.MonitorVisibilityChanged += SyncSensorPolling;
         _panel.SettingsVisibilityChanged += OnSettingsVisibilityChanged;
         _history.WriteStatusChanged += OnHistoryWriteStatusChanged;
@@ -2243,77 +2249,10 @@ internal sealed class TrayApp : ApplicationContext
             EnqueueBrightnessWrite(percent);
     }
 
-    private void EnqueueBrightnessWrite(int targetPercent)
-    {
-        long generation = Interlocked.Increment(ref _brightnessGeneration);
-        lock (_brightnessWorkLock)
-        {
-            _brightnessWorkTask = _brightnessWorkTask.ContinueWith(
-                _ => ExecuteBrightnessWrite(targetPercent, generation),
-                CancellationToken.None,
-                TaskContinuationOptions.None,
-                TaskScheduler.Default);
-        }
-    }
-
-    private void ExecuteBrightnessWrite(int targetPercent, long generation)
-    {
-        if (IsExiting || Volatile.Read(ref _brightnessGeneration) != generation)
-            return;
-
-        var result = DisplayService.SetBrightness(targetPercent);
-        if (IsExiting || Volatile.Read(ref _brightnessGeneration) != generation)
-            return;
-
-        if (!result.Supported)
-        {
-            PostToUi(() =>
-            {
-                if (!IsExiting && !_panel.IsDisposed && Volatile.Read(ref _brightnessGeneration) == generation)
-                    _settingsPage.ShowBrightnessStatus(null);
-            });
-            return;
-        }
-
-        if (!result.Succeeded && result.Error is not null)
-            Debug.WriteLine(result.Error);
-
-        BrightnessInfo? info = DisplayService.QueryBrightness();
-        if (IsExiting || Volatile.Read(ref _brightnessGeneration) != generation)
-            return;
-
-        PostToUi(() =>
-        {
-            if (!IsExiting && !_panel.IsDisposed && Volatile.Read(ref _brightnessGeneration) == generation)
-                _settingsPage.ShowBrightnessStatus(info);
-        });
-    }
+    private void EnqueueBrightnessWrite(int targetPercent) => _ = _brightnessQueue.EnqueueWrite(targetPercent);
 
     /// <summary>Consulta o suporte e o brilho atual do painel interno fora da thread da interface quando Configurações abre.</summary>
-    private void RefreshBrightnessStatusAsync()
-    {
-        long generation = Interlocked.Increment(ref _brightnessGeneration);
-        lock (_brightnessWorkLock)
-        {
-            _brightnessWorkTask = _brightnessWorkTask.ContinueWith(
-                _ =>
-                {
-                    if (IsExiting || Volatile.Read(ref _brightnessGeneration) != generation)
-                        return;
-                    BrightnessInfo? info = DisplayService.QueryBrightness();
-                    if (IsExiting || Volatile.Read(ref _brightnessGeneration) != generation)
-                        return;
-                    PostToUi(() =>
-                    {
-                        if (!IsExiting && !_panel.IsDisposed && Volatile.Read(ref _brightnessGeneration) == generation)
-                            _settingsPage.ShowBrightnessStatus(info);
-                    });
-                },
-                CancellationToken.None,
-                TaskContinuationOptions.None,
-                TaskScheduler.Default);
-        }
-    }
+    private void RefreshBrightnessStatusAsync() => _ = _brightnessQueue.RefreshStatusAsync();
 
     /// <summary>Alterna manualmente entre a taxa baixa (60 Hz) e a máxima no painel rápido; vale até a próxima troca tomada/bateria.</summary>
     private void ToggleRefreshRate()
@@ -3400,5 +3339,118 @@ internal sealed class DisplayStateCache
         bool value = hasExternalDisplay();
         HasExternalDisplay = value;
         return value;
+    }
+}
+
+/// <summary>
+/// Fila sequencial de operações WMI de brilho com contadores separados para escrita e status da interface:
+/// consultas de leitura nunca cancelam escritas pendentes, enquanto escritas em rajada se coalescem e
+/// atualizações antigas de status são descartadas.
+/// </summary>
+internal sealed class BrightnessWorkQueue
+{
+    private readonly object _brightnessWorkLock = new();
+    private readonly Func<int, BrightnessChangeResult> _setBrightness;
+    private readonly Func<BrightnessInfo?> _queryBrightness;
+    private readonly Action<BrightnessInfo?> _showStatus;
+    private readonly Func<bool> _isExiting;
+    private readonly Action<Action> _postToUi;
+    private readonly Func<bool> _canUpdateUi;
+    private readonly Action<string>? _onError;
+    private Task _brightnessWorkTask = Task.CompletedTask;
+    private long _brightnessWriteGeneration;
+    private long _brightnessStatusGeneration;
+
+    public BrightnessWorkQueue(
+        Func<int, BrightnessChangeResult> setBrightness,
+        Func<BrightnessInfo?> queryBrightness,
+        Action<BrightnessInfo?> showStatus,
+        Func<bool> isExiting,
+        Action<Action>? postToUi = null,
+        Func<bool>? canUpdateUi = null,
+        Action<string>? onError = null)
+    {
+        _setBrightness = setBrightness;
+        _queryBrightness = queryBrightness;
+        _showStatus = showStatus;
+        _isExiting = isExiting;
+        _postToUi = postToUi ?? (static action => action());
+        _canUpdateUi = canUpdateUi ?? (() => !_isExiting());
+        _onError = onError;
+    }
+
+    public Task EnqueueWrite(int targetPercent)
+    {
+        lock (_brightnessWorkLock)
+        {
+            long writeGeneration = Interlocked.Increment(ref _brightnessWriteGeneration);
+            long statusGeneration = Interlocked.Increment(ref _brightnessStatusGeneration);
+            _brightnessWorkTask = _brightnessWorkTask.ContinueWith(
+                _ => ExecuteBrightnessWrite(targetPercent, writeGeneration, statusGeneration),
+                CancellationToken.None,
+                TaskContinuationOptions.None,
+                TaskScheduler.Default);
+            return _brightnessWorkTask;
+        }
+    }
+
+    public Task RefreshStatusAsync()
+    {
+        lock (_brightnessWorkLock)
+        {
+            long statusGeneration = Interlocked.Increment(ref _brightnessStatusGeneration);
+            _brightnessWorkTask = _brightnessWorkTask.ContinueWith(
+                _ => ExecuteBrightnessRefresh(statusGeneration),
+                CancellationToken.None,
+                TaskContinuationOptions.None,
+                TaskScheduler.Default);
+            return _brightnessWorkTask;
+        }
+    }
+
+    private void ExecuteBrightnessWrite(int targetPercent, long writeGeneration, long statusGeneration)
+    {
+        if (_isExiting() || Volatile.Read(ref _brightnessWriteGeneration) != writeGeneration)
+            return;
+
+        BrightnessChangeResult result = _setBrightness(targetPercent);
+        if (_isExiting() || Volatile.Read(ref _brightnessStatusGeneration) != statusGeneration)
+            return;
+
+        if (!result.Supported)
+        {
+            PostStatus(null, statusGeneration);
+            return;
+        }
+
+        if (!result.Succeeded && result.Error is not null)
+            _onError?.Invoke(result.Error);
+
+        BrightnessInfo? info = _queryBrightness();
+        if (_isExiting() || Volatile.Read(ref _brightnessStatusGeneration) != statusGeneration)
+            return;
+
+        PostStatus(info, statusGeneration);
+    }
+
+    private void ExecuteBrightnessRefresh(long statusGeneration)
+    {
+        if (_isExiting() || Volatile.Read(ref _brightnessStatusGeneration) != statusGeneration)
+            return;
+
+        BrightnessInfo? info = _queryBrightness();
+        if (_isExiting() || Volatile.Read(ref _brightnessStatusGeneration) != statusGeneration)
+            return;
+
+        PostStatus(info, statusGeneration);
+    }
+
+    private void PostStatus(BrightnessInfo? info, long statusGeneration)
+    {
+        _postToUi(() =>
+        {
+            if (!_isExiting() && _canUpdateUi() && Volatile.Read(ref _brightnessStatusGeneration) == statusGeneration)
+                _showStatus(info);
+        });
     }
 }
