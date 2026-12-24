@@ -373,7 +373,7 @@ internal sealed class TrayApp : ApplicationContext
         ReconcileStartupBackgroundCore(
             _settings,
             expireBackground: () => ExpireBackgroundIfDue(notify: false),
-            disableStaleAutoLease: DisableBackground,
+            disableStaleAutoLease: () => DisableBackground(),
             reapplyManualBackground: ReapplyBackground);
         EvaluateClamshell(notifyOsd: false, reapply: true);
         _hotkeyWindow = new HotkeyWindow(new Dictionary<HotkeyAction, Action>
@@ -614,13 +614,18 @@ internal sealed class TrayApp : ApplicationContext
     }
 
     /// <summary>Liga no plano ativo com a duração informada (null = indefinido), preservando snapshots existentes.</summary>
-    private void ApplyBackground(TimeSpan? duration = null, bool isAutoLease = false)
+    private bool ApplyBackground(TimeSpan? duration = null, bool isAutoLease = false)
     {
         try
         {
             _settings = BackgroundMode.Enable(_settings, PowerService.ActivePlan(), PowerService.ReadPlan, PowerService.WritePlan, PersistSettings, duration, isAutoLease: isAutoLease, commit: PowerService.Commit);
+            return true;
         }
-        catch (Exception ex) { ShowError($"Não consegui ligar o modo segundo plano: {ex.Message}"); }
+        catch (Exception ex)
+        {
+            ShowError($"Não consegui ligar o modo segundo plano: {ex.Message}");
+            return false;
+        }
         finally
         {
             SyncKeepAwakeLock();
@@ -632,10 +637,10 @@ internal sealed class TrayApp : ApplicationContext
     private void SetBackgroundUntil(DateTime? untilUtc)
     {
         _displayLockSuspendedForTurnOff = false;
-        _backgroundLease.NotifyManualSessionStarted();
         try
         {
             _settings = BackgroundMode.EnableUntil(_settings, PowerService.ActivePlan(), PowerService.ReadPlan, PowerService.WritePlan, PersistSettings, untilUtc, isAutoLease: false, commit: PowerService.Commit);
+            _backgroundLease.NotifyManualSessionStarted();
         }
         catch (Exception ex) { ShowError($"Não consegui ligar o modo segundo plano: {ex.Message}"); }
         finally
@@ -664,13 +669,18 @@ internal sealed class TrayApp : ApplicationContext
         }
     }
 
-    private void DisableBackground()
+    private bool DisableBackground()
     {
         try
         {
             _settings = BackgroundMode.Disable(_settings, PowerService.WritePlan, PersistSettings, commit: PowerService.Commit);
+            return true;
         }
-        catch (Exception ex) { ShowError($"Não consegui mudar o modo segundo plano: {ex.Message}"); }
+        catch (Exception ex)
+        {
+            ShowError($"Não consegui mudar o modo segundo plano: {ex.Message}");
+            return false;
+        }
         finally
         {
             SyncKeepAwakeLock();
@@ -684,10 +694,10 @@ internal sealed class TrayApp : ApplicationContext
     private void ExtendBackground(TimeSpan extra)
     {
         _displayLockSuspendedForTurnOff = false;
-        _backgroundLease.NotifyManualSessionStarted();
         try
         {
             _settings = BackgroundMode.Extend(_settings, PowerService.ActivePlan(), PowerService.ReadPlan, PowerService.WritePlan, PersistSettings, extra, commit: PowerService.Commit);
+            _backgroundLease.NotifyManualSessionStarted();
         }
         catch (Exception ex) { ShowError($"Não consegui estender o modo segundo plano: {ex.Message}"); }
         finally
@@ -706,13 +716,19 @@ internal sealed class TrayApp : ApplicationContext
         _displayLockSuspendedForTurnOff = false;
         if (enable)
         {
-            _backgroundLease.NotifyManualSessionStarted();
-            ApplyBackground(duration, isAutoLease: false);
+            if (ApplyBackground(duration, isAutoLease: false))
+            {
+                _backgroundLease.NotifyManualSessionStarted();
+                SyncKeepAwakeLock();
+            }
         }
         else
         {
-            _backgroundLease.NotifySessionStopped();
-            DisableBackground();
+            if (DisableBackground())
+            {
+                _backgroundLease.NotifySessionStopped();
+                SyncKeepAwakeLock();
+            }
         }
         if (_activeBalloon is TrayBalloonKind.BackgroundPreExpiry or TrayBalloonKind.BackgroundExpired)
             ClearBalloon(ref _activeBalloon);
@@ -725,8 +741,11 @@ internal sealed class TrayApp : ApplicationContext
         if (!BackgroundMode.IsExpired(_settings)) return false;
         var expiredUntilUtc = _settings.BackgroundUntilUtc;
         _displayLockSuspendedForTurnOff = false;
-        _backgroundLease.NotifySessionStopped();
-        DisableBackground();
+        if (DisableBackground())
+        {
+            _backgroundLease.NotifySessionStopped();
+            SyncKeepAwakeLock();
+        }
         RefreshPowerState();
         UpdateIcon(force: true);
         if (notify && !BackgroundMode.IsOn(_settings) && _backgroundAlerts.TryMarkExpiredNotified(expiredUntilUtc))
@@ -1911,14 +1930,16 @@ internal sealed class TrayApp : ApplicationContext
         {
             case BackgroundLeaseAction.ActivateAutoLease:
                 _displayLockSuspendedForTurnOff = false;
-                ApplyBackground(duration: null, isAutoLease: true);
+                if (ApplyBackground(duration: null, isAutoLease: true))
+                    _backgroundLease.CommitAutoLeaseActivated(decision);
                 SyncKeepAwakeLock();
                 RefreshPowerState();
                 UpdateIcon(force: true);
                 break;
             case BackgroundLeaseAction.ReleaseAutoLease:
                 _displayLockSuspendedForTurnOff = false;
-                DisableBackground();
+                if (DisableBackground())
+                    _backgroundLease.CommitAutoLeaseReleased();
                 SyncKeepAwakeLock();
                 RefreshPowerState();
                 UpdateIcon(force: true);

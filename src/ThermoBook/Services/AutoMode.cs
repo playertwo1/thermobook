@@ -307,6 +307,22 @@ internal sealed class BackgroundLeaseCoordinator
         AutoKeepScreenOn = false;
     }
 
+    /// <summary>Confirma a ativação do lease automático após a gravação no plano de energia ter sucesso.</summary>
+    public void CommitAutoLeaseActivated(KeepAwakeDecision decision)
+    {
+        IsAutoLeaseActive = true;
+        AutoProcessName = decision.ProcessName;
+        AutoKeepScreenOn = decision.KeepScreenOn;
+    }
+
+    /// <summary>Confirma a liberação do lease automático após o desligamento do modo segundo plano ter sucesso.</summary>
+    public void CommitAutoLeaseReleased()
+    {
+        IsAutoLeaseActive = false;
+        AutoProcessName = null;
+        AutoKeepScreenOn = false;
+    }
+
     /// <summary>Avalia o estado atual de processos e indica se o lease automático deve ligar ou desligar o modo segundo plano.</summary>
     public BackgroundLeaseAction Reconcile(bool backgroundCurrentlyOn, KeepAwakeDecision decision)
     {
@@ -316,22 +332,23 @@ internal sealed class BackgroundLeaseCoordinator
             if (backgroundCurrentlyOn && !IsAutoLeaseActive)
                 return BackgroundLeaseAction.None;
 
+            if (!IsAutoLeaseActive || !backgroundCurrentlyOn)
+                return BackgroundLeaseAction.ActivateAutoLease;
+
             AutoProcessName = decision.ProcessName;
             AutoKeepScreenOn = decision.KeepScreenOn;
-            if (!IsAutoLeaseActive || !backgroundCurrentlyOn)
-            {
-                IsAutoLeaseActive = true;
-                return BackgroundLeaseAction.ActivateAutoLease;
-            }
             return BackgroundLeaseAction.None;
         }
 
         if (IsAutoLeaseActive)
         {
+            if (backgroundCurrentlyOn)
+                return BackgroundLeaseAction.ReleaseAutoLease;
+
             IsAutoLeaseActive = false;
             AutoProcessName = null;
             AutoKeepScreenOn = false;
-            return backgroundCurrentlyOn ? BackgroundLeaseAction.ReleaseAutoLease : BackgroundLeaseAction.None;
+            return BackgroundLeaseAction.None;
         }
 
         return BackgroundLeaseAction.None;
