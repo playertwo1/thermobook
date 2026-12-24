@@ -44,6 +44,10 @@ public sealed class TrayMenuHierarchyTests
         var custom = new CustomPowerProfile("Reunião", Turbo: 0, CpuMax: 65);
         var customMode = PowerService.ToPowerMode(custom);
         var oldBuiltIn = builtInItems[0];
+        bool oldBuiltInDisposed = false;
+        oldBuiltIn.Disposed += (_, _) => oldBuiltInDisposed = true;
+        bool customSubmenuDisposed = false;
+        customSubmenu.Disposed += (_, _) => customSubmenuDisposed = true;
 
         TrayApp.RebuildProfileMenuCore(
             menu.Items, separator, customSubmenu, builtInItems, customItems, profileItems,
@@ -51,8 +55,9 @@ public sealed class TrayMenuHierarchyTests
             activeMode: customMode,
             onSelect: m => selected = m);
 
-        Assert.True(oldBuiltIn.IsDisposed);
-        Assert.False(customSubmenu.IsDisposed);
+        Assert.True(oldBuiltInDisposed);
+        Assert.False(menu.Items.Contains(oldBuiltIn));
+        Assert.False(customSubmenuDisposed);
         Assert.True(customSubmenu.Available);
         Assert.True(customSubmenu.Checked);
         Assert.Equal(2, customItems.Count);
@@ -66,13 +71,16 @@ public sealed class TrayMenuHierarchyTests
 
         // 3. Ao remover todos os perfis personalizados, submenu volta a ficar oculto e sem marcação
         var oldCustom = customItems[0];
+        bool oldCustomDisposed = false;
+        oldCustom.Disposed += (_, _) => oldCustomDisposed = true;
         TrayApp.RebuildProfileMenuCore(
             menu.Items, separator, customSubmenu, builtInItems, customItems, profileItems,
             customProfiles: [],
             activeMode: PowerService.ModeByName("Equilibrado"),
             onSelect: m => selected = m);
 
-        Assert.True(oldCustom.IsDisposed);
+        Assert.True(oldCustomDisposed);
+        Assert.False(customSubmenu.DropDownItems.Contains(oldCustom));
         Assert.False(customSubmenu.Available);
         Assert.False(customSubmenu.Checked);
         Assert.Empty(customSubmenu.DropDownItems);
