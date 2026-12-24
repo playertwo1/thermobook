@@ -48,12 +48,16 @@ internal sealed class IpcCommandServer : IDisposable
         _listenTask = Task.Run(() => ListenLoopAsync(initialServer, _cts.Token));
     }
 
+    private const int PipeBufferSize = 4096;
+
     private NamedPipeServerStream CreateServerStream() => new(
         _pipeName,
         PipeDirection.InOut,
         NamedPipeServerStream.MaxAllowedServerInstances,
         PipeTransmissionMode.Byte,
-        PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+        PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly,
+        inBufferSize: PipeBufferSize,
+        outBufferSize: PipeBufferSize);
 
     private async Task ListenLoopAsync(NamedPipeServerStream? initialServer, CancellationToken ct)
     {
