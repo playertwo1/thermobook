@@ -59,8 +59,7 @@ Filename: "{app}\ThermoBook.exe"; Parameters: "--restaurar"; Flags: runhidden wa
 ; Não cria nada: só apaga o "Iniciar com o Windows" na desinstalação.
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "ThermoBook"; Flags: uninsdeletevalue dontcreatekey
 
-[UninstallDelete]
-Type: filesandordirs; Name: "{userappdata}\ThermoBook"
+; A remoção de {userappdata}\ThermoBook é decidida em CurUninstallStepChanged para permitir manter configurações na desinstalação interativa.
 
 [Code]
 const
@@ -113,7 +112,27 @@ begin
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  SettingsDir: string;
 begin
   if CurUninstallStep = usPostUninstall then
+  begin
     RemoveDirFromUserPath(ExpandConstant('{app}'));
+    SettingsDir := ExpandConstant('{userappdata}\ThermoBook');
+    if DirExists(SettingsDir) then
+    begin
+      if not UninstallSilent then
+      begin
+        if MsgBox(
+          'Deseja remover também as configurações salvas e o histórico do ThermoBook?' #13#10#13#10 +
+          'Escolha "Não" para manter seus perfis, regras e atalhos caso planeje reinstalar o ThermoBook.',
+          mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
+          DelTree(SettingsDir, True, True, True);
+      end
+      else if ExpandConstant('{param:REMOVESETTINGS|0}') = '1' then
+      begin
+        DelTree(SettingsDir, True, True, True);
+      end;
+    end;
+  end;
 end;

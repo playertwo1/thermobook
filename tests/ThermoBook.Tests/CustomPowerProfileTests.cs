@@ -91,8 +91,17 @@ public class CustomPowerProfileTests
         Assert.Equal(4u, p1.Turbo);
         Assert.Equal(50u, p1.CpuMax);
 
-        // Sobrescrever pelo mesmo nome (case-insensitive)
-        var (s2, p2, err2) = PowerService.SaveCustomProfile(s1, "programação", 3, 80);
+        // Criar com nome duplicado (case-insensitive) sem replaceName deve ser rejeitado sem sobrescrever
+        var (sDup, pDup, errDup) = PowerService.SaveCustomProfile(s1, "programação", 3, 80);
+        Assert.NotNull(errDup);
+        Assert.Null(pDup);
+        Assert.Single(sDup.CustomProfiles!);
+        Assert.Equal("Programação", sDup.CustomProfiles![0].Name);
+        Assert.Equal(4u, sDup.CustomProfiles[0].Turbo);
+        Assert.Equal(50u, sDup.CustomProfiles[0].CpuMax);
+
+        // Atualizar explicitamente via replaceName (case-insensitive)
+        var (s2, p2, err2) = PowerService.SaveCustomProfile(s1, "programação", 3, 80, replaceName: "Programação");
         Assert.Null(err2);
         Assert.Single(s2.CustomProfiles!);
         Assert.Equal("programação", p2!.Name);
@@ -154,10 +163,15 @@ public class CustomPowerProfileTests
             new("Silêncio Total", 0, 100),
         ];
 
-        // Aliases da v0.1 e modos internos continuam iguais
+        // Aliases da v0.1 e modos internos continuam iguais (agora também case-insensitive)
         Assert.Same(PowerService.Modes[0], PowerService.ModeByName("Silencioso", custom));
+        Assert.Same(PowerService.Modes[0], PowerService.ModeByName("silencioso", custom));
         Assert.Same(PowerService.Modes[2], PowerService.ModeByName("Normal", custom));
+        Assert.Same(PowerService.Modes[2], PowerService.ModeByName("normal", custom));
         Assert.Same(PowerService.Modes[1], PowerService.ModeByName("Frio", custom));
+        Assert.Same(PowerService.Modes[1], PowerService.ModeByName("frio", custom));
+        Assert.Same(PowerService.Modes[0], PowerService.ModeByName("ECONOMIA", custom));
+        Assert.Same(PowerService.Modes[3], PowerService.ModeByName("equilibrado", custom));
 
         // Perfil personalizado resolve case-insensitively
         var prog = PowerService.ModeByName("programação", custom);
