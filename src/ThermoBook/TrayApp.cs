@@ -2925,6 +2925,7 @@ internal sealed class TrayApp : ApplicationContext
             return;
         }
 
+        _settingsPage.FlushPendingNumericChanges();
         _shutdown.Cancel();
         _ipcServer.Dispose();
         _keepAwakeLock.Release();
