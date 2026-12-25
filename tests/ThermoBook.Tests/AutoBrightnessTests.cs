@@ -578,4 +578,252 @@ public class AutoBrightnessTests
             installDrained: true,
             brightnessDrained: drained));
     }
+
+    [Fact]
+    public async Task BrightnessWorkQueue_escrita_seguida_de_refresh_executa_escrita_e_atualiza_status_uma_vez()
+    {
+        using var blockerEntered = new ManualResetEventSlim();
+        using var releaseBlocker = new ManualResetEventSlim();
+        int currentBrightness = 80;
+        int queryCalls = 0;
+        List<int> writes = [];
+        List<BrightnessInfo?> statuses = [];
+        int[] levels = [0, 40, 80, 100];
+
+        var queue = new BrightnessWorkQueue(
+            setBrightness: target =>
+            {
+                writes.Add(target);
+                currentBrightness = target;
+                return new BrightnessChangeResult(true, true, target, Supported: true, Error: null, Info: new BrightnessInfo(target, levels));
+            },
+            queryBrightness: () =>
+            {
+                int call = Interlocked.Increment(ref queryCalls);
+                if (call == 1)
+                {
+                    blockerEntered.Set();
+                    releaseBlocker.Wait(TimeSpan.FromSeconds(5));
+                }
+                return new BrightnessInfo(currentBrightness, levels);
+            },
+            showStatus: info => statuses.Add(info),
+            isExiting: () => false);
+
+        Task blocker = queue.RefreshStatusAsync();
+        Assert.True(blockerEntered.Wait(TimeSpan.FromSeconds(5)));
+
+        // Enquanto a fila está ocupada, entra uma escrita automática e logo depois abrir Configurações pede refresh.
+        Task writeTask = queue.EnqueueWrite(40);
+        Task refreshTask = queue.RefreshStatusAsync();
+
+        releaseBlocker.Set();
+        await Task.WhenAll(blocker, writeTask, refreshTask);
+
+        // A escrita não pode ser cancelada pelo refresh, e apenas o refresh final consulta e atualiza a interface.
+        Assert.Equal([40], writes);
+        Assert.Equal(2, queryCalls); // 1 bloqueador inicial + 1 refresh final (escrita não faz consulta extra)
+        BrightnessInfo? shown = Assert.Single(statuses);
+        Assert.NotNull(shown);
+        Assert.Equal(40, shown.Value.CurrentPercent);
+    }
+
+    [Fact]
+    public async Task BrightnessWorkQueue_escrita_em_painel_nao_suportado_seguida_de_refresh_reporta_indisponivel_uma_vez()
+    {
+        using var blockerEntered = new ManualResetEventSlim();
+        using var releaseBlocker = new ManualResetEventSlim();
+        int queryCalls = 0;
+        List<int> writes = [];
+        List<BrightnessInfo?> statuses = [];
+
+        var queue = new BrightnessWorkQueue(
+            setBrightness: target =>
+            {
+                writes.Add(target);
+                return new BrightnessChangeResult(false, false, 0, Supported: false, Error: null, Info: null);
+            },
+            queryBrightness: () =>
+            {
+                int call = Interlocked.Increment(ref queryCalls);
+                if (call == 1)
+                {
+                    blockerEntered.Set();
+                    releaseBlocker.Wait(TimeSpan.FromSeconds(5));
+                }
+                return null;
+            },
+            showStatus: info => statuses.Add(info),
+            isExiting: () => false);
+
+        Task blocker = queue.RefreshStatusAsync();
+        Assert.True(blockerEntered.Wait(TimeSpan.FromSeconds(5)));
+
+        Task writeTask = queue.EnqueueWrite(40);
+        Task refreshTask = queue.RefreshStatusAsync();
+
+        releaseBlocker.Set();
+        await Task.WhenAll(blocker, writeTask, refreshTask);
+
+        Assert.Equal([40], writes);
+        Assert.Equal(2, queryCalls);
+        BrightnessInfo? shown = Assert.Single(statuses);
+        Assert.Null(shown);
+    }
+
+    [Fact]
+    public async Task BrightnessWorkQueue_escritas_rapidas_coalescem_e_cancelam_escrita_anterior()
+    {
+        using var blockerEntered = new ManualResetEventSlim();
+        using var releaseBlocker = new ManualResetEventSlim();
+        int currentBrightness = 50;
+        int queryCalls = 0;
+        List<int> writes = [];
+        List<BrightnessInfo?> statuses = [];
+        int[] levels = [0, 40, 80, 100];
+
+        var queue = new BrightnessWorkQueue(
+            setBrightness: target =>
+            {
+                writes.Add(target);
+                currentBrightness = target;
+                return new BrightnessChangeResult(true, true, target, Supported: true, Error: null, Info: new BrightnessInfo(target, levels));
+            },
+            queryBrightness: () =>
+            {
+                int call = Interlocked.Increment(ref queryCalls);
+                if (call == 1)
+                {
+                    blockerEntered.Set();
+                    releaseBlocker.Wait(TimeSpan.FromSeconds(5));
+                }
+                return new BrightnessInfo(currentBrightness, levels);
+            },
+            showStatus: info => statuses.Add(info),
+            isExiting: () => false);
+
+        Task blocker = queue.RefreshStatusAsync();
+        Assert.True(blockerEntered.Wait(TimeSpan.FromSeconds(5)));
+
+        Task firstWrite = queue.EnqueueWrite(40);
+        Task secondWrite = queue.EnqueueWrite(80);
+
+        releaseBlocker.Set();
+        await Task.WhenAll(blocker, firstWrite, secondWrite);
+
+        Assert.Equal([80], writes);
+        Assert.Equal(1, queryCalls); // só o bloqueador inicial; escrita usa BrightnessInfo retornado sem consulta extra
+        BrightnessInfo? shown = Assert.Single(statuses);
+        Assert.NotNull(shown);
+        Assert.Equal(80, shown.Value.CurrentPercent);
+    }
+
+    [Fact]
+    public async Task BrightnessWorkQueue_refresh_seguido_de_escrita_cancela_consulta_antiga_e_aplica_escrita()
+    {
+        using var blockerEntered = new ManualResetEventSlim();
+        using var releaseBlocker = new ManualResetEventSlim();
+        int currentBrightness = 40;
+        int queryCalls = 0;
+        List<int> writes = [];
+        List<BrightnessInfo?> statuses = [];
+        int[] levels = [0, 40, 80, 100];
+
+        var queue = new BrightnessWorkQueue(
+            setBrightness: target =>
+            {
+                writes.Add(target);
+                currentBrightness = target;
+                return new BrightnessChangeResult(true, true, target, Supported: true, Error: null, Info: new BrightnessInfo(target, levels));
+            },
+            queryBrightness: () =>
+            {
+                int call = Interlocked.Increment(ref queryCalls);
+                if (call == 1)
+                {
+                    blockerEntered.Set();
+                    releaseBlocker.Wait(TimeSpan.FromSeconds(5));
+                }
+                return new BrightnessInfo(currentBrightness, levels);
+            },
+            showStatus: info => statuses.Add(info),
+            isExiting: () => false);
+
+        Task blocker = queue.RefreshStatusAsync();
+        Assert.True(blockerEntered.Wait(TimeSpan.FromSeconds(5)));
+
+        Task queuedRefresh = queue.RefreshStatusAsync();
+        Task writeTask = queue.EnqueueWrite(80);
+
+        releaseBlocker.Set();
+        await Task.WhenAll(blocker, queuedRefresh, writeTask);
+
+        // O refresh antigo é cancelado antes de consultar WMI; só a escrita executa e atualiza a interface via BrightnessInfo.
+        Assert.Equal([80], writes);
+        Assert.Equal(1, queryCalls); // só o bloqueador inicial; escrita usa BrightnessInfo sem consulta extra
+        BrightnessInfo? shown = Assert.Single(statuses);
+        Assert.NotNull(shown);
+        Assert.Equal(80, shown.Value.CurrentPercent);
+    }
+
+    [Fact]
+    public async Task BrightnessWorkQueue_encerramento_cancela_escritas_consultas_e_posts_pendentes()
+    {
+        using var blockerEntered = new ManualResetEventSlim();
+        using var releaseBlocker = new ManualResetEventSlim();
+        int exiting = 0;
+        int queryCalls = 0;
+        List<int> writes = [];
+        List<BrightnessInfo?> statuses = [];
+        int[] levels = [0, 70, 100];
+
+        var queue = new BrightnessWorkQueue(
+            setBrightness: target =>
+            {
+                writes.Add(target);
+                return new BrightnessChangeResult(true, true, target, Supported: true, Error: null, Info: new BrightnessInfo(target, levels));
+            },
+            queryBrightness: () =>
+            {
+                int call = Interlocked.Increment(ref queryCalls);
+                if (call == 1)
+                {
+                    blockerEntered.Set();
+                    releaseBlocker.Wait(TimeSpan.FromSeconds(5));
+                }
+                return new BrightnessInfo(70, levels);
+            },
+            showStatus: info => statuses.Add(info),
+            isExiting: () => Volatile.Read(ref exiting) != 0);
+
+        Task blocker = queue.RefreshStatusAsync();
+        Assert.True(blockerEntered.Wait(TimeSpan.FromSeconds(5)));
+
+        Task writeTask = queue.EnqueueWrite(60);
+        Task refreshTask = queue.RefreshStatusAsync();
+        Volatile.Write(ref exiting, 1);
+
+        releaseBlocker.Set();
+        await Task.WhenAll(blocker, writeTask, refreshTask);
+
+        Assert.Empty(writes);
+        Assert.Equal(1, queryCalls); // só o bloqueador que já estava em andamento antes do encerramento
+        Assert.Empty(statuses);
+
+        // Também ignora callback já postado na fila da interface quando IsExiting vira true antes de executar.
+        Volatile.Write(ref exiting, 0);
+        List<Action> uiPosts = [];
+        var deferredQueue = new BrightnessWorkQueue(
+            setBrightness: target => new BrightnessChangeResult(true, true, target, Supported: true, Error: null, Info: new BrightnessInfo(target, [0, 65, 100])),
+            queryBrightness: () => new BrightnessInfo(65, [0, 65, 100]),
+            showStatus: info => statuses.Add(info),
+            isExiting: () => Volatile.Read(ref exiting) != 0,
+            postToUi: uiPosts.Add);
+
+        await deferredQueue.RefreshStatusAsync();
+        Action posted = Assert.Single(uiPosts);
+        Volatile.Write(ref exiting, 1);
+        posted();
+        Assert.Empty(statuses);
+    }
 }
