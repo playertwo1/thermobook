@@ -140,19 +140,25 @@ public sealed class KeepAwakeAndAutoLeaseTests
     public void BackgroundLeaseCoordinator_ativa_e_libera_lease_sem_sobrescrever_segundo_plano_manual()
     {
         var coord = new BackgroundLeaseCoordinator();
+        var obsDecision = new KeepAwakeDecision(true, true, "obs64");
 
         // Quando manual já está ativo, o coordenador não assume o lease nem desliga depois
         var manualActive = coord.Reconcile(
             backgroundCurrentlyOn: true,
-            new KeepAwakeDecision(true, true, "obs64"));
+            obsDecision);
         Assert.Equal(BackgroundLeaseAction.None, manualActive);
         Assert.False(coord.IsAutoLeaseActive);
 
-        // Sem manual ativo, o processo adquire o lease automático
+        // Sem manual ativo, o processo solicita ativação sem mutar o estado antes da confirmação
         var activate = coord.Reconcile(
             backgroundCurrentlyOn: false,
-            new KeepAwakeDecision(true, true, "obs64"));
+            obsDecision);
         Assert.Equal(BackgroundLeaseAction.ActivateAutoLease, activate);
+        Assert.False(coord.IsAutoLeaseActive);
+        Assert.False(coord.AutoKeepScreenOn);
+        Assert.Null(coord.AutoProcessName);
+
+        coord.CommitAutoLeaseActivated(obsDecision);
         Assert.True(coord.IsAutoLeaseActive);
         Assert.True(coord.AutoKeepScreenOn);
         Assert.Equal("obs64", coord.AutoProcessName);
@@ -160,7 +166,7 @@ public sealed class KeepAwakeAndAutoLeaseTests
         // Enquanto continua rodando com o mesmo estado, nenhuma ação
         var steady = coord.Reconcile(
             backgroundCurrentlyOn: true,
-            new KeepAwakeDecision(true, true, "obs64"));
+            obsDecision);
         Assert.Equal(BackgroundLeaseAction.None, steady);
 
         // Mudança apenas em KeepScreenOn atualiza metadados sem reativar
@@ -171,13 +177,97 @@ public sealed class KeepAwakeAndAutoLeaseTests
         Assert.False(coord.AutoKeepScreenOn);
         Assert.Equal("ffmpeg", coord.AutoProcessName);
 
-        // Quando processo encerra, libera o lease
+        // Quando processo encerra, solicita liberação sem limpar estado antes da confirmação
         var release = coord.Reconcile(
             backgroundCurrentlyOn: true,
             default);
         Assert.Equal(BackgroundLeaseAction.ReleaseAutoLease, release);
+        Assert.True(coord.IsAutoLeaseActive);
+        Assert.Equal("ffmpeg", coord.AutoProcessName);
+
+        coord.CommitAutoLeaseReleased();
         Assert.False(coord.IsAutoLeaseActive);
         Assert.Null(coord.AutoProcessName);
+        Assert.False(coord.AutoKeepScreenOn);
+    }
+
+    [Fact]
+    public void BackgroundLeaseCoordinator_falha_na_ativacao_permanece_inativo_e_tenta_novamente()
+    {
+        var coord = new BackgroundLeaseCoordinator();
+        var decision = new KeepAwakeDecision(true, true, "obs64");
+
+        // Primeira tentativa falha (sem chamar CommitAutoLeaseActivated): estado continua inativo
+        Assert.Equal(BackgroundLeaseAction.ActivateAutoLease, coord.Reconcile(backgroundCurrentlyOn: false, decision));
+        Assert.False(coord.IsAutoLeaseActive);
+        Assert.Null(coord.AutoProcessName);
+        Assert.False(coord.AutoKeepScreenOn);
+
+        // Ciclo seguinte volta a solicitar ativação até a gravação no plano suceder
+        Assert.Equal(BackgroundLeaseAction.ActivateAutoLease, coord.Reconcile(backgroundCurrentlyOn: false, decision));
+        coord.CommitAutoLeaseActivated(decision);
+        Assert.True(coord.IsAutoLeaseActive);
+        Assert.Equal("obs64", coord.AutoProcessName);
+        Assert.True(coord.AutoKeepScreenOn);
+    }
+
+    [Fact]
+    public void BackgroundLeaseCoordinator_falha_na_liberacao_mantem_lease_ativo_e_tenta_novamente()
+    {
+        var coord = new BackgroundLeaseCoordinator();
+        var decision = new KeepAwakeDecision(true, true, "obs64");
+
+        Assert.Equal(BackgroundLeaseAction.ActivateAutoLease, coord.Reconcile(backgroundCurrentlyOn: false, decision));
+        coord.CommitAutoLeaseActivated(decision);
+
+        // Processo encerra, mas DisableBackground falha (sem CommitAutoLeaseReleased)
+        Assert.Equal(BackgroundLeaseAction.ReleaseAutoLease, coord.Reconcile(backgroundCurrentlyOn: true, default));
+        Assert.True(coord.IsAutoLeaseActive);
+        Assert.Equal("obs64", coord.AutoProcessName);
+        Assert.True(coord.AutoKeepScreenOn);
+
+        // Ciclo seguinte NÃO interpreta como sessão manual; volta a tentar liberar o lease
+        Assert.Equal(BackgroundLeaseAction.ReleaseAutoLease, coord.Reconcile(backgroundCurrentlyOn: true, default));
+        coord.CommitAutoLeaseReleased();
+        Assert.False(coord.IsAutoLeaseActive);
+        Assert.Null(coord.AutoProcessName);
+        Assert.False(coord.AutoKeepScreenOn);
+    }
+
+    [Fact]
+    public void BackgroundLeaseCoordinator_falha_ao_desligar_manualmente_preserva_lease_e_recupera_no_proximo_ciclo()
+    {
+        var coord = new BackgroundLeaseCoordinator();
+        var decision = new KeepAwakeDecision(true, false, "ffmpeg");
+
+        Assert.Equal(BackgroundLeaseAction.ActivateAutoLease, coord.Reconcile(backgroundCurrentlyOn: false, decision));
+        coord.CommitAutoLeaseActivated(decision);
+
+        // Simula falha em SetBackground(enable: false): DisableBackground falha, logo NotifySessionStopped não é chamado
+        // e o plano de energia continua ligado (backgroundCurrentlyOn: true).
+        Assert.True(coord.IsAutoLeaseActive);
+
+        // Quando o processo encerra, o coordenador ainda sabe que é auto-lease e consegue liberar normalmente
+        Assert.Equal(BackgroundLeaseAction.ReleaseAutoLease, coord.Reconcile(backgroundCurrentlyOn: true, default));
+        coord.CommitAutoLeaseReleased();
+        Assert.False(coord.IsAutoLeaseActive);
+        Assert.Null(coord.AutoProcessName);
+    }
+
+    [Fact]
+    public void BackgroundLeaseCoordinator_limpa_lease_obsoleto_imediatamente_quando_segundo_plano_ja_esta_desligado()
+    {
+        var coord = new BackgroundLeaseCoordinator();
+        var decision = new KeepAwakeDecision(true, true, "obs64");
+
+        Assert.Equal(BackgroundLeaseAction.ActivateAutoLease, coord.Reconcile(backgroundCurrentlyOn: false, decision));
+        coord.CommitAutoLeaseActivated(decision);
+
+        // Sem escrita de plano necessária (backgroundCurrentlyOn já é false), Reconcile limpa imediatamente
+        Assert.Equal(BackgroundLeaseAction.None, coord.Reconcile(backgroundCurrentlyOn: false, default));
+        Assert.False(coord.IsAutoLeaseActive);
+        Assert.Null(coord.AutoProcessName);
+        Assert.False(coord.AutoKeepScreenOn);
     }
 
     [Fact]

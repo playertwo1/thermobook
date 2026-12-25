@@ -1361,6 +1361,145 @@ public class TweaksTests
         var shared2 = subs2[0].Font;
         Assert.All(subs2, l => Assert.Same(shared2, l.Font));
     }
+
+    [Fact]
+    public async Task Desfazer_com_apenas_Trim_marcado_avisa_sem_confirmar_nem_desfazer_ajustes()
+    {
+        using var raiz = new Raiz();
+        List<string> elevadas = [], removidos = [], perguntas = [];
+        using var tela = Tela(raiz, elevadas, removidos, confirma: true, perguntas);
+
+        var primeiro = Tweaks.All.First(t => !t.Machine);
+        tela.TweakBoxes[primeiro].Checked = true;
+        await tela.ApplyTweaksAsync();
+
+        tela.Trim.Checked = true;
+        await tela.UndoAsync();
+
+        Assert.Empty(perguntas);
+        Assert.Empty(elevadas);
+        Assert.Equal(primeiro.Value, raiz.Valor(primeiro));
+        Assert.Equal(Theme.TempWarm, tela.TweaksStatus.ForeColor);
+        Assert.Equal(ToolsPage.TrimUndoWarning, tela.TweaksStatus.Text);
+    }
+
+    [Fact]
+    public async Task Desfazer_com_Trim_e_ajuste_aplicado_avisa_sobre_Trim_e_desfaz_so_o_ajuste_marcado()
+    {
+        using var raiz = new Raiz();
+        List<string> elevadas = [], removidos = [], perguntas = [];
+        using var tela = Tela(raiz, elevadas, removidos, confirma: true, perguntas);
+
+        var hkcu = Tweaks.All.Where(t => !t.Machine).Take(2).ToArray();
+        tela.TweakBoxes[hkcu[0]].Checked = true;
+        tela.TweakBoxes[hkcu[1]].Checked = true;
+        await tela.ApplyTweaksAsync();
+
+        tela.TweakBoxes[hkcu[0]].Checked = true;
+        tela.Trim.Checked = true;
+        await tela.UndoAsync();
+
+        Assert.Single(perguntas);
+        Assert.Contains(ToolsPage.TrimUndoWarning, perguntas[0]);
+        Assert.Empty(elevadas);
+        Assert.Null(raiz.Valor(hkcu[0]));
+        Assert.Equal(hkcu[1].Value, raiz.Valor(hkcu[1]));
+        Assert.Contains(ToolsPage.TrimUndoWarning, tela.TweaksStatus.Text);
+        Assert.Contains("1 ajuste(s) desfeito(s).", tela.TweaksStatus.Text);
+    }
+
+    [Theory]
+    [InlineData(false, 3, 8, 30)]
+    [InlineData(true, 15, 7, 5)]
+    public async Task Agendamento_igual_ao_salvo_nao_pede_UAC(bool mensal, int day, int hour, int minute)
+    {
+        using var raiz = new Raiz();
+        List<string> elevadas = [];
+        var salvo = new CleanupSchedule(mensal ? ScheduleFrequency.Monthly : ScheduleFrequency.Weekly, day, hour, minute);
+        var ag = new Agenda { Salva = salvo };
+        using var tela = TelaAgenda(raiz, ag, elevadas);
+
+        await tela.ApplyScheduleAsync();
+
+        Assert.Empty(elevadas);
+        Assert.Equal(salvo, ag.Salva);
+        Assert.Equal(ToolsPage.ScheduleUnchangedMessage, tela.ScheduleStatus.Text);
+        Assert.Equal(Theme.Muted, tela.ScheduleStatus.ForeColor);
+        Assert.False(tela.IsScheduleDirty);
+    }
+
+    [Fact]
+    public async Task Alterar_controles_de_agendamento_marca_estado_sujo_e_limpa_ao_salvar_ou_ressincronizar()
+    {
+        using var raiz = new Raiz();
+        List<string> elevadas = [];
+        var ag = new Agenda { Salva = new CleanupSchedule(ScheduleFrequency.Weekly, 0, 12, 0) };
+        using var tela = TelaAgenda(raiz, ag, elevadas);
+
+        Assert.False(tela.IsScheduleDirty);
+        Assert.Equal("", tela.ScheduleStatus.Text);
+
+        // Alterar hora marca pendente de salvamento
+        tela.ScheduleHour.Value = 14;
+        Assert.True(tela.IsScheduleDirty);
+        Assert.Equal(ToolsPage.ScheduleDirtyMessage, tela.ScheduleStatus.Text);
+        Assert.Equal(Theme.TempWarm, tela.ScheduleStatus.ForeColor);
+
+        // Voltar ao valor salvo limpa o estado sujo
+        tela.ScheduleHour.Value = 12;
+        Assert.False(tela.IsScheduleDirty);
+        Assert.Equal(Theme.Muted, tela.ScheduleStatus.ForeColor);
+
+        // Alterar minuto e ressincronizar com ShowSchedule limpa estado sujo e status
+        tela.ScheduleMinute.Value = 45;
+        Assert.True(tela.IsScheduleDirty);
+        tela.ShowSchedule();
+        Assert.False(tela.IsScheduleDirty);
+        Assert.Equal("", tela.ScheduleStatus.Text);
+        Assert.Equal(0, (int)tela.ScheduleMinute.Value);
+
+        // Alterar dia e salvar limpa estado sujo e mantém mensagem de retorno
+        tela.ScheduleDay.SelectedIndex = 4;
+        Assert.True(tela.IsScheduleDirty);
+        await tela.ApplyScheduleAsync();
+        Assert.False(tela.IsScheduleDirty);
+        Assert.Equal("Limpeza agendada.", tela.ScheduleStatus.Text);
+        Assert.Equal(Theme.TempOk, tela.ScheduleStatus.ForeColor);
+        Assert.Single(elevadas);
+    }
+
+    [Fact]
+    public async Task Erros_de_carga_mostram_motivo_sanitizado_e_detalhe_no_ToolTip_e_limpam_no_sucesso()
+    {
+        using var raiz = new Raiz();
+        int chamadasApps = 0, chamadasDefender = 0;
+        using var tela = new ToolsPage(new(), _ => { }, raiz.Key,
+            elevated: _ => Task.FromResult(new TaskReport(TaskOutcome.Ok, "ok")),
+            listApps: () => ++chamadasApps == 1 ? throw new UnauthorizedAccessException("Pacotes bloqueados 0x80070005") : Apps,
+            removeApp: _ => Task.CompletedTask,
+            defenderStatus: () => ++chamadasDefender == 1 ? throw new TimeoutException("WMI timeout 30s") : "Defender ativo.",
+            confirm: _ => true);
+
+        await tela.LoadInitialDataAsync();
+
+        Assert.Contains("acesso negado", tela.AppsNote.Text);
+        Assert.DoesNotContain("0x80070005", tela.AppsNote.Text);
+        Assert.Contains("UnauthorizedAccessException", tela.GetToolTip(tela.AppsNote));
+        Assert.Contains("Pacotes bloqueados 0x80070005", tela.GetToolTip(tela.AppsNote));
+
+        Assert.Contains("tempo esgotado", tela.DefenderLabel.Text);
+        Assert.DoesNotContain("WMI timeout 30s", tela.DefenderLabel.Text);
+        Assert.Contains("TimeoutException", tela.GetToolTip(tela.DefenderLabel));
+        Assert.Contains("WMI timeout 30s", tela.GetToolTip(tela.DefenderLabel));
+
+        tela.RetryAppsButton.PerformClick();
+        await tela.AppsLoadTask;
+        Assert.Equal("", tela.GetToolTip(tela.AppsNote));
+
+        tela.RetryDefenderButton.PerformClick();
+        await tela.DefenderLoadTask;
+        Assert.Equal("", tela.GetToolTip(tela.DefenderLabel));
+    }
 }
 
 public class ScheduledCleanupTests
