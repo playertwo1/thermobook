@@ -15,6 +15,9 @@ internal static class BackgroundTimers
         && settings.Auto is { Enabled: true, Programs: { Count: > 0 } programs }
         && programs.Any(p => !string.IsNullOrWhiteSpace(p.Process) && (!string.IsNullOrWhiteSpace(p.Mode) || p.KeepAwake));
 
+    public static bool ShouldPollFullscreenAuto(Settings settings) =>
+        settings.Auto is { Enabled: true } auto && !string.IsNullOrWhiteSpace(auto.OnFullscreen);
+
     /// <summary>Calcula (dueTime, period) para um <see cref="System.Threading.Timer"/>; pausado usa <see cref="Timeout.Infinite"/>.</summary>
     public static (int DueTime, int Period) Schedule(bool enabled, int dueTimeWhenEnabled, int periodWhenEnabled) =>
         enabled ? (dueTimeWhenEnabled, periodWhenEnabled) : (Timeout.Infinite, Timeout.Infinite);
@@ -108,9 +111,9 @@ internal sealed class UiTickScheduler(long initialTickMs)
 
     public void MarkPowerRefreshed(long nowMs) => _lastPowerRefreshMs = nowMs;
 
-    public bool ShouldCheckFullscreen(bool showPill, long nowMs)
+    public bool ShouldCheckFullscreen(bool showPill, long nowMs, bool fullscreenAutoEnabled = false)
     {
-        if (!showPill) return false;
+        if (!showPill && !fullscreenAutoEnabled) return false;
         if (nowMs - _lastFullscreenCheckMs < FullscreenCheckIntervalMs) return false;
         _lastFullscreenCheckMs = nowMs;
         return true;

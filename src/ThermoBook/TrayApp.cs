@@ -1888,7 +1888,7 @@ internal sealed class TrayApp : ApplicationContext
             bool onAc = SystemInformation.PowerStatus.PowerLineStatus != PowerLineStatus.Offline;
             bool hot = _settings.AutoCool && _alert.Active;
             var before = _auto.WantedDecision;
-            var decision = _auto.DecideWithReason(_settings.Auto, onAc, hot, _running, _settings.CustomProfiles);
+            var decision = _auto.DecideWithReason(_settings.Auto, onAc, hot, _running, _settings.CustomProfiles, _fullscreenApp);
             if (decision.Mode is { } mode && _modeState.State?.Mode != mode)
             {
                 if (ApplyMode(mode)) ShowModeToast(mode, isAuto: true, reason: decision.FormatReason());
@@ -2570,12 +2570,22 @@ internal sealed class TrayApp : ApplicationContext
             showSettingsStatus(onAc, ext);
     }
 
-    /// <summary>Pílula visível se o usuário quer e nenhum app em tela cheia (jogo, vídeo, apresentação) está na frente.</summary>
+    /// <summary>Atualiza o estado de tela cheia (quando a pílula ou a regra de tela cheia está ativa) e a visibilidade da pílula.</summary>
     private void UpdatePillVisibility()
     {
-        if (!_settings.ShowPill)
+        bool pollFullscreen = _settings.ShowPill || BackgroundTimers.ShouldPollFullscreenAuto(_settings);
+        if (pollFullscreen)
+        {
+            _tickScheduler.MarkFullscreenChecked(Environment.TickCount64);
+            _fullscreenApp = FullscreenGuard.IsFullscreenAppActive();
+        }
+        else
         {
             _fullscreenApp = false;
+        }
+
+        if (!_settings.ShowPill)
+        {
             if (_pill.Visible)
             {
                 _pill.Hide();
@@ -2583,8 +2593,7 @@ internal sealed class TrayApp : ApplicationContext
             }
             return;
         }
-        _tickScheduler.MarkFullscreenChecked(Environment.TickCount64);
-        _fullscreenApp = FullscreenGuard.IsFullscreenAppActive();
+
         bool show = !_fullscreenApp;
         if (show == _pill.Visible) return;
         if (show)
@@ -2647,7 +2656,8 @@ internal sealed class TrayApp : ApplicationContext
             if (_menuOpen) UpdateBackgroundMenu(true, untilUtc);
         }
         long nowMs = Environment.TickCount64;
-        if (_tickScheduler.ShouldCheckFullscreen(_settings.ShowPill, nowMs)) UpdatePillVisibility();
+        if (_tickScheduler.ShouldCheckFullscreen(_settings.ShowPill, nowMs, BackgroundTimers.ShouldPollFullscreenAuto(_settings)))
+            UpdatePillVisibility();
         SyncSensorPolling();
         // Só atualiza o que é mostrado quando alguma janela está visível; a reaplicação vem do SystemActivityMonitor.
         if (_tickScheduler.ShouldRefreshPower(IsAnyUiVisible, nowMs)) RefreshPowerState();

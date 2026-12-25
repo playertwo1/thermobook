@@ -255,6 +255,9 @@ internal sealed class SettingsStore(string path)
             string? onAc = string.IsNullOrWhiteSpace(rawAuto.OnAc)
                 ? null
                 : PowerService.ModeByName(rawAuto.OnAc, customProfiles)?.Name;
+            string? onFullscreen = string.IsNullOrWhiteSpace(rawAuto.OnFullscreen)
+                ? null
+                : PowerService.ModeByName(rawAuto.OnFullscreen, customProfiles)?.Name;
 
             List<ProgramRule>? programs = rawAuto.Programs is null
                 ? null
@@ -272,7 +275,7 @@ internal sealed class SettingsStore(string path)
                     .Where(p => p.Mode is not null || p.KeepAwake)
                     .ToList();
 
-            auto = new AutoRules(rawAuto.Enabled, onBattery, onAc, programs);
+            auto = new AutoRules(rawAuto.Enabled, onBattery, onAc, programs, onFullscreen);
         }
 
         double alertCelsius = double.IsFinite(raw.AlertCelsius)
