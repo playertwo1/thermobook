@@ -24,8 +24,6 @@ internal sealed class CustomBackgroundDialog : Form
 
     public DateTime? SelectedUntilUtc { get; private set; }
 
-    internal RadioButton ByDurationRadio => _byDuration;
-    internal RadioButton ByClockRadio => _byClock;
     internal NumericUpDown HoursInput => _hours;
     internal NumericUpDown MinutesInput => _minutes;
     internal NumericUpDown ClockHourInput => _clockHour;
