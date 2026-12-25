@@ -604,14 +604,8 @@ internal sealed class TrayApp : ApplicationContext
             SetBackgroundUntil(untilUtc);
     }
 
-    private void ToggleKeepScreenOn()
-    {
-        _displayLockSuspendedForTurnOff = false;
+    private void ToggleKeepScreenOn() =>
         ChangeSettings(s => s with { BackgroundKeepScreenOn = !s.BackgroundKeepScreenOn });
-        SyncKeepAwakeLock();
-        RefreshPowerState();
-        UpdateIcon(force: true);
-    }
 
     /// <summary>Liga no plano ativo com a duração informada (null = indefinido), preservando snapshots existentes.</summary>
     private void ApplyBackground(TimeSpan? duration = null, bool isAutoLease = false)
@@ -1080,6 +1074,19 @@ internal sealed class TrayApp : ApplicationContext
                 }
                 if (committed.AutoClamshell != previous.AutoClamshell)
                     EvaluateClamshell(notifyOsd: true, reportError: true);
+                var powerReconciliation = PlanPostSavePowerReconciliation(previous, committed);
+                if (powerReconciliation.ReapplySavedProfile)
+                    ReapplySavedProfile();
+                if (powerReconciliation.SyncKeepAwakeLock)
+                {
+                    _displayLockSuspendedForTurnOff = false;
+                    SyncKeepAwakeLock();
+                }
+                if (powerReconciliation.ReapplySavedProfile || powerReconciliation.SyncKeepAwakeLock)
+                {
+                    RefreshPowerState(syncControls: powerReconciliation.ReapplySavedProfile);
+                    UpdateIcon(force: true);
+                }
                 if (triggerUpdateCheck) StartUpdateCheck(manual: false, supersede: true);
             },
             syncViews: () =>
@@ -1089,6 +1096,19 @@ internal sealed class TrayApp : ApplicationContext
                 SyncSettingsViews();
             },
             retryHotkey: retryHotkey);
+    }
+
+    /// <summary>Decisão pura de reconciliação pós-gravação para plano de energia e bloqueio de tela.</summary>
+    internal readonly record struct PostSavePowerReconciliation(bool ReapplySavedProfile, bool SyncKeepAwakeLock);
+
+    /// <summary>Determina se uma mudança persistida em <see cref="Settings"/> exige reaplicar o perfil salvo ou sincronizar o bloqueio de tela.</summary>
+    internal static PostSavePowerReconciliation PlanPostSavePowerReconciliation(Settings previous, Settings committed)
+    {
+        bool profileChanged = !string.Equals(previous.Profile, committed.Profile, StringComparison.OrdinalIgnoreCase)
+            || !CustomProfilesEqual(previous.CustomProfiles, committed.CustomProfiles);
+        bool reapplySavedProfile = profileChanged && committed.Auto is not { Enabled: true };
+        bool syncKeepAwakeLock = committed.BackgroundKeepScreenOn != previous.BackgroundKeepScreenOn;
+        return new PostSavePowerReconciliation(reapplySavedProfile, syncKeepAwakeLock);
     }
 
     private static bool CustomProfilesEqual(List<CustomPowerProfile>? a, List<CustomPowerProfile>? b)

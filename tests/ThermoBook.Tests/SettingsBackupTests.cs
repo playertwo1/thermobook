@@ -397,4 +397,224 @@ public class SettingsBackupTests
         Assert.Equal("Versão futura não suportada.", page.BackupStatus.Text);
         Assert.Equal(Theme.TempHot, page.BackupStatus.ForeColor);
     }
+
+    [Fact]
+    public void PlanPostSavePowerReconciliation_detecta_mudanca_de_perfil_perfis_personalizados_e_manter_tela_ligada()
+    {
+        var baseSettings = new Settings(
+            Profile: "Frio",
+            CustomProfiles: [new("Leitura", 0, 65)],
+            BackgroundKeepScreenOn: false);
+
+        // Sem mudança nos campos relevantes -> nenhuma ação
+        Assert.Equal(
+            new TrayApp.PostSavePowerReconciliation(ReapplySavedProfile: false, SyncKeepAwakeLock: false),
+            TrayApp.PlanPostSavePowerReconciliation(baseSettings, baseSettings with { AlertCelsius = 90 }));
+
+        // Apenas diferença de maiúsculas/minúsculas no nome do perfil -> sem reaplicação
+        Assert.Equal(
+            new TrayApp.PostSavePowerReconciliation(ReapplySavedProfile: false, SyncKeepAwakeLock: false),
+            TrayApp.PlanPostSavePowerReconciliation(baseSettings, baseSettings with { Profile = "frio" }));
+
+        // Mudança de perfil -> reaplica perfil salvo
+        Assert.Equal(
+            new TrayApp.PostSavePowerReconciliation(ReapplySavedProfile: true, SyncKeepAwakeLock: false),
+            TrayApp.PlanPostSavePowerReconciliation(baseSettings, baseSettings with { Profile = "Desempenho" }));
+
+        // Mudança nos parâmetros do perfil personalizado ativo -> reaplica perfil salvo
+        Assert.Equal(
+            new TrayApp.PostSavePowerReconciliation(ReapplySavedProfile: true, SyncKeepAwakeLock: false),
+            TrayApp.PlanPostSavePowerReconciliation(
+                baseSettings with { Profile = "Leitura" },
+                baseSettings with { Profile = "Leitura", CustomProfiles = [new("Leitura", 0, 55)] }));
+
+        // Mudança apenas em BackgroundKeepScreenOn -> sincroniza bloqueio de tela
+        Assert.Equal(
+            new TrayApp.PostSavePowerReconciliation(ReapplySavedProfile: false, SyncKeepAwakeLock: true),
+            TrayApp.PlanPostSavePowerReconciliation(baseSettings, baseSettings with { BackgroundKeepScreenOn = true }));
+
+        // Modo automático ativo suprime reaplicação de perfil, mas ainda sincroniza bloqueio de tela
+        var withAuto = baseSettings with
+        {
+            Profile = "Desempenho",
+            BackgroundKeepScreenOn = true,
+            Auto = AutoRules.Default with { Enabled = true },
+        };
+        Assert.Equal(
+            new TrayApp.PostSavePowerReconciliation(ReapplySavedProfile: false, SyncKeepAwakeLock: true),
+            TrayApp.PlanPostSavePowerReconciliation(baseSettings, withAuto));
+    }
+
+    [Fact]
+    public void ImportSettingsCore_com_ChangeSettingsCore_reconcilia_perfil_e_bloqueio_de_tela_apos_salvar()
+    {
+        var dir = TempDir();
+        var exportPath = Path.Combine(dir, "reconcile.json");
+        try
+        {
+            var exported = new Settings(
+                Profile: "Leitura",
+                CustomProfiles: [new("Leitura", 0, 60)],
+                BackgroundKeepScreenOn: true);
+            SettingsStore.ExportPortable(exportPath, exported, "0.1.0");
+
+            var current = new Settings(
+                Profile: "Frio",
+                CustomProfiles: [new("Leitura", 0, 70)],
+                BackgroundKeepScreenOn: false);
+            var registered = new Dictionary<TrayApp.HotkeyAction, string>
+            {
+                [TrayApp.HotkeyAction.DisplayOff] = current.Hotkey,
+                [TrayApp.HotkeyAction.CycleMode] = current.CycleModeHotkey,
+                [TrayApp.HotkeyAction.QuickPanel] = current.QuickPanelHotkey,
+            };
+            var states = new Dictionary<TrayApp.HotkeyAction, HotkeySlotState>();
+            TrayApp.PostSavePowerReconciliation? postSavePlan = null;
+
+            var result = TrayApp.ImportSettingsCore(
+                exportPath,
+                () => current,
+                edit =>
+                {
+                    var previous = current;
+                    bool committed = false;
+                    string? err = TrayApp.ChangeSettingsCore(
+                        previous: previous,
+                        edit: edit,
+                        registerHotkey: (action, text) =>
+                        {
+                            if (string.IsNullOrWhiteSpace(text)) registered.Remove(action);
+                            else registered[action] = text;
+                            return true;
+                        },
+                        isHotkeyRegistered: action => registered.ContainsKey(action),
+                        hotkeyStates: states,
+                        installing: false,
+                        currentUpdate: null,
+                        currentUpdateState: UpdateUiState.Idle(),
+                        trySave: next =>
+                        {
+                            current = next;
+                            committed = true;
+                            return true;
+                        },
+                        commitRuntime: (_, _, _, _) => { },
+                        applyPostSave: (saved, _) => postSavePlan = TrayApp.PlanPostSavePowerReconciliation(previous, saved),
+                        syncViews: () => { });
+                    return (committed, err);
+                });
+
+            Assert.True(result.Success);
+            Assert.False(result.IsWarning);
+            Assert.Equal(
+                new TrayApp.PostSavePowerReconciliation(ReapplySavedProfile: true, SyncKeepAwakeLock: true),
+                postSavePlan);
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void ImportSettingsCore_com_auto_ativo_nao_reaplica_perfil_e_falha_ao_salvar_nao_reconcilia()
+    {
+        var dir = TempDir();
+        var exportPath = Path.Combine(dir, "auto-reconcile.json");
+        try
+        {
+            var exported = new Settings(
+                Profile: "Desempenho",
+                Auto: AutoRules.Default with { Enabled = true },
+                BackgroundKeepScreenOn: true);
+            SettingsStore.ExportPortable(exportPath, exported, "0.1.0");
+
+            var current = new Settings(
+                Profile: "Frio",
+                Auto: AutoRules.Default with { Enabled = false },
+                BackgroundKeepScreenOn: false);
+            var registered = new Dictionary<TrayApp.HotkeyAction, string>
+            {
+                [TrayApp.HotkeyAction.DisplayOff] = current.Hotkey,
+                [TrayApp.HotkeyAction.CycleMode] = current.CycleModeHotkey,
+                [TrayApp.HotkeyAction.QuickPanel] = current.QuickPanelHotkey,
+            };
+            var states = new Dictionary<TrayApp.HotkeyAction, HotkeySlotState>();
+            TrayApp.PostSavePowerReconciliation? postSavePlan = null;
+
+            // Falha ao salvar não deve chamar applyPostSave
+            var failedResult = TrayApp.ImportSettingsCore(
+                exportPath,
+                () => current,
+                edit =>
+                {
+                    var previous = current;
+                    string? err = TrayApp.ChangeSettingsCore(
+                        previous: previous,
+                        edit: edit,
+                        registerHotkey: (action, text) =>
+                        {
+                            if (string.IsNullOrWhiteSpace(text)) registered.Remove(action);
+                            else registered[action] = text;
+                            return true;
+                        },
+                        isHotkeyRegistered: action => registered.ContainsKey(action),
+                        hotkeyStates: states,
+                        installing: false,
+                        currentUpdate: null,
+                        currentUpdateState: UpdateUiState.Idle(),
+                        trySave: _ => false,
+                        commitRuntime: (_, _, _, _) => { },
+                        applyPostSave: (saved, _) => postSavePlan = TrayApp.PlanPostSavePowerReconciliation(previous, saved),
+                        syncViews: () => { });
+                    return (false, err);
+                });
+
+            Assert.False(failedResult.Success);
+            Assert.Null(postSavePlan);
+
+            // Ao salvar com Auto ativo, suprime ReapplySavedProfile mas mantém SyncKeepAwakeLock
+            var okResult = TrayApp.ImportSettingsCore(
+                exportPath,
+                () => current,
+                edit =>
+                {
+                    var previous = current;
+                    bool committed = false;
+                    string? err = TrayApp.ChangeSettingsCore(
+                        previous: previous,
+                        edit: edit,
+                        registerHotkey: (action, text) =>
+                        {
+                            if (string.IsNullOrWhiteSpace(text)) registered.Remove(action);
+                            else registered[action] = text;
+                            return true;
+                        },
+                        isHotkeyRegistered: action => registered.ContainsKey(action),
+                        hotkeyStates: states,
+                        installing: false,
+                        currentUpdate: null,
+                        currentUpdateState: UpdateUiState.Idle(),
+                        trySave: next =>
+                        {
+                            current = next;
+                            committed = true;
+                            return true;
+                        },
+                        commitRuntime: (_, _, _, _) => { },
+                        applyPostSave: (saved, _) => postSavePlan = TrayApp.PlanPostSavePowerReconciliation(previous, saved),
+                        syncViews: () => { });
+                    return (committed, err);
+                });
+
+            Assert.True(okResult.Success);
+            Assert.Equal(
+                new TrayApp.PostSavePowerReconciliation(ReapplySavedProfile: false, SyncKeepAwakeLock: true),
+                postSavePlan);
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+    }
 }
