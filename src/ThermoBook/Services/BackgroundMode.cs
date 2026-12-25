@@ -93,18 +93,65 @@ internal static class BackgroundMode
 
     /// <summary>
     /// Converte um horário local 24h escolhido pelo usuário (ex.: 18:30) para o próximo instante UTC correspondente.
-    /// Se o horário já passou (ou é igual ao minuto atual) no dia local de <paramref name="nowUtc"/>, avança para o dia seguinte.
+    /// Se o horário já passou (ou é igual ao instante atual) no dia local de <paramref name="nowUtc"/>, avança para o dia seguinte.
+    /// Em transições de horário de verão, avança horários inexistentes até o primeiro instante válido e escolhe a ocorrência
+    /// futura mais cedo em horários ambíguos.
     /// </summary>
     public static DateTime ResolveClockTargetUtc(TimeOnly targetLocal, DateTime nowUtc, TimeZoneInfo? timeZone = null)
     {
         var tz = timeZone ?? TimeZoneInfo.Local;
         var utcNow = ToUtc(nowUtc);
         var localNow = TimeZoneInfo.ConvertTimeFromUtc(utcNow, tz);
-        var targetLocalDateTime = localNow.Date.Add(targetLocal.ToTimeSpan());
-        if (targetLocalDateTime <= localNow)
-            targetLocalDateTime = targetLocalDateTime.AddDays(1);
-        var unspecified = DateTime.SpecifyKind(targetLocalDateTime, DateTimeKind.Unspecified);
-        return TimeZoneInfo.ConvertTimeToUtc(unspecified, tz);
+        var todayCandidate = localNow.Date.Add(targetLocal.ToTimeSpan());
+
+        if (TryResolveLocalCandidateUtc(todayCandidate, utcNow, tz, out var resolvedUtc))
+            return resolvedUtc;
+
+        var tomorrowCandidate = todayCandidate.AddDays(1);
+        if (TryResolveLocalCandidateUtc(tomorrowCandidate, utcNow, tz, out resolvedUtc))
+            return resolvedUtc;
+
+        var fallback = DateTime.SpecifyKind(todayCandidate.AddDays(2), DateTimeKind.Unspecified);
+        while (tz.IsInvalidTime(fallback))
+            fallback = fallback.AddMinutes(1);
+        return TimeZoneInfo.ConvertTimeToUtc(fallback, tz);
+    }
+
+    private static bool TryResolveLocalCandidateUtc(DateTime localDateTime, DateTime utcNow, TimeZoneInfo tz, out DateTime resolvedUtc)
+    {
+        var unspecified = DateTime.SpecifyKind(localDateTime, DateTimeKind.Unspecified);
+        while (tz.IsInvalidTime(unspecified))
+            unspecified = unspecified.AddMinutes(1);
+
+        if (tz.IsAmbiguousTime(unspecified))
+        {
+            DateTime? earliest = null;
+            foreach (var offset in tz.GetAmbiguousTimeOffsets(unspecified))
+            {
+                var candidateUtc = new DateTimeOffset(unspecified, offset).UtcDateTime;
+                if (candidateUtc > utcNow && (earliest is null || candidateUtc < earliest.Value))
+                    earliest = candidateUtc;
+            }
+
+            if (earliest is { } found)
+            {
+                resolvedUtc = found;
+                return true;
+            }
+
+            resolvedUtc = default;
+            return false;
+        }
+
+        var convertedUtc = TimeZoneInfo.ConvertTimeToUtc(unspecified, tz);
+        if (convertedUtc > utcNow)
+        {
+            resolvedUtc = convertedUtc;
+            return true;
+        }
+
+        resolvedUtc = default;
+        return false;
     }
 
     /// <summary>Formata o tooltip dinâmico do botão de segundo plano com estado, horário local de término e dica do menu.</summary>

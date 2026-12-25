@@ -65,6 +65,104 @@ public sealed class KeepAwakeAndAutoLeaseTests
     }
 
     [Fact]
+    public void ResolveClockTargetUtc_avanca_lacuna_de_horario_de_verao_no_mesmo_dia_e_na_virada()
+    {
+        var dstZone = CreateStandardDstZone();
+
+        // Mesmo dia: 01:30 local (06:30 UTC) antes da lacuna 02:00..02:59 -> 02:30 avança para 03:00 local (07:00 UTC)
+        var beforeGapUtc = new DateTime(2026, 3, 8, 6, 30, 0, DateTimeKind.Utc);
+        var sameDayGap = BackgroundMode.ResolveClockTargetUtc(new TimeOnly(2, 30), beforeGapUtc, dstZone);
+        Assert.Equal(new DateTime(2026, 3, 8, 7, 0, 0, DateTimeKind.Utc), sameDayGap);
+        Assert.Equal("03:00", BackgroundMode.FormatLocalEndTime(sameDayGap, dstZone));
+
+        // Mesmo dia já em 03:00 local (07:00 UTC): 02:30 ajustado (03:00) não é futuro, então rola para amanhã 02:30 (UTC-4 = 06:30 UTC)
+        var atGapEndUtc = new DateTime(2026, 3, 8, 7, 0, 0, DateTimeKind.Utc);
+        var rolledAfterGap = BackgroundMode.ResolveClockTargetUtc(new TimeOnly(2, 30), atGapEndUtc, dstZone);
+        Assert.Equal(new DateTime(2026, 3, 9, 6, 30, 0, DateTimeKind.Utc), rolledAfterGap);
+        Assert.Equal("02:30", BackgroundMode.FormatLocalEndTime(rolledAfterGap, dstZone));
+
+        // Virada de dia entrando na lacuna: 2026-03-07 22:30 local (2026-03-08 03:30 UTC) -> alvo 02:30 do dia seguinte avança para 03:00
+        var eveBeforeGapUtc = new DateTime(2026, 3, 8, 3, 30, 0, DateTimeKind.Utc);
+        var nextDayGap = BackgroundMode.ResolveClockTargetUtc(new TimeOnly(2, 30), eveBeforeGapUtc, dstZone);
+        Assert.Equal(new DateTime(2026, 3, 8, 7, 0, 0, DateTimeKind.Utc), nextDayGap);
+        Assert.Equal("03:00", BackgroundMode.FormatLocalEndTime(nextDayGap, dstZone));
+    }
+
+    [Fact]
+    public void ResolveClockTargetUtc_trata_deslocamento_nao_padrao_de_30_minutos()
+    {
+        var start = TimeZoneInfo.TransitionTime.CreateFixedDateRule(new DateTime(1, 1, 1, 2, 0, 0), month: 10, day: 4);
+        var end = TimeZoneInfo.TransitionTime.CreateFixedDateRule(new DateTime(1, 1, 1, 2, 0, 0), month: 4, day: 5);
+        var rule = TimeZoneInfo.AdjustmentRule.CreateAdjustmentRule(
+            new DateTime(2026, 1, 1),
+            new DateTime(2026, 12, 31),
+            TimeSpan.FromMinutes(30),
+            start,
+            end);
+        var halfHourDst = TimeZoneInfo.CreateCustomTimeZone(
+            "Test-DST-30m",
+            TimeSpan.FromHours(10).Add(TimeSpan.FromMinutes(30)),
+            "Test DST 30m",
+            "Test Standard 30m",
+            "Test Daylight 30m",
+            [rule]);
+
+        // 2026-10-04 01:30 local (+10:30 = 2026-10-03 15:00 UTC); lacuna 02:00..02:29 -> 02:15 avança para 02:30 (+11:00 = 15:30 UTC)
+        var beforeGapUtc = new DateTime(2026, 10, 3, 15, 0, 0, DateTimeKind.Utc);
+        var resolved = BackgroundMode.ResolveClockTargetUtc(new TimeOnly(2, 15), beforeGapUtc, halfHourDst);
+        Assert.Equal(new DateTime(2026, 10, 3, 15, 30, 0, DateTimeKind.Utc), resolved);
+        Assert.Equal("02:30", BackgroundMode.FormatLocalEndTime(resolved, halfHourDst));
+    }
+
+    [Fact]
+    public void ResolveClockTargetUtc_resolve_hora_ambigua_no_fim_do_horario_de_verao()
+    {
+        var dstZone = CreateStandardDstZone();
+
+        // Antes da primeira ocorrência de 01:30 (00:30 EDT = 04:30 UTC) -> escolhe a primeira ocorrência (01:30 EDT = 05:30 UTC)
+        var beforeOverlapUtc = new DateTime(2026, 11, 1, 4, 30, 0, DateTimeKind.Utc);
+        var firstOccurrence = BackgroundMode.ResolveClockTargetUtc(new TimeOnly(1, 30), beforeOverlapUtc, dstZone);
+        Assert.Equal(new DateTime(2026, 11, 1, 5, 30, 0, DateTimeKind.Utc), firstOccurrence);
+        Assert.Equal("01:30", BackgroundMode.FormatLocalEndTime(firstOccurrence, dstZone));
+
+        // Após a primeira ocorrência (01:45 EDT = 05:45 UTC) -> escolhe a segunda ocorrência do mesmo dia (01:30 EST = 06:30 UTC), sem pular para amanhã
+        var betweenOccurrencesUtc = new DateTime(2026, 11, 1, 5, 45, 0, DateTimeKind.Utc);
+        var secondOccurrence = BackgroundMode.ResolveClockTargetUtc(new TimeOnly(1, 30), betweenOccurrencesUtc, dstZone);
+        Assert.Equal(new DateTime(2026, 11, 1, 6, 30, 0, DateTimeKind.Utc), secondOccurrence);
+        Assert.Equal("01:30", BackgroundMode.FormatLocalEndTime(secondOccurrence, dstZone));
+
+        // Exatamente na primeira ocorrência (01:30 EDT = 05:30 UTC) -> escolhe a segunda ocorrência do mesmo dia (06:30 UTC)
+        var atFirstOccurrenceUtc = new DateTime(2026, 11, 1, 5, 30, 0, DateTimeKind.Utc);
+        var fromFirstToSecond = BackgroundMode.ResolveClockTargetUtc(new TimeOnly(1, 30), atFirstOccurrenceUtc, dstZone);
+        Assert.Equal(new DateTime(2026, 11, 1, 6, 30, 0, DateTimeKind.Utc), fromFirstToSecond);
+
+        // Na segunda ocorrência (01:30 EST = 06:30 UTC) -> ambas de hoje passaram, então rola para amanhã (2026-11-02 01:30 EST = 06:30 UTC)
+        var atSecondOccurrenceUtc = new DateTime(2026, 11, 1, 6, 30, 0, DateTimeKind.Utc);
+        var rolledNextDay = BackgroundMode.ResolveClockTargetUtc(new TimeOnly(1, 30), atSecondOccurrenceUtc, dstZone);
+        Assert.Equal(new DateTime(2026, 11, 2, 6, 30, 0, DateTimeKind.Utc), rolledNextDay);
+        Assert.Equal("01:30", BackgroundMode.FormatLocalEndTime(rolledNextDay, dstZone));
+    }
+
+    private static TimeZoneInfo CreateStandardDstZone()
+    {
+        var start = TimeZoneInfo.TransitionTime.CreateFixedDateRule(new DateTime(1, 1, 1, 2, 0, 0), month: 3, day: 8);
+        var end = TimeZoneInfo.TransitionTime.CreateFixedDateRule(new DateTime(1, 1, 1, 2, 0, 0), month: 11, day: 1);
+        var rule = TimeZoneInfo.AdjustmentRule.CreateAdjustmentRule(
+            new DateTime(2026, 1, 1),
+            new DateTime(2026, 12, 31),
+            TimeSpan.FromHours(1),
+            start,
+            end);
+        return TimeZoneInfo.CreateCustomTimeZone(
+            "Test-DST-1h",
+            TimeSpan.FromHours(-5),
+            "Test DST 1h",
+            "Test Standard",
+            "Test Daylight",
+            [rule]);
+    }
+
+    [Fact]
     public void BuildMenuEntries_inclui_horario_personalizado_e_manter_tela_quando_habilitados()
     {
         var now = new DateTime(2026, 6, 15, 10, 0, 0, DateTimeKind.Utc);
