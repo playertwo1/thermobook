@@ -12,14 +12,7 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  hygiene:
-    uses: ./.github/workflows/hygiene.yml
-
-  verify:
-    uses: ./.github/workflows/build.yml
-
   package:
-    needs: [hygiene, verify]
     runs-on: windows-latest
     timeout-minutes: 20
     outputs:
@@ -35,6 +28,11 @@ jobs:
           key: ${{ runner.os }}-nuget-${{ hashFiles('**/*.csproj') }}
           restore-keys: |
             ${{ runner.os }}-nuget-
+
+      - name: Verificar formatação e testes
+        run: |
+          dotnet format ThermoBook.slnx --verify-no-changes
+          dotnet test -c Release
 
       - name: Publicar o exe
         id: publish
