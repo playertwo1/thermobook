@@ -252,4 +252,330 @@ public class AutoBrightnessTests
         SyncBrightness(canRun: true, enabled: true, onAc: false, bat: 40, ac: 80);
         Assert.Equal([80, 40, 40], applied);
     }
+
+    [Fact]
+    public void DisplayService_ApplyBrightnessCore_retorna_BrightnessInfo_em_sucesso_noop_falha_e_sem_suporte()
+    {
+        var panel = new BrightnessInfo(70, [0, 20, 40, 60, 80, 100]);
+
+        var sucesso = DisplayService.ApplyBrightnessCore(
+            targetPercent: 42,
+            queryBrightness: () => panel,
+            setWmiBrightness: _ => true);
+        Assert.NotNull(sucesso.Info);
+        Assert.Equal(40, sucesso.Info.Value.CurrentPercent);
+        Assert.Equal(panel.SupportedLevels, sucesso.Info.Value.SupportedLevels);
+
+        var noop = DisplayService.ApplyBrightnessCore(
+            targetPercent: 70,
+            queryBrightness: () => new BrightnessInfo(70, [0, 70, 100]),
+            setWmiBrightness: _ => true);
+        Assert.NotNull(noop.Info);
+        Assert.Equal(70, noop.Info.Value.CurrentPercent);
+        Assert.Equal([0, 70, 100], noop.Info.Value.SupportedLevels);
+
+        var falha = DisplayService.ApplyBrightnessCore(
+            targetPercent: 80,
+            queryBrightness: () => panel,
+            setWmiBrightness: _ => false);
+        Assert.NotNull(falha.Info);
+        Assert.Equal(70, falha.Info.Value.CurrentPercent);
+        Assert.Equal(panel.SupportedLevels, falha.Info.Value.SupportedLevels);
+
+        var semSuporte = DisplayService.ApplyBrightnessCore(
+            targetPercent: 80,
+            queryBrightness: () => null,
+            setWmiBrightness: _ => true);
+        Assert.Null(semSuporte.Info);
+    }
+
+    [Fact]
+    public void TrayApp_leitura_de_status_enfileirada_nao_aborta_escrita_de_brilho_pendente()
+    {
+        long writeGen = 0;
+        long statusGen = 0;
+        int currentBrightness = 80;
+        int[] levels = [0, 20, 40, 60, 80, 100];
+        List<int> writes = [];
+        List<BrightnessInfo?> shownStatuses = [];
+
+        // 1. Troca de energia enfileira escrita para 40%.
+        (long w1, long s1) = TrayApp.NextBrightnessWriteGenerations(ref writeGen, ref statusGen);
+        // 2. Usuário abre Configurações imediatamente e dispara leitura de status antes da escrita rodar.
+        long r1 = TrayApp.NextBrightnessStatusGeneration(ref statusGen);
+
+        // A escrita deve executar normalmente porque a geração de escrita ainda é w1.
+        TrayApp.ExecuteBrightnessWriteCore(
+            targetPercent: 40,
+            writeGeneration: w1,
+            statusGeneration: s1,
+            isExiting: () => false,
+            readWriteGeneration: () => Volatile.Read(ref writeGen),
+            readStatusGeneration: () => Volatile.Read(ref statusGen),
+            isSettingsVisibleBackground: () => true,
+            isSettingsVisibleUi: () => true,
+            setBrightness: pct =>
+            {
+                writes.Add(pct);
+                currentBrightness = pct;
+                return new BrightnessChangeResult(true, true, pct, true, null, new BrightnessInfo(pct, levels));
+            },
+            postToUi: action => action(),
+            resetAutoBrightness: () => Assert.Fail("Não deve fazer rollback em escrita bem-sucedida."),
+            showBrightnessStatus: info => shownStatuses.Add(info));
+
+        Assert.Equal([40], writes);
+        // O status da escrita foi superado por r1, então a leitura r1 atualiza a tela logo em seguida.
+        Assert.Empty(shownStatuses);
+
+        TrayApp.ExecuteBrightnessStatusRefreshCore(
+            statusGeneration: r1,
+            isExiting: () => false,
+            readStatusGeneration: () => Volatile.Read(ref statusGen),
+            isSettingsVisibleBackground: () => true,
+            isSettingsVisibleUi: () => true,
+            queryBrightness: () => new BrightnessInfo(currentBrightness, levels),
+            postToUi: action => action(),
+            showBrightnessStatus: info => shownStatuses.Add(info));
+
+        Assert.Single(shownStatuses);
+        Assert.Equal(40, shownStatuses[0]?.CurrentPercent);
+    }
+
+    [Fact]
+    public void TrayApp_escrita_mais_nova_supera_escrita_antiga_e_atualizacao_de_status_obsoleta()
+    {
+        long writeGen = 0;
+        long statusGen = 0;
+        int[] levels = [0, 40, 80, 100];
+        List<int> writes = [];
+        List<Action> uiQueue = [];
+        List<BrightnessInfo?> shownStatuses = [];
+
+        (long w1, long s1) = TrayApp.NextBrightnessWriteGenerations(ref writeGen, ref statusGen);
+        (long w2, long s2) = TrayApp.NextBrightnessWriteGenerations(ref writeGen, ref statusGen);
+
+        // Escrita antiga (w1) é descartada sem tocar no WMI.
+        TrayApp.ExecuteBrightnessWriteCore(
+            targetPercent: 40,
+            writeGeneration: w1,
+            statusGeneration: s1,
+            isExiting: () => false,
+            readWriteGeneration: () => Volatile.Read(ref writeGen),
+            readStatusGeneration: () => Volatile.Read(ref statusGen),
+            isSettingsVisibleBackground: () => true,
+            isSettingsVisibleUi: () => true,
+            setBrightness: pct =>
+            {
+                writes.Add(pct);
+                return new BrightnessChangeResult(true, true, pct, true, null, new BrightnessInfo(pct, levels));
+            },
+            postToUi: uiQueue.Add,
+            resetAutoBrightness: () => { },
+            showBrightnessStatus: info => shownStatuses.Add(info));
+
+        Assert.Empty(writes);
+        Assert.Empty(uiQueue);
+
+        // Escrita mais nova (w2) executa e posta atualização de status.
+        TrayApp.ExecuteBrightnessWriteCore(
+            targetPercent: 80,
+            writeGeneration: w2,
+            statusGeneration: s2,
+            isExiting: () => false,
+            readWriteGeneration: () => Volatile.Read(ref writeGen),
+            readStatusGeneration: () => Volatile.Read(ref statusGen),
+            isSettingsVisibleBackground: () => true,
+            isSettingsVisibleUi: () => true,
+            setBrightness: pct =>
+            {
+                writes.Add(pct);
+                return new BrightnessChangeResult(true, true, pct, true, null, new BrightnessInfo(pct, levels));
+            },
+            postToUi: uiQueue.Add,
+            resetAutoBrightness: () => { },
+            showBrightnessStatus: info => shownStatuses.Add(info));
+
+        Assert.Equal([80], writes);
+        Assert.Single(uiQueue);
+
+        // Uma leitura mais nova chega antes do callback de UI da escrita w2 rodar -> descarta o status antigo.
+        _ = TrayApp.NextBrightnessStatusGeneration(ref statusGen);
+        uiQueue[0]();
+        Assert.Empty(shownStatuses);
+    }
+
+    [Fact]
+    public void TrayApp_ExecuteBrightnessWriteCore_nao_consulta_pos_escrita_e_pula_ui_com_configuracoes_ocultas()
+    {
+        long writeGen = 0;
+        long statusGen = 0;
+        int wmiQueries = 0;
+        int wmiWrites = 0;
+        int uiPosts = 0;
+        List<BrightnessInfo?> shownStatuses = [];
+        var panel = new BrightnessInfo(80, [0, 40, 80, 100]);
+
+        BrightnessChangeResult SetViaCore(int target) => DisplayService.ApplyBrightnessCore(
+            target,
+            queryBrightness: () => { wmiQueries++; return panel; },
+            setWmiBrightness: _ => { wmiWrites++; return true; });
+
+        // 1. Configurações ocultas: 1 leitura WMI + 1 escrita WMI, 0 consultas pós-escrita e 0 posts na UI.
+        (long w1, long s1) = TrayApp.NextBrightnessWriteGenerations(ref writeGen, ref statusGen);
+        TrayApp.ExecuteBrightnessWriteCore(
+            targetPercent: 40,
+            writeGeneration: w1,
+            statusGeneration: s1,
+            isExiting: () => false,
+            readWriteGeneration: () => Volatile.Read(ref writeGen),
+            readStatusGeneration: () => Volatile.Read(ref statusGen),
+            isSettingsVisibleBackground: () => false,
+            isSettingsVisibleUi: () => false,
+            setBrightness: SetViaCore,
+            postToUi: action => { uiPosts++; action(); },
+            resetAutoBrightness: () => { },
+            showBrightnessStatus: info => shownStatuses.Add(info));
+
+        Assert.Equal(1, wmiQueries);
+        Assert.Equal(1, wmiWrites);
+        Assert.Equal(0, uiPosts);
+        Assert.Empty(shownStatuses);
+
+        // 2. Configurações visíveis ao checar em segundo plano, mas fechadas antes do callback rodar na UI.
+        (long w2, long s2) = TrayApp.NextBrightnessWriteGenerations(ref writeGen, ref statusGen);
+        TrayApp.ExecuteBrightnessWriteCore(
+            targetPercent: 40,
+            writeGeneration: w2,
+            statusGeneration: s2,
+            isExiting: () => false,
+            readWriteGeneration: () => Volatile.Read(ref writeGen),
+            readStatusGeneration: () => Volatile.Read(ref statusGen),
+            isSettingsVisibleBackground: () => true,
+            isSettingsVisibleUi: () => false,
+            setBrightness: SetViaCore,
+            postToUi: action => { uiPosts++; action(); },
+            resetAutoBrightness: () => { },
+            showBrightnessStatus: info => shownStatuses.Add(info));
+
+        Assert.Equal(2, wmiQueries);
+        Assert.Equal(2, wmiWrites);
+        Assert.Equal(1, uiPosts);
+        Assert.Empty(shownStatuses);
+
+        // 3. Configurações visíveis nas duas checagens: atualiza com BrightnessInfo retornado sem nova consulta WMI.
+        (long w3, long s3) = TrayApp.NextBrightnessWriteGenerations(ref writeGen, ref statusGen);
+        TrayApp.ExecuteBrightnessWriteCore(
+            targetPercent: 40,
+            writeGeneration: w3,
+            statusGeneration: s3,
+            isExiting: () => false,
+            readWriteGeneration: () => Volatile.Read(ref writeGen),
+            readStatusGeneration: () => Volatile.Read(ref statusGen),
+            isSettingsVisibleBackground: () => true,
+            isSettingsVisibleUi: () => true,
+            setBrightness: SetViaCore,
+            postToUi: action => { uiPosts++; action(); },
+            resetAutoBrightness: () => { },
+            showBrightnessStatus: info => shownStatuses.Add(info));
+
+        Assert.Equal(3, wmiQueries);
+        Assert.Equal(3, wmiWrites);
+        Assert.Equal(2, uiPosts);
+        Assert.Single(shownStatuses);
+        Assert.Equal(40, shownStatuses[0]?.CurrentPercent);
+    }
+
+    [Fact]
+    public void TrayApp_falha_transitoria_de_escrita_wmi_reseta_AutoMode_somente_para_geracao_atual()
+    {
+        var auto = new AutoMode();
+        long writeGen = 0;
+        long statusGen = 0;
+        var panel = new BrightnessInfo(80, [0, 40, 80, 100]);
+        List<BrightnessInfo?> shownStatuses = [];
+
+        // DecideBrightness grava o estado em cache antes da escrita assíncrona.
+        Assert.Equal(40, auto.DecideBrightness(enabled: true, onAc: false, batteryPercent: 40, acPercent: 80));
+        Assert.Null(auto.DecideBrightness(enabled: true, onAc: false, batteryPercent: 40, acPercent: 80));
+
+        (long w1, long s1) = TrayApp.NextBrightnessWriteGenerations(ref writeGen, ref statusGen);
+        TrayApp.ExecuteBrightnessWriteCore(
+            targetPercent: 40,
+            writeGeneration: w1,
+            statusGeneration: s1,
+            isExiting: () => false,
+            readWriteGeneration: () => Volatile.Read(ref writeGen),
+            readStatusGeneration: () => Volatile.Read(ref statusGen),
+            isSettingsVisibleBackground: () => false,
+            isSettingsVisibleUi: () => false,
+            setBrightness: _ => new BrightnessChangeResult(
+                Succeeded: false,
+                Changed: false,
+                AppliedPercent: 80,
+                Supported: true,
+                Error: "Falha transitória WMI",
+                Info: panel),
+            postToUi: action => action(),
+            resetAutoBrightness: () => auto.ResetBrightness(),
+            showBrightnessStatus: info => shownStatuses.Add(info));
+
+        // Rollback limpa o estado para permitir nova tentativa na avaliação seguinte, sem atualizar UI oculta.
+        Assert.Empty(shownStatuses);
+        Assert.Null(auto.WantedBrightness);
+        Assert.Equal(40, auto.DecideBrightness(enabled: true, onAc: false, batteryPercent: 40, acPercent: 80));
+
+        // Se uma escrita mais nova avançar a geração antes do rollback rodar na UI, o estado novo é preservado.
+        List<Action> pendingUi = [];
+        (long w2, long s2) = TrayApp.NextBrightnessWriteGenerations(ref writeGen, ref statusGen);
+        TrayApp.ExecuteBrightnessWriteCore(
+            targetPercent: 40,
+            writeGeneration: w2,
+            statusGeneration: s2,
+            isExiting: () => false,
+            readWriteGeneration: () => Volatile.Read(ref writeGen),
+            readStatusGeneration: () => Volatile.Read(ref statusGen),
+            isSettingsVisibleBackground: () => false,
+            isSettingsVisibleUi: () => false,
+            setBrightness: _ => new BrightnessChangeResult(
+                Succeeded: false,
+                Changed: false,
+                AppliedPercent: 80,
+                Supported: true,
+                Error: "Falha transitória WMI",
+                Info: panel),
+            postToUi: pendingUi.Add,
+            resetAutoBrightness: () => auto.ResetBrightness(),
+            showBrightnessStatus: info => shownStatuses.Add(info));
+
+        Assert.Single(pendingUi);
+        Assert.Equal(80, auto.DecideBrightness(enabled: true, onAc: true, batteryPercent: 40, acPercent: 80));
+        _ = TrayApp.NextBrightnessWriteGenerations(ref writeGen, ref statusGen);
+        pendingUi[0]();
+
+        Assert.Equal(80, auto.WantedBrightness);
+        Assert.Null(auto.DecideBrightness(enabled: true, onAc: true, batteryPercent: 40, acPercent: 80));
+    }
+
+    [Fact]
+    public void TrayApp_ShouldDisposeShutdown_e_WaitTask_consideram_drenagem_de_brilho()
+    {
+        var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        bool notDrained = TrayApp.WaitTask(tcs.Task, timeoutMs: 40);
+        Assert.False(notDrained);
+        Assert.False(TrayApp.ShouldDisposeShutdown(
+            timersDrained: true,
+            updateCheckDrained: true,
+            installDrained: true,
+            brightnessDrained: notDrained));
+
+        tcs.SetResult();
+        bool drained = TrayApp.WaitTask(tcs.Task, timeoutMs: BackgroundTimers.ShutdownDrainTimeoutMs);
+        Assert.True(drained);
+        Assert.True(TrayApp.ShouldDisposeShutdown(
+            timersDrained: true,
+            updateCheckDrained: true,
+            installDrained: true,
+            brightnessDrained: drained));
+    }
 }
