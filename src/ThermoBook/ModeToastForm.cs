@@ -59,7 +59,6 @@ internal sealed class ModeToastForm : FloatingForm
     protected override Color? BorderColor => Theme.Border;
 
     internal string ModeName => _modeName;
-    internal string? Subtitle => CurrentSubtitle();
     internal bool IsAuto => _isAuto;
     internal string? Detail => _detail;
     internal Color? AccentColor => _accentColor;
