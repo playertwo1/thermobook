@@ -99,7 +99,8 @@ internal sealed class TrayApp : ApplicationContext
     private TempAlert _alert;
     private readonly MainForm _panel;
     private readonly SettingsPage _settingsPage;
-    private readonly ToolStripMenuItem _pillItem, _startupItem, _autoCoolItem, _autoModeItem, _autoRefreshRateItem, _autoBrightnessItem, _autoClamshellItem, _displayOffItem, _quickPanelItem;
+    private readonly ToolStripMenuItem _pillItem, _pillMetricsMenu, _startupItem, _autoCoolItem, _autoModeItem, _autoRefreshRateItem, _autoBrightnessItem, _autoClamshellItem, _displayOffItem, _quickPanelItem;
+    private readonly Dictionary<PillMetric, ToolStripMenuItem> _pillMetricItems = [];
     private readonly ToolStripMenuItem _customProfilesMenu, _resumeAutoModeItem, _automationMenu, _preferencesMenu;
     private readonly RegisteredWaitHandle _openPanelWait;
     private readonly NotifyIcon _tray;
@@ -297,6 +298,12 @@ internal sealed class TrayApp : ApplicationContext
         _quickPanelItem = new ToolStripMenuItem("Painel rápido", null, (_, _) => ToggleQuickPanel()) { ToolTipText = QuickPanelMenuTip };
         _pillItem = new ToolStripMenuItem("Mostrar pílula") { CheckOnClick = true };
         _pillItem.Click += (_, _) => ChangeSettings(s => s with { ShowPill = _pillItem.Checked });
+        _pillMetricsMenu = new ToolStripMenuItem("Indicadores da pílula")
+        {
+            ToolTipText = "Escolhe quais indicadores aparecem na pílula flutuante.",
+        };
+        StyleSubMenu(_pillMetricsMenu);
+        BuildPillMetricsMenuCore(_pillMetricsMenu, _pillMetricItems, TogglePillMetric);
         var toolsItem = new ToolStripMenuItem("Ferramentas...", null, (_, _) => ShowPanel(PanelTab.Tools))
         { ToolTipText = "Limpeza e otimização do Windows (abre o painel na aba Ferramentas)." };
         _startupItem = new ToolStripMenuItem("Iniciar com o Windows") { CheckOnClick = true };
@@ -306,7 +313,7 @@ internal sealed class TrayApp : ApplicationContext
             ToolTipText = "Painel rápido, pílula flutuante, ferramentas e inicialização.",
         };
         StyleSubMenu(_preferencesMenu);
-        _preferencesMenu.DropDownItems.AddRange([_quickPanelItem, _pillItem, toolsItem, _startupItem]);
+        _preferencesMenu.DropDownItems.AddRange([_quickPanelItem, _pillItem, _pillMetricsMenu, toolsItem, _startupItem]);
         if (openFan is not null)
             _preferencesMenu.DropDownItems.Add(new ToolStripMenuItem("Ventoinha (Configurações Samsung)...", null, (_, _) => openFan()));
         _menu.Items.Add(_preferencesMenu);
@@ -333,6 +340,7 @@ internal sealed class TrayApp : ApplicationContext
         _quick.DpiChanged += (_, _) => { if (_quick.Visible) PositionQuickPanel(); };
         _quick.VisibleChanged += OnQuickVisibilityChanged;
         _pill.Clicked += ToggleQuickPanel;
+        _pill.SetMetrics(PillMetrics.Resolve(_settings.PillMetrics));
         _pill.Restore(_settings.PillMonitor, _settings.PillPositions);
         _pill.PlacementChanged += (key, pos) =>
             TrySaveSettings(_settings with { PillMonitor = key, PillPositions = new(_settings.PillPositions ?? []) { [key] = pos } });
@@ -435,10 +443,21 @@ internal sealed class TrayApp : ApplicationContext
 
     private void OnQuickVisibilityChanged(object? sender, EventArgs e) => SyncSensorPolling();
 
+    private SensorDemand ComputeSensorDemand(bool monitorVisible, bool pillVisible, bool flyoutActive)
+    {
+        var metrics = PillMetrics.Resolve(_settings.PillMetrics);
+        return SensorService.ComputeDemand(
+            monitorVisible,
+            pillVisible,
+            flyoutActive,
+            pillShowsDisk: PillMetrics.Contains(metrics, PillMetric.Disk),
+            pillShowsBattery: PillMetrics.Contains(metrics, PillMetric.Battery));
+    }
+
     private SensorDemand CurrentSensorDemand =>
         ActivityMode != SystemActivityMode.Active
             ? SensorDemand.None
-            : SensorService.ComputeDemand(_panel.IsMonitorVisible, _pill.Visible, _flyout.IsActive)
+            : ComputeSensorDemand(_panel.IsMonitorVisible, _pill.Visible, _flyout.IsActive)
               | (_menuOpen ? SensorDemand.ActiveCadence : SensorDemand.None);
 
     private void SyncSensorPolling()
@@ -470,7 +489,7 @@ internal sealed class TrayApp : ApplicationContext
         if (IsExiting || _panel.IsDisposed) return;
         if (tab is { } t) _panel.ShowTab(t);
         if (_panel.Tab == PanelTab.Monitor && ActivityMode == SystemActivityMode.Active)
-            _sensors.SetDemand(SensorService.ComputeDemand(monitorVisible: true, _pill.Visible, _flyout.IsActive));
+            _sensors.SetDemand(ComputeSensorDemand(monitorVisible: true, _pill.Visible, _flyout.IsActive));
         RefreshPowerState(syncControls: true);
         RefreshDisplayState();
         _panel.Show();
@@ -827,6 +846,47 @@ internal sealed class TrayApp : ApplicationContext
         item.DropDown.ForeColor = Theme.Fg;
     }
 
+    /// <summary>Popula o submenu de indicadores da pílula na ordem canônica fixa.</summary>
+    internal static void BuildPillMetricsMenuCore(
+        ToolStripMenuItem submenu,
+        IDictionary<PillMetric, ToolStripMenuItem> items,
+        Action<PillMetric> onToggle)
+    {
+        foreach (var old in items.Values)
+            old.Dispose();
+        items.Clear();
+        submenu.DropDownItems.Clear();
+
+        foreach (var metric in PillMetrics.All)
+        {
+            var m = metric;
+            var item = new ToolStripMenuItem(PillMetrics.DisplayName(m), null, (_, _) => onToggle(m));
+            items[m] = item;
+            submenu.DropDownItems.Add(item);
+        }
+    }
+
+    /// <summary>Sincroniza marcação e bloqueio do último indicador restante no submenu da pílula.</summary>
+    internal static void SyncPillMetricsMenuCore(
+        IReadOnlyDictionary<PillMetric, ToolStripMenuItem> items,
+        IEnumerable<string>? configuredIds)
+    {
+        var active = PillMetrics.Resolve(configuredIds);
+        foreach (var (metric, item) in items)
+        {
+            bool isChecked = PillMetrics.Contains(active, metric);
+            item.Checked = isChecked;
+            item.Enabled = !(isChecked && active.Length == 1);
+        }
+    }
+
+    private void TogglePillMetric(PillMetric metric)
+    {
+        var next = PillMetrics.Toggle(_settings.PillMetrics, metric);
+        if (next is null) return;
+        ChangeSettings(s => s with { PillMetrics = next });
+    }
+
     private void RebuildProfileMenu() => RebuildProfileMenuCore(
         _menu.Items,
         _profileStartSeparator,
@@ -1080,6 +1140,7 @@ internal sealed class TrayApp : ApplicationContext
             {
                 if (!committed.ShowModeOsd)
                     _modeToast.HideToast();
+                _pill.SetMetrics(PillMetrics.Resolve(committed.PillMetrics));
                 SyncBackgroundTimers();
                 UpdatePillVisibility();
                 SyncSensorPolling();
@@ -1324,6 +1385,7 @@ internal sealed class TrayApp : ApplicationContext
     {
         bool startup = _startup.IsEnabled;
         _pillItem.Checked = _settings.ShowPill;
+        SyncPillMetricsMenuCore(_pillMetricItems, _settings.PillMetrics);
         _startupItem.Checked = startup;
         _autoCoolItem.Checked = _settings.AutoCool;
         _autoModeItem.Checked = _settings.Auto is { Enabled: true };
@@ -2621,7 +2683,7 @@ internal sealed class TrayApp : ApplicationContext
         {
             if (!IsAnyUiVisible) RefreshPowerState();
             if (ActivityMode == SystemActivityMode.Active)
-                _sensors.SetDemand(SensorService.ComputeDemand(_panel.IsMonitorVisible, pillVisible: true, _flyout.IsActive)
+                _sensors.SetDemand(ComputeSensorDemand(_panel.IsMonitorVisible, pillVisible: true, _flyout.IsActive)
                     | (_menuOpen ? SensorDemand.ActiveCadence : SensorDemand.None));
             if (_sensors.Latest is { } s && !ReferenceEquals(s, _lastPillSnapshot))
             {
