@@ -1,4 +1,3 @@
-using System.Globalization;
 using ThermoBook.Services;
 
 namespace ThermoBook;
@@ -38,7 +37,6 @@ internal sealed class CustomBackgroundDialog : Form
     public CustomBackgroundDialog(DateTime? nowUtc = null, bool hasOwner = false, Rectangle? targetWorkingArea = null)
     {
         var utcNow = BackgroundMode.ToUtc(nowUtc ?? DateTime.UtcNow);
-        var localNow = TimeZoneInfo.ConvertTimeFromUtc(utcNow, TimeZoneInfo.Local);
 
         _currentDpi = Math.Max(96, DeviceDpi);
         _targetWorkingArea = hasOwner ? null : targetWorkingArea;
@@ -106,7 +104,7 @@ internal sealed class CustomBackgroundDialog : Form
             BackColor = Theme.Bg,
             Margin = new Padding(0, 0, 0, 4),
         };
-        var defaultTarget = localNow.AddHours(1);
+        var defaultTarget = TimeZoneInfo.ConvertTimeFromUtc(utcNow.AddHours(1), TimeZoneInfo.Local);
         _clockHour = Theme.Number(0, 23, width: 52);
         _clockHour.Value = defaultTarget.Hour;
         _clockHour.Enabled = false;
@@ -250,7 +248,7 @@ internal sealed class CustomBackgroundDialog : Form
         var targetLocal = new TimeOnly((int)_clockHour.Value, (int)_clockMinute.Value);
         var clockUntilUtc = BackgroundMode.ResolveClockTargetUtc(targetLocal, nowUtc);
         var rem = BackgroundMode.Remaining(clockUntilUtc, nowUtc) ?? TimeSpan.Zero;
-        string endText = targetLocal.ToString("HH:mm", CultureInfo.InvariantCulture);
+        string endText = BackgroundMode.FormatLocalEndTime(clockUntilUtc);
         _preview.Text = $"Ficará ativo até {endText} ({BackgroundMode.FormatRemaining(rem)}).";
     }
 
