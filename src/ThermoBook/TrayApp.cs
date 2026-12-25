@@ -125,9 +125,8 @@ internal sealed class TrayApp : ApplicationContext
     private readonly System.Windows.Forms.Timer _timer = new() { Interval = SensorService.ActivePollIntervalMs };
     private readonly DisplaySyncDebouncer _displaySyncDebouncer;
     private readonly DisplayStateCache _displayCache = new();
-    private readonly object _brightnessWorkLock = new();
-    private Task _brightnessWorkTask = Task.CompletedTask;
-    private long _brightnessGeneration;
+    private readonly BrightnessWorkQueue _brightnessQueue;
+    private volatile bool _settingsVisible;
     private Icon _icon;
     private double? _shownTemp;
     private bool _shownLidProtection;
@@ -209,6 +208,17 @@ internal sealed class TrayApp : ApplicationContext
             toggleKeepScreenOn: ToggleKeepScreenOn,
             getCustomProfileAutoImpact: name => PowerService.GetCustomProfileAutoImpact(_settings, name),
             resumeAutoMode: ResumeAutoMode);
+        _brightnessQueue = new BrightnessWorkQueue(
+            setBrightness: DisplayService.SetBrightness,
+            queryBrightness: DisplayService.QueryBrightness,
+            showStatus: _settingsPage.ShowBrightnessStatus,
+            isExiting: () => IsExiting,
+            postToUi: PostToUi,
+            canUpdateUi: () => !IsExiting && !_panel.IsDisposed,
+            onError: error => Debug.WriteLine(error),
+            isSettingsVisibleBackground: () => _settingsVisible,
+            isSettingsVisibleUi: () => !_panel.IsDisposed && _panel.IsSettingsVisible,
+            resetAutoBrightness: () => _auto.ResetBrightness());
         _panel.MonitorVisibilityChanged += SyncSensorPolling;
         _panel.SettingsVisibilityChanged += OnSettingsVisibilityChanged;
         _history.WriteStatusChanged += OnHistoryWriteStatusChanged;
@@ -381,7 +391,7 @@ internal sealed class TrayApp : ApplicationContext
         ReconcileStartupBackgroundCore(
             _settings,
             expireBackground: () => ExpireBackgroundIfDue(notify: false),
-            disableStaleAutoLease: DisableBackground,
+            disableStaleAutoLease: () => DisableBackground(),
             reapplyManualBackground: ReapplyBackground);
         EvaluateClamshell(notifyOsd: false, reapply: true);
         _hotkeyWindow = new HotkeyWindow(new Dictionary<HotkeyAction, Action>
@@ -633,13 +643,18 @@ internal sealed class TrayApp : ApplicationContext
     }
 
     /// <summary>Liga no plano ativo com a duração informada (null = indefinido), preservando snapshots existentes.</summary>
-    private void ApplyBackground(TimeSpan? duration = null, bool isAutoLease = false)
+    private bool ApplyBackground(TimeSpan? duration = null, bool isAutoLease = false)
     {
         try
         {
             _settings = BackgroundMode.Enable(_settings, PowerService.ActivePlan(), PowerService.ReadPlan, PowerService.WritePlan, PersistSettings, duration, isAutoLease: isAutoLease, commit: PowerService.Commit);
+            return true;
         }
-        catch (Exception ex) { ShowError($"Não consegui ligar o modo segundo plano: {ex.Message}"); }
+        catch (Exception ex)
+        {
+            ShowError($"Não consegui ligar o modo segundo plano: {ex.Message}");
+            return false;
+        }
         finally
         {
             SyncKeepAwakeLock();
@@ -651,10 +666,10 @@ internal sealed class TrayApp : ApplicationContext
     private void SetBackgroundUntil(DateTime? untilUtc)
     {
         _displayLockSuspendedForTurnOff = false;
-        _backgroundLease.NotifyManualSessionStarted();
         try
         {
             _settings = BackgroundMode.EnableUntil(_settings, PowerService.ActivePlan(), PowerService.ReadPlan, PowerService.WritePlan, PersistSettings, untilUtc, isAutoLease: false, commit: PowerService.Commit);
+            _backgroundLease.NotifyManualSessionStarted();
         }
         catch (Exception ex) { ShowError($"Não consegui ligar o modo segundo plano: {ex.Message}"); }
         finally
@@ -683,13 +698,18 @@ internal sealed class TrayApp : ApplicationContext
         }
     }
 
-    private void DisableBackground()
+    private bool DisableBackground()
     {
         try
         {
             _settings = BackgroundMode.Disable(_settings, PowerService.WritePlan, PersistSettings, commit: PowerService.Commit);
+            return true;
         }
-        catch (Exception ex) { ShowError($"Não consegui mudar o modo segundo plano: {ex.Message}"); }
+        catch (Exception ex)
+        {
+            ShowError($"Não consegui mudar o modo segundo plano: {ex.Message}");
+            return false;
+        }
         finally
         {
             SyncKeepAwakeLock();
@@ -703,10 +723,10 @@ internal sealed class TrayApp : ApplicationContext
     private void ExtendBackground(TimeSpan extra)
     {
         _displayLockSuspendedForTurnOff = false;
-        _backgroundLease.NotifyManualSessionStarted();
         try
         {
             _settings = BackgroundMode.Extend(_settings, PowerService.ActivePlan(), PowerService.ReadPlan, PowerService.WritePlan, PersistSettings, extra, commit: PowerService.Commit);
+            _backgroundLease.NotifyManualSessionStarted();
         }
         catch (Exception ex) { ShowError($"Não consegui estender o modo segundo plano: {ex.Message}"); }
         finally
@@ -725,13 +745,19 @@ internal sealed class TrayApp : ApplicationContext
         _displayLockSuspendedForTurnOff = false;
         if (enable)
         {
-            _backgroundLease.NotifyManualSessionStarted();
-            ApplyBackground(duration, isAutoLease: false);
+            if (ApplyBackground(duration, isAutoLease: false))
+            {
+                _backgroundLease.NotifyManualSessionStarted();
+                SyncKeepAwakeLock();
+            }
         }
         else
         {
-            _backgroundLease.NotifySessionStopped();
-            DisableBackground();
+            if (DisableBackground())
+            {
+                _backgroundLease.NotifySessionStopped();
+                SyncKeepAwakeLock();
+            }
         }
         if (_activeBalloon is TrayBalloonKind.BackgroundPreExpiry or TrayBalloonKind.BackgroundExpired)
             ClearBalloon(ref _activeBalloon);
@@ -744,8 +770,11 @@ internal sealed class TrayApp : ApplicationContext
         if (!BackgroundMode.IsExpired(_settings)) return false;
         var expiredUntilUtc = _settings.BackgroundUntilUtc;
         _displayLockSuspendedForTurnOff = false;
-        _backgroundLease.NotifySessionStopped();
-        DisableBackground();
+        if (DisableBackground())
+        {
+            _backgroundLease.NotifySessionStopped();
+            SyncKeepAwakeLock();
+        }
         RefreshPowerState();
         UpdateIcon(force: true);
         if (notify && !BackgroundMode.IsOn(_settings) && _backgroundAlerts.TryMarkExpiredNotified(expiredUntilUtc))
@@ -1739,8 +1768,8 @@ internal sealed class TrayApp : ApplicationContext
     }
 
     /// <summary>Só descarta o <see cref="CancellationTokenSource"/> se nenhuma rotina assíncrona ainda puder ler o token.</summary>
-    internal static bool ShouldDisposeShutdown(bool timersDrained, bool updateCheckDrained, bool installDrained) =>
-        timersDrained && updateCheckDrained && installDrained;
+    internal static bool ShouldDisposeShutdown(bool timersDrained, bool updateCheckDrained, bool installDrained, bool brightnessDrained = true) =>
+        timersDrained && updateCheckDrained && installDrained && brightnessDrained;
 
     private void OnUpdateChecking(long generation)
     {
@@ -1950,7 +1979,7 @@ internal sealed class TrayApp : ApplicationContext
             bool onAc = SystemInformation.PowerStatus.PowerLineStatus != PowerLineStatus.Offline;
             bool hot = _settings.AutoCool && _alert.Active;
             var before = _auto.WantedDecision;
-            var decision = _auto.DecideWithReason(_settings.Auto, onAc, hot, _running, _settings.CustomProfiles);
+            var decision = _auto.DecideWithReason(_settings.Auto, onAc, hot, _running, _settings.CustomProfiles, _fullscreenApp);
             if (decision.Mode is { } mode && _modeState.State?.Mode != mode)
             {
                 if (ApplyMode(mode)) ShowModeToast(mode, isAuto: true, reason: decision.FormatReason());
@@ -1973,14 +2002,16 @@ internal sealed class TrayApp : ApplicationContext
         {
             case BackgroundLeaseAction.ActivateAutoLease:
                 _displayLockSuspendedForTurnOff = false;
-                ApplyBackground(duration: null, isAutoLease: true);
+                if (ApplyBackground(duration: null, isAutoLease: true))
+                    _backgroundLease.CommitAutoLeaseActivated(decision);
                 SyncKeepAwakeLock();
                 RefreshPowerState();
                 UpdateIcon(force: true);
                 break;
             case BackgroundLeaseAction.ReleaseAutoLease:
                 _displayLockSuspendedForTurnOff = false;
-                DisableBackground();
+                if (DisableBackground())
+                    _backgroundLease.CommitAutoLeaseReleased();
                 SyncKeepAwakeLock();
                 RefreshPowerState();
                 UpdateIcon(force: true);
@@ -2128,7 +2159,9 @@ internal sealed class TrayApp : ApplicationContext
 
     private void OnSettingsVisibilityChanged()
     {
-        if (IsExiting || _panel.IsDisposed || !_panel.IsSettingsVisible) return;
+        bool visible = !IsExiting && !_panel.IsDisposed && _panel.IsSettingsVisible;
+        _settingsVisible = visible;
+        if (!visible) return;
         UpdateClamshellViews();
         RefreshBrightnessStatusAsync();
     }
@@ -2305,77 +2338,111 @@ internal sealed class TrayApp : ApplicationContext
             EnqueueBrightnessWrite(percent);
     }
 
-    private void EnqueueBrightnessWrite(int targetPercent)
+    /// <summary>Avança as gerações de escrita e de status ao enfileirar uma escrita de brilho.</summary>
+    internal static (long WriteGeneration, long StatusGeneration) NextBrightnessWriteGenerations(
+        ref long writeGeneration,
+        ref long statusGeneration) =>
+        (Interlocked.Increment(ref writeGeneration), Interlocked.Increment(ref statusGeneration));
+
+    /// <summary>Avança apenas a geração de status ao enfileirar uma leitura, sem cancelar escritas pendentes.</summary>
+    internal static long NextBrightnessStatusGeneration(ref long statusGeneration) =>
+        Interlocked.Increment(ref statusGeneration);
+
+    /// <summary>
+    /// Núcleo testável da escrita de brilho em segundo plano: respeita apenas a geração de escrita para executar WMI,
+    /// desfaz o cache do <see cref="AutoMode"/> em falha transitória e só posta status na interface se Configurações estiver visível.
+    /// </summary>
+    internal static void ExecuteBrightnessWriteCore(
+        int targetPercent,
+        long writeGeneration,
+        long statusGeneration,
+        Func<bool> isExiting,
+        Func<long> readWriteGeneration,
+        Func<long> readStatusGeneration,
+        Func<bool> isSettingsVisibleBackground,
+        Func<bool> isSettingsVisibleUi,
+        Func<int, BrightnessChangeResult> setBrightness,
+        Action<Action> postToUi,
+        Action resetAutoBrightness,
+        Action<BrightnessInfo?> showBrightnessStatus,
+        Action<string>? onError = null)
     {
-        long generation = Interlocked.Increment(ref _brightnessGeneration);
-        lock (_brightnessWorkLock)
+        if (isExiting() || readWriteGeneration() != writeGeneration)
+            return;
+
+        BrightnessChangeResult result = setBrightness(targetPercent);
+        if (isExiting())
+            return;
+
+        bool writeStillCurrent = readWriteGeneration() == writeGeneration;
+        bool needsRollback = result.Supported && !result.Succeeded && writeStillCurrent;
+        if (!result.Succeeded && result.Error is not null)
         {
-            _brightnessWorkTask = _brightnessWorkTask.ContinueWith(
-                _ => ExecuteBrightnessWrite(targetPercent, generation),
-                CancellationToken.None,
-                TaskContinuationOptions.None,
-                TaskScheduler.Default);
+            if (onError is not null)
+                onError(result.Error);
+            else
+                Debug.WriteLine(result.Error);
         }
+
+        bool shouldPostStatus = isSettingsVisibleBackground() && readStatusGeneration() == statusGeneration;
+        if (!needsRollback && !shouldPostStatus)
+            return;
+
+        postToUi(() =>
+        {
+            if (isExiting())
+                return;
+
+            if (needsRollback && readWriteGeneration() == writeGeneration)
+                resetAutoBrightness();
+
+            if (shouldPostStatus && isSettingsVisibleUi() && readStatusGeneration() == statusGeneration)
+                showBrightnessStatus(result.Info);
+        });
     }
 
-    private void ExecuteBrightnessWrite(int targetPercent, long generation)
+    /// <summary>
+    /// Núcleo testável da consulta de status de brilho em segundo plano: descarta leituras superadas por escritas ou
+    /// leituras mais novas e só posta na interface enquanto Configurações continuar visível.
+    /// </summary>
+    internal static void ExecuteBrightnessStatusRefreshCore(
+        long statusGeneration,
+        Func<bool> isExiting,
+        Func<long> readStatusGeneration,
+        Func<bool> isSettingsVisibleBackground,
+        Func<bool> isSettingsVisibleUi,
+        Func<BrightnessInfo?> queryBrightness,
+        Action<Action> postToUi,
+        Action<BrightnessInfo?> showBrightnessStatus)
     {
-        if (IsExiting || Volatile.Read(ref _brightnessGeneration) != generation)
+        if (isExiting() || readStatusGeneration() != statusGeneration || !isSettingsVisibleBackground())
             return;
 
-        var result = DisplayService.SetBrightness(targetPercent);
-        if (IsExiting || Volatile.Read(ref _brightnessGeneration) != generation)
+        BrightnessInfo? info = queryBrightness();
+        if (isExiting() || readStatusGeneration() != statusGeneration || !isSettingsVisibleBackground())
             return;
 
-        if (!result.Supported)
+        postToUi(() =>
         {
-            PostToUi(() =>
-            {
-                if (!IsExiting && !_panel.IsDisposed && Volatile.Read(ref _brightnessGeneration) == generation)
-                    _settingsPage.ShowBrightnessStatus(null);
-            });
-            return;
-        }
-
-        if (!result.Succeeded && result.Error is not null)
-            Debug.WriteLine(result.Error);
-
-        BrightnessInfo? info = DisplayService.QueryBrightness();
-        if (IsExiting || Volatile.Read(ref _brightnessGeneration) != generation)
-            return;
-
-        PostToUi(() =>
-        {
-            if (!IsExiting && !_panel.IsDisposed && Volatile.Read(ref _brightnessGeneration) == generation)
-                _settingsPage.ShowBrightnessStatus(info);
+            if (!isExiting() && isSettingsVisibleUi() && readStatusGeneration() == statusGeneration)
+                showBrightnessStatus(info);
         });
+    }
+
+    private void EnqueueBrightnessWrite(int targetPercent)
+    {
+        _settingsVisible = !IsExiting && !_panel.IsDisposed && _panel.IsSettingsVisible;
+        _ = _brightnessQueue.EnqueueWrite(targetPercent);
     }
 
     /// <summary>Consulta o suporte e o brilho atual do painel interno fora da thread da interface quando Configurações abre.</summary>
     private void RefreshBrightnessStatusAsync()
     {
-        long generation = Interlocked.Increment(ref _brightnessGeneration);
-        lock (_brightnessWorkLock)
-        {
-            _brightnessWorkTask = _brightnessWorkTask.ContinueWith(
-                _ =>
-                {
-                    if (IsExiting || Volatile.Read(ref _brightnessGeneration) != generation)
-                        return;
-                    BrightnessInfo? info = DisplayService.QueryBrightness();
-                    if (IsExiting || Volatile.Read(ref _brightnessGeneration) != generation)
-                        return;
-                    PostToUi(() =>
-                    {
-                        if (!IsExiting && !_panel.IsDisposed && Volatile.Read(ref _brightnessGeneration) == generation)
-                            _settingsPage.ShowBrightnessStatus(info);
-                    });
-                },
-                CancellationToken.None,
-                TaskContinuationOptions.None,
-                TaskScheduler.Default);
-        }
+        _settingsVisible = !IsExiting && !_panel.IsDisposed && _panel.IsSettingsVisible;
+        _ = _brightnessQueue.RefreshStatusAsync();
     }
+
+    private Task GetBrightnessWorkTask() => _brightnessQueue.CurrentTask;
 
     /// <summary>Alterna manualmente entre a taxa baixa (60 Hz) e a máxima no painel rápido; vale até a próxima troca tomada/bateria.</summary>
     private void ToggleRefreshRate()
@@ -2632,12 +2699,22 @@ internal sealed class TrayApp : ApplicationContext
             showSettingsStatus(onAc, ext);
     }
 
-    /// <summary>Pílula visível se o usuário quer e nenhum app em tela cheia (jogo, vídeo, apresentação) está na frente.</summary>
+    /// <summary>Atualiza o estado de tela cheia (quando a pílula ou a regra de tela cheia está ativa) e a visibilidade da pílula.</summary>
     private void UpdatePillVisibility()
     {
-        if (!_settings.ShowPill)
+        bool pollFullscreen = _settings.ShowPill || BackgroundTimers.ShouldPollFullscreenAuto(_settings);
+        if (pollFullscreen)
+        {
+            _tickScheduler.MarkFullscreenChecked(Environment.TickCount64);
+            _fullscreenApp = FullscreenGuard.IsFullscreenAppActive();
+        }
+        else
         {
             _fullscreenApp = false;
+        }
+
+        if (!_settings.ShowPill)
+        {
             if (_pill.Visible)
             {
                 _pill.Hide();
@@ -2645,8 +2722,7 @@ internal sealed class TrayApp : ApplicationContext
             }
             return;
         }
-        _tickScheduler.MarkFullscreenChecked(Environment.TickCount64);
-        _fullscreenApp = FullscreenGuard.IsFullscreenAppActive();
+
         bool show = !_fullscreenApp;
         if (show == _pill.Visible) return;
         if (show)
@@ -2709,7 +2785,8 @@ internal sealed class TrayApp : ApplicationContext
             if (_menuOpen) UpdateBackgroundMenu(true, untilUtc);
         }
         long nowMs = Environment.TickCount64;
-        if (_tickScheduler.ShouldCheckFullscreen(_settings.ShowPill, nowMs)) UpdatePillVisibility();
+        if (_tickScheduler.ShouldCheckFullscreen(_settings.ShowPill, nowMs, BackgroundTimers.ShouldPollFullscreenAuto(_settings)))
+            UpdatePillVisibility();
         SyncSensorPolling();
         // Só atualiza o que é mostrado quando alguma janela está visível; a reaplicação vem do SystemActivityMonitor.
         if (_tickScheduler.ShouldRefreshPower(IsAnyUiVisible, nowMs)) RefreshPowerState();
@@ -2987,6 +3064,7 @@ internal sealed class TrayApp : ApplicationContext
             return;
         }
 
+        _settingsPage.FlushPendingNumericChanges();
         _shutdown.Cancel();
         _ipcServer.Dispose();
         _keepAwakeLock.Release();
@@ -3009,6 +3087,8 @@ internal sealed class TrayApp : ApplicationContext
         bool updateCheckDrained = WaitTask(Volatile.Read(ref _updateCheckTask), remainingMs);
         remainingMs = (int)Math.Max(0, BackgroundTimers.ShutdownDrainTimeoutMs - drainSw.ElapsedMilliseconds);
         bool installDrained = WaitTask(Volatile.Read(ref _installTask), remainingMs);
+        remainingMs = (int)Math.Max(0, BackgroundTimers.ShutdownDrainTimeoutMs - drainSw.ElapsedMilliseconds);
+        bool brightnessDrained = WaitTask(GetBrightnessWorkTask(), remainingMs);
         _history.WriteStatusChanged -= OnHistoryWriteStatusChanged;
         _history.Flush(); // o minuto em andamento não se perde ao sair
         _history.Dispose();
@@ -3028,7 +3108,7 @@ internal sealed class TrayApp : ApplicationContext
         _menu.Dispose();
         _menuBoldFont.Dispose();
         _icon.Dispose();
-        if (ShouldDisposeShutdown(timersDrained, updateCheckDrained, installDrained))
+        if (ShouldDisposeShutdown(timersDrained, updateCheckDrained, installDrained, brightnessDrained))
             _shutdown.Dispose();
         base.ExitThreadCore();
     }
@@ -3462,5 +3542,112 @@ internal sealed class DisplayStateCache
         bool value = hasExternalDisplay();
         HasExternalDisplay = value;
         return value;
+    }
+}
+
+/// <summary>
+/// Fila sequencial de operações WMI de brilho com contadores separados para escrita e status da interface:
+/// consultas de leitura nunca cancelam escritas pendentes, enquanto escritas em rajada se coalescem,
+/// atualizações antigas de status são descartadas e falhas transitórias permitem rollback do cache.
+/// </summary>
+internal sealed class BrightnessWorkQueue
+{
+    private readonly object _brightnessWorkLock = new();
+    private readonly Func<int, BrightnessChangeResult> _setBrightness;
+    private readonly Func<BrightnessInfo?> _queryBrightness;
+    private readonly Action<BrightnessInfo?> _showStatus;
+    private readonly Func<bool> _isExiting;
+    private readonly Action<Action> _postToUi;
+    private readonly Func<bool> _canUpdateUi;
+    private readonly Func<bool> _isSettingsVisibleBackground;
+    private readonly Func<bool> _isSettingsVisibleUi;
+    private readonly Action _resetAutoBrightness;
+    private readonly Action<string>? _onError;
+    private Task _brightnessWorkTask = Task.CompletedTask;
+    private long _brightnessWriteGeneration;
+    private long _brightnessStatusGeneration;
+
+    public BrightnessWorkQueue(
+        Func<int, BrightnessChangeResult> setBrightness,
+        Func<BrightnessInfo?> queryBrightness,
+        Action<BrightnessInfo?> showStatus,
+        Func<bool> isExiting,
+        Action<Action>? postToUi = null,
+        Func<bool>? canUpdateUi = null,
+        Action<string>? onError = null,
+        Func<bool>? isSettingsVisibleBackground = null,
+        Func<bool>? isSettingsVisibleUi = null,
+        Action? resetAutoBrightness = null)
+    {
+        _setBrightness = setBrightness;
+        _queryBrightness = queryBrightness;
+        _showStatus = showStatus;
+        _isExiting = isExiting;
+        _postToUi = postToUi ?? (static action => action());
+        _canUpdateUi = canUpdateUi ?? (() => !_isExiting());
+        _onError = onError;
+        _isSettingsVisibleBackground = isSettingsVisibleBackground ?? (static () => true);
+        _isSettingsVisibleUi = isSettingsVisibleUi ?? _canUpdateUi;
+        _resetAutoBrightness = resetAutoBrightness ?? (static () => { });
+    }
+
+    public Task CurrentTask
+    {
+        get
+        {
+            lock (_brightnessWorkLock)
+                return _brightnessWorkTask;
+        }
+    }
+
+    public Task EnqueueWrite(int targetPercent)
+    {
+        lock (_brightnessWorkLock)
+        {
+            (long writeGeneration, long statusGeneration) = TrayApp.NextBrightnessWriteGenerations(
+                ref _brightnessWriteGeneration,
+                ref _brightnessStatusGeneration);
+            _brightnessWorkTask = _brightnessWorkTask.ContinueWith(
+                _ => TrayApp.ExecuteBrightnessWriteCore(
+                    targetPercent,
+                    writeGeneration,
+                    statusGeneration,
+                    isExiting: _isExiting,
+                    readWriteGeneration: () => Volatile.Read(ref _brightnessWriteGeneration),
+                    readStatusGeneration: () => Volatile.Read(ref _brightnessStatusGeneration),
+                    isSettingsVisibleBackground: _isSettingsVisibleBackground,
+                    isSettingsVisibleUi: () => _canUpdateUi() && _isSettingsVisibleUi(),
+                    setBrightness: _setBrightness,
+                    postToUi: _postToUi,
+                    resetAutoBrightness: _resetAutoBrightness,
+                    showBrightnessStatus: _showStatus,
+                    onError: _onError),
+                CancellationToken.None,
+                TaskContinuationOptions.None,
+                TaskScheduler.Default);
+            return _brightnessWorkTask;
+        }
+    }
+
+    public Task RefreshStatusAsync()
+    {
+        lock (_brightnessWorkLock)
+        {
+            long statusGeneration = TrayApp.NextBrightnessStatusGeneration(ref _brightnessStatusGeneration);
+            _brightnessWorkTask = _brightnessWorkTask.ContinueWith(
+                _ => TrayApp.ExecuteBrightnessStatusRefreshCore(
+                    statusGeneration,
+                    isExiting: _isExiting,
+                    readStatusGeneration: () => Volatile.Read(ref _brightnessStatusGeneration),
+                    isSettingsVisibleBackground: _isSettingsVisibleBackground,
+                    isSettingsVisibleUi: () => _canUpdateUi() && _isSettingsVisibleUi(),
+                    queryBrightness: _queryBrightness,
+                    postToUi: _postToUi,
+                    showBrightnessStatus: _showStatus),
+                CancellationToken.None,
+                TaskContinuationOptions.None,
+                TaskScheduler.Default);
+            return _brightnessWorkTask;
+        }
     }
 }

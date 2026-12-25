@@ -41,7 +41,21 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
     private string? _lastProgramToolTip;
     private readonly HotkeyBinding _displayHotkey, _cycleModeHotkey, _quickPanelHotkey;
     private readonly HotkeyBinding[] _hotkeyBindings;
+    private readonly System.Windows.Forms.Timer _numericDebounceTimer;
+    private PendingNumericEdit _pendingNumericEdits;
+    private bool _disposed;
 
+    [Flags]
+    private enum PendingNumericEdit
+    {
+        None = 0,
+        AlertCelsius = 1 << 0,
+        AlertSeconds = 1 << 1,
+        AutoBrightnessBattery = 1 << 2,
+        AutoBrightnessAc = 1 << 3,
+    }
+
+    internal const int NumericDebounceMs = 300;
     internal const int ProgramsMaxWidth = 330;
     internal const int ProgramsLogicalHeight = 84;
     internal const int UpdateProgressMaxWidth = 420;
@@ -55,7 +69,7 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
     internal readonly Label UpdateStatus, RefreshRateStatus, BrightnessStatus, ClamshellStatus, BackupStatus;
     internal readonly UpdateProgressBar UpdateProgress;
     internal readonly Button CheckNow, UpdateNow, ExportSettings, ImportSettings;
-    internal readonly ComboBox OnBattery, OnAc, ProgramName, ProgramMode;
+    internal readonly ComboBox OnBattery, OnAc, OnFullscreen, ProgramName, ProgramMode;
     internal readonly ListBox Programs;
     internal readonly Label ProgramsEmptyState, ProgramStatus;
     internal readonly Button ProgramAdd, ProgramEdit, ProgramRemove, ProgramMoveUp, ProgramMoveDown;
@@ -70,6 +84,8 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
     internal IReadOnlyList<FlowLayoutPanel> WrapRows => _wrapRows;
     internal IReadOnlyList<CheckBox> WrapChecks => _wrapChecks;
     internal int CurrentDpi => _currentDpi;
+    internal bool HasPendingNumericChanges => _pendingNumericEdits != PendingNumericEdit.None;
+    internal bool IsNumericDebounceTimerRunning => !_disposed && _numericDebounceTimer.Enabled;
     internal string? GetToolTip(Control control) => _tip.GetToolTip(control);
 
     /// <param name="change">Aplica uma mudança nas configurações; devolve a mensagem de erro, ou null.</param>
@@ -101,6 +117,8 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
         _importSettings = importSettings;
         _pickExportPath = pickExportPath ?? ShowExportFileDialog;
         _pickImportPath = pickImportPath ?? ShowImportFileDialog;
+        _numericDebounceTimer = new System.Windows.Forms.Timer { Interval = NumericDebounceMs };
+        _numericDebounceTimer.Tick += OnNumericDebounceTick;
         _currentDpi = Math.Max(96, DeviceDpi);
         SuspendLayout();
         BackColor = Theme.Bg;
@@ -229,8 +247,10 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
         AlertCelsius.AccessibleName = "Temperatura limite do alerta em graus Celsius";
         AlertSeconds = Theme.Number(5, 600);
         AlertSeconds.AccessibleName = "Duração do alerta em segundos";
-        AlertCelsius.ValueChanged += (_, _) => Change(s => s with { AlertCelsius = (double)AlertCelsius.Value });
-        AlertSeconds.ValueChanged += (_, _) => Change(s => s with { AlertSeconds = (int)AlertSeconds.Value });
+        AlertCelsius.ValueChanged += (_, _) => ScheduleNumericChange(PendingNumericEdit.AlertCelsius);
+        AlertSeconds.ValueChanged += (_, _) => ScheduleNumericChange(PendingNumericEdit.AlertSeconds);
+        AlertCelsius.Leave += (_, _) => FlushPendingNumericChanges();
+        AlertSeconds.Leave += (_, _) => FlushPendingNumericChanges();
         AddWrapRow(Theme.Caption("Avisar acima de"), AlertCelsius, Theme.Caption("°C por"), AlertSeconds, Theme.Caption("segundos seguidos"));
         AutoCool = AddCheck("No aviso, trocar sozinho para o modo Frio");
         AutoCool.CheckedChanged += (_, _) => Change(s => s with { AutoCool = AutoCool.Checked });
@@ -242,9 +262,13 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
         OnBattery.AccessibleName = "Modo na bateria";
         OnAc = ModeBox(true);
         OnAc.AccessibleName = "Modo na tomada";
+        OnFullscreen = ModeBox(true);
+        OnFullscreen.AccessibleName = "Modo em tela cheia";
         OnBattery.SelectedIndexChanged += (_, _) => ChangeRules(r => r with { OnBattery = ModeOf(OnBattery) });
         OnAc.SelectedIndexChanged += (_, _) => ChangeRules(r => r with { OnAc = ModeOf(OnAc) });
+        OnFullscreen.SelectedIndexChanged += (_, _) => ChangeRules(r => r with { OnFullscreen = ModeOf(OnFullscreen) });
         AddWrapRow(Theme.Caption("Na bateria:"), OnBattery, Theme.Caption("Na tomada:"), OnAc);
+        AddWrapRow(Theme.Caption("Em tela cheia:"), OnFullscreen);
         Programs = new ListBox { Width = ProgramsMaxWidth, Height = ProgramsLogicalHeight, HorizontalScrollbar = true, BackColor = Theme.Raised, ForeColor = Theme.Fg, BorderStyle = BorderStyle.FixedSingle, Margin = new Padding(12, 6, 3, 3), AccessibleName = "Regras por programa" };
         Theme.ApplyDarkExplorer(Programs);
         Programs.SelectedIndexChanged += (_, _) => SyncProgramButtons();
@@ -348,8 +372,10 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
         AutoBrightnessBattery.AccessibleName = "Brilho na bateria em porcentagem";
         AutoBrightnessAc = Theme.Number(DisplayService.MinBrightnessPercent, DisplayService.MaxBrightnessPercent);
         AutoBrightnessAc.AccessibleName = "Brilho na tomada em porcentagem";
-        AutoBrightnessBattery.ValueChanged += (_, _) => Change(s => s with { AutoBrightnessBattery = (int)AutoBrightnessBattery.Value });
-        AutoBrightnessAc.ValueChanged += (_, _) => Change(s => s with { AutoBrightnessAc = (int)AutoBrightnessAc.Value });
+        AutoBrightnessBattery.ValueChanged += (_, _) => ScheduleNumericChange(PendingNumericEdit.AutoBrightnessBattery);
+        AutoBrightnessAc.ValueChanged += (_, _) => ScheduleNumericChange(PendingNumericEdit.AutoBrightnessAc);
+        AutoBrightnessBattery.Leave += (_, _) => FlushPendingNumericChanges();
+        AutoBrightnessAc.Leave += (_, _) => FlushPendingNumericChanges();
         AddWrapRow(
             Theme.Caption("Na bateria:"), AutoBrightnessBattery, Theme.Caption("%"),
             Theme.Caption("Na tomada:"), AutoBrightnessAc, Theme.Caption("%"));
@@ -416,7 +442,11 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
         VisibleChanged += (_, _) =>
         {
             if (Visible) UpdateWrap();
-            else SetCaptureActive(false);
+            else
+            {
+                FlushPendingNumericChanges();
+                SetCaptureActive(false);
+            }
         };
 
         Controls.Add(_list);
@@ -459,6 +489,7 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
         ClampRowInputWidth(ProgramName, ProgramNameMaxWidth, viewportW, padH);
         ClampRowInputWidth(OnBattery, ModeBoxMaxWidth, viewportW, padH);
         ClampRowInputWidth(OnAc, ModeBoxMaxWidth, viewportW, padH);
+        ClampRowInputWidth(OnFullscreen, ModeBoxMaxWidth, viewportW, padH);
         ClampRowInputWidth(ProgramMode, ModeBoxMaxWidth, viewportW, padH);
         _list.ResumeLayout(true);
     }
@@ -481,7 +512,15 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing) SetCaptureActive(false);
+        if (disposing && !_disposed)
+        {
+            FlushPendingNumericChanges();
+            _disposed = true;
+            _numericDebounceTimer.Tick -= OnNumericDebounceTick;
+            _numericDebounceTimer.Stop();
+            _numericDebounceTimer.Dispose();
+            SetCaptureActive(false);
+        }
         base.Dispose(disposing);
         if (!disposing) return;
         _tip.Dispose();
@@ -507,13 +546,16 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
             AutoOn.Checked = rules.Enabled;
             AutoRefreshRate.Checked = s.AutoRefreshRate;
             AutoBrightness.Checked = s.AutoBrightness;
-            AutoBrightnessBattery.Value = Math.Clamp(s.AutoBrightnessBattery, AutoBrightnessBattery.Minimum, AutoBrightnessBattery.Maximum);
-            AutoBrightnessAc.Value = Math.Clamp(s.AutoBrightnessAc, AutoBrightnessAc.Minimum, AutoBrightnessAc.Maximum);
-            BrightnessStatus.Text = FormatBrightnessStatus(_brightnessInfo, s.AutoBrightnessBattery, s.AutoBrightnessAc, _brightnessProbed);
+            if ((_pendingNumericEdits & PendingNumericEdit.AutoBrightnessBattery) == 0)
+                AutoBrightnessBattery.Value = Math.Clamp(s.AutoBrightnessBattery, AutoBrightnessBattery.Minimum, AutoBrightnessBattery.Maximum);
+            if ((_pendingNumericEdits & PendingNumericEdit.AutoBrightnessAc) == 0)
+                AutoBrightnessAc.Value = Math.Clamp(s.AutoBrightnessAc, AutoBrightnessAc.Minimum, AutoBrightnessAc.Maximum);
+            UpdateBrightnessStatusPreview();
             AutoClamshell.Checked = s.AutoClamshell;
             var allModes = PowerService.AllModes(s.CustomProfiles);
             SyncModeBox(OnBattery, includeNone: true, allModes, rules.OnBattery);
             SyncModeBox(OnAc, includeNone: true, allModes, rules.OnAc);
+            SyncModeBox(OnFullscreen, includeNone: true, allModes, rules.OnFullscreen);
             SyncModeBox(ProgramMode, includeNone: true, allModes, ProgramMode.SelectedItem as string ?? "Frio");
             Programs.Items.Clear();
             foreach (var p in rules.Programs ?? []) Programs.Items.Add(FormatProgramRule(p));
@@ -521,8 +563,10 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
             Programs.Visible = hasPrograms;
             ProgramsEmptyState.Visible = !hasPrograms;
             UpdateProgramsHorizontalExtent();
-            AlertCelsius.Value = Math.Clamp((decimal)s.AlertCelsius, AlertCelsius.Minimum, AlertCelsius.Maximum);
-            AlertSeconds.Value = Math.Clamp(s.AlertSeconds, AlertSeconds.Minimum, AlertSeconds.Maximum);
+            if ((_pendingNumericEdits & PendingNumericEdit.AlertCelsius) == 0)
+                AlertCelsius.Value = Math.Clamp((decimal)s.AlertCelsius, AlertCelsius.Minimum, AlertCelsius.Maximum);
+            if ((_pendingNumericEdits & PendingNumericEdit.AlertSeconds) == 0)
+                AlertSeconds.Value = Math.Clamp(s.AlertSeconds, AlertSeconds.Minimum, AlertSeconds.Maximum);
             foreach (var binding in _hotkeyBindings)
             {
                 if (!binding.Input.Focused)
@@ -566,7 +610,7 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
     {
         _brightnessProbed = true;
         _brightnessInfo = info;
-        BrightnessStatus.Text = FormatBrightnessStatus(info, _shown.AutoBrightnessBattery, _shown.AutoBrightnessAc, probed: true);
+        UpdateBrightnessStatusPreview();
     }
 
     internal static string FormatBrightnessStatus(BrightnessInfo? info, int batteryPercent, int acPercent, bool probed = true) =>
@@ -737,6 +781,76 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
     private void Change(Func<Settings, Settings> edit)
     {
         if (!_syncing) _change(edit);
+    }
+
+    private void ScheduleNumericChange(PendingNumericEdit field)
+    {
+        if (_syncing || _disposed || IsDisposed) return;
+        _pendingNumericEdits |= field;
+        if ((field & (PendingNumericEdit.AutoBrightnessBattery | PendingNumericEdit.AutoBrightnessAc)) != 0)
+            UpdateBrightnessStatusPreview();
+        _numericDebounceTimer.Stop();
+        _numericDebounceTimer.Start();
+    }
+
+    private int EffectiveBrightnessBattery() =>
+        (_pendingNumericEdits & PendingNumericEdit.AutoBrightnessBattery) != 0
+            ? (int)AutoBrightnessBattery.Value
+            : _shown.AutoBrightnessBattery;
+
+    private int EffectiveBrightnessAc() =>
+        (_pendingNumericEdits & PendingNumericEdit.AutoBrightnessAc) != 0
+            ? (int)AutoBrightnessAc.Value
+            : _shown.AutoBrightnessAc;
+
+    private void UpdateBrightnessStatusPreview() =>
+        BrightnessStatus.Text = FormatBrightnessStatus(_brightnessInfo, EffectiveBrightnessBattery(), EffectiveBrightnessAc(), _brightnessProbed);
+
+    /// <summary>Aplica apenas os campos numéricos pendentes sobre o estado salvo mais recente.</summary>
+    internal static Settings ApplyNumericEdits(
+        Settings settings,
+        double? alertCelsius = null,
+        int? alertSeconds = null,
+        int? autoBrightnessBattery = null,
+        int? autoBrightnessAc = null) =>
+        settings with
+        {
+            AlertCelsius = alertCelsius ?? settings.AlertCelsius,
+            AlertSeconds = alertSeconds ?? settings.AlertSeconds,
+            AutoBrightnessBattery = autoBrightnessBattery ?? settings.AutoBrightnessBattery,
+            AutoBrightnessAc = autoBrightnessAc ?? settings.AutoBrightnessAc,
+        };
+
+    /// <summary>Confirma imediatamente todas as edições numéricas pendentes em uma única chamada ao callback de configurações.</summary>
+    internal void FlushPendingNumericChanges()
+    {
+        if (_disposed) return;
+        _numericDebounceTimer.Stop();
+        var dirty = _pendingNumericEdits;
+        if (dirty == PendingNumericEdit.None) return;
+        _pendingNumericEdits = PendingNumericEdit.None;
+
+        double? alertCelsius = (dirty & PendingNumericEdit.AlertCelsius) != 0 ? (double)AlertCelsius.Value : null;
+        int? alertSeconds = (dirty & PendingNumericEdit.AlertSeconds) != 0 ? (int)AlertSeconds.Value : null;
+        int? brightnessBattery = (dirty & PendingNumericEdit.AutoBrightnessBattery) != 0 ? (int)AutoBrightnessBattery.Value : null;
+        int? brightnessAc = (dirty & PendingNumericEdit.AutoBrightnessAc) != 0 ? (int)AutoBrightnessAc.Value : null;
+
+        _change(s => ApplyNumericEdits(s, alertCelsius, alertSeconds, brightnessBattery, brightnessAc));
+    }
+
+    /// <summary>Descarta edições numéricas pendentes e interrompe o timer de debounce (ex.: antes de importar configurações).</summary>
+    internal void CancelPendingNumericChanges()
+    {
+        _pendingNumericEdits = PendingNumericEdit.None;
+        if (!_disposed) _numericDebounceTimer.Stop();
+    }
+
+    internal void FlushNumericDebounceForTest() => OnNumericDebounceTick(this, EventArgs.Empty);
+
+    private void OnNumericDebounceTick(object? sender, EventArgs e)
+    {
+        if (_disposed || IsDisposed || Disposing) return;
+        FlushPendingNumericChanges();
     }
 
     private void OnPillMetricCheckedChanged(CheckBox changed)
@@ -1217,6 +1331,7 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
     internal void ExportSettingsClick()
     {
         if (_exportSettings is null) return;
+        FlushPendingNumericChanges();
         string? path = _pickExportPath();
         if (string.IsNullOrWhiteSpace(path)) return;
 
@@ -1230,6 +1345,7 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
         string? path = _pickImportPath();
         if (string.IsNullOrWhiteSpace(path)) return;
 
+        CancelPendingNumericChanges();
         var result = _importSettings(path);
         SetBackupStatus(result.Message, isError: !result.Success, isWarning: result.IsWarning);
 

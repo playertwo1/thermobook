@@ -49,8 +49,10 @@ public class DefenderStatusTests
 
         await tela.LoadInitialDataAsync();
 
-        Assert.Equal("Defender: não foi possível verificar o status.", tela.DefenderLabel.Text);
+        Assert.StartsWith("Defender: não foi possível verificar o status (", tela.DefenderLabel.Text);
+        Assert.Contains(ToolsPage.FormatLoadErrorReason(erro), tela.DefenderLabel.Text);
         Assert.DoesNotContain(erro.Message, tela.DefenderLabel.Text);
+        Assert.Contains(erro.Message, tela.GetToolTip(tela.DefenderLabel));
         Assert.Equal(Theme.TempHot, tela.DefenderLabel.ForeColor);
         Assert.True(tela.RetryDefenderButton.Visible);
         Assert.True(tela.RetryDefenderButton.Enabled);
@@ -62,6 +64,7 @@ public class DefenderStatusTests
 
         Assert.Contains("Defender ativo, proteção em tempo real ligada.", tela.DefenderLabel.Text);
         Assert.Contains("Assinaturas de ", tela.DefenderLabel.Text);
+        Assert.Equal("", tela.GetToolTip(tela.DefenderLabel));
         Assert.Equal(Theme.Muted, tela.DefenderLabel.ForeColor);
         Assert.False(tela.RetryDefenderButton.Visible);
         Assert.DoesNotContain(tela.RetryDefenderButton, tela.BottomBar.Controls.Cast<Control>());
