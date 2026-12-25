@@ -16,7 +16,8 @@ internal readonly record struct BrightnessChangeResult(
     bool Changed,
     int AppliedPercent,
     bool Supported = true,
-    string? Error = null);
+    string? Error = null,
+    BrightnessInfo? Info = null);
 
 /// <summary>Informações de taxa de atualização suportadas no monitor principal para a resolução atual.</summary>
 internal readonly record struct RefreshRateInfo(
@@ -429,11 +430,11 @@ internal static partial class DisplayService
     {
         int clamped = ClampBrightness(targetPercent);
         if (queryBrightness() is not { IsSupported: true } brightness)
-            return new BrightnessChangeResult(Succeeded: false, Changed: false, AppliedPercent: 0, Supported: false);
+            return new BrightnessChangeResult(Succeeded: false, Changed: false, AppliedPercent: 0, Supported: false, Info: null);
 
         int resolved = ResolveSupportedLevel(clamped, brightness.SupportedLevels);
         if (brightness.CurrentPercent == resolved)
-            return new BrightnessChangeResult(Succeeded: true, Changed: false, AppliedPercent: resolved, Supported: true);
+            return new BrightnessChangeResult(Succeeded: true, Changed: false, AppliedPercent: resolved, Supported: true, Info: brightness);
 
         if (!setWmiBrightness((byte)resolved))
             return new BrightnessChangeResult(
@@ -441,9 +442,15 @@ internal static partial class DisplayService
                 Changed: false,
                 AppliedPercent: brightness.CurrentPercent,
                 Supported: true,
-                Error: "Não consegui ajustar o brilho do painel interno via WMI.");
+                Error: "Não consegui ajustar o brilho do painel interno via WMI.",
+                Info: brightness);
 
-        return new BrightnessChangeResult(Succeeded: true, Changed: true, AppliedPercent: resolved, Supported: true);
+        return new BrightnessChangeResult(
+            Succeeded: true,
+            Changed: true,
+            AppliedPercent: resolved,
+            Supported: true,
+            Info: brightness with { CurrentPercent = resolved });
     }
 
     private static bool InvokeWmiSetBrightness(byte level)

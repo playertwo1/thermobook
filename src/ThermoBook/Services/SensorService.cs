@@ -139,15 +139,24 @@ internal sealed partial class SensorService : IDisposable
     }
 
     /// <summary>Calcula o perfil de coleta a partir dos consumidores de telemetria atualmente ativos.</summary>
-    internal static SensorDemand ComputeDemand(bool monitorVisible, bool pillVisible, bool flyoutActive)
+    internal static SensorDemand ComputeDemand(
+        bool monitorVisible,
+        bool pillVisible,
+        bool flyoutActive,
+        bool pillShowsDisk = true,
+        bool pillShowsBattery = false)
     {
         var demand = SensorDemand.None;
         if (monitorVisible || pillVisible || flyoutActive)
-            demand |= SensorDemand.ActiveCadence | SensorDemand.Disk;
+            demand |= SensorDemand.ActiveCadence;
+        if (monitorVisible || flyoutActive || (pillVisible && pillShowsDisk))
+            demand |= SensorDemand.Disk;
         if (monitorVisible)
             demand |= SensorDemand.GpuMemory | SensorDemand.NvidiaTemp | SensorDemand.Battery;
         if (flyoutActive)
             demand |= SensorDemand.NvidiaTemp | SensorDemand.Battery;
+        if (pillVisible && pillShowsBattery)
+            demand |= SensorDemand.Battery;
         return demand;
     }
 
