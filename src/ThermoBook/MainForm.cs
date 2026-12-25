@@ -159,7 +159,6 @@ internal sealed class MainForm : Form
     internal string TempDetailText => _temp.DetailText;
     internal string TempStatsText => _temp.StatsText;
     internal string CpuValueText => _cpu.ValueText;
-    internal string CpuStatsText => _cpu.StatsText;
     internal string RamValueText => _ram.ValueText;
     internal string RamDetailText => _ram.DetailText;
     internal string DiskValueText => _disk.ValueText;
@@ -186,7 +185,6 @@ internal sealed class MainForm : Form
     internal bool ResumeAutoVisible => _resumeAutoButton.Visible;
     internal bool BackgroundBadgeVisible => _backgroundBadge.Visible;
     internal string BackgroundBadgeText => _backgroundBadge.Text;
-    internal Label BackgroundBadge => _backgroundBadge;
     internal bool ClamshellBadgeVisible => _clamshellBadge.Visible;
     internal string ClamshellBadgeText => _clamshellBadge.Text;
     internal Label ClamshellBadge => _clamshellBadge;
@@ -208,7 +206,6 @@ internal sealed class MainForm : Form
     internal IReadOnlyList<CustomProfileRow> CustomProfileRows => _customRows;
     internal TableLayoutPanel CustomProfilesTable => _customTable;
     private int EffectiveDpi => Math.Max(96, _scaledDpi ?? DeviceDpi);
-    internal int TempDayDecimationCount => _temp.DayDecimationCount;
     internal int TotalGraphSummaryFormats => _temp.SummaryFormatCount + _cpu.SummaryFormatCount +
         _gpu.SummaryFormatCount + _ram.SummaryFormatCount + _disk.SummaryFormatCount + _bat.SummaryFormatCount;
     internal int TotalGraphInvalidations => _temp.GraphInvalidationCount + _cpu.GraphInvalidationCount +
@@ -2274,7 +2271,6 @@ internal sealed class MainForm : Form
         public string StatsText => _statsLabel.Text;
         public int GraphInvalidationCount => _graph.InvalidationCount;
         public int SummaryFormatCount { get; private set; }
-        public int DayDecimationCount { get; private set; }
         public Control GraphControl => _graph;
         public bool LiveBadgeVisible => _liveBadge.Visible;
         public string LiveBadgeText => _liveBadge.Text;
@@ -2645,7 +2641,6 @@ internal sealed class MainForm : Form
                 _cachedDayXLabels = BuildDayXAxisLabels(from, _dayNow, plot.Width);
                 _cachedDayVersion = _dayDataVersion;
                 _cachedDayPlotRect = plot;
-                DayDecimationCount++;
             }
 
             var state = g.Save();

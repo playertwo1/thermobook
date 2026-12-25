@@ -240,8 +240,6 @@ internal sealed class PillFlyout : IDisposable
     private bool _wasActive;
     private bool _disposed;
 
-    internal int RefreshCount { get; private set; }
-
     /// <summary>Disparado quando o flyout entra/sai de aquecimento por hover ou abre/fecha.</summary>
     internal event Action? ActivityChanged;
 
@@ -394,7 +392,6 @@ internal sealed class PillFlyout : IDisposable
         _renderedAutoReason = autoReason;
         _renderedClamshell = clamshell;
         _renderedBackgroundCountdown = backgroundCountdown;
-        RefreshCount++;
 
         float scale = _pill.DeviceDpi / 96f;
         var area = Screen.FromControl(_pill).WorkingArea;
