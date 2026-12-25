@@ -1069,7 +1069,7 @@ public class SettingsPageTests
         pagina.PerformLayout();
         pagina.ListPanel.PerformLayout();
 
-        Assert.Equal(10, pagina.WrapRows.Count); // 5 linhas de opções (alerta, tomada/bateria, brilho, programa, manter acordado) + 3 linhas de captura de atalhos + 1 linha de botões de atualização + 1 linha de backup/restauração
+        Assert.Equal(12, pagina.WrapRows.Count); // 7 linhas de opções (indicadores da pílula, alerta, tomada/bateria, tela cheia, programa, manter acordado, brilho) + 3 linhas de captura de atalhos + 1 linha de botões de atualização + 1 linha de backup/restauração
         Assert.Equal(11, pagina.WrapChecks.Count);
         int viewportW = pagina.ListPanel.ClientSize.Width;
         foreach (var row in pagina.WrapRows)
@@ -1142,6 +1142,7 @@ public class SettingsPageTests
             paginaEstreita.ProgramName,
             paginaEstreita.OnBattery,
             paginaEstreita.OnAc,
+            paginaEstreita.OnFullscreen,
             paginaEstreita.ProgramMode,
         })
         {

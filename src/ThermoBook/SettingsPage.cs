@@ -64,11 +64,12 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
     internal const int ModeBoxMaxWidth = 130;
 
     internal readonly CheckBox Pill, ModeOsd, Startup, AutoCool, AutoOn, AutoRefreshRate, AutoBrightness, AutoClamshell, History, CheckUpdates, UpdateBeta;
+    internal readonly Dictionary<PillMetric, CheckBox> PillMetricChecks = [];
     internal readonly CheckBox ProgramKeepAwake, ProgramKeepScreenOn;
     internal readonly Label UpdateStatus, RefreshRateStatus, BrightnessStatus, ClamshellStatus, BackupStatus;
     internal readonly UpdateProgressBar UpdateProgress;
     internal readonly Button CheckNow, UpdateNow, ExportSettings, ImportSettings;
-    internal readonly ComboBox OnBattery, OnAc, ProgramName, ProgramMode;
+    internal readonly ComboBox OnBattery, OnAc, OnFullscreen, ProgramName, ProgramMode;
     internal readonly ListBox Programs;
     internal readonly Label ProgramsEmptyState, ProgramStatus;
     internal readonly Button ProgramAdd, ProgramEdit, ProgramRemove, ProgramMoveUp, ProgramMoveDown;
@@ -154,6 +155,22 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
         Pill = AddCheck("Mostrar a pílula flutuante");
         Pill.CheckedChanged += (_, _) => Change(s => s with { ShowPill = Pill.Checked });
         AddNote("Some sozinha quando um app está em tela cheia. Arraste para mudar de borda.");
+        var pillMetricsCaption = new Label { Text = "Indicadores exibidos na pílula:", AutoSize = true, ForeColor = Theme.Fg, Margin = new Padding(12, 4, 3, 2) };
+        _wrapLabels.Add(pillMetricsCaption);
+        _list.Controls.Add(pillMetricsCaption);
+        var pillMetricControls = new Control[PillMetrics.All.Length];
+        for (int i = 0; i < PillMetrics.All.Length; i++)
+        {
+            var metric = PillMetrics.All[i];
+            var check = Theme.Check(PillMetrics.DisplayName(metric), PillMetrics.Contains(PillMetrics.Default, metric));
+            check.Margin = new Padding(4, 2, 8, 2);
+            check.AccessibleName = $"Mostrar {PillMetrics.AccessibleLabel(metric).ToLowerInvariant()} na pílula";
+            check.CheckedChanged += (_, _) => OnPillMetricCheckedChanged(check);
+            PillMetricChecks[metric] = check;
+            pillMetricControls[i] = check;
+        }
+        AddWrapRow(pillMetricControls);
+        AddNote("Pelo menos um indicador permanece visível. A ordem na pílula é fixa.");
         ModeOsd = AddCheck("Mostrar aviso na tela ao trocar de modo");
         ModeOsd.CheckedChanged += (_, _) => Change(s => s with { ShowModeOsd = ModeOsd.Checked });
         AddNote("Exibe brevemente o aviso na tela ao alternar de modo por atalho, no modo automático ou ao ativar/desativar o modo tampa fechada automático.");
@@ -245,9 +262,13 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
         OnBattery.AccessibleName = "Modo na bateria";
         OnAc = ModeBox(true);
         OnAc.AccessibleName = "Modo na tomada";
+        OnFullscreen = ModeBox(true);
+        OnFullscreen.AccessibleName = "Modo em tela cheia";
         OnBattery.SelectedIndexChanged += (_, _) => ChangeRules(r => r with { OnBattery = ModeOf(OnBattery) });
         OnAc.SelectedIndexChanged += (_, _) => ChangeRules(r => r with { OnAc = ModeOf(OnAc) });
+        OnFullscreen.SelectedIndexChanged += (_, _) => ChangeRules(r => r with { OnFullscreen = ModeOf(OnFullscreen) });
         AddWrapRow(Theme.Caption("Na bateria:"), OnBattery, Theme.Caption("Na tomada:"), OnAc);
+        AddWrapRow(Theme.Caption("Em tela cheia:"), OnFullscreen);
         Programs = new ListBox { Width = ProgramsMaxWidth, Height = ProgramsLogicalHeight, HorizontalScrollbar = true, BackColor = Theme.Raised, ForeColor = Theme.Fg, BorderStyle = BorderStyle.FixedSingle, Margin = new Padding(12, 6, 3, 3), AccessibleName = "Regras por programa" };
         Theme.ApplyDarkExplorer(Programs);
         Programs.SelectedIndexChanged += (_, _) => SyncProgramButtons();
@@ -468,6 +489,7 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
         ClampRowInputWidth(ProgramName, ProgramNameMaxWidth, viewportW, padH);
         ClampRowInputWidth(OnBattery, ModeBoxMaxWidth, viewportW, padH);
         ClampRowInputWidth(OnAc, ModeBoxMaxWidth, viewportW, padH);
+        ClampRowInputWidth(OnFullscreen, ModeBoxMaxWidth, viewportW, padH);
         ClampRowInputWidth(ProgramMode, ModeBoxMaxWidth, viewportW, padH);
         _list.ResumeLayout(true);
     }
@@ -513,6 +535,7 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
         {
             _shown = s;
             Pill.Checked = s.ShowPill;
+            SyncPillMetricChecks(s.PillMetrics);
             ModeOsd.Checked = s.ShowModeOsd;
             AutoCool.Checked = s.AutoCool;
             History.Checked = s.History;
@@ -532,6 +555,7 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
             var allModes = PowerService.AllModes(s.CustomProfiles);
             SyncModeBox(OnBattery, includeNone: true, allModes, rules.OnBattery);
             SyncModeBox(OnAc, includeNone: true, allModes, rules.OnAc);
+            SyncModeBox(OnFullscreen, includeNone: true, allModes, rules.OnFullscreen);
             SyncModeBox(ProgramMode, includeNone: true, allModes, ProgramMode.SelectedItem as string ?? "Frio");
             Programs.Items.Clear();
             foreach (var p in rules.Programs ?? []) Programs.Items.Add(FormatProgramRule(p));
@@ -827,6 +851,48 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
     {
         if (_disposed || IsDisposed || Disposing) return;
         FlushPendingNumericChanges();
+    }
+
+    private void OnPillMetricCheckedChanged(CheckBox changed)
+    {
+        if (_syncing) return;
+        var selected = new List<PillMetric>(PillMetrics.All.Length);
+        foreach (var metric in PillMetrics.All)
+        {
+            if (PillMetricChecks[metric].Checked)
+                selected.Add(metric);
+        }
+        if (selected.Count == 0)
+        {
+            _syncing = true;
+            try { changed.Checked = true; }
+            finally { _syncing = false; }
+            SyncPillMetricEnabledStates();
+            return;
+        }
+        SyncPillMetricEnabledStates();
+        Change(s => s with { PillMetrics = PillMetrics.ToIds(selected) });
+    }
+
+    private void SyncPillMetricChecks(IEnumerable<string>? ids)
+    {
+        var active = PillMetrics.Resolve(ids);
+        foreach (var metric in PillMetrics.All)
+        {
+            var check = PillMetricChecks[metric];
+            bool isChecked = PillMetrics.Contains(active, metric);
+            check.Checked = isChecked;
+            check.Enabled = !(isChecked && active.Length == 1);
+        }
+    }
+
+    private void SyncPillMetricEnabledStates()
+    {
+        int checkedCount = 0;
+        foreach (var check in PillMetricChecks.Values)
+            if (check.Checked) checkedCount++;
+        foreach (var check in PillMetricChecks.Values)
+            check.Enabled = !(check.Checked && checkedCount <= 1);
     }
 
     private void ChangeRules(Func<AutoRules, AutoRules> edit) => Change(s => s with { Auto = edit(s.Auto ?? AutoRules.Default) });
