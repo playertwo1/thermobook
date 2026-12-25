@@ -54,7 +54,7 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
     internal readonly Label UpdateStatus, RefreshRateStatus, BrightnessStatus, ClamshellStatus, BackupStatus;
     internal readonly UpdateProgressBar UpdateProgress;
     internal readonly Button CheckNow, UpdateNow, ExportSettings, ImportSettings;
-    internal readonly ComboBox OnBattery, OnAc, ProgramName, ProgramMode;
+    internal readonly ComboBox OnBattery, OnAc, OnFullscreen, ProgramName, ProgramMode;
     internal readonly ListBox Programs;
     internal readonly Label ProgramsEmptyState, ProgramStatus;
     internal readonly Button ProgramAdd, ProgramEdit, ProgramRemove, ProgramMoveUp, ProgramMoveDown;
@@ -225,9 +225,13 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
         OnBattery.AccessibleName = "Modo na bateria";
         OnAc = ModeBox(true);
         OnAc.AccessibleName = "Modo na tomada";
+        OnFullscreen = ModeBox(true);
+        OnFullscreen.AccessibleName = "Modo em tela cheia";
         OnBattery.SelectedIndexChanged += (_, _) => ChangeRules(r => r with { OnBattery = ModeOf(OnBattery) });
         OnAc.SelectedIndexChanged += (_, _) => ChangeRules(r => r with { OnAc = ModeOf(OnAc) });
+        OnFullscreen.SelectedIndexChanged += (_, _) => ChangeRules(r => r with { OnFullscreen = ModeOf(OnFullscreen) });
         AddWrapRow(Theme.Caption("Na bateria:"), OnBattery, Theme.Caption("Na tomada:"), OnAc);
+        AddWrapRow(Theme.Caption("Em tela cheia:"), OnFullscreen);
         Programs = new ListBox { Width = ProgramsMaxWidth, Height = ProgramsLogicalHeight, HorizontalScrollbar = true, BackColor = Theme.Raised, ForeColor = Theme.Fg, BorderStyle = BorderStyle.FixedSingle, Margin = new Padding(12, 6, 3, 3), AccessibleName = "Regras por programa" };
         Theme.ApplyDarkExplorer(Programs);
         Programs.SelectedIndexChanged += (_, _) => SyncProgramButtons();
@@ -442,6 +446,7 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
         ClampRowInputWidth(ProgramName, ProgramNameMaxWidth, viewportW, padH);
         ClampRowInputWidth(OnBattery, ModeBoxMaxWidth, viewportW, padH);
         ClampRowInputWidth(OnAc, ModeBoxMaxWidth, viewportW, padH);
+        ClampRowInputWidth(OnFullscreen, ModeBoxMaxWidth, viewportW, padH);
         ClampRowInputWidth(ProgramMode, ModeBoxMaxWidth, viewportW, padH);
         _list.ResumeLayout(true);
     }
@@ -496,6 +501,7 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
             var allModes = PowerService.AllModes(s.CustomProfiles);
             SyncModeBox(OnBattery, includeNone: true, allModes, rules.OnBattery);
             SyncModeBox(OnAc, includeNone: true, allModes, rules.OnAc);
+            SyncModeBox(OnFullscreen, includeNone: true, allModes, rules.OnFullscreen);
             SyncModeBox(ProgramMode, includeNone: true, allModes, ProgramMode.SelectedItem as string ?? "Frio");
             Programs.Items.Clear();
             foreach (var p in rules.Programs ?? []) Programs.Items.Add(FormatProgramRule(p));
