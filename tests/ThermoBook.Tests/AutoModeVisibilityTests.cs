@@ -50,6 +50,51 @@ public sealed class AutoModeVisibilityTests
     }
 
     [Fact]
+    public void AutoMode_ResolveEffectiveState_trata_estados_explicitos_e_fallback_legado()
+    {
+        Assert.Equal(AutoModeState.Disabled, AutoMode.ResolveEffectiveState(AutoModeState.Disabled, auto: false));
+        Assert.Equal(AutoModeState.Active, AutoMode.ResolveEffectiveState(AutoModeState.Disabled, auto: true));
+        Assert.Equal(AutoModeState.Active, AutoMode.ResolveEffectiveState(AutoModeState.Active, auto: false));
+        Assert.Equal(AutoModeState.Active, AutoMode.ResolveEffectiveState(AutoModeState.Active, auto: true));
+        Assert.Equal(AutoModeState.Overridden, AutoMode.ResolveEffectiveState(AutoModeState.Overridden, auto: false));
+        Assert.Equal(AutoModeState.Overridden, AutoMode.ResolveEffectiveState(AutoModeState.Overridden, auto: true));
+    }
+
+    [Fact]
+    public void AutoMode_FormatSuffix_formata_desativado_legado_ativo_e_substituido_com_separador_e_rotulo()
+    {
+        // Desativado
+        Assert.Equal("", AutoMode.FormatSuffix(AutoModeState.Disabled, auto: false, autoReason: null, " · ", "Auto (pausado)"));
+        Assert.Equal("", AutoMode.FormatSuffix(AutoModeState.Disabled, auto: false, autoReason: "na tomada", " · ", "Auto (pausado)"));
+
+        // Fallback legado (auto: true com AutoState.Disabled)
+        Assert.Equal(" · automático", AutoMode.FormatSuffix(AutoModeState.Disabled, auto: true, autoReason: null, " · ", "Auto (pausado)"));
+        Assert.Equal(", automático", AutoMode.FormatSuffix(AutoModeState.Disabled, auto: true, autoReason: "   ", ", ", "automático substituído"));
+        Assert.Equal(" · automático (ffmpeg)", AutoMode.FormatSuffix(AutoModeState.Disabled, auto: true, autoReason: "ffmpeg", " · ", "automático substituído"));
+
+        // Ativo sem motivo e com motivo
+        Assert.Equal(" · automático", AutoMode.FormatSuffix(AutoModeState.Active, auto: true, autoReason: null, " · ", "Auto (pausado)"));
+        Assert.Equal(", automático", AutoMode.FormatSuffix(AutoModeState.Active, auto: false, autoReason: " ", ", ", "automático substituído"));
+        Assert.Equal(" · automático (proteção térmica)", AutoMode.FormatSuffix(AutoModeState.Active, auto: true, autoReason: "proteção térmica", " · ", "Auto (pausado)"));
+        Assert.Equal(", automático (na bateria)", AutoMode.FormatSuffix(AutoModeState.Active, auto: true, autoReason: "na bateria", ", ", "automático substituído"));
+
+        // Substituído com separadores e rótulos personalizados
+        Assert.Equal(" · Auto (pausado)", AutoMode.FormatSuffix(AutoModeState.Overridden, auto: false, autoReason: "na bateria", " · ", "Auto (pausado)"));
+        Assert.Equal(", automático substituído", AutoMode.FormatSuffix(AutoModeState.Overridden, auto: false, autoReason: "na tomada", ", ", "automático substituído"));
+        Assert.Equal(" · automático substituído", AutoMode.FormatSuffix(AutoModeState.Overridden, auto: true, autoReason: null, " · ", "automático substituído"));
+    }
+
+    [Fact]
+    public void FormatProfileLabel_preserva_fallback_legado_quando_AutoState_eh_Disabled()
+    {
+        var frio = PowerService.ModeByName("Frio")!;
+        var legacyTrayState = new ModeState(frio, frio.Turbo, frio.CpuMax, Background: false, Auto: true);
+        Assert.Equal("Frio · automático", TrayApp.FormatProfileLabel(legacyTrayState));
+        var disabledTrayState = new ModeState(frio, frio.Turbo, frio.CpuMax, Background: false, Auto: false);
+        Assert.Equal("Frio", TrayApp.FormatProfileLabel(disabledTrayState));
+    }
+
+    [Fact]
     public void FormatProfileLabel_FlyoutText_e_QuickPanelCaption_exibem_motivo_e_estado_pausado()
     {
         var frio = PowerService.ModeByName("Frio")!;

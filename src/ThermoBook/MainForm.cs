@@ -1572,9 +1572,7 @@ internal sealed class MainForm : Form
         _current.ForeColor = Fg;
         _current.Text = $"Ativo agora: turbo {PowerService.TurboNames.GetValueOrDefault(turbo, turbo.ToString(System.Globalization.CultureInfo.InvariantCulture))}, limite {limit}%"
             + $" ({current?.Name ?? "Personalizado"})";
-        var effectiveAutoState = autoState != AutoModeState.Disabled
-            ? autoState
-            : (auto ? AutoModeState.Active : AutoModeState.Disabled);
+        var effectiveAutoState = AutoMode.ResolveEffectiveState(autoState, auto);
         ApplyAutoModeBadge(effectiveAutoState, autoReason, autoWantedMode);
         _clamshellBadge.Visible = clamshell;
 
