@@ -419,14 +419,7 @@ internal sealed class QuickPanel : FloatingForm
     internal static string FormatModeCaption(PowerMode? current, bool auto, string? cycleModeShortcut,
         AutoModeState autoState = AutoModeState.Disabled, string? autoReason = null)
     {
-        AutoModeState effectiveAuto = autoState != AutoModeState.Disabled ? autoState : (auto ? AutoModeState.Active : AutoModeState.Disabled);
-        string autoSuffix = effectiveAuto switch
-        {
-            AutoModeState.Active when !string.IsNullOrWhiteSpace(autoReason) => $" · automático ({autoReason})",
-            AutoModeState.Active => " · automático",
-            AutoModeState.Overridden => " · Auto (pausado)",
-            _ => "",
-        };
+        string autoSuffix = AutoMode.FormatSuffix(autoState, auto, autoReason, " · ", "Auto (pausado)");
         string baseCaption = current is null
             ? $"Modo de energia · Personalizado{autoSuffix}"
             : $"Modo de energia{autoSuffix}";
@@ -514,7 +507,7 @@ internal sealed class QuickPanel : FloatingForm
     {
         _currentMode = current;
         _auto = auto;
-        _autoState = autoState != AutoModeState.Disabled ? autoState : (auto ? AutoModeState.Active : AutoModeState.Disabled);
+        _autoState = AutoMode.ResolveEffectiveState(autoState, auto);
         _autoReason = autoReason;
         _modeCaption.Text = FormatModeCaption(current, auto, _cycleModeShortcut, _autoState, _autoReason);
         bool showResume = _autoState == AutoModeState.Overridden;

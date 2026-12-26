@@ -209,7 +209,7 @@ internal sealed class PillForm : FloatingForm
         AutoModeState autoState = AutoModeState.Disabled, string? autoReason = null)
     {
         Auto = auto; // só texto (flyout e leitor de tela): não muda o desenho
-        AutoState = autoState != AutoModeState.Disabled ? autoState : (auto ? AutoModeState.Active : AutoModeState.Disabled);
+        AutoState = AutoMode.ResolveEffectiveState(autoState, auto);
         AutoReason = autoReason;
         _backgroundUntilUtc = background ? backgroundUntilUtc : null;
         if (_mode == mode && _background == background && _clamshell == clamshell) return;
@@ -364,14 +364,7 @@ internal sealed class PillForm : FloatingForm
                 : ", segundo plano ligado";
         }
         string clamshellSuffix = clamshell ? ", modo tampa fechada automático ativo" : "";
-        AutoModeState effectiveAuto = autoState != AutoModeState.Disabled ? autoState : (auto ? AutoModeState.Active : AutoModeState.Disabled);
-        string autoSuffix = effectiveAuto switch
-        {
-            AutoModeState.Active when !string.IsNullOrWhiteSpace(autoReason) => $", automático ({autoReason})",
-            AutoModeState.Active => ", automático",
-            AutoModeState.Overridden => ", automático substituído",
-            _ => "",
-        };
+        string autoSuffix = AutoMode.FormatSuffix(autoState, auto, autoReason, ", ", "automático substituído");
         return metric switch
         {
             PillMetric.Temp => $"Temperatura: {(v is { } t ? $"{t} graus" : "indisponível")}",

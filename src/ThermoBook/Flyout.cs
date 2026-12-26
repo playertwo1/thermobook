@@ -50,14 +50,7 @@ internal static class FlyoutText
         l.Add(new($"Disco: {Pct(s.DiskActive)}"));
         if (s.Battery is { HasBattery: true } bat)
             l.Add(new(BatteryFormatter.FormatFlyoutLine(bat)));
-        AutoModeState effectiveAuto = autoState != AutoModeState.Disabled ? autoState : (auto ? AutoModeState.Active : AutoModeState.Disabled);
-        string autoSuffix = effectiveAuto switch
-        {
-            AutoModeState.Active when !string.IsNullOrWhiteSpace(autoReason) => $" · automático ({autoReason})",
-            AutoModeState.Active => " · automático",
-            AutoModeState.Overridden => " · Auto (pausado)",
-            _ => "",
-        };
+        string autoSuffix = AutoMode.FormatSuffix(autoState, auto, autoReason, " · ", "Auto (pausado)");
         l.Add(new($"Modo: {mode?.Name ?? "Personalizado"}{autoSuffix}"));
         string bgText = !background ? "desligado"
             : backgroundUntilUtc is { } until
