@@ -99,7 +99,7 @@ internal sealed class TrayApp : ApplicationContext
     private TempAlert _alert;
     private readonly MainForm _panel;
     private readonly SettingsPage _settingsPage;
-    private readonly ToolStripMenuItem _pillItem, _pillMetricsMenu, _startupItem, _autoCoolItem, _autoModeItem, _autoRefreshRateItem, _autoBrightnessItem, _autoClamshellItem, _displayOffItem, _quickPanelItem;
+    private readonly ToolStripMenuItem _pillItem, _pillLockItem, _pillClickThroughItem, _pillMetricsMenu, _startupItem, _autoCoolItem, _autoModeItem, _autoRefreshRateItem, _autoBrightnessItem, _autoClamshellItem, _displayOffItem, _quickPanelItem;
     private readonly Dictionary<PillMetric, ToolStripMenuItem> _pillMetricItems = [];
     private readonly ToolStripMenuItem _customProfilesMenu, _resumeAutoModeItem, _automationMenu, _preferencesMenu;
     private readonly RegisteredWaitHandle _openPanelWait;
@@ -308,6 +308,18 @@ internal sealed class TrayApp : ApplicationContext
         _quickPanelItem = new ToolStripMenuItem("Painel rápido", null, (_, _) => ToggleQuickPanel()) { ToolTipText = QuickPanelMenuTip };
         _pillItem = new ToolStripMenuItem("Mostrar pílula") { CheckOnClick = true };
         _pillItem.Click += (_, _) => ChangeSettings(s => s with { ShowPill = _pillItem.Checked });
+        _pillLockItem = new ToolStripMenuItem("Travar posição da pílula")
+        {
+            CheckOnClick = true,
+            ToolTipText = "Impede arrastar a pílula acidentalmente; cliques continuam abrindo o painel rápido.",
+        };
+        _pillLockItem.Click += (_, _) => ChangeSettings(s => s with { PillLockPosition = _pillLockItem.Checked });
+        _pillClickThroughItem = new ToolStripMenuItem("Ignorar cliques na pílula")
+        {
+            CheckOnClick = true,
+            ToolTipText = "Cliques do mouse atravessam a pílula. Desmarque aqui no menu da bandeja para voltar ao normal.",
+        };
+        _pillClickThroughItem.Click += (_, _) => ChangeSettings(s => s with { PillClickThrough = _pillClickThroughItem.Checked });
         _pillMetricsMenu = new ToolStripMenuItem("Indicadores da pílula")
         {
             ToolTipText = "Escolhe quais indicadores aparecem na pílula flutuante.",
@@ -323,7 +335,7 @@ internal sealed class TrayApp : ApplicationContext
             ToolTipText = "Painel rápido, pílula flutuante, ferramentas e inicialização.",
         };
         StyleSubMenu(_preferencesMenu);
-        _preferencesMenu.DropDownItems.AddRange([_quickPanelItem, _pillItem, _pillMetricsMenu, toolsItem, _startupItem]);
+        _preferencesMenu.DropDownItems.AddRange([_quickPanelItem, _pillItem, _pillLockItem, _pillClickThroughItem, _pillMetricsMenu, toolsItem, _startupItem]);
         if (openFan is not null)
             _preferencesMenu.DropDownItems.Add(new ToolStripMenuItem("Ventoinha (Configurações Samsung)...", null, (_, _) => openFan()));
         _menu.Items.Add(_preferencesMenu);
@@ -351,6 +363,8 @@ internal sealed class TrayApp : ApplicationContext
         _quick.VisibleChanged += OnQuickVisibilityChanged;
         _pill.Clicked += ToggleQuickPanel;
         _pill.SetMetrics(PillMetrics.Resolve(_settings.PillMetrics));
+        _pill.LockPosition = _settings.PillLockPosition;
+        _pill.ClickThrough = _settings.PillClickThrough;
         _pill.Restore(_settings.PillMonitor, _settings.PillPositions);
         _pill.PlacementChanged += (key, pos) =>
             TrySaveSettings(_settings with { PillMonitor = key, PillPositions = new(_settings.PillPositions ?? []) { [key] = pos } });
@@ -1145,6 +1159,10 @@ internal sealed class TrayApp : ApplicationContext
                 if (!committed.ShowModeOsd)
                     _modeToast.HideToast();
                 _pill.SetMetrics(PillMetrics.Resolve(committed.PillMetrics));
+                _pill.LockPosition = committed.PillLockPosition;
+                _pill.ClickThrough = committed.PillClickThrough;
+                if (committed.PillClickThrough)
+                    _flyout.Hide();
                 SyncBackgroundTimers();
                 UpdatePillVisibility();
                 SyncSensorPolling();
@@ -1415,6 +1433,8 @@ internal sealed class TrayApp : ApplicationContext
     {
         bool startup = _startup.IsEnabled;
         _pillItem.Checked = _settings.ShowPill;
+        _pillLockItem.Checked = _settings.PillLockPosition;
+        _pillClickThroughItem.Checked = _settings.PillClickThrough;
         SyncPillMetricsMenuCore(_pillMetricItems, _settings.PillMetrics);
         _startupItem.Checked = startup;
         _autoCoolItem.Checked = _settings.AutoCool;
@@ -1991,8 +2011,10 @@ internal sealed class TrayApp : ApplicationContext
             // Unknown (desktop sem bateria) conta como tomada.
             bool onAc = SystemInformation.PowerStatus.PowerLineStatus != PowerLineStatus.Offline;
             bool hot = _settings.AutoCool && _alert.Active;
+            bool hasExternalDisplay = !string.IsNullOrWhiteSpace(_settings.Auto.OnExternalDisplay)
+                && (_displayCache.GetOrQueryExternalDisplay(DisplayService.HasExternalDisplay, required: true) ?? false);
             var before = _auto.WantedDecision;
-            var decision = _auto.DecideWithReason(_settings.Auto, onAc, hot, _running, _settings.CustomProfiles, _fullscreenApp);
+            var decision = _auto.DecideWithReason(_settings.Auto, onAc, hot, _running, _settings.CustomProfiles, _fullscreenApp, hasExternalDisplay);
             if (decision.Mode is { } mode && _modeState.State?.Mode != mode)
             {
                 if (ApplyMode(mode)) ShowModeToast(mode, isAuto: true, reason: decision.FormatReason());
@@ -2190,22 +2212,25 @@ internal sealed class TrayApp : ApplicationContext
         });
     }
 
-    /// <summary>Callback único após debounce de eventos de tela e energia: invalida o cache, concilia tampa fechada e sincroniza taxa.</summary>
+    /// <summary>Callback único após debounce de eventos de tela e energia: invalida o cache, concilia tampa fechada, reavalia modo automático e sincroniza taxa.</summary>
     private void OnDisplayOrPowerDebounced() => HandleDisplayOrPowerEventCore(
         canSyncDisplay: CanSyncDisplay(),
         cache: _displayCache,
         evaluateClamshell: () => EvaluateClamshell(notifyOsd: true),
-        syncDisplayState: SyncDisplayState);
+        syncDisplayState: SyncDisplayState,
+        runAutoMode: RunAutoMode);
 
     /// <summary>Núcleo testável do callback coalescido de eventos de tela e energia.</summary>
     internal static void HandleDisplayOrPowerEventCore(
         bool canSyncDisplay,
         DisplayStateCache cache,
         Action evaluateClamshell,
-        Action syncDisplayState)
+        Action syncDisplayState,
+        Action? runAutoMode = null)
     {
         cache.Invalidate();
         evaluateClamshell();
+        runAutoMode?.Invoke();
         if (canSyncDisplay)
             syncDisplayState();
     }

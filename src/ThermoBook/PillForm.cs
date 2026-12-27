@@ -31,6 +31,34 @@ internal sealed class PillForm : FloatingForm
     private Dictionary<string, PillPosition>? _positions;
     private Point _dragOffset;
     private bool _dragging;
+    private bool _pressed;
+    private bool _lockPosition;
+
+    /// <summary>Quando true, impede arrastar a pílula mantendo o clique simples ativo.</summary>
+    [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+    public bool LockPosition
+    {
+        get => _lockPosition;
+        set
+        {
+            if (_lockPosition == value) return;
+            _lockPosition = value;
+            if (value) CancelActiveDrag();
+        }
+    }
+
+    protected override void OnClickThroughChanged()
+    {
+        base.OnClickThroughChanged();
+        if (ClickThrough) CancelActiveDrag();
+    }
+
+    private void CancelActiveDrag()
+    {
+        _dragging = false;
+        _moved = false;
+        _pressed = false;
+    }
 
     /// <summary>Posição final escolhida pelo usuário (monitor + posição) para salvar no settings.json.</summary>
     public event Action<string, PillPosition>? PlacementChanged;
@@ -121,6 +149,14 @@ internal sealed class PillForm : FloatingForm
     {
         base.OnMouseDown(e);
         if (e.Button != MouseButtons.Left) return;
+        if (_lockPosition)
+        {
+            _pressed = true;
+            _dragging = false;
+            _moved = false;
+            return;
+        }
+        _pressed = false;
         _dragging = true;
         _downAt = MousePosition;
         _moved = false;
@@ -130,13 +166,20 @@ internal sealed class PillForm : FloatingForm
     protected override void OnMouseMove(MouseEventArgs e)
     {
         base.OnMouseMove(e);
-        if (_dragging && (Math.Abs(MousePosition.X - _downAt.X) > 3 || Math.Abs(MousePosition.Y - _downAt.Y) > 3)) _moved = true;
-        if (_dragging && _moved) Location = new Point(MousePosition.X - _dragOffset.X, MousePosition.Y - _dragOffset.Y);
+        if (_lockPosition || !_dragging) return;
+        if (Math.Abs(MousePosition.X - _downAt.X) > 3 || Math.Abs(MousePosition.Y - _downAt.Y) > 3) _moved = true;
+        if (_moved) Location = new Point(MousePosition.X - _dragOffset.X, MousePosition.Y - _dragOffset.Y);
     }
 
     protected override void OnMouseUp(MouseEventArgs e)
     {
         base.OnMouseUp(e);
+        if (_pressed)
+        {
+            _pressed = false;
+            if (e.Button == MouseButtons.Left) Clicked?.Invoke();
+            return;
+        }
         if (!_dragging) return;
         _dragging = false;
         if (!_moved) { Clicked?.Invoke(); return; }

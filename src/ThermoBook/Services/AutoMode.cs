@@ -9,7 +9,7 @@ internal readonly record struct KeepAwakeDecision(bool KeepAwake, bool KeepScree
 /// <summary>Regras do modo automático (fase 13). Nome de modo nulo ou desconhecido = sem regra para aquela condição.</summary>
 /// <param name="Programs">Em ordem de prioridade: vale o primeiro programa da lista que estiver aberto.</param>
 internal sealed record AutoRules(bool Enabled = false, string? OnBattery = "Economia", string? OnAc = "Equilibrado",
-    List<ProgramRule>? Programs = null, string? OnFullscreen = null)
+    List<ProgramRule>? Programs = null, string? OnFullscreen = null, string? OnExternalDisplay = null)
 {
     /// <summary>Regras de exemplo do backlog, mostradas quando o usuário ainda não configurou nada.</summary>
     public static AutoRules Default => new(Programs: [new("ffmpeg", "Frio")]);
@@ -22,6 +22,7 @@ internal enum AutoModeTrigger
     ThermalProtection,
     ProcessRule,
     FullscreenApp,
+    ExternalDisplay,
     AcDefault,
     BatteryDefault,
 }
@@ -46,6 +47,7 @@ internal readonly record struct AutoModeDecision(
         AutoModeTrigger.ThermalProtection => "proteção térmica",
         AutoModeTrigger.ProcessRule => string.IsNullOrWhiteSpace(ProcessName) ? "programa aberto" : ProcessName.Trim(),
         AutoModeTrigger.FullscreenApp => "tela cheia",
+        AutoModeTrigger.ExternalDisplay => "monitor externo",
         AutoModeTrigger.AcDefault => "na tomada",
         AutoModeTrigger.BatteryDefault => "na bateria",
         _ => null,
@@ -60,7 +62,7 @@ internal enum RefreshRateTarget
 }
 
 /// <summary>
-/// Decide o modo pelas regras. Prioridade: temperatura alta (Frio automático do alerta) > programa aberto > tela cheia > tomada/bateria.
+/// Decide o modo pelas regras. Prioridade: temperatura alta (Frio automático do alerta) > programa aberto > tela cheia > monitor externo > tomada/bateria.
 /// Só pede troca quando o modo que as regras querem <b>muda</b>: assim uma troca manual (pelo app ou pelo Windows)
 /// vale até as regras pedirem outro modo. Lógica pura; quem lê o sistema e aplica é o <c>TrayApp</c>.
 /// </summary>
@@ -209,7 +211,7 @@ internal sealed class AutoMode
 
     /// <summary>Decisão estruturada (modo + motivo) que as regras querem agora usando processos já normalizados por <see cref="NormalizeSet"/>.</summary>
     public static AutoModeDecision TargetDecision(AutoRules rules, bool onAc, bool hot, IReadOnlySet<string> running,
-        IEnumerable<CustomPowerProfile>? customProfiles = null, bool fullscreenApp = false)
+        IEnumerable<CustomPowerProfile>? customProfiles = null, bool fullscreenApp = false, bool hasExternalDisplay = false)
     {
         if (hot)
             return new AutoModeDecision(PowerService.ModeByName("Frio"), AutoModeTrigger.ThermalProtection);
@@ -231,6 +233,12 @@ internal sealed class AutoMode
         {
             return new AutoModeDecision(fullscreenMode, AutoModeTrigger.FullscreenApp);
         }
+        if (hasExternalDisplay
+            && !string.IsNullOrWhiteSpace(rules.OnExternalDisplay)
+            && PowerService.ModeByName(rules.OnExternalDisplay, customProfiles) is { } externalDisplayMode)
+        {
+            return new AutoModeDecision(externalDisplayMode, AutoModeTrigger.ExternalDisplay);
+        }
         var fallback = PowerService.ModeByName(onAc ? rules.OnAc : rules.OnBattery, customProfiles);
         return fallback is not null
             ? new AutoModeDecision(fallback, onAc ? AutoModeTrigger.AcDefault : AutoModeTrigger.BatteryDefault)
@@ -239,12 +247,12 @@ internal sealed class AutoMode
 
     /// <summary>O modo que as regras querem agora usando processos já normalizados por <see cref="NormalizeSet"/>.</summary>
     public static PowerMode? Target(AutoRules rules, bool onAc, bool hot, IReadOnlySet<string> running,
-        IEnumerable<CustomPowerProfile>? customProfiles = null, bool fullscreenApp = false) =>
-        TargetDecision(rules, onAc, hot, running, customProfiles, fullscreenApp).Mode;
+        IEnumerable<CustomPowerProfile>? customProfiles = null, bool fullscreenApp = false, bool hasExternalDisplay = false) =>
+        TargetDecision(rules, onAc, hot, running, customProfiles, fullscreenApp, hasExternalDisplay).Mode;
 
     /// <returns>A decisão a aplicar agora usando processos já normalizados por <see cref="NormalizeSet"/>, ou <c>default</c> para não mexer.</returns>
     public AutoModeDecision DecideWithReason(AutoRules? rules, bool onAc, bool hot, IReadOnlySet<string> running,
-        IEnumerable<CustomPowerProfile>? customProfiles = null, bool fullscreenApp = false)
+        IEnumerable<CustomPowerProfile>? customProfiles = null, bool fullscreenApp = false, bool hasExternalDisplay = false)
     {
         if (rules is not { Enabled: true })
         {
@@ -252,13 +260,13 @@ internal sealed class AutoMode
             _lastDecision = default;
             return default;
         }
-        return ApplyDecision(TargetDecision(rules, onAc, hot, running, customProfiles, fullscreenApp));
+        return ApplyDecision(TargetDecision(rules, onAc, hot, running, customProfiles, fullscreenApp, hasExternalDisplay));
     }
 
     /// <returns>O modo a aplicar agora usando processos já normalizados por <see cref="NormalizeSet"/>, ou null para não mexer.</returns>
     public PowerMode? Decide(AutoRules? rules, bool onAc, bool hot, IReadOnlySet<string> running,
-        IEnumerable<CustomPowerProfile>? customProfiles = null, bool fullscreenApp = false) =>
-        DecideWithReason(rules, onAc, hot, running, customProfiles, fullscreenApp).Mode;
+        IEnumerable<CustomPowerProfile>? customProfiles = null, bool fullscreenApp = false, bool hasExternalDisplay = false) =>
+        DecideWithReason(rules, onAc, hot, running, customProfiles, fullscreenApp, hasExternalDisplay).Mode;
 
     private AutoModeDecision ApplyDecision(AutoModeDecision decision)
     {

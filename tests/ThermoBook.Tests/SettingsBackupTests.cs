@@ -42,7 +42,9 @@ public class SettingsBackupTests
         BackgroundIsAutoLease: true,
         AutoBrightness: true,
         AutoBrightnessBattery: 35,
-        AutoBrightnessAc: 85);
+        AutoBrightnessAc: 85,
+        PillLockPosition: true,
+        PillClickThrough: true);
 
     [Fact]
     public void ExportPortable_grava_todos_campos_portaveis_metadados_e_nenhum_snapshot_local()
@@ -69,7 +71,7 @@ public class SettingsBackupTests
             string[] expectedPortableFields =
             [
                 "Profile", "CustomProfiles", "Auto", "Hotkey", "CycleModeHotkey", "QuickPanelHotkey",
-                "ShowPill", "ShowModeOsd", "AlertCelsius", "AlertSeconds", "AutoCool",
+                "ShowPill", "PillLockPosition", "PillClickThrough", "ShowModeOsd", "AlertCelsius", "AlertSeconds", "AutoCool",
                 "AutoRefreshRate", "AutoBrightness", "AutoBrightnessBattery", "AutoBrightnessAc",
                 "AutoClamshell", "History", "CheckUpdates", "UpdateBeta",
                 "BackgroundKeepScreenOn",
@@ -134,6 +136,8 @@ public class SettingsBackupTests
             Assert.Equal(source.CycleModeHotkey, merged.CycleModeHotkey);
             Assert.Equal(source.QuickPanelHotkey, merged.QuickPanelHotkey);
             Assert.Equal(source.ShowPill, merged.ShowPill);
+            Assert.Equal(source.PillLockPosition, merged.PillLockPosition);
+            Assert.Equal(source.PillClickThrough, merged.PillClickThrough);
             Assert.Equal(source.ShowModeOsd, merged.ShowModeOsd);
             Assert.Equal(source.AlertCelsius, merged.AlertCelsius);
             Assert.Equal(source.AlertSeconds, merged.AlertSeconds);

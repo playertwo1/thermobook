@@ -71,8 +71,107 @@ public class PillTests
         int ex = GetWindowLongW(form.Handle, -20 /* GWL_EXSTYLE */);
         Assert.NotEqual(0, ex & 0x80 /* WS_EX_TOOLWINDOW */);
         Assert.NotEqual(0, ex & 0x08000000 /* WS_EX_NOACTIVATE */);
+        Assert.Equal(0, ex & 0x20 /* WS_EX_TRANSPARENT */);
+        Assert.Equal(0, ex & 0x80000 /* WS_EX_LAYERED */);
         Assert.False(form.ShowInTaskbar);
         Assert.True(form.TopMost);
+    }
+
+    [Fact]
+    public void ClickThrough_alterna_WS_EX_TRANSPARENT_e_WS_EX_LAYERED_em_tempo_de_execucao_e_na_criacao()
+    {
+        using var form = new PillForm();
+        _ = form.Handle;
+
+        form.ClickThrough = true;
+        int exOn = GetWindowLongW(form.Handle, -20 /* GWL_EXSTYLE */);
+        Assert.NotEqual(0, exOn & 0x20 /* WS_EX_TRANSPARENT */);
+        Assert.NotEqual(0, exOn & 0x80000 /* WS_EX_LAYERED */);
+        Assert.NotEqual(0, exOn & 0x80 /* WS_EX_TOOLWINDOW */);
+        Assert.NotEqual(0, exOn & 0x08000000 /* WS_EX_NOACTIVATE */);
+
+        form.ClickThrough = false;
+        int exOff = GetWindowLongW(form.Handle, -20 /* GWL_EXSTYLE */);
+        Assert.Equal(0, exOff & 0x20 /* WS_EX_TRANSPARENT */);
+        Assert.Equal(0, exOff & 0x80000 /* WS_EX_LAYERED */);
+        Assert.NotEqual(0, exOff & 0x80 /* WS_EX_TOOLWINDOW */);
+        Assert.NotEqual(0, exOff & 0x08000000 /* WS_EX_NOACTIVATE */);
+
+        using var preEnabled = new PillForm { ClickThrough = true };
+        _ = preEnabled.Handle;
+        int exPre = GetWindowLongW(preEnabled.Handle, -20 /* GWL_EXSTYLE */);
+        Assert.NotEqual(0, exPre & 0x20 /* WS_EX_TRANSPARENT */);
+        Assert.NotEqual(0, exPre & 0x80000 /* WS_EX_LAYERED */);
+    }
+
+    [Fact]
+    public void LockPosition_impede_arraste_preserva_clique_e_cancela_arraste_em_andamento()
+    {
+        using var form = new PillForm();
+        _ = form.Handle;
+        var initialLocation = new Point(120, 140);
+        form.Location = initialLocation;
+
+        int clickedCount = 0;
+        int placementCount = 0;
+        form.Clicked += () => clickedCount++;
+        form.PlacementChanged += (_, _) => placementCount++;
+
+        var flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+        var onMouseDown = typeof(Control).GetMethod("OnMouseDown", flags)!;
+        var onMouseMove = typeof(Control).GetMethod("OnMouseMove", flags)!;
+        var onMouseUp = typeof(Control).GetMethod("OnMouseUp", flags)!;
+        var leftDown = new MouseEventArgs(MouseButtons.Left, 1, 5, 5, 0);
+        var leftMove = new MouseEventArgs(MouseButtons.Left, 0, 60, 60, 0);
+        var leftUp = new MouseEventArgs(MouseButtons.Left, 1, 60, 60, 0);
+
+        // Travado: não move e não emite PlacementChanged, mas dispara Clicked ao soltar
+        form.LockPosition = true;
+        onMouseDown.Invoke(form, [leftDown]);
+        onMouseMove.Invoke(form, [leftMove]);
+        onMouseUp.Invoke(form, [leftUp]);
+        Assert.Equal(initialLocation, form.Location);
+        Assert.Equal(0, placementCount);
+        Assert.Equal(1, clickedCount);
+
+        // Ativar LockPosition no meio de um arraste cancela o arraste sem emitir PlacementChanged nem Clicked
+        form.LockPosition = false;
+        onMouseDown.Invoke(form, [leftDown]);
+        form.LockPosition = true;
+        onMouseUp.Invoke(form, [leftUp]);
+        Assert.Equal(initialLocation, form.Location);
+        Assert.Equal(0, placementCount);
+        Assert.Equal(1, clickedCount);
+
+        // Ativar ClickThrough no meio de um arraste também cancela o arraste
+        form.LockPosition = false;
+        onMouseDown.Invoke(form, [leftDown]);
+        form.ClickThrough = true;
+        onMouseUp.Invoke(form, [leftUp]);
+        Assert.Equal(0, placementCount);
+        Assert.Equal(1, clickedCount);
+    }
+
+    [Fact]
+    public void PillFlyout_esconde_e_ignora_hover_quando_ClickThrough_esta_ativo()
+    {
+        using var pill = new PillForm();
+        _ = pill.Handle;
+        using var flyout = new PillFlyout(pill);
+        flyout.Update(Snap(cpu: 20, gpu: 5, ramUsed: 50, temp: 55));
+
+        var onMouseEnter = typeof(Control).GetMethod("OnMouseEnter", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+        onMouseEnter.Invoke(pill, [EventArgs.Empty]);
+        Assert.True(flyout.IsActive);
+
+        pill.ClickThrough = true;
+        flyout.Hide();
+        Assert.False(flyout.IsActive);
+        Assert.False(flyout.IsVisible);
+
+        onMouseEnter.Invoke(pill, [EventArgs.Empty]);
+        Assert.False(flyout.IsActive);
+        Assert.False(flyout.IsVisible);
     }
 
     [Fact]

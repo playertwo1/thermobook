@@ -63,13 +63,13 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
     internal const int ProgramNameMaxWidth = 150;
     internal const int ModeBoxMaxWidth = 130;
 
-    internal readonly CheckBox Pill, ModeOsd, Startup, AutoCool, AutoOn, AutoRefreshRate, AutoBrightness, AutoClamshell, History, CheckUpdates, UpdateBeta;
+    internal readonly CheckBox Pill, PillLockPosition, PillClickThrough, ModeOsd, Startup, AutoCool, AutoOn, AutoRefreshRate, AutoBrightness, AutoClamshell, History, CheckUpdates, UpdateBeta;
     internal readonly Dictionary<PillMetric, CheckBox> PillMetricChecks = [];
     internal readonly CheckBox ProgramKeepAwake, ProgramKeepScreenOn;
     internal readonly Label UpdateStatus, RefreshRateStatus, BrightnessStatus, ClamshellStatus, BackupStatus;
     internal readonly UpdateProgressBar UpdateProgress;
     internal readonly Button CheckNow, UpdateNow, ExportSettings, ImportSettings;
-    internal readonly ComboBox OnBattery, OnAc, OnFullscreen, ProgramName, ProgramMode;
+    internal readonly ComboBox OnBattery, OnAc, OnFullscreen, OnExternalDisplay, ProgramName, ProgramMode;
     internal readonly ListBox Programs;
     internal readonly Label ProgramsEmptyState, ProgramStatus;
     internal readonly Button ProgramAdd, ProgramEdit, ProgramRemove, ProgramMoveUp, ProgramMoveDown;
@@ -171,6 +171,11 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
         }
         AddWrapRow(pillMetricControls);
         AddNote("Pelo menos um indicador permanece visível. A ordem na pílula é fixa.");
+        PillLockPosition = AddCheck("Travar posição da pílula");
+        PillLockPosition.CheckedChanged += (_, _) => Change(s => s with { PillLockPosition = PillLockPosition.Checked });
+        PillClickThrough = AddCheck("Ignorar cliques do mouse na pílula (click-through)");
+        PillClickThrough.CheckedChanged += (_, _) => Change(s => s with { PillClickThrough = PillClickThrough.Checked });
+        AddNote("Quando ativo, cliques atravessam a pílula para a janela de baixo. Para desativar, use o menu da bandeja (Preferências) ou esta aba.");
         ModeOsd = AddCheck("Mostrar aviso na tela ao trocar de modo");
         ModeOsd.CheckedChanged += (_, _) => Change(s => s with { ShowModeOsd = ModeOsd.Checked });
         AddNote("Exibe brevemente o aviso na tela ao alternar de modo por atalho, no modo automático ou ao ativar/desativar o modo tampa fechada automático.");
@@ -264,11 +269,15 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
         OnAc.AccessibleName = "Modo na tomada";
         OnFullscreen = ModeBox(true);
         OnFullscreen.AccessibleName = "Modo em tela cheia";
+        OnExternalDisplay = ModeBox(true);
+        OnExternalDisplay.AccessibleName = "Modo em monitor externo";
         OnBattery.SelectedIndexChanged += (_, _) => ChangeRules(r => r with { OnBattery = ModeOf(OnBattery) });
         OnAc.SelectedIndexChanged += (_, _) => ChangeRules(r => r with { OnAc = ModeOf(OnAc) });
         OnFullscreen.SelectedIndexChanged += (_, _) => ChangeRules(r => r with { OnFullscreen = ModeOf(OnFullscreen) });
+        OnExternalDisplay.SelectedIndexChanged += (_, _) => ChangeRules(r => r with { OnExternalDisplay = ModeOf(OnExternalDisplay) });
         AddWrapRow(Theme.Caption("Na bateria:"), OnBattery, Theme.Caption("Na tomada:"), OnAc);
         AddWrapRow(Theme.Caption("Em tela cheia:"), OnFullscreen);
+        AddWrapRow(Theme.Caption("Em monitor externo:"), OnExternalDisplay);
         Programs = new ListBox { Width = ProgramsMaxWidth, Height = ProgramsLogicalHeight, HorizontalScrollbar = true, BackColor = Theme.Raised, ForeColor = Theme.Fg, BorderStyle = BorderStyle.FixedSingle, Margin = new Padding(12, 6, 3, 3), AccessibleName = "Regras por programa" };
         Theme.ApplyDarkExplorer(Programs);
         Programs.SelectedIndexChanged += (_, _) => SyncProgramButtons();
@@ -490,6 +499,7 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
         ClampRowInputWidth(OnBattery, ModeBoxMaxWidth, viewportW, padH);
         ClampRowInputWidth(OnAc, ModeBoxMaxWidth, viewportW, padH);
         ClampRowInputWidth(OnFullscreen, ModeBoxMaxWidth, viewportW, padH);
+        ClampRowInputWidth(OnExternalDisplay, ModeBoxMaxWidth, viewportW, padH);
         ClampRowInputWidth(ProgramMode, ModeBoxMaxWidth, viewportW, padH);
         _list.ResumeLayout(true);
     }
@@ -536,6 +546,8 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
             _shown = s;
             Pill.Checked = s.ShowPill;
             SyncPillMetricChecks(s.PillMetrics);
+            PillLockPosition.Checked = s.PillLockPosition;
+            PillClickThrough.Checked = s.PillClickThrough;
             ModeOsd.Checked = s.ShowModeOsd;
             AutoCool.Checked = s.AutoCool;
             History.Checked = s.History;
@@ -556,6 +568,7 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
             SyncModeBox(OnBattery, includeNone: true, allModes, rules.OnBattery);
             SyncModeBox(OnAc, includeNone: true, allModes, rules.OnAc);
             SyncModeBox(OnFullscreen, includeNone: true, allModes, rules.OnFullscreen);
+            SyncModeBox(OnExternalDisplay, includeNone: true, allModes, rules.OnExternalDisplay);
             SyncModeBox(ProgramMode, includeNone: true, allModes, ProgramMode.SelectedItem as string ?? "Frio");
             Programs.Items.Clear();
             foreach (var p in rules.Programs ?? []) Programs.Items.Add(FormatProgramRule(p));
