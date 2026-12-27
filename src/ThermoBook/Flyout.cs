@@ -257,7 +257,7 @@ internal sealed class PillFlyout : IDisposable
 
     private void OnPillMouseEnter(object? sender, EventArgs e)
     {
-        if (_disposed) return;
+        if (_disposed || _pill.ClickThrough) return;
         _hide.Stop();
         if (!_form.Visible) _show.Start();
         NotifyActivityChanged();
@@ -286,7 +286,7 @@ internal sealed class PillFlyout : IDisposable
 
     private void OnShowTick(object? sender, EventArgs e)
     {
-        if (_disposed) return;
+        if (_disposed || _pill.ClickThrough) return;
         _show.Stop();
         if (_pill.Visible && (_latest is not null || !string.IsNullOrWhiteSpace(_sensorError))) ShowNow();
         NotifyActivityChanged();
@@ -404,7 +404,7 @@ internal sealed class PillFlyout : IDisposable
         _form.Show();
     }
 
-    private void Hide()
+    internal void Hide()
     {
         if (_disposed) return;
         _show.Stop();

@@ -64,6 +64,23 @@ public class SettingsStoreTests
     }
 
     [Fact]
+    public void PillLockPosition_e_PillClickThrough_padrao_false_no_json_antigo_e_persistem_true()
+    {
+        var path = TempFile();
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        File.WriteAllText(path, """{ "Profile": "Frio" }""");
+        var loaded = new SettingsStore(path).Load();
+        Assert.False(loaded.PillLockPosition);
+        Assert.False(loaded.PillClickThrough);
+
+        var store = new SettingsStore(TempFile());
+        store.Save(new Settings(PillLockPosition: true, PillClickThrough: true));
+        var roundTrip = store.Load();
+        Assert.True(roundTrip.PillLockPosition);
+        Assert.True(roundTrip.PillClickThrough);
+    }
+
+    [Fact]
     public void Overwrite_is_atomic_and_leaves_no_temp_files()
     {
         var dir = Path.Combine(Path.GetTempPath(), "thermobook-tests", Guid.NewGuid().ToString("N"));
@@ -1294,5 +1311,30 @@ public class SettingsPageTests
         Assert.Contains("75%", pagina.BrightnessStatus.Text);
         Assert.Contains("35%", pagina.BrightnessStatus.Text);
         Assert.Contains("90%", pagina.BrightnessStatus.Text);
+    }
+
+    [Fact]
+    public void SettingsPage_PillLockPosition_e_PillClickThrough_sincronizam_e_persistem()
+    {
+        List<Settings> salvas = [];
+        using var pagina = Pagina(salvas);
+        pagina.Show(new Settings(PillLockPosition: false, PillClickThrough: false), startup: false);
+
+        Assert.False(pagina.PillLockPosition.Checked);
+        Assert.False(pagina.PillClickThrough.Checked);
+        Assert.Contains(pagina.PillLockPosition, pagina.WrapChecks);
+        Assert.Contains(pagina.PillClickThrough, pagina.WrapChecks);
+
+        pagina.PillLockPosition.Checked = true;
+        Assert.True(salvas[^1].PillLockPosition);
+
+        pagina.PillClickThrough.Checked = true;
+        Assert.True(salvas[^1].PillClickThrough);
+
+        int countBeforeSync = salvas.Count;
+        pagina.Show(new Settings(PillLockPosition: false, PillClickThrough: false), startup: false);
+        Assert.False(pagina.PillLockPosition.Checked);
+        Assert.False(pagina.PillClickThrough.Checked);
+        Assert.Equal(countBeforeSync, salvas.Count);
     }
 }
