@@ -1528,14 +1528,7 @@ internal sealed class TrayApp : ApplicationContext
     internal static string FormatProfileLabel(ModeState s)
     {
         string baseLabel = s.Mode?.Name ?? $"Personalizado (turbo {PowerService.TurboNames.GetValueOrDefault(s.Turbo, s.Turbo.ToString(System.Globalization.CultureInfo.InvariantCulture))}, {s.Limit}%)";
-        return s.AutoState switch
-        {
-            AutoModeState.Active => string.IsNullOrWhiteSpace(s.AutoReason)
-                ? $"{baseLabel} · automático"
-                : $"{baseLabel} · automático ({s.AutoReason})",
-            AutoModeState.Overridden => $"{baseLabel} · automático substituído",
-            _ => s.Auto ? $"{baseLabel} · automático" : baseLabel,
-        };
+        return $"{baseLabel}{AutoMode.FormatSuffix(s.AutoState, s.Auto, s.AutoReason, " · ", "automático substituído")}";
     }
 
     /// <summary>Todas as janelas que mostram o modo ou o segundo plano são atualizadas aqui, e só aqui.</summary>

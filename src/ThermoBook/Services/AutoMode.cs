@@ -98,6 +98,27 @@ internal sealed class AutoMode
             : AutoModeState.Overridden;
     }
 
+    /// <summary>Resolve o estado efetivo do modo automático, considerando o sinalizador legado <paramref name="auto"/>.</summary>
+    public static AutoModeState ResolveEffectiveState(AutoModeState autoState, bool auto) =>
+        autoState != AutoModeState.Disabled
+            ? autoState
+            : (auto ? AutoModeState.Active : AutoModeState.Disabled);
+
+    /// <summary>Formata o sufixo de status do modo automático para superfícies de texto da interface.</summary>
+    public static string FormatSuffix(
+        AutoModeState autoState,
+        bool auto,
+        string? autoReason,
+        string separator,
+        string overriddenLabel) =>
+        ResolveEffectiveState(autoState, auto) switch
+        {
+            AutoModeState.Active when !string.IsNullOrWhiteSpace(autoReason) => $"{separator}automático ({autoReason})",
+            AutoModeState.Active => $"{separator}automático",
+            AutoModeState.Overridden => $"{separator}{overriddenLabel}",
+            _ => "",
+        };
+
     /// <summary>Desativa o estado interno; ao religar, aplica de novo o que as regras querem. Devolve true se <see cref="Wanted"/> estava definido.</summary>
     public bool Reset()
     {
