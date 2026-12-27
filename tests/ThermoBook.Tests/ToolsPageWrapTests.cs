@@ -226,6 +226,58 @@ public class ToolsPageWrapTests
         Assert.True(tools.DefenderLabel.MaximumSize.Width > 640);
     }
 
+    [Fact]
+    public void UpdateWrap_e_RescaleDpi_escalam_e_limitam_largura_dos_controles_de_agendamento()
+    {
+        using var root = new TempRegistryRoot();
+        using var tools = CreateToolsPage(root: root.Key);
+        tools.Size = new Size(1000, 600);
+        tools.ListPanel.Size = new Size(1000, 600);
+        tools.UpdateWrap(force: true);
+
+        int kind96 = tools.ScheduleKind.Width;
+        int day96 = tools.ScheduleDay.Width;
+        int hour96 = tools.ScheduleHour.Width;
+        int minute96 = tools.ScheduleMinute.Width;
+
+        // 150% DPI (96 -> 144)
+        tools.RescaleDpi(96, 144);
+        Assert.Equal(144, tools.CurrentDpi);
+        Assert.Equal(Theme.Scale(ToolsPage.ScheduleComboMaxWidth, 144), tools.ScheduleKind.Width);
+        Assert.Equal(Theme.Scale(ToolsPage.ScheduleComboMaxWidth, 144), tools.ScheduleDay.Width);
+        Assert.Equal(Theme.Scale(ToolsPage.ScheduleNumberMaxWidth, 144), tools.ScheduleHour.Width);
+        Assert.Equal(Theme.Scale(ToolsPage.ScheduleNumberMaxWidth, 144), tools.ScheduleMinute.Width);
+        Assert.True(tools.ScheduleKind.Width > kind96);
+        Assert.True(tools.ScheduleDay.Width > day96);
+        Assert.True(tools.ScheduleHour.Width > hour96);
+        Assert.True(tools.ScheduleMinute.Width > minute96);
+
+        // 200% DPI (144 -> 192)
+        tools.RescaleDpi(144, 192);
+        Assert.Equal(192, tools.CurrentDpi);
+        Assert.Equal(Theme.Scale(ToolsPage.ScheduleComboMaxWidth, 192), tools.ScheduleKind.Width);
+        Assert.Equal(Theme.Scale(ToolsPage.ScheduleComboMaxWidth, 192), tools.ScheduleDay.Width);
+        Assert.Equal(Theme.Scale(ToolsPage.ScheduleNumberMaxWidth, 192), tools.ScheduleHour.Width);
+        Assert.Equal(Theme.Scale(ToolsPage.ScheduleNumberMaxWidth, 192), tools.ScheduleMinute.Width);
+
+        // Viewport estreito limita os combos abaixo do teto escalado sem ativar rolagem horizontal.
+        tools.Size = new Size(260, 600);
+        tools.ListPanel.Size = new Size(260, 600);
+        tools.UpdateWrap(force: true);
+        int extraH = tools.ScheduleRow.Margin.Horizontal + tools.ScheduleRow.Padding.Horizontal;
+        int expectedComboCap = ToolsPage.ComputeWrapWidth(
+            tools.ListPanel.ClientSize.Width,
+            tools.ListPanel.Padding.Horizontal,
+            tools.ScheduleKind.Margin.Horizontal + extraH);
+        Assert.Equal(expectedComboCap, tools.ScheduleKind.Width);
+        Assert.Equal(expectedComboCap, tools.ScheduleDay.Width);
+        Assert.True(tools.ScheduleKind.Width < Theme.Scale(ToolsPage.ScheduleComboMaxWidth, 192));
+        Assert.True(tools.ScheduleDay.Width < Theme.Scale(ToolsPage.ScheduleComboMaxWidth, 192));
+        Assert.True(tools.ScheduleHour.Width <= tools.ListPanel.ClientSize.Width);
+        Assert.True(tools.ScheduleMinute.Width <= tools.ListPanel.ClientSize.Width);
+        Assert.False(tools.ListPanel.HorizontalScroll.Visible);
+    }
+
     private static void AssertBoundsWithinViewport(ToolsPage tools)
     {
         int viewportW = tools.ListPanel.ClientSize.Width;

@@ -523,6 +523,76 @@ public class AccessibilityAndNavigationTests
         }
         Assert.Equal("Segundo plano desligado", background.AccessibleName);
     }
+
+    [Fact]
+    public void MainForm_Card_header_usa_TableLayoutPanel_com_AutoEllipsis_e_tooltip_no_titulo()
+    {
+        using var form = new MainForm(_ => { }, (_, _) => { }, openFan: null, new Panel(), new Panel(), _ => []);
+
+        var headers = form.AllCardHeaders;
+        Assert.Equal(6, headers.Length);
+        foreach (var (header, titleLabel, fullTitle) in headers)
+        {
+            Assert.Equal(1, header.RowCount);
+            Assert.Equal(3, header.ColumnCount);
+            Assert.Equal(SizeType.Percent, header.ColumnStyles[0].SizeType);
+            Assert.Equal(SizeType.AutoSize, header.ColumnStyles[1].SizeType);
+            Assert.Equal(SizeType.AutoSize, header.ColumnStyles[2].SizeType);
+            Assert.False(titleLabel.AutoSize);
+            Assert.True(titleLabel.AutoEllipsis);
+            Assert.Equal(fullTitle, form.GetToolTip(titleLabel));
+        }
+    }
+
+    [Fact]
+    public void MainForm_Graph_permite_TabStop_navegacao_por_teclado_e_atualiza_GraphAccessible()
+    {
+        using var form = new MainForm(_ => { }, (_, _) => { }, openFan: null, new Panel(), new Panel(), _ => []);
+        form.Show();
+
+        Assert.Equal(6, form.AllGraphs.Length);
+        Assert.All(form.AllGraphs, g => Assert.True(g.TabStop));
+
+        // Modo ao vivo: navega pelas amostras com Home, Right, End, Left e limpa com Escape.
+        form.Push(new Snapshot(20, 2.5, 80, 10, 10, 0, 1e9, 8e9, 16e9, 10, 0, 0, 100e9, [55]));
+        form.Push(new Snapshot(35, 3.0, 95, 20, 20, 0, 1e9, 8e9, 16e9, 15, 0, 0, 100e9, [68]));
+        form.Push(new Snapshot(50, 3.2, 100, 30, 30, 0, 1e9, 8e9, 16e9, 20, 0, 0, 100e9, [74]));
+
+        Assert.True(form.HandleTempGraphKey(Keys.Home));
+        Assert.Contains("leitura selecionada: 55 °C", form.TempGraph.AccessibilityObject.Name);
+        Assert.Contains("leitura selecionada: 55 °C", form.TempGraph.AccessibilityObject.Description);
+
+        Assert.True(form.HandleTempGraphKey(Keys.Right));
+        Assert.Contains("leitura selecionada: 68 °C", form.TempGraph.AccessibilityObject.Name);
+
+        Assert.True(form.HandleTempGraphKey(Keys.End));
+        Assert.Contains("leitura selecionada: 74 °C", form.TempGraph.AccessibilityObject.Name);
+
+        Assert.True(form.HandleTempGraphKey(Keys.Left));
+        Assert.Contains("leitura selecionada: 68 °C", form.TempGraph.AccessibilityObject.Name);
+
+        Assert.True(form.HandleTempGraphKey(Keys.Escape));
+        Assert.Null(form.TempHoverSample);
+        Assert.DoesNotContain("leitura selecionada:", form.TempGraph.AccessibilityObject.Name);
+
+        // Modo 24 h: amostra do dia anterior anuncia "ontem HH:mm" em GraphAccessible.
+        form.SetDayMode(true);
+        var now = new DateTime(2026, 4, 18, 14, 30, 0);
+        form.ApplyDay([
+            new HistoryPoint(new DateTime(2026, 4, 17, 22, 15, 0), 78, 40, 20, 50),
+            new HistoryPoint(new DateTime(2026, 4, 18, 11, 45, 0), 62, 25, 10, 45),
+        ], now);
+
+        Assert.True(form.HandleTempGraphKey(Keys.Home));
+        Assert.Contains("leitura selecionada: 78 °C · ontem 22:15", form.TempGraph.AccessibilityObject.Name);
+        Assert.Contains("leitura selecionada: 78 °C · ontem 22:15", form.TempGraph.AccessibilityObject.Description);
+
+        Assert.True(form.HandleTempGraphKey(Keys.Right));
+        Assert.Contains("leitura selecionada: 62 °C · 11:45", form.TempGraph.AccessibilityObject.Name);
+
+        Assert.True(form.HandleTempGraphKey(Keys.Escape));
+        Assert.DoesNotContain("leitura selecionada:", form.TempGraph.AccessibilityObject.Name);
+    }
 }
 
 public class ThemeTests

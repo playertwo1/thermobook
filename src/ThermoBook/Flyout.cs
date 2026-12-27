@@ -50,14 +50,7 @@ internal static class FlyoutText
         l.Add(new($"Disco: {Pct(s.DiskActive)}"));
         if (s.Battery is { HasBattery: true } bat)
             l.Add(new(BatteryFormatter.FormatFlyoutLine(bat)));
-        AutoModeState effectiveAuto = autoState != AutoModeState.Disabled ? autoState : (auto ? AutoModeState.Active : AutoModeState.Disabled);
-        string autoSuffix = effectiveAuto switch
-        {
-            AutoModeState.Active when !string.IsNullOrWhiteSpace(autoReason) => $" · automático ({autoReason})",
-            AutoModeState.Active => " · automático",
-            AutoModeState.Overridden => " · Auto (pausado)",
-            _ => "",
-        };
+        string autoSuffix = AutoMode.FormatSuffix(autoState, auto, autoReason, " · ", "Auto (pausado)");
         l.Add(new($"Modo: {mode?.Name ?? "Personalizado"}{autoSuffix}"));
         string bgText = !background ? "desligado"
             : backgroundUntilUtc is { } until
@@ -240,8 +233,6 @@ internal sealed class PillFlyout : IDisposable
     private bool _wasActive;
     private bool _disposed;
 
-    internal int RefreshCount { get; private set; }
-
     /// <summary>Disparado quando o flyout entra/sai de aquecimento por hover ou abre/fecha.</summary>
     internal event Action? ActivityChanged;
 
@@ -266,7 +257,7 @@ internal sealed class PillFlyout : IDisposable
 
     private void OnPillMouseEnter(object? sender, EventArgs e)
     {
-        if (_disposed) return;
+        if (_disposed || _pill.ClickThrough) return;
         _hide.Stop();
         if (!_form.Visible) _show.Start();
         NotifyActivityChanged();
@@ -295,7 +286,7 @@ internal sealed class PillFlyout : IDisposable
 
     private void OnShowTick(object? sender, EventArgs e)
     {
-        if (_disposed) return;
+        if (_disposed || _pill.ClickThrough) return;
         _show.Stop();
         if (_pill.Visible && (_latest is not null || !string.IsNullOrWhiteSpace(_sensorError))) ShowNow();
         NotifyActivityChanged();
@@ -394,7 +385,6 @@ internal sealed class PillFlyout : IDisposable
         _renderedAutoReason = autoReason;
         _renderedClamshell = clamshell;
         _renderedBackgroundCountdown = backgroundCountdown;
-        RefreshCount++;
 
         float scale = _pill.DeviceDpi / 96f;
         var area = Screen.FromControl(_pill).WorkingArea;
@@ -414,7 +404,7 @@ internal sealed class PillFlyout : IDisposable
         _form.Show();
     }
 
-    private void Hide()
+    internal void Hide()
     {
         if (_disposed) return;
         _show.Stop();

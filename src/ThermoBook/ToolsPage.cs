@@ -1,3 +1,6 @@
+using System.Management;
+using System.Runtime.InteropServices;
+using System.Security;
 using Microsoft.Win32;
 using ThermoBook.Services;
 
@@ -12,6 +15,11 @@ internal sealed class ToolsPage : UserControl, IDpiScalable
 {
     internal const string RemoveWarning = "Isso não pode ser desfeito pelo ThermoBook; reinstale pela Microsoft Store.";
     internal const string RecycleWarning = "Isto também esvazia a Lixeira de todas as unidades. Não tem volta. Continuar?";
+    internal const string TrimUndoWarning = "TRIM é uma ação pontual de disco e não pode ser desfeito.";
+    internal const string ScheduleDirtyMessage = "Alterações não salvas — clique em Salvar agendamento para confirmar.";
+    internal const string ScheduleUnchangedMessage = "O agendamento já está salvo sem alterações.";
+    internal const int ScheduleComboMaxWidth = 130;
+    internal const int ScheduleNumberMaxWidth = 52;
 
     private readonly Dictionary<string, int?> _backup;
     private readonly Action<Dictionary<string, int?>> _persist;
@@ -24,7 +32,7 @@ internal sealed class ToolsPage : UserControl, IDpiScalable
     private readonly Func<CleanupSchedule?> _getSchedule;
     private readonly Action<CleanupSchedule?> _setSchedule;
     private readonly Func<CleanupLog?> _readLog;
-    private bool _syncing, _busy, _appsLoading, _appsLoadFailed, _defenderLoading, _initialLoadStarted;
+    private bool _syncing, _scheduleDirty, _busy, _appsLoading, _appsLoadFailed, _defenderLoading, _initialLoadStarted;
     private Task _appsLoadTask = Task.CompletedTask, _defenderLoadTask = Task.CompletedTask;
 
     internal readonly ComboBox ScheduleKind, ScheduleDay;
@@ -42,7 +50,10 @@ internal sealed class ToolsPage : UserControl, IDpiScalable
     private readonly List<CheckBox> _wrapChecks = [];
     private readonly List<Panel> _separators = [];
     private int _lastViewportWidth = -1, _lastBottomWidth = -1;
+    private int _currentDpi;
     private readonly Theme.DpiFontSet _fonts = new();
+    private readonly ToolTip _tip = new();
+    private string? _lastAppsToolTip, _lastDefenderToolTip;
     private readonly Label _scheduleAt, _scheduleColon, _appsNote, _defender;
     private readonly Label _cleanStatus, _scheduleStatus, _tweaksStatus, _appsStatus;
     private readonly Button _clean, _applyTweaks, _undoTweaks, _selectUnapplied, _removeApps, _retryApps, _retryDefender;
@@ -71,6 +82,9 @@ internal sealed class ToolsPage : UserControl, IDpiScalable
     internal Task DefenderLoadTask => _defenderLoadTask;
     internal Font HeaderFont => _fonts.Get(Theme.FontRole.Header);
     internal Font SubHeaderFont => _fonts.Get(Theme.FontRole.SubHeader);
+    internal int CurrentDpi => _currentDpi;
+    internal bool IsScheduleDirty => _scheduleDirty;
+    internal string? GetToolTip(Control control) => _tip.GetToolTip(control);
 
     /// <param name="root">Só nos testes: chave falsa usada no lugar de HKCU e de HKLM.</param>
     public ToolsPage(Dictionary<string, int?> backup, Action<Dictionary<string, int?>> persist, RegistryKey? root = null,
@@ -91,6 +105,7 @@ internal sealed class ToolsPage : UserControl, IDpiScalable
         _defenderStatus = defenderStatus ?? Tweaks.DefenderStatus;
         _confirm = confirm ?? (text => MessageBox.Show(this, text, "ThermoBook", MessageBoxButtons.OKCancel,
             MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) == DialogResult.OK);
+        _currentDpi = Math.Max(96, DeviceDpi);
 
         SuspendLayout();
         BackColor = Theme.Bg;
@@ -127,15 +142,25 @@ internal sealed class ToolsPage : UserControl, IDpiScalable
         // Seção 2: Limpeza automática
         _list.Controls.Add(Theme.Header("Limpeza automática", _fonts));
         _list.Controls.Add(AddNote("Roda sozinha pelo Agendador de Tarefas, só na tomada, sem esvaziar a Lixeira. Ligar e desligar pedem administrador (uma vez). Guarda uma cópia do app em Arquivos de Programas."));
-        ScheduleKind = Theme.Combo(130, "Desligada", "Toda semana", "Todo mês");
+        ScheduleKind = Theme.Combo(ScheduleComboMaxWidth, "Desligada", "Toda semana", "Todo mês");
         ScheduleKind.AccessibleName = "Frequência da limpeza automática";
-        ScheduleDay = Theme.Combo(130);
+        ScheduleDay = Theme.Combo(ScheduleComboMaxWidth);
         ScheduleDay.AccessibleName = "Dia da limpeza automática";
-        ScheduleHour = Theme.Number(0, 23, width: 52);
+        ScheduleHour = Theme.Number(0, 23, width: ScheduleNumberMaxWidth);
         ScheduleHour.AccessibleName = "Hora da limpeza automática";
-        ScheduleMinute = Theme.Number(0, 59, width: 52);
+        ScheduleMinute = Theme.Number(0, 59, width: ScheduleNumberMaxWidth);
         ScheduleMinute.AccessibleName = "Minuto da limpeza automática";
-        ScheduleKind.SelectedIndexChanged += (_, _) => { if (!_syncing) FillDays(); };
+        ScheduleKind.SelectedIndexChanged += (_, _) =>
+        {
+            if (_syncing) return;
+            _syncing = true;
+            try { FillDays(); }
+            finally { _syncing = false; }
+            UpdateScheduleDirtyState();
+        };
+        ScheduleDay.SelectedIndexChanged += (_, _) => { if (!_syncing) UpdateScheduleDirtyState(); };
+        ScheduleHour.ValueChanged += (_, _) => { if (!_syncing) UpdateScheduleDirtyState(); };
+        ScheduleMinute.ValueChanged += (_, _) => { if (!_syncing) UpdateScheduleDirtyState(); };
         ScheduleApply = Theme.Button("Salvar agendamento (administrador)");
         ScheduleApply.Click += async (_, _) => await ApplyScheduleAsync();
         _scheduleAt = Theme.Caption("às");
@@ -242,6 +267,10 @@ internal sealed class ToolsPage : UserControl, IDpiScalable
                 box.MaximumSize = new Size(ComputeWrapWidth(viewportW, padH, box.Margin.Horizontal), 0);
             foreach (var row in _wrapRows)
                 row.MaximumSize = new Size(ComputeWrapWidth(viewportW, padH, row.Margin.Horizontal), 0);
+            ClampRowInputWidth(ScheduleKind, ScheduleComboMaxWidth, viewportW, padH);
+            ClampRowInputWidth(ScheduleDay, ScheduleComboMaxWidth, viewportW, padH);
+            ClampRowInputWidth(ScheduleHour, ScheduleNumberMaxWidth, viewportW, padH);
+            ClampRowInputWidth(ScheduleMinute, ScheduleNumberMaxWidth, viewportW, padH);
             foreach (var sep in _separators)
                 sep.Width = ComputeWrapWidth(viewportW, padH, sep.Margin.Horizontal);
             _list.ResumeLayout(true);
@@ -257,9 +286,19 @@ internal sealed class ToolsPage : UserControl, IDpiScalable
         }
     }
 
+    private void ClampRowInputWidth(Control control, int logicalMaxWidth, int viewportW, int listPaddingH)
+    {
+        int scaledMax = Theme.Scale(logicalMaxWidth, _currentDpi);
+        int extraH = control.Parent is FlowLayoutPanel parent && parent != _list
+            ? parent.Margin.Horizontal + parent.Padding.Horizontal
+            : 0;
+        control.Width = Math.Min(scaledMax, ComputeWrapWidth(viewportW, listPaddingH, control.Margin.Horizontal + extraH));
+    }
+
     public void RescaleDpi(int oldDpi, int newDpi)
     {
         if (!_fonts.Rescale(oldDpi, newDpi)) return;
+        _currentDpi = Math.Max(96, newDpi);
         UpdateWrap(force: true);
     }
 
@@ -269,6 +308,7 @@ internal sealed class ToolsPage : UserControl, IDpiScalable
             _retryDefender.Dispose();
         base.Dispose(disposing);
         if (!disposing) return;
+        _tip.Dispose();
         _fonts.Dispose();
     }
 
@@ -345,8 +385,42 @@ internal sealed class ToolsPage : UserControl, IDpiScalable
         _ => null,
     };
 
+    private void SetControlToolTip(Control control, ref string? appliedTip, string? nextTip)
+    {
+        if (string.Equals(appliedTip, nextTip, StringComparison.Ordinal)) return;
+        appliedTip = nextTip;
+        _tip.SetToolTip(control, nextTip);
+    }
+
+    internal static string FormatLoadErrorReason(Exception ex) => ex switch
+    {
+        UnauthorizedAccessException or SecurityException => "acesso negado",
+        TimeoutException => "tempo esgotado",
+        ManagementException => "erro na consulta WMI",
+        COMException => "erro de comunicação com o Windows",
+        IOException => "erro de leitura",
+        _ => "erro inesperado",
+    };
+
+    internal static string FormatLoadErrorDetail(Exception ex)
+    {
+        string message = string.IsNullOrWhiteSpace(ex.Message)
+            ? "Sem detalhes adicionais."
+            : ex.Message.Trim();
+        return $"{ex.GetType().Name}: {message}";
+    }
+
+    private void UpdateScheduleDirtyState()
+    {
+        _scheduleDirty = !Equals(ChosenSchedule(), _getSchedule());
+        SetStatus(
+            _scheduleStatus,
+            _scheduleDirty ? ScheduleDirtyMessage : "Agendamento igual ao salvo.",
+            _scheduleDirty ? StatusTone.Warm : StatusTone.Neutral);
+    }
+
     /// <summary>Mostra o que está salvo e a última limpeza automática; não dispara nada.</summary>
-    internal void ShowSchedule()
+    internal void ShowSchedule(bool preserveStatus = false)
     {
         _syncing = true;
         try
@@ -363,6 +437,8 @@ internal sealed class ToolsPage : UserControl, IDpiScalable
             else { ScheduleHour.Value = CleanupSchedule.Default.Hour; ScheduleMinute.Value = CleanupSchedule.Default.Minute; }
         }
         finally { _syncing = false; }
+        _scheduleDirty = false;
+        if (!preserveStatus) SetStatus(_scheduleStatus, "", StatusTone.Neutral);
         ShowLast();
     }
 
@@ -389,7 +465,14 @@ internal sealed class ToolsPage : UserControl, IDpiScalable
     {
         var chosen = ChosenSchedule();
         var current = _getSchedule();
-        if (chosen is null && current is null) { SetStatus(_scheduleStatus, "A limpeza automática já está desligada.", StatusTone.Neutral); return; }
+        if (Equals(chosen, current))
+        {
+            _scheduleDirty = false;
+            SetStatus(_scheduleStatus, chosen is null
+                ? "A limpeza automática já está desligada."
+                : ScheduleUnchangedMessage, StatusTone.Neutral);
+            return;
+        }
         SetBusy(true, _scheduleStatus);
         try
         {
@@ -400,7 +483,7 @@ internal sealed class ToolsPage : UserControl, IDpiScalable
         }
         finally { SetBusy(false); }
         if (IsDisposed || Disposing) return;
-        ShowSchedule(); // volta ao que ficou valendo (se cancelou ou falhou, o anterior)
+        ShowSchedule(preserveStatus: true); // volta ao que ficou valendo (se cancelou ou falhou, o anterior)
     }
 
     // Roda só quando a aba aparece pela primeira vez: abrir o painel não lista apps nem consulta o Defender.
@@ -434,6 +517,7 @@ internal sealed class ToolsPage : UserControl, IDpiScalable
         _appsLoadFailed = false;
         _retryApps.Enabled = false;
         UpdateActionStates();
+        SetControlToolTip(_appsNote, ref _lastAppsToolTip, null);
         SetStatus(_appsNote, "Procurando apps...", StatusTone.Active);
         try
         {
@@ -442,12 +526,13 @@ internal sealed class ToolsPage : UserControl, IDpiScalable
             _appsLoading = false;
             ShowApps(apps);
         }
-        catch
+        catch (Exception ex)
         {
             if (IsDisposed || Disposing) return;
             _appsLoading = false;
             _appsLoadFailed = true;
-            SetStatus(_appsNote, "Não foi possível listar os apps pré-instalados.", StatusTone.Error);
+            SetStatus(_appsNote, $"Não foi possível listar os apps pré-instalados ({FormatLoadErrorReason(ex)}).", StatusTone.Error);
+            SetControlToolTip(_appsNote, ref _lastAppsToolTip, FormatLoadErrorDetail(ex));
             _retryApps.Visible = true;
             _retryApps.Enabled = true;
             UpdateActionStates();
@@ -466,6 +551,7 @@ internal sealed class ToolsPage : UserControl, IDpiScalable
     {
         _defenderLoading = true;
         _retryDefender.Enabled = false;
+        SetControlToolTip(_defender, ref _lastDefenderToolTip, null);
         SetStatus(_defender, "Defender: lendo...", StatusTone.Active);
         try
         {
@@ -476,13 +562,15 @@ internal sealed class ToolsPage : UserControl, IDpiScalable
             _retryDefender.Enabled = false;
             if (_bottom.Controls.Contains(_retryDefender))
                 _bottom.Controls.Remove(_retryDefender);
+            SetControlToolTip(_defender, ref _lastDefenderToolTip, null);
             SetStatus(_defender, status, StatusTone.Neutral);
         }
-        catch
+        catch (Exception ex)
         {
             if (IsDisposed || Disposing) return;
             _defenderLoading = false;
-            SetStatus(_defender, "Defender: não foi possível verificar o status.", StatusTone.Error);
+            SetStatus(_defender, $"Defender: não foi possível verificar o status ({FormatLoadErrorReason(ex)}).", StatusTone.Error);
+            SetControlToolTip(_defender, ref _lastDefenderToolTip, FormatLoadErrorDetail(ex));
             // Invisível na hora de entrar na árvore: Add de um botão visível cria o HWND no thread do pool.
             _retryDefender.Visible = false;
             if (!_bottom.Controls.Contains(_retryDefender))
@@ -498,6 +586,7 @@ internal sealed class ToolsPage : UserControl, IDpiScalable
         _appsLoadFailed = false;
         _retryApps.Visible = false;
         _retryApps.Enabled = false;
+        SetControlToolTip(_appsNote, ref _lastAppsToolTip, null);
         int viewportW = _list.ClientSize.Width > 0 ? _list.ClientSize.Width : ClientSize.Width;
         _appsList.SuspendLayout();
         foreach (var (_, box) in AppBoxes) { _appsList.Controls.Remove(box); box.Dispose(); }
@@ -635,6 +724,7 @@ internal sealed class ToolsPage : UserControl, IDpiScalable
     internal async Task UndoAsync()
     {
         var machineBackup = Tweaks.LoadMachineBackup(_machineRoot);
+        bool trimChecked = Trim.Checked;
         bool anyChecked = TweakBoxes.Values.Any(b => b.Checked);
         var checkedApplied = TweakBoxes
             .Where(x => x.Value.Checked && (x.Key.Machine ? machineBackup : _backup).ContainsKey(x.Key.Key))
@@ -647,15 +737,24 @@ internal sealed class ToolsPage : UserControl, IDpiScalable
         {
             userToUndo = checkedApplied.Where(t => !t.Machine).ToList();
             undoMachine = checkedApplied.Any(t => t.Machine);
+            string trimNote = trimChecked ? $"\n\n{TrimUndoWarning}" : "";
             string uacNote = undoMachine
                 ? "\n\nVai pedir permissão de administrador (UAC) para desfazer o ajuste de máquina."
                 : "\n\nNão pede permissão de administrador.";
-            if (!_confirm($"Desfazer {checkedApplied.Count} ajuste(s) marcado(s)?{uacNote}"))
+            if (!_confirm($"Desfazer {checkedApplied.Count} ajuste(s) marcado(s)?{trimNote}{uacNote}"))
                 return;
         }
         else if (anyChecked)
         {
-            SetStatus(_tweaksStatus, "Nenhum dos ajustes marcados está aplicado.", StatusTone.Warm);
+            string msg = trimChecked
+                ? $"Nenhum dos ajustes marcados está aplicado. {TrimUndoWarning}"
+                : "Nenhum dos ajustes marcados está aplicado.";
+            SetStatus(_tweaksStatus, msg, StatusTone.Warm);
+            return;
+        }
+        else if (trimChecked)
+        {
+            SetStatus(_tweaksStatus, TrimUndoWarning, StatusTone.Warm);
             return;
         }
         else
@@ -699,6 +798,8 @@ internal sealed class ToolsPage : UserControl, IDpiScalable
                     foreach (var (t, box) in TweakBoxes)
                         if (t.Machine) box.Checked = false;
             }
+            if (trimChecked)
+                lines.Add(TrimUndoWarning);
 
             var tone = elevatedOutcome is { } outcome
                 ? ToneFor(outcome)

@@ -6,10 +6,11 @@ using ThermoBook.Services;
 namespace ThermoBook;
 
 /// <summary>Valores já arredondados da pílula (null = indisponível, mostra "–"): a janela só se redesenha quando algum muda.</summary>
-internal readonly record struct PillState(int? Temp, int? Cpu, int? Gpu, int? Ram, int? Disk)
+internal readonly record struct PillState(int? Temp, int? Cpu, int? Gpu, int? Ram, int? Disk, int? Battery = null)
 {
     public static PillState From(Snapshot s) => new(
-        Round(s.TempMax), Round(s.CpuUse), Round(s.Gpu), Round(s.RamPercent), Round(s.DiskActive));
+        Round(s.TempMax), Round(s.CpuUse), Round(s.Gpu), Round(s.RamPercent), Round(s.DiskActive),
+        s.Battery is { HasBattery: true } b ? Round(b.Percent) : null);
 
     private static int? Round(double? v) => v is { } d && double.IsFinite(d) ? (int)Math.Round(d) : null;
 }
@@ -23,14 +24,41 @@ internal sealed class PillForm : FloatingForm
     private static readonly Color Fg = Theme.Fg;
 
     private static readonly Color Muted = Theme.Muted, Track = Theme.Border,
-        CpuColor = Theme.Cpu, GpuColor = Theme.Gpu, RamColor = Theme.Ram, DiskColor = Theme.Disk;
-    private static readonly string[] RowNames = ["Temperatura", "Processador", "GPU", "Memória RAM", "Disco", "Modo de energia"];
+        CpuColor = Theme.Cpu, GpuColor = Theme.Gpu, RamColor = Theme.Ram, DiskColor = Theme.Disk, BatteryColor = Theme.TempOk;
 
     private PillState? _state;
     private string? _monitor;
     private Dictionary<string, PillPosition>? _positions;
     private Point _dragOffset;
     private bool _dragging;
+    private bool _pressed;
+    private bool _lockPosition;
+
+    /// <summary>Quando true, impede arrastar a pílula mantendo o clique simples ativo.</summary>
+    [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+    public bool LockPosition
+    {
+        get => _lockPosition;
+        set
+        {
+            if (_lockPosition == value) return;
+            _lockPosition = value;
+            if (value) CancelActiveDrag();
+        }
+    }
+
+    protected override void OnClickThroughChanged()
+    {
+        base.OnClickThroughChanged();
+        if (ClickThrough) CancelActiveDrag();
+    }
+
+    private void CancelActiveDrag()
+    {
+        _dragging = false;
+        _moved = false;
+        _pressed = false;
+    }
 
     /// <summary>Posição final escolhida pelo usuário (monitor + posição) para salvar no settings.json.</summary>
     public event Action<string, PillPosition>? PlacementChanged;
@@ -48,7 +76,9 @@ internal sealed class PillForm : FloatingForm
     private bool _clamshell;
     private DateTime? _backgroundUntilUtc;
     private Orientation _orientation = Orientation.Vertical;
+    private PillMetric[] _metrics = [.. PillMetrics.Default];
     private PillItem[] _items = [];
+    internal IReadOnlyList<PillMetric> Metrics => _metrics;
     private float _scale = 1f;
     private Font? _font;
     private readonly StringFormat _fmt = new(StringFormat.GenericTypographic)
@@ -74,7 +104,7 @@ internal sealed class PillForm : FloatingForm
     }
 
     private (Size Vertical, Size Horizontal) Sizes() =>
-        (PillLayout.Compute(Orientation.Vertical, _scale).Size, PillLayout.Compute(Orientation.Horizontal, _scale).Size);
+        (PillLayout.Compute(Orientation.Vertical, _scale, _metrics).Size, PillLayout.Compute(Orientation.Horizontal, _scale, _metrics).Size);
 
     private static List<(string Key, Rectangle Area)> Screens() =>
         Screen.AllScreens.Select(s => (PillDock.MonitorKey(s.DeviceName, s.Bounds), s.WorkingArea)).ToList();
@@ -119,6 +149,14 @@ internal sealed class PillForm : FloatingForm
     {
         base.OnMouseDown(e);
         if (e.Button != MouseButtons.Left) return;
+        if (_lockPosition)
+        {
+            _pressed = true;
+            _dragging = false;
+            _moved = false;
+            return;
+        }
+        _pressed = false;
         _dragging = true;
         _downAt = MousePosition;
         _moved = false;
@@ -128,13 +166,20 @@ internal sealed class PillForm : FloatingForm
     protected override void OnMouseMove(MouseEventArgs e)
     {
         base.OnMouseMove(e);
-        if (_dragging && (Math.Abs(MousePosition.X - _downAt.X) > 3 || Math.Abs(MousePosition.Y - _downAt.Y) > 3)) _moved = true;
-        if (_dragging && _moved) Location = new Point(MousePosition.X - _dragOffset.X, MousePosition.Y - _dragOffset.Y);
+        if (_lockPosition || !_dragging) return;
+        if (Math.Abs(MousePosition.X - _downAt.X) > 3 || Math.Abs(MousePosition.Y - _downAt.Y) > 3) _moved = true;
+        if (_moved) Location = new Point(MousePosition.X - _dragOffset.X, MousePosition.Y - _dragOffset.Y);
     }
 
     protected override void OnMouseUp(MouseEventArgs e)
     {
         base.OnMouseUp(e);
+        if (_pressed)
+        {
+            _pressed = false;
+            if (e.Button == MouseButtons.Left) Clicked?.Invoke();
+            return;
+        }
         if (!_dragging) return;
         _dragging = false;
         if (!_moved) { Clicked?.Invoke(); return; }
@@ -152,11 +197,11 @@ internal sealed class PillForm : FloatingForm
 
     protected override DockEdges DockedEdges => PillDock.Edges(Bounds, Screen.FromControl(this).WorkingArea);
 
-    private void SnapToEdge()
+    private void SnapToEdge(Size? previousSize = null)
     {
         var (v, h) = Sizes();
         var area = Screen.FromControl(this).WorkingArea;
-        var r = PillDock.Snap(Location, Size, _orientation, v, h, area, (int)Math.Round(PillDock.ThresholdLogical * _scale));
+        var r = PillDock.Snap(Location, previousSize ?? Size, _orientation, v, h, area, (int)Math.Round(PillDock.ThresholdLogical * _scale));
         PillOrientation = r.Orientation;
         Location = r.Location;
     }
@@ -183,9 +228,22 @@ internal sealed class PillForm : FloatingForm
         set { if (_orientation == value) return; _orientation = value; Relayout(); Invalidate(); }
     }
 
+    /// <summary>Atualiza os indicadores visíveis em ordem fixa, redimensionando e reencaixando a pílula na borda.</summary>
+    public void SetMetrics(IEnumerable<PillMetric>? metrics)
+    {
+        if (IsDisposed) return;
+        var next = PillMetrics.Normalize(metrics);
+        if (_metrics.AsSpan().SequenceEqual(next)) return;
+        var previousSize = Size;
+        _metrics = next;
+        Relayout();
+        SnapToEdge(previousSize);
+        Invalidate();
+    }
+
     private void Relayout()
     {
-        (var size, _items) = PillLayout.Compute(_orientation, _scale);
+        (var size, _items) = PillLayout.Compute(_orientation, _scale, _metrics);
         ClientSize = size;
     }
 
@@ -194,7 +252,7 @@ internal sealed class PillForm : FloatingForm
         AutoModeState autoState = AutoModeState.Disabled, string? autoReason = null)
     {
         Auto = auto; // só texto (flyout e leitor de tela): não muda o desenho
-        AutoState = autoState != AutoModeState.Disabled ? autoState : (auto ? AutoModeState.Active : AutoModeState.Disabled);
+        AutoState = AutoMode.ResolveEffectiveState(autoState, auto);
         AutoReason = autoReason;
         _backgroundUntilUtc = background ? backgroundUntilUtc : null;
         if (_mode == mode && _background == background && _clamshell == clamshell) return;
@@ -245,19 +303,49 @@ internal sealed class PillForm : FloatingForm
         var g = e.Graphics;
         g.SmoothingMode = SmoothingMode.AntiAlias;
         g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
-        var st = _state ?? new PillState(null, null, null, null, null);
-        int?[] values = [st.Temp, st.Cpu, st.Gpu, st.Ram, st.Disk];
-        Color[] colors = [st.Temp is { } t ? TrayIconRenderer.TempColor(t) : Muted, CpuColor, GpuColor, RamColor, DiskColor];
-        for (int i = 0; i < values.Length; i++)
+        var st = _state ?? new PillState(null, null, null, null, null, null);
+        int count = Math.Min(_metrics.Length, _items.Length);
+        for (int i = 0; i < count; i++)
         {
+            var metric = _metrics[i];
             var item = _items[i];
-            string text = values[i] is { } v ? (i == PillLayout.Temp ? $"{v}°" : v.ToString(System.Globalization.CultureInfo.InvariantCulture)) : "–";
-            var brush = BrushFor(values[i] is null ? Muted : i == PillLayout.Temp ? colors[i] : Fg);
+            if (metric == PillMetric.Mode)
+            {
+                DrawModeDot(g, item.Value);
+                continue;
+            }
+            int? value = ValueFor(metric, st);
+            Color color = ColorFor(metric, st);
+            string text = value is { } v
+                ? (metric == PillMetric.Temp ? $"{v}°" : v.ToString(System.Globalization.CultureInfo.InvariantCulture))
+                : "–";
+            var brush = BrushFor(value is null ? Muted : metric == PillMetric.Temp ? color : Fg);
             g.DrawString(text, Font, brush, item.Value, _fmt);
-            if (item.Meter is { } m) DrawMeter(g, m, values[i], colors[i]);
+            if (item.Meter is { } m) DrawMeter(g, m, value, color);
         }
-        DrawModeDot(g, _items[PillLayout.Mode].Value);
     }
+
+    private static int? ValueFor(PillMetric metric, PillState? st) => metric switch
+    {
+        PillMetric.Temp => st?.Temp,
+        PillMetric.Cpu => st?.Cpu,
+        PillMetric.Gpu => st?.Gpu,
+        PillMetric.Ram => st?.Ram,
+        PillMetric.Disk => st?.Disk,
+        PillMetric.Battery => st?.Battery,
+        _ => null,
+    };
+
+    private static Color ColorFor(PillMetric metric, PillState st) => metric switch
+    {
+        PillMetric.Temp => st.Temp is { } t ? TrayIconRenderer.TempColor(t) : Muted,
+        PillMetric.Cpu => CpuColor,
+        PillMetric.Gpu => GpuColor,
+        PillMetric.Ram => RamColor,
+        PillMetric.Disk => DiskColor,
+        PillMetric.Battery => BatteryColor,
+        _ => Muted,
+    };
 
     private void DrawMeter(Graphics g, Rectangle m, int? percent, Color color)
     {
@@ -296,13 +384,21 @@ internal sealed class PillForm : FloatingForm
         _ => Muted,
     };
 
-    /// <summary>Texto lido pelo leitor de tela para cada linha.</summary>
+    /// <summary>Texto lido pelo leitor de tela para cada linha pelo índice padrão.</summary>
     internal static string RowName(int index, PillState? st, PowerMode? mode, bool background, bool auto = false,
+        DateTime? backgroundUntilUtc = null, DateTime? nowUtc = null, bool clamshell = false,
+        AutoModeState autoState = AutoModeState.Disabled, string? autoReason = null) =>
+        index >= 0 && index < PillMetrics.Default.Length
+            ? RowName(PillMetrics.Default[index], st, mode, background, auto, backgroundUntilUtc, nowUtc, clamshell, autoState, autoReason)
+            : string.Empty;
+
+    /// <summary>Texto lido pelo leitor de tela para um indicador específico da pílula.</summary>
+    internal static string RowName(PillMetric metric, PillState? st, PowerMode? mode, bool background, bool auto = false,
         DateTime? backgroundUntilUtc = null, DateTime? nowUtc = null, bool clamshell = false,
         AutoModeState autoState = AutoModeState.Disabled, string? autoReason = null)
     {
-        if (index < 0 || index >= RowNames.Length) return string.Empty;
-        int? v = index switch { PillLayout.Temp => st?.Temp, PillLayout.Cpu => st?.Cpu, PillLayout.Gpu => st?.Gpu, PillLayout.Ram => st?.Ram, PillLayout.Disk => st?.Disk, _ => null };
+        if (!Enum.IsDefined(metric)) return string.Empty;
+        int? v = ValueFor(metric, st);
         string backgroundSuffix = "";
         if (background)
         {
@@ -311,19 +407,12 @@ internal sealed class PillForm : FloatingForm
                 : ", segundo plano ligado";
         }
         string clamshellSuffix = clamshell ? ", modo tampa fechada automático ativo" : "";
-        AutoModeState effectiveAuto = autoState != AutoModeState.Disabled ? autoState : (auto ? AutoModeState.Active : AutoModeState.Disabled);
-        string autoSuffix = effectiveAuto switch
+        string autoSuffix = AutoMode.FormatSuffix(autoState, auto, autoReason, ", ", "automático substituído");
+        return metric switch
         {
-            AutoModeState.Active when !string.IsNullOrWhiteSpace(autoReason) => $", automático ({autoReason})",
-            AutoModeState.Active => ", automático",
-            AutoModeState.Overridden => ", automático substituído",
-            _ => "",
-        };
-        return index switch
-        {
-            PillLayout.Temp => $"Temperatura: {(v is { } t ? $"{t} graus" : "indisponível")}",
-            PillLayout.Mode => $"Modo de energia: {mode?.Name ?? "Personalizado"}{autoSuffix}{backgroundSuffix}{clamshellSuffix}",
-            _ => $"{RowNames[index]}: {(v is { } p ? $"{p} por cento" : "indisponível")}",
+            PillMetric.Temp => $"Temperatura: {(v is { } t ? $"{t} graus" : "indisponível")}",
+            PillMetric.Mode => $"Modo de energia: {mode?.Name ?? "Personalizado"}{autoSuffix}{backgroundSuffix}{clamshellSuffix}",
+            _ => $"{PillMetrics.AccessibleLabel(metric)}: {(v is { } p ? $"{p} por cento" : "indisponível")}",
         };
     }
 
@@ -337,22 +426,29 @@ internal sealed class PillForm : FloatingForm
             get
             {
                 string title = string.IsNullOrWhiteSpace(form.AccessibleName) ? form.Text : form.AccessibleName;
-                var parts = new string[PillLayout.ItemCount + 1];
+                var metrics = form._metrics;
+                var parts = new string[metrics.Length + 1];
                 parts[0] = title;
-                for (int i = 0; i < PillLayout.ItemCount; i++)
-                    parts[i + 1] = RowName(i, form._state, form._mode, form._background, form.Auto, form._backgroundUntilUtc, clamshell: form._clamshell, autoState: form.AutoState, autoReason: form.AutoReason);
+                for (int i = 0; i < metrics.Length; i++)
+                    parts[i + 1] = RowName(metrics[i], form._state, form._mode, form._background, form.Auto, form._backgroundUntilUtc, clamshell: form._clamshell, autoState: form.AutoState, autoReason: form.AutoReason);
                 return string.Join(". ", parts);
             }
             set { }
         }
-        public override int GetChildCount() => PillLayout.ItemCount;
+        public override int GetChildCount() => form._metrics.Length;
         public override AccessibleObject? GetChild(int index) =>
-            index >= 0 && index < PillLayout.ItemCount ? new RowAccessible(this, form, index) : null;
+            index >= 0 && index < form._metrics.Length ? new RowAccessible(this, form, index) : null;
     }
 
     private sealed class RowAccessible(AccessibleObject parent, PillForm form, int index) : AccessibleObject
     {
-        public override string? Name { get => RowName(index, form._state, form._mode, form._background, form.Auto, form._backgroundUntilUtc, clamshell: form._clamshell, autoState: form.AutoState, autoReason: form.AutoReason); set { } }
+        public override string? Name
+        {
+            get => index >= 0 && index < form._metrics.Length
+                ? RowName(form._metrics[index], form._state, form._mode, form._background, form.Auto, form._backgroundUntilUtc, clamshell: form._clamshell, autoState: form.AutoState, autoReason: form.AutoReason)
+                : string.Empty;
+            set { }
+        }
         public override AccessibleRole Role => AccessibleRole.StaticText;
         public override AccessibleObject Parent => parent;
         public override Rectangle Bounds => !form.IsDisposed && index >= 0 && index < form._items.Length

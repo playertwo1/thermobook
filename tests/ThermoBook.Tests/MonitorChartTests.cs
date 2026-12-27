@@ -297,4 +297,191 @@ public class MonitorChartTests
         form.RefreshMonitor();
         Assert.Equal("Mín 55 °C · Máx 72 °C", form.TempStatsText);
     }
+
+    [Theory]
+    [InlineData(1.0f, 220f)]
+    [InlineData(1.0f, 260f)]
+    [InlineData(1.0f, 300f)]
+    [InlineData(1.5f, 220f)]
+    [InlineData(1.5f, 300f)]
+    [InlineData(2.0f, 220f)]
+    [InlineData(2.0f, 300f)]
+    [InlineData(2.0f, 420f)]
+    public void BuildDayXAxisLabels_e_LayoutXAxisLabels_filtram_colisoes_em_100_150_e_200_dpi(
+        float dpiScale, float plotWidth)
+    {
+        var now = new DateTime(2026, 4, 18, 18, 0, 0);
+        var from = now.AddHours(-24);
+        float minGap = 6f * dpiScale;
+
+        // Simula largura medida de _dayFont escalada por DPI (Segoe UI 8pt em 96 DPI).
+        float MeasureScaled(string text) => text.Length * 5.6f * dpiScale + 4f * dpiScale;
+
+        var labels = MainForm.BuildDayXAxisLabels(from, now, plotWidth, dpiScale, MeasureScaled);
+        var placed = MainForm.LayoutXAxisLabels(labels, plotLeft: 40f, plotWidth, MeasureScaled, minGap);
+
+        Assert.Equal(labels.Length, placed.Length);
+        Assert.True(placed.Length >= 1);
+        Assert.Equal("agora", placed[^1].Label);
+        if (placed.Length >= 2)
+            Assert.Equal("24 h atrás", placed[0].Label);
+
+        // Nenhum par adjacente pode se sobrepor ou violar o espaçamento mínimo escalado por DPI.
+        for (int i = 1; i < placed.Length; i++)
+        {
+            float prevRight = placed[i - 1].X + placed[i - 1].Width;
+            Assert.True(
+                prevRight + minGap <= placed[i].X + 0.01f,
+                $"Colisão entre '{placed[i - 1].Label}' (fim={prevRight:0.0}) e '{placed[i].Label}' (início={placed[i].X:0.0}) em DPI {dpiScale:0.0}x, largura={plotWidth}");
+        }
+
+        // Em 150% e 200% DPI na largura padrão (300 px), não deve manter 5 rótulos colidindo.
+        if (dpiScale >= 1.5f && plotWidth <= 300f)
+            Assert.True(placed.Length <= 3);
+    }
+
+    [Fact]
+    public void FormatHoverReadout_inclui_ontem_para_amostras_do_dia_anterior_em_24h()
+    {
+        var now = new DateTime(2026, 4, 18, 14, 30, 0);
+        var yesterday = new MainForm.HoverSample(0, 60f, 20f, 78, new DateTime(2026, 4, 17, 22, 15, 0), IsDayMode: true);
+        var today = new MainForm.HoverSample(1, 120f, 30f, 64, new DateTime(2026, 4, 18, 10, 5, 0), IsDayMode: true);
+
+        Assert.Equal("78 °C · ontem 22:15", MainForm.FormatHoverReadout(yesterday, " °C", now));
+        Assert.Equal("64 °C · 10:05", MainForm.FormatHoverReadout(today, " °C", now));
+
+        // Virada de meia-noite: 23:55 do dia anterior recebe "ontem"; 00:05 de hoje mantém HH:mm.
+        var afterMidnight = new DateTime(2026, 4, 19, 0, 10, 0);
+        var lateYesterday = yesterday with { Timestamp = new DateTime(2026, 4, 18, 23, 55, 0) };
+        var earlyToday = today with { Timestamp = new DateTime(2026, 4, 19, 0, 5, 0) };
+
+        Assert.Equal("78 °C · ontem 23:55", MainForm.FormatHoverReadout(lateYesterday, " °C", afterMidnight));
+        Assert.Equal("64 °C · 00:05", MainForm.FormatHoverReadout(earlyToday, " °C", afterMidnight));
+    }
+
+    [Fact]
+    public void SinglePointDotDiameter_escala_por_DPI_e_navegacao_resolve_amostras_com_NaN()
+    {
+        Assert.Equal(5f, MainForm.SinglePointDotDiameter(96));
+        Assert.Equal(8f, MainForm.SinglePointDotDiameter(144));
+        Assert.Equal(10f, MainForm.SinglePointDotDiameter(192));
+
+        var plot = new RectangleF(40f, 4f, 200f, 80f);
+        var now = new DateTime(2026, 4, 18, 14, 0, 0);
+        var from = now.AddHours(-24);
+        IReadOnlyList<(DateTime Time, double Value)>[] segments =
+        [
+            [(from.AddHours(2), double.NaN), (from.AddHours(4), 52)],
+            [(from.AddHours(12), 77), (from.AddHours(20), 63)],
+        ];
+
+        var first = MainForm.StepDaySample(segments, from, plot, 30, 100, currentFlatIndex: null, System.Windows.Forms.Keys.Right);
+        Assert.NotNull(first);
+        Assert.Equal(52, first!.Value.Value);
+
+        var second = MainForm.StepDaySample(segments, from, plot, 30, 100, first.Value.SampleIndex, System.Windows.Forms.Keys.Right);
+        Assert.NotNull(second);
+        Assert.Equal(77, second!.Value.Value);
+
+        var last = MainForm.StepDaySample(segments, from, plot, 30, 100, second.Value.SampleIndex, System.Windows.Forms.Keys.End);
+        Assert.NotNull(last);
+        Assert.Equal(63, last!.Value.Value);
+
+        var backToFirst = MainForm.StepDaySample(segments, from, plot, 30, 100, last.Value.SampleIndex, System.Windows.Forms.Keys.Home);
+        Assert.NotNull(backToFirst);
+        Assert.Equal(52, backToFirst!.Value.Value);
+
+        var cleared = MainForm.StepDaySample(segments, from, plot, 30, 100, backToFirst.Value.SampleIndex, System.Windows.Forms.Keys.Escape);
+        Assert.Null(cleared);
+
+        // Re-resolução por timestamp encontra o ponto exato mesmo após deslocamento de índices.
+        var resolved = MainForm.ResolveDaySampleByTimestamp(segments, from, plot, 30, 100, from.AddHours(12));
+        Assert.NotNull(resolved);
+        Assert.Equal(77, resolved!.Value.Value);
+        Assert.Equal(from.AddHours(12), resolved.Value.Timestamp);
+    }
+
+    [Fact]
+    public void MainForm_ShowDay_preserva_hover_e_inspecao_por_teclado_na_recarga_e_limpa_ao_trocar_modo_ou_sair()
+    {
+        using var form = new MainForm(_ => { }, (_, _) => { }, openFan: null, new System.Windows.Forms.Panel(), new System.Windows.Forms.Panel(), _ => []);
+        form.Show();
+        form.SetDayMode(true);
+
+        var now = new DateTime(2026, 4, 18, 15, 0, 0);
+        var p1 = new HistoryPoint(now.AddHours(-18), 58, 20, 10, 40);
+        var p2 = new HistoryPoint(now.AddHours(-6), 79, 45, 25, 55);
+        var p3 = new HistoryPoint(now.AddMinutes(-2), 66, 30, 15, 50);
+        form.ApplyDay([p1, p2, p3], now);
+
+        // Pinta uma vez para preencher _lastLayout.PlotRect.
+        using (var bmp = new Bitmap(Math.Max(1, form.TempGraph.Width), Math.Max(1, form.TempGraph.Height)))
+            form.TempGraph.DrawToBitmap(bmp, new Rectangle(0, 0, bmp.Width, bmp.Height));
+
+        // 1) Hover por mouse sobre a região central-direita do gráfico (perto de p2).
+        float hoverX = form.TempGraph.Width * 0.72f;
+        float hoverY = form.TempGraph.Height * 0.5f;
+        form.SimulateTempGraphHover(hoverX, hoverY);
+        Assert.NotNull(form.TempHoverSample);
+        Assert.Equal(79, form.TempHoverSample!.Value.Value);
+
+        // Recarga em segundo plano de 1 minuto preserva o hover ativo.
+        var nextNow = now.AddMinutes(1);
+        var p4 = new HistoryPoint(nextNow, 70, 35, 20, 52);
+        form.ApplyDay([p1, p2, p3, p4], nextNow);
+        Assert.NotNull(form.TempHoverSample);
+        Assert.Equal(79, form.TempHoverSample!.Value.Value);
+
+        // Sair do gráfico com o mouse limpa o hover.
+        form.SimulateTempGraphMouseLeave();
+        Assert.Null(form.TempHoverSample);
+
+        // 2) Inspeção por teclado seleciona p2 e sobrevive a uma recarga de 1 minuto.
+        Assert.True(form.HandleTempGraphKey(System.Windows.Forms.Keys.Home));
+        Assert.Equal(58, form.TempHoverSample!.Value.Value);
+        Assert.True(form.HandleTempGraphKey(System.Windows.Forms.Keys.Right));
+        Assert.Equal(79, form.TempHoverSample!.Value.Value);
+        Assert.Equal(p2.Time, form.TempHoverSample.Value.Timestamp);
+
+        var nextNow2 = nextNow.AddMinutes(1);
+        var p5 = new HistoryPoint(nextNow2, 72, 38, 22, 53);
+        form.ApplyDay([p2, p3, p4, p5], nextNow2);
+        Assert.NotNull(form.TempHoverSample);
+        Assert.Equal(79, form.TempHoverSample!.Value.Value);
+        Assert.Equal(p2.Time, form.TempHoverSample.Value.Timestamp);
+
+        // Voltar ao modo Ao vivo limpa a inspeção.
+        form.SetDayMode(false);
+        Assert.Null(form.TempHoverSample);
+    }
+
+    [Fact]
+    public void MainForm_segmento_24h_de_ponto_unico_desenha_com_cor_opaca_da_serie()
+    {
+        using var form = new MainForm(_ => { }, (_, _) => { }, openFan: null, new System.Windows.Forms.Panel(), new System.Windows.Forms.Panel(), _ => []);
+        form.Show();
+        form.SetDayMode(true);
+
+        var now = new DateTime(2026, 4, 18, 15, 0, 0);
+        form.ApplyDay([new HistoryPoint(now.AddHours(-12), 62, 30, 15, 45)], now);
+
+        using var bmp = new Bitmap(Math.Max(1, form.TempGraph.Width), Math.Max(1, form.TempGraph.Height));
+        form.TempGraph.DrawToBitmap(bmp, new Rectangle(0, 0, bmp.Width, bmp.Height));
+
+        // O ponto único deve usar o pincel opaco Theme.TempOk (#5AD278), não o preenchimento translúcido (alpha 50 -> G ~57).
+        bool foundOpaqueDot = false;
+        for (int y = 0; y < bmp.Height && !foundOpaqueDot; y++)
+        {
+            for (int x = 0; x < bmp.Width; x++)
+            {
+                var px = bmp.GetPixel(x, y);
+                if (px.G >= 180 && px.R >= 70 && px.B >= 100)
+                {
+                    foundOpaqueDot = true;
+                    break;
+                }
+            }
+        }
+        Assert.True(foundOpaqueDot, "Ponto isolado de 24 h deve ser desenhado com o pincel opaco da série.");
+    }
 }

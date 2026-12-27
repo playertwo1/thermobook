@@ -1,4 +1,6 @@
+using System.ComponentModel;
 using System.Drawing.Drawing2D;
+using System.Runtime.InteropServices;
 
 namespace ThermoBook;
 
@@ -7,10 +9,14 @@ namespace ThermoBook;
 /// com cantos arredondados por <see cref="Region"/> própria, como o OpenUsage. O arredondamento do DWM no Windows 11 fica desligado:
 /// ele arredonda os 4 cantos e desenha um contorno claro.
 /// </summary>
-internal abstract class FloatingForm : Form
+internal abstract partial class FloatingForm : Form
 {
-    private const int WS_EX_TOOLWINDOW = 0x80, WS_EX_NOACTIVATE = 0x08000000;
+    private const int WS_EX_TRANSPARENT = 0x20, WS_EX_TOOLWINDOW = 0x80, WS_EX_LAYERED = 0x80000, WS_EX_NOACTIVATE = 0x08000000;
+    private const int GWL_EXSTYLE = -20;
+    private const uint LWA_ALPHA = 0x2;
+    private const uint SWP_NOSIZE = 0x1, SWP_NOMOVE = 0x2, SWP_NOZORDER = 0x4, SWP_NOACTIVATE = 0x10, SWP_FRAMECHANGED = 0x20;
     private const int WM_MOUSEACTIVATE = 0x21, MA_NOACTIVATE = 3;
+    private bool _clickThrough;
 
     protected FloatingForm()
     {
@@ -34,6 +40,23 @@ internal abstract class FloatingForm : Form
     /// <summary>false (padrão): nunca recebe foco. true: janela interativa por teclado, como o painel rápido.</summary>
     protected virtual bool CanActivate => false;
 
+    /// <summary>Quando true, cliques e movimentos do mouse atravessam a janela (<c>WS_EX_TRANSPARENT | WS_EX_LAYERED</c>).</summary>
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    public bool ClickThrough
+    {
+        get => _clickThrough;
+        set
+        {
+            if (_clickThrough == value) return;
+            _clickThrough = value;
+            OnClickThroughChanged();
+            if (IsHandleCreated) ApplyClickThroughStyle();
+        }
+    }
+
+    /// <summary>Gancho para subclasses cancelarem interações em andamento quando <see cref="ClickThrough"/> muda.</summary>
+    protected virtual void OnClickThroughChanged() { }
+
     protected override bool ShowWithoutActivation => !CanActivate;
 
     protected override CreateParams CreateParams
@@ -42,6 +65,8 @@ internal abstract class FloatingForm : Form
         {
             var cp = base.CreateParams;
             cp.ExStyle |= WS_EX_TOOLWINDOW | (CanActivate ? 0 : WS_EX_NOACTIVATE);
+            if (_clickThrough)
+                cp.ExStyle |= WS_EX_TRANSPARENT | WS_EX_LAYERED;
             return cp;
         }
     }
@@ -49,8 +74,23 @@ internal abstract class FloatingForm : Form
     protected override void OnHandleCreated(EventArgs e)
     {
         base.OnHandleCreated(e);
+        if (_clickThrough)
+            _ = SetLayeredWindowAttributes(Handle, 0, 255, LWA_ALPHA);
         Theme.DisableWindowChromeRounding(Handle);
         ApplyRegion();
+    }
+
+    private void ApplyClickThroughStyle()
+    {
+        int exStyle = GetWindowLongW(Handle, GWL_EXSTYLE);
+        int nextStyle = _clickThrough
+            ? exStyle | WS_EX_TRANSPARENT | WS_EX_LAYERED
+            : exStyle & ~(WS_EX_TRANSPARENT | WS_EX_LAYERED);
+        if (nextStyle != exStyle)
+            _ = SetWindowLongW(Handle, GWL_EXSTYLE, nextStyle);
+        if (_clickThrough)
+            _ = SetLayeredWindowAttributes(Handle, 0, 255, LWA_ALPHA);
+        _ = SetWindowPos(Handle, nint.Zero, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
     }
 
     protected override void OnSizeChanged(EventArgs e)
@@ -166,4 +206,18 @@ internal abstract class FloatingForm : Form
         if (!CanActivate && m.Msg == WM_MOUSEACTIVATE) { m.Result = MA_NOACTIVATE; return; } // clicar não tira o foco do app da frente
         base.WndProc(ref m);
     }
+
+    [LibraryImport("user32.dll")]
+    private static partial int GetWindowLongW(nint hWnd, int nIndex);
+
+    [LibraryImport("user32.dll")]
+    private static partial int SetWindowLongW(nint hWnd, int nIndex, int dwNewLong);
+
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool SetLayeredWindowAttributes(nint hWnd, uint crKey, byte bAlpha, uint dwFlags);
+
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool SetWindowPos(nint hWnd, nint hWndInsertAfter, int x, int y, int cx, int cy, uint uFlags);
 }

@@ -17,6 +17,9 @@ internal sealed record PortableSettings(
     string CycleModeHotkey = HotkeyService.DefaultCycleMode,
     string QuickPanelHotkey = HotkeyService.DefaultQuickPanel,
     bool ShowPill = true,
+    List<string>? PillMetrics = null,
+    bool PillLockPosition = false,
+    bool PillClickThrough = false,
     bool ShowModeOsd = true,
     double AlertCelsius = 90,
     int AlertSeconds = 30,
@@ -68,6 +71,9 @@ internal sealed record PortableSettingsBackup(
 /// <param name="AutoBrightness">Ajusta automaticamente o brilho do painel interno via WMI ao alternar entre bateria e tomada.</param>
 /// <param name="AutoBrightnessBattery">Percentual de brilho alvo na bateria (0 a 100).</param>
 /// <param name="AutoBrightnessAc">Percentual de brilho alvo na tomada (0 a 100).</param>
+/// <param name="PillMetrics">IDs dos indicadores exibidos na pílula em ordem fixa; null = padrão de 6 indicadores.</param>
+/// <param name="PillLockPosition">Trava a posição da pílula para impedir arraste acidental (cliques continuam funcionando).</param>
+/// <param name="PillClickThrough">Faz cliques e interações do mouse atravessarem a pílula.</param>
 internal sealed record Settings(string? Profile = null, double AlertCelsius = 90, int AlertSeconds = 30, bool AutoCool = false, string Hotkey = HotkeyService.Default,
     Dictionary<string, Dictionary<string, PairValue>>? BackgroundPlans = null,
     string? PillMonitor = null, Dictionary<string, PillPosition>? PillPositions = null,
@@ -81,7 +87,10 @@ internal sealed record Settings(string? Profile = null, double AlertCelsius = 90
     bool BackgroundKeepScreenOn = false, bool BackgroundIsAutoLease = false,
     bool AutoBrightness = false,
     int AutoBrightnessBattery = DisplayService.DefaultBatteryBrightnessPercent,
-    int AutoBrightnessAc = DisplayService.DefaultAcBrightnessPercent);
+    int AutoBrightnessAc = DisplayService.DefaultAcBrightnessPercent,
+    List<string>? PillMetrics = null,
+    bool PillLockPosition = false,
+    bool PillClickThrough = false);
 
 /// <summary>Guarda as configurações em %AppData%\ThermoBook\settings.json.</summary>
 internal sealed class SettingsStore(string path)
@@ -131,6 +140,9 @@ internal sealed class SettingsStore(string path)
         CycleModeHotkey: settings.CycleModeHotkey,
         QuickPanelHotkey: settings.QuickPanelHotkey,
         ShowPill: settings.ShowPill,
+        PillMetrics: settings.PillMetrics is null ? null : ThermoBook.PillMetrics.NormalizeToIds(settings.PillMetrics),
+        PillLockPosition: settings.PillLockPosition,
+        PillClickThrough: settings.PillClickThrough,
         ShowModeOsd: settings.ShowModeOsd,
         AlertCelsius: settings.AlertCelsius,
         AlertSeconds: settings.AlertSeconds,
@@ -258,6 +270,9 @@ internal sealed class SettingsStore(string path)
             string? onFullscreen = string.IsNullOrWhiteSpace(rawAuto.OnFullscreen)
                 ? null
                 : PowerService.ModeByName(rawAuto.OnFullscreen, customProfiles)?.Name;
+            string? onExternalDisplay = string.IsNullOrWhiteSpace(rawAuto.OnExternalDisplay)
+                ? null
+                : PowerService.ModeByName(rawAuto.OnExternalDisplay, customProfiles)?.Name;
 
             List<ProgramRule>? programs = rawAuto.Programs is null
                 ? null
@@ -275,7 +290,7 @@ internal sealed class SettingsStore(string path)
                     .Where(p => p.Mode is not null || p.KeepAwake)
                     .ToList();
 
-            auto = new AutoRules(rawAuto.Enabled, onBattery, onAc, programs, onFullscreen);
+            auto = new AutoRules(rawAuto.Enabled, onBattery, onAc, programs, onFullscreen, onExternalDisplay);
         }
 
         double alertCelsius = double.IsFinite(raw.AlertCelsius)
@@ -284,6 +299,7 @@ internal sealed class SettingsStore(string path)
         int alertSeconds = Math.Clamp(raw.AlertSeconds, MinAlertSeconds, MaxAlertSeconds);
         int autoBrightnessBattery = DisplayService.ClampBrightness(raw.AutoBrightnessBattery);
         int autoBrightnessAc = DisplayService.ClampBrightness(raw.AutoBrightnessAc);
+        List<string>? pillMetrics = raw.PillMetrics is null ? null : ThermoBook.PillMetrics.NormalizeToIds(raw.PillMetrics);
 
         return new PortableSettings(
             Profile: profile,
@@ -293,6 +309,9 @@ internal sealed class SettingsStore(string path)
             CycleModeHotkey: raw.CycleModeHotkey?.Trim() ?? "",
             QuickPanelHotkey: raw.QuickPanelHotkey?.Trim() ?? "",
             ShowPill: raw.ShowPill,
+            PillMetrics: pillMetrics,
+            PillLockPosition: raw.PillLockPosition,
+            PillClickThrough: raw.PillClickThrough,
             ShowModeOsd: raw.ShowModeOsd,
             AlertCelsius: alertCelsius,
             AlertSeconds: alertSeconds,
@@ -321,6 +340,9 @@ internal sealed class SettingsStore(string path)
             CycleModeHotkey = clean.CycleModeHotkey,
             QuickPanelHotkey = clean.QuickPanelHotkey,
             ShowPill = clean.ShowPill,
+            PillMetrics = clean.PillMetrics,
+            PillLockPosition = clean.PillLockPosition,
+            PillClickThrough = clean.PillClickThrough,
             ShowModeOsd = clean.ShowModeOsd,
             AlertCelsius = clean.AlertCelsius,
             AlertSeconds = clean.AlertSeconds,
