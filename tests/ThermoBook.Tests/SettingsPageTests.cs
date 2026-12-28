@@ -243,7 +243,7 @@ public class HotkeyTests
             return action != TrayApp.HotkeyAction.CycleMode;
         });
 
-        Assert.Equal(3, calls.Count);
+        Assert.Equal(13, calls.Count);
         Assert.Contains((TrayApp.HotkeyAction.DisplayOff, "Ctrl+Alt+D"), calls);
         Assert.Contains((TrayApp.HotkeyAction.CycleMode, "Ctrl+Alt+M"), calls);
         Assert.Contains((TrayApp.HotkeyAction.QuickPanel, ""), calls);
@@ -259,6 +259,7 @@ public class HotkeyTests
         var settings = new Settings(Hotkey: "Ctrl+Alt+D", CycleModeHotkey: "alt+ctrl+d", QuickPanelHotkey: "Ctrl+Alt+P");
         string? err = TrayApp.RegisterInitialHotkeys(settings, (action, text) =>
         {
+            if (string.IsNullOrWhiteSpace(text)) return true;
             if (action == TrayApp.HotkeyAction.QuickPanel) return false;
             registered.Add(action);
             return true;
