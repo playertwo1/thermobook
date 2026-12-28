@@ -91,10 +91,121 @@ internal static class Tweaks
         catch (Exception e) when (e is UnauthorizedAccessException or SecurityException or IOException) { return false; }
     }
 
-    /// <summary>Volta cada ajuste de <paramref name="tweaks"/> que está no backup ao valor anterior. Devolve quantos voltaram.</summary>
+    /// <summary>
+    /// Aplica um lote de ajustes em <paramref name="root"/> salvando os novos backups uma única vez antes de gravar no registro.
+    /// Em caso de falha em <see cref="RegistryKey.SetValue(string?, object, RegistryValueKind)"/>, faz um único rollback dos novos backups que falharam.
+    /// </summary>
+    internal static IReadOnlyList<(Tweak Tweak, bool Applied)> Apply(
+        RegistryKey root,
+        IEnumerable<Tweak> tweaks,
+        Dictionary<string, int?> backup,
+        Action save)
+    {
+        var list = tweaks as IList<Tweak> ?? [.. tweaks];
+        if (list.Count == 0) return [];
+
+        var results = new (Tweak Tweak, bool Applied)[list.Count];
+        var staged = new List<(int Index, Tweak Tweak, bool Fresh, int? Previous)>(list.Count);
+        var freshEntries = new Dictionary<string, int?>(StringComparer.Ordinal);
+
+        // Fase 1: lê os valores atuais e prepara todos os novos backups em memória.
+        for (int i = 0; i < list.Count; i++)
+        {
+            var t = list[i];
+            results[i] = (t, false);
+            try
+            {
+                using var key = root.CreateSubKey(t.Path, writable: true);
+                object? current = key.GetValue(t.Name);
+                if (current is not (null or int)) continue; // tipo inesperado: não mexe para não perder o valor
+                int? prev = (int?)current;
+                bool fresh = backup.TryAdd(t.Key, prev);
+                if (fresh) freshEntries[t.Key] = prev;
+                staged.Add((i, t, fresh, prev));
+            }
+            catch (Exception e) when (e is UnauthorizedAccessException or SecurityException or IOException) { }
+        }
+
+        if (staged.Count == 0) return results;
+
+        // Fase 2: persiste todos os novos backups uma única vez antes de qualquer gravação no registro.
+        bool freshSaveFailed = false;
+        if (freshEntries.Count > 0)
+        {
+            try
+            {
+                save();
+            }
+            catch (Exception e) when (e is UnauthorizedAccessException or SecurityException or IOException)
+            {
+                foreach (var k in freshEntries.Keys) backup.Remove(k);
+                freshSaveFailed = true;
+            }
+            catch
+            {
+                foreach (var k in freshEntries.Keys) backup.Remove(k);
+                throw;
+            }
+        }
+
+        // Fase 3: grava os ajustes preparados no registro.
+        var failedFresh = new Dictionary<string, int?>(StringComparer.Ordinal);
+        foreach (var (index, t, fresh, prev) in staged)
+        {
+            if (fresh && freshSaveFailed) continue;
+            try
+            {
+                using var key = root.CreateSubKey(t.Path, writable: true);
+                key.SetValue(t.Name, t.Value, RegistryValueKind.DWord);
+                results[index] = (t, true);
+            }
+            catch (Exception e) when (e is UnauthorizedAccessException or SecurityException or IOException)
+            {
+                if (fresh) failedFresh[t.Key] = prev;
+            }
+            catch
+            {
+                if (fresh) failedFresh[t.Key] = prev;
+                if (failedFresh.Count > 0)
+                {
+                    foreach (var k in failedFresh.Keys) backup.Remove(k);
+                    try { save(); }
+                    catch
+                    {
+                        foreach (var (k, v) in failedFresh) backup[k] = v;
+                        throw;
+                    }
+                }
+                throw;
+            }
+        }
+
+        // Fase 4: se algum ajuste novo falhou ao gravar no registro, desfaz seus backups em um único save().
+        if (failedFresh.Count > 0)
+        {
+            foreach (var k in failedFresh.Keys) backup.Remove(k);
+            try
+            {
+                save();
+            }
+            catch (Exception e) when (e is UnauthorizedAccessException or SecurityException or IOException)
+            {
+                foreach (var (k, v) in failedFresh) backup[k] = v;
+            }
+            catch
+            {
+                foreach (var (k, v) in failedFresh) backup[k] = v;
+                throw;
+            }
+        }
+
+        return results;
+    }
+
+    /// <summary>Volta cada ajuste de <paramref name="tweaks"/> que está no backup ao valor anterior e salva uma única vez ao final. Devolve quantos voltaram.</summary>
     internal static int Undo(RegistryKey root, IEnumerable<Tweak> tweaks, Dictionary<string, int?> backup, Action save)
     {
-        int undone = 0;
+        var restored = new List<(string Key, int? Previous)>();
         foreach (var t in tweaks)
         {
             if (!backup.TryGetValue(t.Key, out var previous)) continue;
@@ -104,17 +215,28 @@ internal static class Tweaks
                 if (previous is int v) key.SetValue(t.Name, v, RegistryValueKind.DWord);
                 else key.DeleteValue(t.Name, throwOnMissingValue: false);
                 backup.Remove(t.Key);
-                try { save(); }
-                catch
-                {
-                    backup[t.Key] = previous;
-                    throw;
-                }
-                undone++;
+                restored.Add((t.Key, previous));
             }
             catch (Exception e) when (e is UnauthorizedAccessException or SecurityException or IOException) { }
         }
-        return undone;
+
+        if (restored.Count == 0) return 0;
+
+        try
+        {
+            save();
+            return restored.Count;
+        }
+        catch (Exception e) when (e is UnauthorizedAccessException or SecurityException or IOException)
+        {
+            foreach (var (k, prev) in restored) backup[k] = prev;
+            return 0;
+        }
+        catch
+        {
+            foreach (var (k, prev) in restored) backup[k] = prev;
+            throw;
+        }
     }
 
     // Backup dos ajustes de máquina: fica em HKLM (só administrador grava), não no settings.json,
@@ -141,9 +263,8 @@ internal static class Tweaks
     internal static bool ApplyMachine(RegistryKey root)
     {
         var backup = LoadMachineBackup(root);
-        bool ok = true;
-        foreach (var t in All.Where(t => t.Machine)) ok &= Apply(root, t, backup, () => SaveMachineBackup(root, backup));
-        return ok;
+        var results = Apply(root, All.Where(t => t.Machine), backup, () => SaveMachineBackup(root, backup));
+        return results.All(r => r.Applied);
     }
 
     internal static int UndoMachine(RegistryKey root)

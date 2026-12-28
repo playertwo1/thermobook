@@ -243,7 +243,7 @@ public class HotkeyTests
             return action != TrayApp.HotkeyAction.CycleMode;
         });
 
-        Assert.Equal(3, calls.Count);
+        Assert.Equal(13, calls.Count);
         Assert.Contains((TrayApp.HotkeyAction.DisplayOff, "Ctrl+Alt+D"), calls);
         Assert.Contains((TrayApp.HotkeyAction.CycleMode, "Ctrl+Alt+M"), calls);
         Assert.Contains((TrayApp.HotkeyAction.QuickPanel, ""), calls);
@@ -259,6 +259,7 @@ public class HotkeyTests
         var settings = new Settings(Hotkey: "Ctrl+Alt+D", CycleModeHotkey: "alt+ctrl+d", QuickPanelHotkey: "Ctrl+Alt+P");
         string? err = TrayApp.RegisterInitialHotkeys(settings, (action, text) =>
         {
+            if (string.IsNullOrWhiteSpace(text)) return true;
             if (action == TrayApp.HotkeyAction.QuickPanel) return false;
             registered.Add(action);
             return true;
@@ -731,8 +732,8 @@ public class SettingsPageTests
     [Fact]
     public void ComputeWrapWidth_calcula_largura_responsiva_e_respeita_minimo()
     {
-        Assert.Equal(761, SettingsPage.ComputeWrapWidth(viewportWidth: 800, paddingHorizontal: 24, labelMarginHorizontal: 15));
-        Assert.Equal(120, SettingsPage.ComputeWrapWidth(viewportWidth: 100, paddingHorizontal: 24, labelMarginHorizontal: 15));
+        Assert.Equal(761, SettingsPage.ComputeWrapWidth(viewportWidth: 800, paddingHorizontal: 24, marginHorizontal: 15));
+        Assert.Equal(120, SettingsPage.ComputeWrapWidth(viewportWidth: 100, paddingHorizontal: 24, marginHorizontal: 15));
     }
 
     [Fact]
@@ -1086,7 +1087,7 @@ public class SettingsPageTests
         pagina.PerformLayout();
         pagina.ListPanel.PerformLayout();
 
-        Assert.Equal(13, pagina.WrapRows.Count); // 8 linhas de opções (indicadores da pílula, alerta, tomada/bateria, tela cheia, monitor externo, programa, manter acordado, brilho) + 3 linhas de captura de atalhos + 1 linha de botões de atualização + 1 linha de backup/restauração
+        Assert.Equal(24, pagina.WrapRows.Count); // 9 linhas de opções (indicadores da pílula, opacidade da pílula, alerta, tomada/bateria, tela cheia, monitor externo, programa, manter acordado, brilho) + 13 linhas de captura de atalhos + 1 linha de botões de atualização + 1 linha de backup/restauração
         Assert.Equal(13, pagina.WrapChecks.Count);
         int viewportW = pagina.ListPanel.ClientSize.Width;
         foreach (var row in pagina.WrapRows)
@@ -1337,5 +1338,59 @@ public class SettingsPageTests
         Assert.False(pagina.PillLockPosition.Checked);
         Assert.False(pagina.PillClickThrough.Checked);
         Assert.Equal(countBeforeSync, salvas.Count);
+    }
+
+    [Fact]
+    public void SettingsPage_PillOpacity_sincroniza_debounce_e_presets()
+    {
+        List<Settings> salvas = [];
+        using var pagina = Pagina(salvas);
+        pagina.Show(new Settings(PillOpacityPercent: 80), startup: false);
+
+        Assert.Equal(80m, pagina.PillOpacity.Value);
+        Assert.Equal(SettingsStore.MinPillOpacityPercent, (int)pagina.PillOpacity.Minimum);
+        Assert.Equal(SettingsStore.MaxPillOpacityPercent, (int)pagina.PillOpacity.Maximum);
+        Assert.Contains(pagina.WrapRows, row => row.Controls.Contains(pagina.PillOpacity));
+
+        pagina.PillOpacity.Value = 65;
+        Assert.True(pagina.HasPendingNumericChanges);
+        pagina.FlushNumericDebounceForTest();
+        Assert.Equal(65, salvas[^1].PillOpacityPercent);
+
+        pagina.PillOpacityPresetButtons[40].PerformClick();
+        Assert.Equal(40m, pagina.PillOpacity.Value);
+        Assert.Equal(40, salvas[^1].PillOpacityPercent);
+        Assert.False(pagina.HasPendingNumericChanges);
+    }
+
+    [Fact]
+    public void SettingsPage_novos_atalhos_opcionais_e_nota_click_through_sincronizam()
+    {
+        List<Settings> salvas = [];
+        using var pagina = Pagina(salvas);
+        pagina.Show(new Settings(), startup: false);
+
+        Assert.Equal("", pagina.GetHotkeyInput(TrayApp.HotkeyAction.CycleModeBackward).Text);
+        Assert.Equal("", pagina.GetHotkeyInput(TrayApp.HotkeyAction.TogglePill).Text);
+        Assert.Equal("", pagina.GetHotkeyInput(TrayApp.HotkeyAction.TogglePillClickThrough).Text);
+        Assert.Equal("", pagina.GetHotkeyInput(TrayApp.HotkeyAction.ToggleBackground).Text);
+        Assert.Equal("", pagina.GetHotkeyInput(TrayApp.HotkeyAction.ModeEconomia).Text);
+        Assert.Equal("", pagina.GetHotkeyInput(TrayApp.HotkeyAction.ModeMaximo).Text);
+        Assert.Contains("atalho opcional", pagina.PillClickThroughNote.Text, StringComparison.OrdinalIgnoreCase);
+
+        pagina.GetHotkeyInput(TrayApp.HotkeyAction.TogglePillClickThrough).Text = "Ctrl+Alt+Shift+C";
+        pagina.ApplyHotkeyAction(TrayApp.HotkeyAction.TogglePillClickThrough);
+        Assert.Equal("Ctrl+Alt+Shift+C", salvas[^1].TogglePillClickThroughHotkey);
+
+        var states = new Dictionary<TrayApp.HotkeyAction, HotkeySlotState>
+        {
+            [TrayApp.HotkeyAction.TogglePillClickThrough] = HotkeySlotState.Active(),
+        };
+        pagina.Show(salvas[^1], startup: false, states);
+        Assert.Contains("Ctrl+Alt+Shift+C", pagina.PillClickThroughNote.Text);
+
+        pagina.GetHotkeyInput(TrayApp.HotkeyAction.ModeAlto).Text = "Ctrl+Alt+Shift+5";
+        pagina.ApplyHotkeyAction(TrayApp.HotkeyAction.ModeAlto);
+        Assert.Equal("Ctrl+Alt+Shift+5", salvas[^1].ModeAltoHotkey);
     }
 }

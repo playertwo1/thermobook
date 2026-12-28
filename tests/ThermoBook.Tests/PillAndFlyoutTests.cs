@@ -104,6 +104,55 @@ public class PillTests
         Assert.NotEqual(0, exPre & 0x80000 /* WS_EX_LAYERED */);
     }
 
+    [Theory]
+    [InlineData(100, 255)]
+    [InlineData(80, 204)]
+    [InlineData(60, 153)]
+    [InlineData(40, 102)]
+    [InlineData(10, 102)]
+    [InlineData(150, 255)]
+    public void OpacityPercentToAlpha_limita_intervalo_e_converte_para_byte(int percent, byte expected)
+    {
+        Assert.Equal(expected, FloatingForm.OpacityPercentToAlpha(percent));
+    }
+
+    [Fact]
+    public void OpacityPercent_desacopla_WS_EX_LAYERED_de_WS_EX_TRANSPARENT()
+    {
+        using var form = new PillForm();
+        _ = form.Handle;
+
+        // Opacidade < 100 sem click-through: ativa WS_EX_LAYERED sem WS_EX_TRANSPARENT.
+        form.OpacityPercent = 60;
+        Assert.Equal(60, form.OpacityPercent);
+        int exDim = GetWindowLongW(form.Handle, -20 /* GWL_EXSTYLE */);
+        Assert.Equal(0, exDim & 0x20 /* WS_EX_TRANSPARENT */);
+        Assert.NotEqual(0, exDim & 0x80000 /* WS_EX_LAYERED */);
+
+        // Ativar e desativar click-through com opacidade < 100 preserva WS_EX_LAYERED.
+        form.ClickThrough = true;
+        int exBoth = GetWindowLongW(form.Handle, -20 /* GWL_EXSTYLE */);
+        Assert.NotEqual(0, exBoth & 0x20 /* WS_EX_TRANSPARENT */);
+        Assert.NotEqual(0, exBoth & 0x80000 /* WS_EX_LAYERED */);
+
+        form.ClickThrough = false;
+        int exStillDim = GetWindowLongW(form.Handle, -20 /* GWL_EXSTYLE */);
+        Assert.Equal(0, exStillDim & 0x20 /* WS_EX_TRANSPARENT */);
+        Assert.NotEqual(0, exStillDim & 0x80000 /* WS_EX_LAYERED */);
+
+        // Voltar a 100% sem click-through remove WS_EX_LAYERED.
+        form.OpacityPercent = 100;
+        int exOpaque = GetWindowLongW(form.Handle, -20 /* GWL_EXSTYLE */);
+        Assert.Equal(0, exOpaque & 0x20 /* WS_EX_TRANSPARENT */);
+        Assert.Equal(0, exOpaque & 0x80000 /* WS_EX_LAYERED */);
+
+        // Valores fora do intervalo são limitados a 40..100.
+        form.OpacityPercent = 5;
+        Assert.Equal(SettingsStore.MinPillOpacityPercent, form.OpacityPercent);
+        form.OpacityPercent = 250;
+        Assert.Equal(SettingsStore.MaxPillOpacityPercent, form.OpacityPercent);
+    }
+
     [Fact]
     public void LockPosition_impede_arraste_preserva_clique_e_cancela_arraste_em_andamento()
     {

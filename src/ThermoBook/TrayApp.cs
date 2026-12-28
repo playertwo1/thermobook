@@ -78,6 +78,10 @@ internal sealed class TrayApp : ApplicationContext
     private const string SamsungSettingsPackage = "SAMSUNGELECTRONICSCO.LTD.SamsungSettings1.5_3c1yjt4zspk6g";
     private const string DisplayOffMenuTip = "Desliga o monitor sem suspender o PC. Mexer o mouse religa.";
     private const string QuickPanelMenuTip = "Abre ou fecha o painel rápido de modos e ações.";
+    private const string PillMenuTip = "Mostra ou oculta a pílula flutuante de métricas.";
+    private const string PillClickThroughMenuTip = "Cliques do mouse atravessam a pílula. Desmarque aqui no menu da bandeja para voltar ao normal.";
+    private const string BackgroundMenuTip = "Tampa fechada e inatividade não suspendem o PC. Ao desligar, volta ao que estava antes.";
+    internal static readonly int[] PillOpacityPresets = [100, 80, 60, 40];
     internal const int SuspendFlushTimeoutMs = 500;
     internal const long TrayTooltipMinIntervalMs = 5_000;
 
@@ -99,8 +103,9 @@ internal sealed class TrayApp : ApplicationContext
     private TempAlert _alert;
     private readonly MainForm _panel;
     private readonly SettingsPage _settingsPage;
-    private readonly ToolStripMenuItem _pillItem, _pillLockItem, _pillClickThroughItem, _pillMetricsMenu, _startupItem, _autoCoolItem, _autoModeItem, _autoRefreshRateItem, _autoBrightnessItem, _autoClamshellItem, _displayOffItem, _quickPanelItem;
+    private readonly ToolStripMenuItem _pillItem, _pillLockItem, _pillClickThroughItem, _pillOpacityMenu, _pillMetricsMenu, _startupItem, _autoCoolItem, _autoModeItem, _autoRefreshRateItem, _autoBrightnessItem, _autoClamshellItem, _displayOffItem, _quickPanelItem;
     private readonly Dictionary<PillMetric, ToolStripMenuItem> _pillMetricItems = [];
+    private readonly Dictionary<int, ToolStripMenuItem> _pillOpacityItems = [];
     private readonly ToolStripMenuItem _customProfilesMenu, _resumeAutoModeItem, _automationMenu, _preferencesMenu;
     private readonly RegisteredWaitHandle _openPanelWait;
     private readonly NotifyIcon _tray;
@@ -255,7 +260,7 @@ internal sealed class TrayApp : ApplicationContext
         _background = new ToolStripMenuItem("Modo segundo plano")
         {
             Checked = BackgroundMode.IsOn(_settings),
-            ToolTipText = "Tampa fechada e inatividade não suspendem o PC. Ao desligar, volta ao que estava antes.",
+            ToolTipText = BackgroundMenuTip,
         };
         StyleSubMenu(_background);
         _backgroundMenuItems = new BackgroundMenuItems(
@@ -306,7 +311,7 @@ internal sealed class TrayApp : ApplicationContext
         _menu.Items.Add(_automationMenu);
 
         _quickPanelItem = new ToolStripMenuItem("Painel rápido", null, (_, _) => ToggleQuickPanel()) { ToolTipText = QuickPanelMenuTip };
-        _pillItem = new ToolStripMenuItem("Mostrar pílula") { CheckOnClick = true };
+        _pillItem = new ToolStripMenuItem("Mostrar pílula") { CheckOnClick = true, ToolTipText = PillMenuTip };
         _pillItem.Click += (_, _) => ChangeSettings(s => s with { ShowPill = _pillItem.Checked });
         _pillLockItem = new ToolStripMenuItem("Travar posição da pílula")
         {
@@ -317,9 +322,15 @@ internal sealed class TrayApp : ApplicationContext
         _pillClickThroughItem = new ToolStripMenuItem("Ignorar cliques na pílula")
         {
             CheckOnClick = true,
-            ToolTipText = "Cliques do mouse atravessam a pílula. Desmarque aqui no menu da bandeja para voltar ao normal.",
+            ToolTipText = PillClickThroughMenuTip,
         };
         _pillClickThroughItem.Click += (_, _) => ChangeSettings(s => s with { PillClickThrough = _pillClickThroughItem.Checked });
+        _pillOpacityMenu = new ToolStripMenuItem("Opacidade da pílula")
+        {
+            ToolTipText = "Ajusta a opacidade da pílula flutuante (40% a 100%).",
+        };
+        StyleSubMenu(_pillOpacityMenu);
+        BuildPillOpacityMenuCore(_pillOpacityMenu, _pillOpacityItems, SetPillOpacity);
         _pillMetricsMenu = new ToolStripMenuItem("Indicadores da pílula")
         {
             ToolTipText = "Escolhe quais indicadores aparecem na pílula flutuante.",
@@ -335,7 +346,7 @@ internal sealed class TrayApp : ApplicationContext
             ToolTipText = "Painel rápido, pílula flutuante, ferramentas e inicialização.",
         };
         StyleSubMenu(_preferencesMenu);
-        _preferencesMenu.DropDownItems.AddRange([_quickPanelItem, _pillItem, _pillLockItem, _pillClickThroughItem, _pillMetricsMenu, toolsItem, _startupItem]);
+        _preferencesMenu.DropDownItems.AddRange([_quickPanelItem, _pillItem, _pillLockItem, _pillClickThroughItem, _pillOpacityMenu, _pillMetricsMenu, toolsItem, _startupItem]);
         if (openFan is not null)
             _preferencesMenu.DropDownItems.Add(new ToolStripMenuItem("Ventoinha (Configurações Samsung)...", null, (_, _) => openFan()));
         _menu.Items.Add(_preferencesMenu);
@@ -365,6 +376,7 @@ internal sealed class TrayApp : ApplicationContext
         _pill.SetMetrics(PillMetrics.Resolve(_settings.PillMetrics));
         _pill.LockPosition = _settings.PillLockPosition;
         _pill.ClickThrough = _settings.PillClickThrough;
+        _pill.OpacityPercent = SettingsStore.ClampPillOpacity(_settings.PillOpacityPercent);
         _pill.Restore(_settings.PillMonitor, _settings.PillPositions);
         _pill.PlacementChanged += (key, pos) =>
             TrySaveSettings(_settings with { PillMonitor = key, PillPositions = new(_settings.PillPositions ?? []) { [key] = pos } });
@@ -413,6 +425,16 @@ internal sealed class TrayApp : ApplicationContext
             [HotkeyAction.DisplayOff] = TurnOffDisplay,
             [HotkeyAction.CycleMode] = CyclePowerMode,
             [HotkeyAction.QuickPanel] = ToggleQuickPanel,
+            [HotkeyAction.CycleModeBackward] = CyclePowerModeBackward,
+            [HotkeyAction.TogglePill] = TogglePillVisibilityByHotkey,
+            [HotkeyAction.TogglePillClickThrough] = TogglePillClickThroughByHotkey,
+            [HotkeyAction.ToggleBackground] = ToggleBackgroundByHotkey,
+            [HotkeyAction.ModeEconomia] = () => ApplyDirectPowerMode("Economia"),
+            [HotkeyAction.ModeFrio] = () => ApplyDirectPowerMode("Frio"),
+            [HotkeyAction.ModeEficiencia] = () => ApplyDirectPowerMode("Eficiência"),
+            [HotkeyAction.ModeEquilibrado] = () => ApplyDirectPowerMode("Equilibrado"),
+            [HotkeyAction.ModeAlto] = () => ApplyDirectPowerMode("Alto"),
+            [HotkeyAction.ModeMaximo] = () => ApplyDirectPowerMode("Máximo"),
         });
         if (RegisterInitialHotkeys(_settings, _hotkeyWindow.Register, out _hotkeyStates) is { } hotkeyError)
             ShowError(hotkeyError);
@@ -905,6 +927,39 @@ internal sealed class TrayApp : ApplicationContext
         ChangeSettings(s => s with { PillMetrics = next });
     }
 
+    /// <summary>Popula o submenu de opacidade da pílula com os presets fixos (100%, 80%, 60%, 40%).</summary>
+    internal static void BuildPillOpacityMenuCore(
+        ToolStripMenuItem submenu,
+        IDictionary<int, ToolStripMenuItem> items,
+        Action<int> onSelect)
+    {
+        foreach (var old in items.Values)
+            old.Dispose();
+        items.Clear();
+        submenu.DropDownItems.Clear();
+
+        foreach (int preset in PillOpacityPresets)
+        {
+            int value = preset;
+            var item = new ToolStripMenuItem($"{value}%", null, (_, _) => onSelect(value));
+            items[value] = item;
+            submenu.DropDownItems.Add(item);
+        }
+    }
+
+    /// <summary>Sincroniza o item marcado no submenu de opacidade da pílula.</summary>
+    internal static void SyncPillOpacityMenuCore(
+        IReadOnlyDictionary<int, ToolStripMenuItem> items,
+        int opacityPercent)
+    {
+        int clamped = SettingsStore.ClampPillOpacity(opacityPercent);
+        foreach (var (preset, item) in items)
+            item.Checked = preset == clamped;
+    }
+
+    private void SetPillOpacity(int percent) =>
+        ChangeSettings(s => s with { PillOpacityPercent = SettingsStore.ClampPillOpacity(percent) });
+
     private void RebuildProfileMenu() => RebuildProfileMenuCore(
         _menu.Items,
         _profileStartSeparator,
@@ -1035,12 +1090,68 @@ internal sealed class TrayApp : ApplicationContext
         return index < 0 ? modes[0] : modes[(index + 1) % modes.Length];
     }
 
+    /// <summary>Retorna o modo de energia anterior no catálogo (incluindo perfis personalizados); envolve de Economia para o último.</summary>
+    internal static PowerMode PreviousPowerMode(PowerMode? current, IEnumerable<CustomPowerProfile>? customProfiles = null)
+    {
+        var modes = PowerService.AllModes(customProfiles);
+        if (current is null) return modes[^1];
+        int index = Array.IndexOf(modes, current);
+        if (index < 0)
+        {
+            for (int i = 0; i < modes.Length; i++)
+                if (string.Equals(modes[i].Name, current.Name, StringComparison.OrdinalIgnoreCase)) { index = i; break; }
+        }
+        return index < 0 ? modes[^1] : modes[(index - 1 + modes.Length) % modes.Length];
+    }
+
     private void CyclePowerMode()
     {
         if (IsExiting || _panel.IsDisposed) return;
         var current = _modeState.State is { } state ? state.Mode : PowerService.Current(_settings.CustomProfiles, _settings.Profile);
         var next = NextPowerMode(current, _settings.CustomProfiles);
         if (ApplyMode(next)) ShowModeToast(next, isAuto: false);
+    }
+
+    private void CyclePowerModeBackward()
+    {
+        if (IsExiting || _panel.IsDisposed) return;
+        var current = _modeState.State is { } state ? state.Mode : PowerService.Current(_settings.CustomProfiles, _settings.Profile);
+        var prev = PreviousPowerMode(current, _settings.CustomProfiles);
+        if (ApplyMode(prev)) ShowModeToast(prev, isAuto: false);
+    }
+
+    private void ApplyDirectPowerMode(string modeName)
+    {
+        if (IsExiting || _panel.IsDisposed) return;
+        var mode = PowerService.ModeByName(modeName);
+        if (mode is not null && ApplyMode(mode))
+            ShowModeToast(mode, isAuto: false);
+    }
+
+    private void TogglePillVisibilityByHotkey()
+    {
+        if (IsExiting || _panel.IsDisposed) return;
+        bool nextShow = !_settings.ShowPill;
+        if (ChangeSettings(s => s with { ShowPill = nextShow }) is null && _settings.ShowModeOsd && !_modeToast.IsDisposed)
+            _modeToast.ShowMessage("Pílula flutuante", nextShow ? "Visível" : "Oculta");
+    }
+
+    private void TogglePillClickThroughByHotkey()
+    {
+        if (IsExiting || _panel.IsDisposed) return;
+        bool nextClickThrough = !_settings.PillClickThrough;
+        if (ChangeSettings(s => s with { PillClickThrough = nextClickThrough }) is null && _settings.ShowModeOsd && !_modeToast.IsDisposed)
+            _modeToast.ShowMessage("Cliques na pílula", nextClickThrough ? "Ignorados (click-through)" : "Ativados");
+    }
+
+    private void ToggleBackgroundByHotkey()
+    {
+        if (IsExiting || _panel.IsDisposed) return;
+        bool enable = !BackgroundMode.IsOn(_settings);
+        SetBackground(enable: enable);
+        bool isNowOn = BackgroundMode.IsOn(_settings);
+        if (isNowOn == enable && _settings.ShowModeOsd && !_modeToast.IsDisposed)
+            _modeToast.ShowMessage("Modo segundo plano", isNowOn ? "Ativo" : "Desativado");
     }
 
     private void ShowModeToast(PowerMode mode, bool isAuto, string? reason = null)
@@ -1161,6 +1272,7 @@ internal sealed class TrayApp : ApplicationContext
                 _pill.SetMetrics(PillMetrics.Resolve(committed.PillMetrics));
                 _pill.LockPosition = committed.PillLockPosition;
                 _pill.ClickThrough = committed.PillClickThrough;
+                _pill.OpacityPercent = SettingsStore.ClampPillOpacity(committed.PillOpacityPercent);
                 if (committed.PillClickThrough)
                     _flyout.Hide();
                 SyncBackgroundTimers();
@@ -1395,6 +1507,16 @@ internal sealed class TrayApp : ApplicationContext
             HotkeyAction.DisplayOff => settings.Hotkey,
             HotkeyAction.CycleMode => settings.CycleModeHotkey,
             HotkeyAction.QuickPanel => settings.QuickPanelHotkey,
+            HotkeyAction.CycleModeBackward => settings.CycleModeBackwardHotkey,
+            HotkeyAction.TogglePill => settings.TogglePillHotkey,
+            HotkeyAction.TogglePillClickThrough => settings.TogglePillClickThroughHotkey,
+            HotkeyAction.ToggleBackground => settings.ToggleBackgroundHotkey,
+            HotkeyAction.ModeEconomia => settings.ModeEconomiaHotkey,
+            HotkeyAction.ModeFrio => settings.ModeFrioHotkey,
+            HotkeyAction.ModeEficiencia => settings.ModeEficienciaHotkey,
+            HotkeyAction.ModeEquilibrado => settings.ModeEquilibradoHotkey,
+            HotkeyAction.ModeAlto => settings.ModeAltoHotkey,
+            HotkeyAction.ModeMaximo => settings.ModeMaximoHotkey,
             _ => "",
         };
         if (string.IsNullOrWhiteSpace(raw)) return null;
@@ -1408,7 +1530,15 @@ internal sealed class TrayApp : ApplicationContext
         IReadOnlyDictionary<PowerMode, ToolStripMenuItem> profileItems,
         string? displayOffShortcut,
         string? cycleModeShortcut,
-        string? quickPanelShortcut)
+        string? quickPanelShortcut,
+        string? cycleModeBackwardShortcut = null,
+        ToolStripMenuItem? pillItem = null,
+        string? togglePillShortcut = null,
+        ToolStripMenuItem? pillClickThroughItem = null,
+        string? togglePillClickThroughShortcut = null,
+        ToolStripMenuItem? backgroundItem = null,
+        string? toggleBackgroundShortcut = null,
+        IReadOnlyDictionary<string, string?>? directModeShortcuts = null)
     {
         displayOffItem.ShortcutKeyDisplayString = displayOffShortcut ?? "";
         displayOffItem.ToolTipText = string.IsNullOrWhiteSpace(displayOffShortcut)
@@ -1420,11 +1550,43 @@ internal sealed class TrayApp : ApplicationContext
             ? QuickPanelMenuTip
             : $"{QuickPanelMenuTip} Atalho: {quickPanelShortcut}.";
 
+        if (pillItem is not null)
+        {
+            pillItem.ShortcutKeyDisplayString = togglePillShortcut ?? "";
+            pillItem.ToolTipText = string.IsNullOrWhiteSpace(togglePillShortcut)
+                ? PillMenuTip
+                : $"{PillMenuTip} Atalho: {togglePillShortcut}.";
+        }
+
+        if (pillClickThroughItem is not null)
+        {
+            pillClickThroughItem.ShortcutKeyDisplayString = togglePillClickThroughShortcut ?? "";
+            pillClickThroughItem.ToolTipText = string.IsNullOrWhiteSpace(togglePillClickThroughShortcut)
+                ? PillClickThroughMenuTip
+                : $"{PillClickThroughMenuTip} Atalho: {togglePillClickThroughShortcut}.";
+        }
+
+        if (backgroundItem is not null)
+        {
+            backgroundItem.ShortcutKeyDisplayString = toggleBackgroundShortcut ?? "";
+            backgroundItem.ToolTipText = string.IsNullOrWhiteSpace(toggleBackgroundShortcut)
+                ? BackgroundMenuTip
+                : $"{BackgroundMenuTip} Atalho: {toggleBackgroundShortcut}.";
+        }
+
         foreach (var (mode, item) in profileItems)
         {
-            item.ToolTipText = string.IsNullOrWhiteSpace(cycleModeShortcut)
-                ? mode.Description
-                : $"{mode.Description} Alternar modo: {cycleModeShortcut}.";
+            string? directShortcut = directModeShortcuts is not null && directModeShortcuts.TryGetValue(mode.Name, out var ds) ? ds : null;
+            item.ShortcutKeyDisplayString = directShortcut ?? "";
+
+            var parts = new List<string> { mode.Description };
+            if (!string.IsNullOrWhiteSpace(directShortcut))
+                parts.Add($"Atalho: {directShortcut}.");
+            if (!string.IsNullOrWhiteSpace(cycleModeShortcut))
+                parts.Add($"Alternar modo: {cycleModeShortcut}.");
+            if (!string.IsNullOrWhiteSpace(cycleModeBackwardShortcut))
+                parts.Add($"Modo anterior: {cycleModeBackwardShortcut}.");
+            item.ToolTipText = string.Join(" ", parts);
         }
     }
 
@@ -1435,6 +1597,7 @@ internal sealed class TrayApp : ApplicationContext
         _pillItem.Checked = _settings.ShowPill;
         _pillLockItem.Checked = _settings.PillLockPosition;
         _pillClickThroughItem.Checked = _settings.PillClickThrough;
+        SyncPillOpacityMenuCore(_pillOpacityItems, _settings.PillOpacityPercent);
         SyncPillMetricsMenuCore(_pillMetricItems, _settings.PillMetrics);
         _startupItem.Checked = startup;
         _autoCoolItem.Checked = _settings.AutoCool;
@@ -1450,7 +1613,34 @@ internal sealed class TrayApp : ApplicationContext
         string? displayShortcut = ActiveShortcutText(_settings, HotkeyAction.DisplayOff, _hotkeyStates);
         string? cycleShortcut = ActiveShortcutText(_settings, HotkeyAction.CycleMode, _hotkeyStates);
         string? quickPanelShortcut = ActiveShortcutText(_settings, HotkeyAction.QuickPanel, _hotkeyStates);
-        ApplyTrayShortcutHints(_displayOffItem, _quickPanelItem, _profileItems, displayShortcut, cycleShortcut, quickPanelShortcut);
+        string? cycleBackwardShortcut = ActiveShortcutText(_settings, HotkeyAction.CycleModeBackward, _hotkeyStates);
+        string? togglePillShortcut = ActiveShortcutText(_settings, HotkeyAction.TogglePill, _hotkeyStates);
+        string? togglePillClickThroughShortcut = ActiveShortcutText(_settings, HotkeyAction.TogglePillClickThrough, _hotkeyStates);
+        string? toggleBackgroundShortcut = ActiveShortcutText(_settings, HotkeyAction.ToggleBackground, _hotkeyStates);
+        var directModeShortcuts = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["Economia"] = ActiveShortcutText(_settings, HotkeyAction.ModeEconomia, _hotkeyStates),
+            ["Frio"] = ActiveShortcutText(_settings, HotkeyAction.ModeFrio, _hotkeyStates),
+            ["Eficiência"] = ActiveShortcutText(_settings, HotkeyAction.ModeEficiencia, _hotkeyStates),
+            ["Equilibrado"] = ActiveShortcutText(_settings, HotkeyAction.ModeEquilibrado, _hotkeyStates),
+            ["Alto"] = ActiveShortcutText(_settings, HotkeyAction.ModeAlto, _hotkeyStates),
+            ["Máximo"] = ActiveShortcutText(_settings, HotkeyAction.ModeMaximo, _hotkeyStates),
+        };
+        ApplyTrayShortcutHints(
+            _displayOffItem,
+            _quickPanelItem,
+            _profileItems,
+            displayShortcut,
+            cycleShortcut,
+            quickPanelShortcut,
+            cycleModeBackwardShortcut: cycleBackwardShortcut,
+            pillItem: _pillItem,
+            togglePillShortcut: togglePillShortcut,
+            pillClickThroughItem: _pillClickThroughItem,
+            togglePillClickThroughShortcut: togglePillClickThroughShortcut,
+            backgroundItem: _background,
+            toggleBackgroundShortcut: toggleBackgroundShortcut,
+            directModeShortcuts: directModeShortcuts);
         _quick.SetShortcuts(displayShortcut, cycleShortcut, quickPanelShortcut);
 
         _panel.SetHistoryEnabled(_settings.History);
@@ -3156,6 +3346,16 @@ internal sealed class TrayApp : ApplicationContext
         DisplayOff = 1,
         CycleMode = 2,
         QuickPanel = 3,
+        CycleModeBackward = 4,
+        TogglePill = 5,
+        TogglePillClickThrough = 6,
+        ToggleBackground = 7,
+        ModeEconomia = 8,
+        ModeFrio = 9,
+        ModeEficiencia = 10,
+        ModeEquilibrado = 11,
+        ModeAlto = 12,
+        ModeMaximo = 13,
     }
 
     private readonly record struct HotkeySlot(
@@ -3169,6 +3369,16 @@ internal sealed class TrayApp : ApplicationContext
         new(HotkeyAction.DisplayOff, "desligar a tela", s => s.Hotkey, (s, v) => s with { Hotkey = v }),
         new(HotkeyAction.CycleMode, "alternar modo", s => s.CycleModeHotkey, (s, v) => s with { CycleModeHotkey = v }),
         new(HotkeyAction.QuickPanel, "painel rápido", s => s.QuickPanelHotkey, (s, v) => s with { QuickPanelHotkey = v }),
+        new(HotkeyAction.CycleModeBackward, "modo anterior", s => s.CycleModeBackwardHotkey, (s, v) => s with { CycleModeBackwardHotkey = v }),
+        new(HotkeyAction.TogglePill, "mostrar/ocultar pílula", s => s.TogglePillHotkey, (s, v) => s with { TogglePillHotkey = v }),
+        new(HotkeyAction.TogglePillClickThrough, "ignorar cliques na pílula", s => s.TogglePillClickThroughHotkey, (s, v) => s with { TogglePillClickThroughHotkey = v }),
+        new(HotkeyAction.ToggleBackground, "modo segundo plano", s => s.ToggleBackgroundHotkey, (s, v) => s with { ToggleBackgroundHotkey = v }),
+        new(HotkeyAction.ModeEconomia, "modo Economia", s => s.ModeEconomiaHotkey, (s, v) => s with { ModeEconomiaHotkey = v }),
+        new(HotkeyAction.ModeFrio, "modo Frio", s => s.ModeFrioHotkey, (s, v) => s with { ModeFrioHotkey = v }),
+        new(HotkeyAction.ModeEficiencia, "modo Eficiência", s => s.ModeEficienciaHotkey, (s, v) => s with { ModeEficienciaHotkey = v }),
+        new(HotkeyAction.ModeEquilibrado, "modo Equilibrado", s => s.ModeEquilibradoHotkey, (s, v) => s with { ModeEquilibradoHotkey = v }),
+        new(HotkeyAction.ModeAlto, "modo Alto", s => s.ModeAltoHotkey, (s, v) => s with { ModeAltoHotkey = v }),
+        new(HotkeyAction.ModeMaximo, "modo Máximo", s => s.ModeMaximoHotkey, (s, v) => s with { ModeMaximoHotkey = v }),
     ];
 
     /// <summary>Registra todos os atalhos iniciais independentemente e junta eventuais falhas num único aviso.</summary>

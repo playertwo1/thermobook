@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.Drawing.Drawing2D;
 using System.Runtime.InteropServices;
+using ThermoBook.Services;
 
 namespace ThermoBook;
 
@@ -17,6 +18,7 @@ internal abstract partial class FloatingForm : Form
     private const uint SWP_NOSIZE = 0x1, SWP_NOMOVE = 0x2, SWP_NOZORDER = 0x4, SWP_NOACTIVATE = 0x10, SWP_FRAMECHANGED = 0x20;
     private const int WM_MOUSEACTIVATE = 0x21, MA_NOACTIVATE = 3;
     private bool _clickThrough;
+    private int _opacityPercent = SettingsStore.MaxPillOpacityPercent;
 
     protected FloatingForm()
     {
@@ -40,7 +42,7 @@ internal abstract partial class FloatingForm : Form
     /// <summary>false (padrão): nunca recebe foco. true: janela interativa por teclado, como o painel rápido.</summary>
     protected virtual bool CanActivate => false;
 
-    /// <summary>Quando true, cliques e movimentos do mouse atravessam a janela (<c>WS_EX_TRANSPARENT | WS_EX_LAYERED</c>).</summary>
+    /// <summary>Quando true, cliques e movimentos do mouse atravessam a janela (<c>WS_EX_TRANSPARENT</c> com <c>WS_EX_LAYERED</c>).</summary>
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     public bool ClickThrough
     {
@@ -50,9 +52,29 @@ internal abstract partial class FloatingForm : Form
             if (_clickThrough == value) return;
             _clickThrough = value;
             OnClickThroughChanged();
-            if (IsHandleCreated) ApplyClickThroughStyle();
+            if (IsHandleCreated) ApplyLayeredAndClickThroughStyle();
         }
     }
+
+    /// <summary>Opacidade da janela em porcentagem (40% a 100%, padrão 100%). Desacoplada de <see cref="ClickThrough"/>.</summary>
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    public int OpacityPercent
+    {
+        get => _opacityPercent;
+        set
+        {
+            int clamped = SettingsStore.ClampPillOpacity(value);
+            if (_opacityPercent == clamped) return;
+            _opacityPercent = clamped;
+            if (IsHandleCreated) ApplyLayeredAndClickThroughStyle();
+        }
+    }
+
+    /// <summary>Converte o percentual de opacidade (40..100) no byte alfa (0..255) usado por <c>SetLayeredWindowAttributes</c>.</summary>
+    internal static byte OpacityPercentToAlpha(int percent) =>
+        (byte)Math.Round(SettingsStore.ClampPillOpacity(percent) * 255.0 / 100.0);
+
+    private bool NeedsLayered => _clickThrough || _opacityPercent < SettingsStore.MaxPillOpacityPercent;
 
     /// <summary>Gancho para subclasses cancelarem interações em andamento quando <see cref="ClickThrough"/> muda.</summary>
     protected virtual void OnClickThroughChanged() { }
@@ -66,7 +88,9 @@ internal abstract partial class FloatingForm : Form
             var cp = base.CreateParams;
             cp.ExStyle |= WS_EX_TOOLWINDOW | (CanActivate ? 0 : WS_EX_NOACTIVATE);
             if (_clickThrough)
-                cp.ExStyle |= WS_EX_TRANSPARENT | WS_EX_LAYERED;
+                cp.ExStyle |= WS_EX_TRANSPARENT;
+            if (NeedsLayered)
+                cp.ExStyle |= WS_EX_LAYERED;
             return cp;
         }
     }
@@ -74,22 +98,23 @@ internal abstract partial class FloatingForm : Form
     protected override void OnHandleCreated(EventArgs e)
     {
         base.OnHandleCreated(e);
-        if (_clickThrough)
-            _ = SetLayeredWindowAttributes(Handle, 0, 255, LWA_ALPHA);
+        if (NeedsLayered)
+            _ = SetLayeredWindowAttributes(Handle, 0, OpacityPercentToAlpha(_opacityPercent), LWA_ALPHA);
         Theme.DisableWindowChromeRounding(Handle);
         ApplyRegion();
     }
 
-    private void ApplyClickThroughStyle()
+    private void ApplyLayeredAndClickThroughStyle()
     {
+        bool needsLayered = NeedsLayered;
         int exStyle = GetWindowLongW(Handle, GWL_EXSTYLE);
-        int nextStyle = _clickThrough
-            ? exStyle | WS_EX_TRANSPARENT | WS_EX_LAYERED
-            : exStyle & ~(WS_EX_TRANSPARENT | WS_EX_LAYERED);
+        int nextStyle = exStyle;
+        nextStyle = _clickThrough ? nextStyle | WS_EX_TRANSPARENT : nextStyle & ~WS_EX_TRANSPARENT;
+        nextStyle = needsLayered ? nextStyle | WS_EX_LAYERED : nextStyle & ~WS_EX_LAYERED;
         if (nextStyle != exStyle)
             _ = SetWindowLongW(Handle, GWL_EXSTYLE, nextStyle);
-        if (_clickThrough)
-            _ = SetLayeredWindowAttributes(Handle, 0, 255, LWA_ALPHA);
+        if (needsLayered)
+            _ = SetLayeredWindowAttributes(Handle, 0, OpacityPercentToAlpha(_opacityPercent), LWA_ALPHA);
         _ = SetWindowPos(Handle, nint.Zero, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
     }
 

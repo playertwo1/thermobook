@@ -85,4 +85,37 @@ public sealed class TrayMenuHierarchyTests
         Assert.False(customSubmenu.Checked);
         Assert.Empty(customSubmenu.DropDownItems);
     }
+
+    [Fact]
+    public void BuildPillOpacityMenuCore_e_SyncPillOpacityMenuCore_sincronizam_presets_e_selecao()
+    {
+        using var submenu = new ToolStripMenuItem("Opacidade da pílula");
+        var items = new Dictionary<int, ToolStripMenuItem>();
+        int? selected = null;
+
+        TrayApp.BuildPillOpacityMenuCore(submenu, items, p => selected = p);
+
+        Assert.Equal([100, 80, 60, 40], items.Keys.ToArray());
+        Assert.Equal(4, submenu.DropDownItems.Count);
+        Assert.Equal("100%", items[100].Text);
+        Assert.Equal("40%", items[40].Text);
+
+        TrayApp.SyncPillOpacityMenuCore(items, 80);
+        Assert.False(items[100].Checked);
+        Assert.True(items[80].Checked);
+        Assert.False(items[60].Checked);
+        Assert.False(items[40].Checked);
+
+        // Valor fora do intervalo (ex.: 10) limita para 40% e marca 40%.
+        TrayApp.SyncPillOpacityMenuCore(items, 10);
+        Assert.True(items[40].Checked);
+        Assert.False(items[80].Checked);
+
+        // Valor intermediário (ex.: 75%) não marca nenhum preset fixo.
+        TrayApp.SyncPillOpacityMenuCore(items, 75);
+        Assert.All(items.Values, i => Assert.False(i.Checked));
+
+        items[60].PerformClick();
+        Assert.Equal(60, selected);
+    }
 }
