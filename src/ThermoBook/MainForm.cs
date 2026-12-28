@@ -73,6 +73,7 @@ internal sealed class MainForm : Form
     private readonly Func<string, bool> _confirm;
     private readonly Card _temp = new("Temperatura", Theme.TempOk, 30, 100), _cpu = new("Processador", Theme.Cpu), _gpu = new("GPU", Theme.Gpu),
         _ram = new("Memória RAM", Theme.Ram), _disk = new("Disco (SSD)", Theme.Disk), _bat = new("Bateria", Theme.Fg);
+    private MetricThresholds _thresholds = MetricThresholds.Default;
     private readonly Dictionary<PowerMode, Button> _profileButtons = [];
     private readonly Dictionary<PowerMode, Button> _customProfileButtons = [];
     private readonly List<Label> _customDescriptions = [];
@@ -1229,19 +1230,38 @@ internal sealed class MainForm : Form
         return string.IsNullOrWhiteSpace(msg) ? $"{prefix}." : $"{prefix}: {msg}";
     }
 
+    /// <summary>Atualiza os limites de aviso por métrica e redesenha imediatamente a aba Monitor se visível.</summary>
+    public void SetThresholds(MetricThresholds thresholds)
+    {
+        if (_thresholds == thresholds) return;
+        _thresholds = thresholds;
+        _temp.SetTempThresholds(ComputeTempThresholds(thresholds.CpuAlertCelsius));
+        if (_latest is not { } latest) return;
+        if (IsMonitorVisible)
+            RenderSnapshot(latest, _latestBattery ?? ResolveBattery(latest));
+        else
+            _dirty = true;
+    }
+
     private void RenderSnapshot(Snapshot s, BatteryTelemetry battery)
     {
         _dirty = false;
         if (s.TempMax is { } t)
-            _temp.Render($"{t:0} °C", $"Sensores: {string.Join(" / ", s.Temps.Select(x => $"{x:0}°"))}  ({TempState(t)})", TrayIconRenderer.TempColor(t));
+            _temp.Render($"{t:0} °C", $"Sensores: {string.Join(" / ", s.Temps.Select(x => $"{x:0}°"))}  ({TempState(t, _thresholds.CpuAlertCelsius)})", TrayIconRenderer.TempColor(t, _thresholds.CpuAlertCelsius));
         else
             _temp.Render("--", "Sensor indisponível", Theme.Muted, liveEmptyMessage: "Sensor indisponível");
 
         _cpu.Render($"{s.CpuUse:0}%", $"{s.CpuGHz:0.00} GHz  ({s.CpuPerf:0}% da base{(s.InTurbo ? ", em turbo" : "")})");
-        _gpu.Render($"{s.Gpu:0}%", $"3D {s.Gpu3D:0}%   Vídeo {s.GpuVideo:0}%   Mem {Bytes(s.GpuMem)}" + (s.GpuTemp is { } g ? $"   {g:0} °C" : ""));
+        Color gpuColor = s.GpuTemp is { } gt && double.IsFinite(gt)
+            ? TrayIconRenderer.GpuWarningColor(gt, _thresholds.GpuAlertCelsius) ?? Theme.Gpu
+            : Theme.Gpu;
+        _gpu.Render($"{s.Gpu:0}%", $"3D {s.Gpu3D:0}%   Vídeo {s.GpuVideo:0}%   Mem {Bytes(s.GpuMem)}" + (s.GpuTemp is { } g && double.IsFinite(g) ? $"   {g:0} °C" : ""), gpuColor);
 
-        if (s.RamPercent is { } ramPct)
-            _ram.Render($"{ramPct:0}%", $"{Bytes(s.RamUsed)} de {Bytes(s.RamTotal)} em uso", Theme.Ram);
+        if (s.RamPercent is { } ramPct && double.IsFinite(ramPct))
+        {
+            Color ramColor = TrayIconRenderer.RamWarningColor(ramPct, _thresholds.RamAlertPercent) ?? Theme.Ram;
+            _ram.Render($"{ramPct:0}%", $"{Bytes(s.RamUsed)} de {Bytes(s.RamTotal)} em uso", ramColor);
+        }
         else
             _ram.Render("--", "Leitura indisponível", Theme.Muted, liveEmptyMessage: "Leitura indisponível");
 
@@ -1250,9 +1270,14 @@ internal sealed class MainForm : Form
             liveEmptyMessage: double.IsFinite(s.DiskActive) ? null : "Leitura indisponível");
 
         if (!battery.HasBattery)
-            _bat.Render("--", "Sem bateria", liveEmptyMessage: "Sem bateria");
+            _bat.Render("--", "Sem bateria", Theme.Fg, liveEmptyMessage: "Sem bateria");
         else
-            _bat.Render(double.IsFinite(battery.Percent) ? $"{battery.Percent:0}%" : "--", BatteryText(battery));
+        {
+            Color batColor = double.IsFinite(battery.Percent)
+                ? TrayIconRenderer.BatteryWarningColor(battery.Percent, battery.Plugged, _thresholds.LowBatteryAlertPercent) ?? Theme.Fg
+                : Theme.Muted;
+            _bat.Render(double.IsFinite(battery.Percent) ? $"{battery.Percent:0}%" : "--", BatteryText(battery), batColor);
+        }
 
         if (DayMode && DayState != DayViewState.Loading && DateTime.Now - _dayLoaded > TimeSpan.FromMinutes(1))
             LoadDay(showLoading: false); // uma linha nova por minuto
@@ -1637,12 +1662,13 @@ internal sealed class MainForm : Form
 
     private static string Rate(double bytesPerSec) => double.IsFinite(bytesPerSec) ? $"{Bytes(bytesPerSec)}/s" : "–";
 
-    public static string TempState(double celsius) => celsius switch
+    public static string TempState(double celsius, double alertCelsius = SettingsStore.DefaultAlertCelsius)
     {
-        >= 90 => "quente demais",
-        >= 75 => "quente",
-        _ => "ok",
-    };
+        double limit = double.IsFinite(alertCelsius) ? alertCelsius : SettingsStore.DefaultAlertCelsius;
+        if (celsius >= limit) return "quente demais";
+        if (celsius >= limit - TrayIconRenderer.WarmOffsetCelsius) return "quente";
+        return "ok";
+    }
 
     public static string BatteryText(bool plugged, bool charging, int secondsLeft) =>
         plugged ? (charging ? "Na tomada, carregando" : "Na tomada")
@@ -1729,11 +1755,18 @@ internal sealed class MainForm : Form
     /// <summary>Posição horizontal calculada para um rótulo visível do eixo X após filtragem de colisão.</summary>
     internal readonly record struct XAxisLabelPlacement(string Label, float Ratio, float X, float Width);
 
-    internal static readonly (double Value, Color Color, string Label)[] TempThresholds =
-    [
-        (75, Theme.TempWarm, "75°"),
-        (90, Theme.TempHot, "90°"),
-    ];
+    internal static readonly (double Value, Color Color, string Label)[] TempThresholds = ComputeTempThresholds(SettingsStore.DefaultAlertCelsius);
+
+    internal static (double Value, Color Color, string Label)[] ComputeTempThresholds(double alertCelsius)
+    {
+        double hot = double.IsFinite(alertCelsius) ? alertCelsius : SettingsStore.DefaultAlertCelsius;
+        double warm = hot - TrayIconRenderer.WarmOffsetCelsius;
+        return
+        [
+            (warm, Theme.TempWarm, $"{warm:0}°"),
+            (hot, Theme.TempHot, $"{hot:0}°"),
+        ];
+    }
 
     internal static GraphStats ComputeLiveStats(IReadOnlyList<double> live)
     {
@@ -2434,6 +2467,13 @@ internal sealed class MainForm : Form
         private PointF? _hoverPointer;
         private bool _keyboardInspecting;
         private GraphLayout _lastLayout;
+        private (double Value, Color Color, string Label)[] _tempThresholds = TempThresholds;
+
+        public void SetTempThresholds((double Value, Color Color, string Label)[] thresholds)
+        {
+            _tempThresholds = thresholds;
+            if (_isTemperature) _graph.InvalidateGraph();
+        }
 
         public Card(string title, Color color, double min = 0, double max = 100)
         {
@@ -2893,9 +2933,9 @@ internal sealed class MainForm : Form
         {
             if (!_isTemperature || plot.Width < 20f || plot.Height < 20f) return;
             float labelPad = Math.Max(2f, LogicalToDeviceUnits(2));
-            for (int i = 0; i < TempThresholds.Length; i++)
+            for (int i = 0; i < _tempThresholds.Length; i++)
             {
-                var (val, _, label) = TempThresholds[i];
+                var (val, _, label) = _tempThresholds[i];
                 if (val <= _min || val >= _max) continue;
                 float y = ValueToPlotY(val, _min, _max, plot);
                 var pen = i == 0 ? _warmThresholdPen : _hotThresholdPen;

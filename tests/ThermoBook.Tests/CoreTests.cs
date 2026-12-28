@@ -2130,3 +2130,139 @@ public class ModeToastFormTests
         toast.TriggerDismissTick();
     }
 }
+
+public class MetricThresholdTests
+{
+    private static readonly DateTime T0 = new(2026, 1, 1, 12, 0, 0);
+
+    [Theory]
+    [InlineData(64.9, 80, "ok")]
+    [InlineData(65.0, 80, "quente")]
+    [InlineData(79.9, 80, "quente")]
+    [InlineData(80.0, 80, "quente demais")]
+    [InlineData(74.9, 90, "ok")]
+    [InlineData(75.0, 90, "quente")]
+    [InlineData(90.0, 90, "quente demais")]
+    public void TempState_e_TempColor_respeitam_AlertCelsius_personalizado(double celsius, double alertCelsius, string expectedState)
+    {
+        Assert.Equal(expectedState, MainForm.TempState(celsius, alertCelsius));
+        Color expectedColor = expectedState switch
+        {
+            "quente demais" => Theme.TempHot,
+            "quente" => Theme.TempWarm,
+            _ => Theme.TempOk,
+        };
+        Assert.Equal(expectedColor, TrayIconRenderer.TempColor(celsius, alertCelsius));
+    }
+
+    [Fact]
+    public void ComputeTempThresholds_deriva_limiar_quente_a_15_graus_abaixo_do_alerta()
+    {
+        var custom = MainForm.ComputeTempThresholds(80);
+        Assert.Equal(2, custom.Length);
+        Assert.Equal((65, Theme.TempWarm, "65°"), custom[0]);
+        Assert.Equal((80, Theme.TempHot, "80°"), custom[1]);
+    }
+
+    [Fact]
+    public void TempAlert_limite_inferior_com_histerese_e_supressao_na_tomada()
+    {
+        var alert = new TempAlert(20, TimeSpan.FromSeconds(30), hysteresis: 5, direction: ThresholdDirection.Below);
+
+        // Acima do limite não dispara.
+        Assert.False(alert.Check(25, T0));
+        Assert.False(alert.Active);
+
+        // Na tomada (suppressed: true) não dispara mesmo abaixo do limite.
+        Assert.False(alert.Check(15, T0.AddSeconds(10), suppressed: true));
+        Assert.False(alert.Check(15, T0.AddSeconds(50), suppressed: true));
+        Assert.False(alert.Active);
+
+        // Fora da tomada abaixo do limite dispara após a duração.
+        Assert.False(alert.Check(20, T0.AddSeconds(60)));
+        Assert.False(alert.Check(18, T0.AddSeconds(89)));
+        Assert.True(alert.Check(18, T0.AddSeconds(90)));
+        Assert.True(alert.Active);
+
+        // Subir pouco (<= 25) não rearma.
+        Assert.False(alert.Check(24, T0.AddSeconds(100)));
+        Assert.True(alert.Active);
+        Assert.False(alert.Check(15, T0.AddSeconds(140)));
+
+        // Carregar acima de limit + hysteresis (> 25) rearma mesmo na tomada.
+        Assert.False(alert.Check(26, T0.AddSeconds(150), suppressed: true));
+        Assert.False(alert.Active);
+
+        // Fora da tomada novamente volta a disparar.
+        Assert.False(alert.Check(19, T0.AddSeconds(160)));
+        Assert.True(alert.Check(19, T0.AddSeconds(190)));
+    }
+
+    [Fact]
+    public void TempAlert_ignora_leituras_nao_finitas_sem_disparar()
+    {
+        var upper = new TempAlert(85, TimeSpan.FromSeconds(10));
+        Assert.False(upper.Check(double.NaN, T0));
+        Assert.False(upper.Check(double.PositiveInfinity, T0.AddSeconds(20)));
+        Assert.False(upper.Active);
+
+        var lower = new TempAlert(20, TimeSpan.FromSeconds(10), hysteresis: 5, direction: ThresholdDirection.Below);
+        Assert.False(lower.Check(double.NaN, T0));
+        Assert.False(lower.Check(double.NegativeInfinity, T0.AddSeconds(20)));
+        Assert.False(lower.Active);
+    }
+
+    [Fact]
+    public void ComputeDemand_solicita_NvidiaTemp_e_Battery_quando_alertas_estao_habilitados()
+    {
+        var baseDemand = SensorService.ComputeDemand(monitorVisible: false, pillVisible: false, flyoutActive: false);
+        Assert.Equal(SensorDemand.None, baseDemand);
+
+        var gpuDemand = SensorService.ComputeDemand(monitorVisible: false, pillVisible: false, flyoutActive: false, gpuAlertEnabled: true);
+        Assert.True(gpuDemand.HasFlag(SensorDemand.NvidiaTemp));
+        Assert.False(gpuDemand.HasFlag(SensorDemand.Battery));
+
+        var batDemand = SensorService.ComputeDemand(monitorVisible: false, pillVisible: false, flyoutActive: false, batteryAlertEnabled: true);
+        Assert.True(batDemand.HasFlag(SensorDemand.Battery));
+        Assert.False(batDemand.HasFlag(SensorDemand.NvidiaTemp));
+    }
+
+    [Fact]
+    public void MainForm_SetThresholds_aplica_cores_de_aviso_em_Temp_Gpu_Ram_e_Bateria()
+    {
+        using var form = new MainForm(
+            _ => { },
+            (_, _) => { },
+            null,
+            new ToolsPage(new([]), _ => { }),
+            new SettingsPage(_ => null, _ => { }));
+        form.Show();
+
+        var snap = new Snapshot(
+            CpuUse: 30, CpuGHz: 2.5, CpuPerf: 100,
+            Gpu: 40, Gpu3D: 35, GpuVideo: 5, GpuMem: 2e9,
+            RamUsed: 28e9, RamTotal: 32e9, // 87.5%
+            DiskActive: 5, DiskRead: 1e6, DiskWrite: 1e6, CFree: 300e9,
+            Temps: [78],
+            GpuTemp: 82,
+            Battery: new BatteryTelemetry(HasBattery: true, Percent: 18, Plugged: false, Charging: false, SecondsLeft: 1800));
+        form.Push(snap);
+
+        // Com limites padrão (CPU 90, demais desligados): Temp 78 é Warm, GPU/RAM/Bateria mantêm cor padrão.
+        Assert.Equal(Theme.TempWarm, form.TempCardMeta.Color);
+        Assert.Equal(Theme.Gpu, form.GpuCardMeta.Color);
+        Assert.Equal(Theme.Ram, form.RamCardMeta.Color);
+        Assert.Equal(Theme.Fg, form.BatteryCardMeta.Color);
+
+        // Com limites personalizados, redesenha imediatamente todos os cartões violados.
+        form.SetThresholds(new MetricThresholds(CpuAlertCelsius: 75, GpuAlertCelsius: 80, RamAlertPercent: 85, LowBatteryAlertPercent: 20));
+        Assert.Equal(Theme.TempHot, form.TempCardMeta.Color);
+        Assert.Equal(Theme.TempHot, form.GpuCardMeta.Color);
+        Assert.Equal(Theme.TempHot, form.RamCardMeta.Color);
+        Assert.Equal(Theme.TempHot, form.BatteryCardMeta.Color);
+
+        // Na tomada, o aviso de bateria baixa é suprimido.
+        form.Push(snap with { Battery = snap.Battery! with { Plugged = true, Charging = true } });
+        Assert.Equal(Theme.Fg, form.BatteryCardMeta.Color);
+    }
+}
