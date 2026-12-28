@@ -48,6 +48,9 @@ internal sealed class SettingsPage : ScrollablePage
         AutoBrightnessBattery = 1 << 2,
         AutoBrightnessAc = 1 << 3,
         PillOpacity = 1 << 4,
+        IdleMinutes = 1 << 5,
+        ScheduleStart = 1 << 6,
+        ScheduleEnd = 1 << 7,
     }
 
     internal static readonly int[] PillOpacityPresets = TrayApp.PillOpacityPresets;
@@ -66,11 +69,13 @@ internal sealed class SettingsPage : ScrollablePage
     internal readonly Label PillClickThroughNote, UpdateStatus, RefreshRateStatus, BrightnessStatus, ClamshellStatus, BackupStatus;
     internal readonly UpdateProgressBar UpdateProgress;
     internal readonly Button CheckNow, UpdateNow, ExportSettings, ImportSettings;
-    internal readonly ComboBox OnBattery, OnAc, OnFullscreen, OnExternalDisplay, ProgramName, ProgramMode;
+    internal readonly ComboBox OnBattery, OnAc, OnFullscreen, OnExternalDisplay, OnSessionLock, OnIdle, OnSchedule, ProgramName, ProgramMode;
     internal readonly ListBox Programs;
     internal readonly Label ProgramsEmptyState, ProgramStatus;
     internal readonly Button ProgramAdd, ProgramEdit, ProgramRemove, ProgramMoveUp, ProgramMoveDown;
     internal readonly NumericUpDown PillOpacity, AlertCelsius, AlertSeconds, AutoBrightnessBattery, AutoBrightnessAc;
+    internal readonly NumericUpDown IdleMinutes, ScheduleStartHour, ScheduleStartMinute, ScheduleEndHour, ScheduleEndMinute;
+    internal readonly Dictionary<DayOfWeek, CheckBox> ScheduleDayChecks = [];
     internal readonly HotkeyCaptureBox Hotkey, CycleModeHotkey, QuickPanelHotkey;
     internal readonly Button HotkeyApply, HotkeyClear, HotkeyReset;
     internal readonly Button CycleModeHotkeyApply, CycleModeHotkeyClear, CycleModeHotkeyReset;
@@ -319,13 +324,60 @@ internal sealed class SettingsPage : ScrollablePage
         OnFullscreen.AccessibleName = "Modo em tela cheia";
         OnExternalDisplay = ModeBox(true);
         OnExternalDisplay.AccessibleName = "Modo em monitor externo";
+        OnSessionLock = ModeBox(true);
+        OnSessionLock.AccessibleName = "Modo ao bloquear a sessão";
+        OnIdle = ModeBox(true);
+        OnIdle.AccessibleName = "Modo após inatividade";
+        IdleMinutes = Theme.Number(AutoMode.MinIdleMinutes, AutoMode.MaxIdleMinutes);
+        IdleMinutes.Value = AutoMode.DefaultIdleMinutes;
+        IdleMinutes.AccessibleName = "Tempo de inatividade em minutos";
+        OnSchedule = ModeBox(true);
+        OnSchedule.AccessibleName = "Modo no horário agendado";
+        ScheduleStartHour = Theme.Number(0, 23, width: 52);
+        ScheduleStartHour.AccessibleName = "Hora de início do horário agendado";
+        ScheduleStartMinute = Theme.Number(0, 59, width: 52);
+        ScheduleStartMinute.AccessibleName = "Minuto de início do horário agendado";
+        ScheduleEndHour = Theme.Number(0, 23, width: 52);
+        ScheduleEndHour.AccessibleName = "Hora de fim do horário agendado";
+        ScheduleEndMinute = Theme.Number(0, 59, width: 52);
+        ScheduleEndMinute.AccessibleName = "Minuto de fim do horário agendado";
         OnBattery.SelectedIndexChanged += (_, _) => ChangeRules(r => r with { OnBattery = ModeOf(OnBattery) });
         OnAc.SelectedIndexChanged += (_, _) => ChangeRules(r => r with { OnAc = ModeOf(OnAc) });
         OnFullscreen.SelectedIndexChanged += (_, _) => ChangeRules(r => r with { OnFullscreen = ModeOf(OnFullscreen) });
         OnExternalDisplay.SelectedIndexChanged += (_, _) => ChangeRules(r => r with { OnExternalDisplay = ModeOf(OnExternalDisplay) });
+        OnSessionLock.SelectedIndexChanged += (_, _) => ChangeRules(r => r with { OnSessionLock = ModeOf(OnSessionLock) });
+        OnIdle.SelectedIndexChanged += (_, _) => ChangeRules(r => r with { OnIdle = ModeOf(OnIdle) });
+        IdleMinutes.ValueChanged += (_, _) => ScheduleNumericChange(PendingNumericEdit.IdleMinutes);
+        IdleMinutes.Leave += (_, _) => FlushPendingNumericChanges();
+        OnSchedule.SelectedIndexChanged += (_, _) => ChangeRules(r => r with { OnSchedule = ModeOf(OnSchedule) });
+        ScheduleStartHour.ValueChanged += (_, _) => ScheduleNumericChange(PendingNumericEdit.ScheduleStart);
+        ScheduleStartMinute.ValueChanged += (_, _) => ScheduleNumericChange(PendingNumericEdit.ScheduleStart);
+        ScheduleStartHour.Leave += (_, _) => FlushPendingNumericChanges();
+        ScheduleStartMinute.Leave += (_, _) => FlushPendingNumericChanges();
+        ScheduleEndHour.ValueChanged += (_, _) => ScheduleNumericChange(PendingNumericEdit.ScheduleEnd);
+        ScheduleEndMinute.ValueChanged += (_, _) => ScheduleNumericChange(PendingNumericEdit.ScheduleEnd);
+        ScheduleEndHour.Leave += (_, _) => FlushPendingNumericChanges();
+        ScheduleEndMinute.Leave += (_, _) => FlushPendingNumericChanges();
         AddWrapRow(Theme.Caption("Na bateria:"), OnBattery, Theme.Caption("Na tomada:"), OnAc);
         AddWrapRow(Theme.Caption("Em tela cheia:"), OnFullscreen);
         AddWrapRow(Theme.Caption("Em monitor externo:"), OnExternalDisplay);
+        AddWrapRow(Theme.Caption("Ao bloquear a sessão:"), OnSessionLock);
+        AddWrapRow(Theme.Caption("Após inatividade:"), OnIdle, Theme.Caption("depois de"), IdleMinutes, Theme.Caption("min"));
+        AddWrapRow(Theme.Caption("Horário agendado:"), OnSchedule, Theme.Caption("das"), ScheduleStartHour, Theme.Caption(":"), ScheduleStartMinute, Theme.Caption("às"), ScheduleEndHour, Theme.Caption(":"), ScheduleEndMinute);
+        var scheduleDayControls = new Control[AutoMode.WeekDaysOrder.Length + 1];
+        scheduleDayControls[0] = Theme.Caption("Dias:");
+        for (int i = 0; i < AutoMode.WeekDaysOrder.Length; i++)
+        {
+            var day = AutoMode.WeekDaysOrder[i];
+            var (shortLabel, accessibleLabel) = ScheduleDayLabels(day);
+            var dayCheck = Theme.Check(shortLabel, @checked: true);
+            dayCheck.Margin = new Padding(4, 6, 6, 2);
+            dayCheck.AccessibleName = accessibleLabel;
+            dayCheck.CheckedChanged += (_, _) => OnScheduleDaysChanged();
+            ScheduleDayChecks[day] = dayCheck;
+            scheduleDayControls[i + 1] = dayCheck;
+        }
+        AddWrapRow(scheduleDayControls);
         Programs = new ListBox { Width = ProgramsMaxWidth, Height = ProgramsLogicalHeight, HorizontalScrollbar = true, BackColor = Theme.Raised, ForeColor = Theme.Fg, BorderStyle = BorderStyle.FixedSingle, Margin = new Padding(12, 6, 3, 3), AccessibleName = "Regras por programa" };
         Theme.ApplyDarkExplorer(Programs);
         Programs.SelectedIndexChanged += (_, _) => SyncProgramButtons();
@@ -529,6 +581,9 @@ internal sealed class SettingsPage : ScrollablePage
         ClampRowInputWidth(OnAc, ModeBoxMaxWidth, viewportW, listPaddingH);
         ClampRowInputWidth(OnFullscreen, ModeBoxMaxWidth, viewportW, listPaddingH);
         ClampRowInputWidth(OnExternalDisplay, ModeBoxMaxWidth, viewportW, listPaddingH);
+        ClampRowInputWidth(OnSessionLock, ModeBoxMaxWidth, viewportW, listPaddingH);
+        ClampRowInputWidth(OnIdle, ModeBoxMaxWidth, viewportW, listPaddingH);
+        ClampRowInputWidth(OnSchedule, ModeBoxMaxWidth, viewportW, listPaddingH);
         ClampRowInputWidth(ProgramMode, ModeBoxMaxWidth, viewportW, listPaddingH);
     }
 
@@ -584,6 +639,28 @@ internal sealed class SettingsPage : ScrollablePage
             SyncModeBox(OnAc, includeNone: true, allModes, rules.OnAc);
             SyncModeBox(OnFullscreen, includeNone: true, allModes, rules.OnFullscreen);
             SyncModeBox(OnExternalDisplay, includeNone: true, allModes, rules.OnExternalDisplay);
+            SyncModeBox(OnSessionLock, includeNone: true, allModes, rules.OnSessionLock);
+            SyncModeBox(OnIdle, includeNone: true, allModes, rules.OnIdle);
+            if ((_pendingNumericEdits & PendingNumericEdit.IdleMinutes) == 0)
+                IdleMinutes.Value = Math.Clamp(AutoMode.ClampIdleMinutes(rules.IdleMinutes), IdleMinutes.Minimum, IdleMinutes.Maximum);
+            SyncModeBox(OnSchedule, includeNone: true, allModes, rules.OnSchedule);
+            if ((_pendingNumericEdits & PendingNumericEdit.ScheduleStart) == 0)
+            {
+                var start = AutoMode.TryParseScheduleTime(rules.ScheduleStart, out var parsedStart)
+                    ? parsedStart
+                    : TimeOnly.ParseExact(AutoMode.DefaultScheduleStart, "HH:mm", System.Globalization.CultureInfo.InvariantCulture);
+                ScheduleStartHour.Value = start.Hour;
+                ScheduleStartMinute.Value = start.Minute;
+            }
+            if ((_pendingNumericEdits & PendingNumericEdit.ScheduleEnd) == 0)
+            {
+                var end = AutoMode.TryParseScheduleTime(rules.ScheduleEnd, out var parsedEnd)
+                    ? parsedEnd
+                    : TimeOnly.ParseExact(AutoMode.DefaultScheduleEnd, "HH:mm", System.Globalization.CultureInfo.InvariantCulture);
+                ScheduleEndHour.Value = end.Hour;
+                ScheduleEndMinute.Value = end.Minute;
+            }
+            SyncScheduleDayChecks(rules.ScheduleDays);
             SyncModeBox(ProgramMode, includeNone: true, allModes, ProgramMode.SelectedItem as string ?? "Frio");
             Programs.Items.Clear();
             foreach (var p in rules.Programs ?? []) Programs.Items.Add(FormatProgramRule(p));
@@ -859,15 +936,33 @@ internal sealed class SettingsPage : ScrollablePage
         int? alertSeconds = null,
         int? autoBrightnessBattery = null,
         int? autoBrightnessAc = null,
-        int? pillOpacityPercent = null) =>
-        settings with
+        int? pillOpacityPercent = null,
+        int? idleMinutes = null,
+        string? scheduleStart = null,
+        string? scheduleEnd = null)
+    {
+        AutoRules? nextAuto = settings.Auto;
+        if (idleMinutes is not null || scheduleStart is not null || scheduleEnd is not null)
+        {
+            var baseRules = settings.Auto ?? AutoRules.Default;
+            nextAuto = baseRules with
+            {
+                IdleMinutes = idleMinutes is { } mins ? AutoMode.ClampIdleMinutes(mins) : baseRules.IdleMinutes,
+                ScheduleStart = scheduleStart ?? baseRules.ScheduleStart,
+                ScheduleEnd = scheduleEnd ?? baseRules.ScheduleEnd,
+            };
+        }
+
+        return settings with
         {
             AlertCelsius = alertCelsius ?? settings.AlertCelsius,
             AlertSeconds = alertSeconds ?? settings.AlertSeconds,
             AutoBrightnessBattery = autoBrightnessBattery ?? settings.AutoBrightnessBattery,
             AutoBrightnessAc = autoBrightnessAc ?? settings.AutoBrightnessAc,
             PillOpacityPercent = pillOpacityPercent is { } op ? SettingsStore.ClampPillOpacity(op) : settings.PillOpacityPercent,
+            Auto = nextAuto,
         };
+    }
 
     /// <summary>Confirma imediatamente todas as edições numéricas pendentes em uma única chamada ao callback de configurações.</summary>
     internal void FlushPendingNumericChanges()
@@ -883,8 +978,16 @@ internal sealed class SettingsPage : ScrollablePage
         int? brightnessBattery = (dirty & PendingNumericEdit.AutoBrightnessBattery) != 0 ? (int)AutoBrightnessBattery.Value : null;
         int? brightnessAc = (dirty & PendingNumericEdit.AutoBrightnessAc) != 0 ? (int)AutoBrightnessAc.Value : null;
         int? pillOpacity = (dirty & PendingNumericEdit.PillOpacity) != 0 ? (int)PillOpacity.Value : null;
+        int? idleMinutes = (dirty & PendingNumericEdit.IdleMinutes) != 0 ? (int)IdleMinutes.Value : null;
+        string? scheduleStart = (dirty & PendingNumericEdit.ScheduleStart) != 0
+            ? AutoMode.FormatScheduleTime((int)ScheduleStartHour.Value, (int)ScheduleStartMinute.Value)
+            : null;
+        string? scheduleEnd = (dirty & PendingNumericEdit.ScheduleEnd) != 0
+            ? AutoMode.FormatScheduleTime((int)ScheduleEndHour.Value, (int)ScheduleEndMinute.Value)
+            : null;
 
-        _change(s => ApplyNumericEdits(s, alertCelsius, alertSeconds, brightnessBattery, brightnessAc, pillOpacity));
+        _change(s => ApplyNumericEdits(s, alertCelsius, alertSeconds, brightnessBattery, brightnessAc, pillOpacity,
+            idleMinutes, scheduleStart, scheduleEnd));
     }
 
     /// <summary>Descarta edições numéricas pendentes e interrompe o timer de debounce (ex.: antes de importar configurações).</summary>
@@ -945,6 +1048,37 @@ internal sealed class SettingsPage : ScrollablePage
     }
 
     private void ChangeRules(Func<AutoRules, AutoRules> edit) => Change(s => s with { Auto = edit(s.Auto ?? AutoRules.Default) });
+
+    private static (string ShortLabel, string AccessibleLabel) ScheduleDayLabels(DayOfWeek day) => day switch
+    {
+        DayOfWeek.Monday => ("Seg", "Segunda-feira no horário agendado"),
+        DayOfWeek.Tuesday => ("Ter", "Terça-feira no horário agendado"),
+        DayOfWeek.Wednesday => ("Qua", "Quarta-feira no horário agendado"),
+        DayOfWeek.Thursday => ("Qui", "Quinta-feira no horário agendado"),
+        DayOfWeek.Friday => ("Sex", "Sexta-feira no horário agendado"),
+        DayOfWeek.Saturday => ("Sáb", "Sábado no horário agendado"),
+        DayOfWeek.Sunday => ("Dom", "Domingo no horário agendado"),
+        _ => ("", ""),
+    };
+
+    private void SyncScheduleDayChecks(IReadOnlyCollection<DayOfWeek>? days)
+    {
+        foreach (var day in AutoMode.WeekDaysOrder)
+            ScheduleDayChecks[day].Checked = days is null || days.Contains(day);
+    }
+
+    private void OnScheduleDaysChanged()
+    {
+        if (_syncing) return;
+        var selected = new List<DayOfWeek>(AutoMode.WeekDaysOrder.Length);
+        foreach (var day in AutoMode.WeekDaysOrder)
+        {
+            if (ScheduleDayChecks[day].Checked)
+                selected.Add(day);
+        }
+        List<DayOfWeek>? persisted = selected.Count == AutoMode.WeekDaysOrder.Length ? null : selected;
+        ChangeRules(r => r with { ScheduleDays = persisted });
+    }
 
     /// <summary>Caixa de modos; com <paramref name="none"/>, o primeiro item é "(nenhum)" (sem regra).</summary>
     private static ComboBox ModeBox(bool none)

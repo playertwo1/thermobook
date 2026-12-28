@@ -1,3 +1,5 @@
+using System.Globalization;
+
 namespace ThermoBook.Services;
 
 /// <summary>Programa que, aberto, pede um modo de energia e/ou mantém o PC acordado. <paramref name="Process"/> é o nome do executável, com ou sem ".exe".</summary>
@@ -8,8 +10,18 @@ internal readonly record struct KeepAwakeDecision(bool KeepAwake, bool KeepScree
 
 /// <summary>Regras do modo automático (fase 13). Nome de modo nulo ou desconhecido = sem regra para aquela condição.</summary>
 /// <param name="Programs">Em ordem de prioridade: vale o primeiro programa da lista que estiver aberto.</param>
+/// <param name="OnSessionLock">Modo aplicado enquanto a sessão do Windows estiver bloqueada.</param>
+/// <param name="OnIdle">Modo aplicado após inatividade contínua de teclado e mouse.</param>
+/// <param name="IdleMinutes">Tempo contínuo de inatividade em minutos (1 a 120).</param>
+/// <param name="OnSchedule">Modo aplicado durante a janela de horário agendado.</param>
+/// <param name="ScheduleStart">Hora local de início do agendamento no formato "HH:mm".</param>
+/// <param name="ScheduleEnd">Hora local de fim do agendamento no formato "HH:mm" (pode ser menor que o início para janelas noturnas).</param>
+/// <param name="ScheduleDays">Dias da semana ativos para o agendamento; null = todos os dias, lista vazia = nenhum dia.</param>
 internal sealed record AutoRules(bool Enabled = false, string? OnBattery = "Economia", string? OnAc = "Equilibrado",
-    List<ProgramRule>? Programs = null, string? OnFullscreen = null, string? OnExternalDisplay = null)
+    List<ProgramRule>? Programs = null, string? OnFullscreen = null, string? OnExternalDisplay = null,
+    string? OnSessionLock = null, string? OnIdle = null, int IdleMinutes = AutoMode.DefaultIdleMinutes,
+    string? OnSchedule = null, string? ScheduleStart = AutoMode.DefaultScheduleStart,
+    string? ScheduleEnd = AutoMode.DefaultScheduleEnd, List<DayOfWeek>? ScheduleDays = null)
 {
     /// <summary>Regras de exemplo do backlog, mostradas quando o usuário ainda não configurou nada.</summary>
     public static AutoRules Default => new(Programs: [new("ffmpeg", "Frio")]);
@@ -21,8 +33,11 @@ internal enum AutoModeTrigger
     None,
     ThermalProtection,
     ProcessRule,
+    SessionLock,
+    UserIdle,
     FullscreenApp,
     ExternalDisplay,
+    ScheduledWindow,
     AcDefault,
     BatteryDefault,
 }
@@ -46,8 +61,11 @@ internal readonly record struct AutoModeDecision(
     {
         AutoModeTrigger.ThermalProtection => "proteção térmica",
         AutoModeTrigger.ProcessRule => string.IsNullOrWhiteSpace(ProcessName) ? "programa aberto" : ProcessName.Trim(),
+        AutoModeTrigger.SessionLock => "sessão bloqueada",
+        AutoModeTrigger.UserIdle => "inatividade",
         AutoModeTrigger.FullscreenApp => "tela cheia",
         AutoModeTrigger.ExternalDisplay => "monitor externo",
+        AutoModeTrigger.ScheduledWindow => "horário agendado",
         AutoModeTrigger.AcDefault => "na tomada",
         AutoModeTrigger.BatteryDefault => "na bateria",
         _ => null,
@@ -62,12 +80,103 @@ internal enum RefreshRateTarget
 }
 
 /// <summary>
-/// Decide o modo pelas regras. Prioridade: temperatura alta (Frio automático do alerta) > programa aberto > tela cheia > monitor externo > tomada/bateria.
+/// Decide o modo pelas regras. Prioridade: temperatura alta (Frio automático do alerta) > programa aberto > sessão bloqueada > inatividade > tela cheia > monitor externo > horário agendado > tomada/bateria.
 /// Só pede troca quando o modo que as regras querem <b>muda</b>: assim uma troca manual (pelo app ou pelo Windows)
 /// vale até as regras pedirem outro modo. Lógica pura; quem lê o sistema e aplica é o <c>TrayApp</c>.
 /// </summary>
 internal sealed class AutoMode
 {
+    public const int MinIdleMinutes = 1;
+    public const int MaxIdleMinutes = 120;
+    public const int DefaultIdleMinutes = 10;
+    public const string DefaultScheduleStart = "22:00";
+    public const string DefaultScheduleEnd = "07:00";
+
+    private static readonly string[] ScheduleTimeFormats = ["HH:mm", "H:mm"];
+
+    /// <summary>Ordem semanal canônica (segunda a domingo) usada na normalização e na interface.</summary>
+    public static readonly DayOfWeek[] WeekDaysOrder =
+    [
+        DayOfWeek.Monday,
+        DayOfWeek.Tuesday,
+        DayOfWeek.Wednesday,
+        DayOfWeek.Thursday,
+        DayOfWeek.Friday,
+        DayOfWeek.Saturday,
+        DayOfWeek.Sunday,
+    ];
+
+    /// <summary>Limita o tempo de inatividade à faixa segura (1 a 120 minutos).</summary>
+    public static int ClampIdleMinutes(int minutes) => Math.Clamp(minutes, MinIdleMinutes, MaxIdleMinutes);
+
+    /// <summary>Interpreta uma hora local no formato 24h ("HH:mm" ou "H:mm").</summary>
+    public static bool TryParseScheduleTime(string? text, out TimeOnly time)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            time = default;
+            return false;
+        }
+        return TimeOnly.TryParseExact(text.Trim(), ScheduleTimeFormats, CultureInfo.InvariantCulture, DateTimeStyles.None, out time);
+    }
+
+    /// <summary>Formata uma hora local como "HH:mm".</summary>
+    public static string FormatScheduleTime(TimeOnly time) => time.ToString("HH:mm", CultureInfo.InvariantCulture);
+
+    /// <summary>Formata hora e minuto (limitados a 0..23 e 0..59) como "HH:mm".</summary>
+    public static string FormatScheduleTime(int hour, int minute) =>
+        FormatScheduleTime(new TimeOnly(Math.Clamp(hour, 0, 23), Math.Clamp(minute, 0, 59)));
+
+    /// <summary>Normaliza uma string de horário para "HH:mm", ou devolve null se inválida.</summary>
+    public static string? NormalizeScheduleTime(string? text) =>
+        TryParseScheduleTime(text, out var parsed) ? FormatScheduleTime(parsed) : null;
+
+    /// <summary>Filtra dias válidos, remove duplicatas e ordena em ordem canônica; preserva null (todos os dias) e lista vazia (nenhum dia).</summary>
+    public static List<DayOfWeek>? NormalizeScheduleDays(IEnumerable<DayOfWeek>? days)
+    {
+        if (days is null) return null;
+        var valid = new HashSet<DayOfWeek>();
+        foreach (var day in days)
+        {
+            if (Enum.IsDefined(day))
+                valid.Add(day);
+        }
+        var result = new List<DayOfWeek>(valid.Count);
+        foreach (var day in WeekDaysOrder)
+        {
+            if (valid.Contains(day))
+                result.Add(day);
+        }
+        return result;
+    }
+
+    /// <summary>Avalia se <paramref name="localNow"/> cai na janela de horário agendado e nos dias selecionados, incluindo janelas noturnas que cruzam a meia-noite.</summary>
+    public static bool IsWithinSchedule(AutoRules rules, DateTime localNow)
+    {
+        if (string.IsNullOrWhiteSpace(rules.OnSchedule))
+            return false;
+        if (!TryParseScheduleTime(rules.ScheduleStart, out var start)
+            || !TryParseScheduleTime(rules.ScheduleEnd, out var end)
+            || start == end)
+        {
+            return false;
+        }
+
+        bool MatchesDay(DayOfWeek day) => rules.ScheduleDays is null || rules.ScheduleDays.Contains(day);
+
+        var current = TimeOnly.FromDateTime(localNow);
+        if (start < end)
+            return MatchesDay(localNow.DayOfWeek) && current >= start && current < end;
+
+        // Janela noturna (ex.: 22:00 até 07:00): antes da meia-noite vale o dia atual; após a meia-noite vale o dia anterior.
+        if (current >= start)
+            return MatchesDay(localNow.DayOfWeek);
+        if (current < end)
+            return MatchesDay(PreviousDay(localNow.DayOfWeek));
+        return false;
+    }
+
+    private static DayOfWeek PreviousDay(DayOfWeek day) => (DayOfWeek)(((int)day + 6) % 7);
     private PowerMode? _last;
     private AutoModeDecision _lastDecision;
     private bool _active;
@@ -211,7 +320,8 @@ internal sealed class AutoMode
 
     /// <summary>Decisão estruturada (modo + motivo) que as regras querem agora usando processos já normalizados por <see cref="NormalizeSet"/>.</summary>
     public static AutoModeDecision TargetDecision(AutoRules rules, bool onAc, bool hot, IReadOnlySet<string> running,
-        IEnumerable<CustomPowerProfile>? customProfiles = null, bool fullscreenApp = false, bool hasExternalDisplay = false)
+        IEnumerable<CustomPowerProfile>? customProfiles = null, bool fullscreenApp = false, bool hasExternalDisplay = false,
+        bool sessionLocked = false, TimeSpan? userIdleDuration = null, DateTime? localNow = null)
     {
         if (hot)
             return new AutoModeDecision(PowerService.ModeByName("Frio"), AutoModeTrigger.ThermalProtection);
@@ -227,6 +337,19 @@ internal sealed class AutoMode
                 }
             }
         }
+        if (sessionLocked
+            && !string.IsNullOrWhiteSpace(rules.OnSessionLock)
+            && PowerService.ModeByName(rules.OnSessionLock, customProfiles) is { } sessionLockMode)
+        {
+            return new AutoModeDecision(sessionLockMode, AutoModeTrigger.SessionLock);
+        }
+        if (userIdleDuration is { } idle
+            && idle >= TimeSpan.FromMinutes(ClampIdleMinutes(rules.IdleMinutes))
+            && !string.IsNullOrWhiteSpace(rules.OnIdle)
+            && PowerService.ModeByName(rules.OnIdle, customProfiles) is { } idleMode)
+        {
+            return new AutoModeDecision(idleMode, AutoModeTrigger.UserIdle);
+        }
         if (fullscreenApp
             && !string.IsNullOrWhiteSpace(rules.OnFullscreen)
             && PowerService.ModeByName(rules.OnFullscreen, customProfiles) is { } fullscreenMode)
@@ -239,6 +362,12 @@ internal sealed class AutoMode
         {
             return new AutoModeDecision(externalDisplayMode, AutoModeTrigger.ExternalDisplay);
         }
+        if (localNow is { } now
+            && IsWithinSchedule(rules, now)
+            && PowerService.ModeByName(rules.OnSchedule, customProfiles) is { } scheduleMode)
+        {
+            return new AutoModeDecision(scheduleMode, AutoModeTrigger.ScheduledWindow);
+        }
         var fallback = PowerService.ModeByName(onAc ? rules.OnAc : rules.OnBattery, customProfiles);
         return fallback is not null
             ? new AutoModeDecision(fallback, onAc ? AutoModeTrigger.AcDefault : AutoModeTrigger.BatteryDefault)
@@ -247,12 +376,14 @@ internal sealed class AutoMode
 
     /// <summary>O modo que as regras querem agora usando processos já normalizados por <see cref="NormalizeSet"/>.</summary>
     public static PowerMode? Target(AutoRules rules, bool onAc, bool hot, IReadOnlySet<string> running,
-        IEnumerable<CustomPowerProfile>? customProfiles = null, bool fullscreenApp = false, bool hasExternalDisplay = false) =>
-        TargetDecision(rules, onAc, hot, running, customProfiles, fullscreenApp, hasExternalDisplay).Mode;
+        IEnumerable<CustomPowerProfile>? customProfiles = null, bool fullscreenApp = false, bool hasExternalDisplay = false,
+        bool sessionLocked = false, TimeSpan? userIdleDuration = null, DateTime? localNow = null) =>
+        TargetDecision(rules, onAc, hot, running, customProfiles, fullscreenApp, hasExternalDisplay, sessionLocked, userIdleDuration, localNow).Mode;
 
     /// <returns>A decisão a aplicar agora usando processos já normalizados por <see cref="NormalizeSet"/>, ou <c>default</c> para não mexer.</returns>
     public AutoModeDecision DecideWithReason(AutoRules? rules, bool onAc, bool hot, IReadOnlySet<string> running,
-        IEnumerable<CustomPowerProfile>? customProfiles = null, bool fullscreenApp = false, bool hasExternalDisplay = false)
+        IEnumerable<CustomPowerProfile>? customProfiles = null, bool fullscreenApp = false, bool hasExternalDisplay = false,
+        bool sessionLocked = false, TimeSpan? userIdleDuration = null, DateTime? localNow = null)
     {
         if (rules is not { Enabled: true })
         {
@@ -260,13 +391,14 @@ internal sealed class AutoMode
             _lastDecision = default;
             return default;
         }
-        return ApplyDecision(TargetDecision(rules, onAc, hot, running, customProfiles, fullscreenApp, hasExternalDisplay));
+        return ApplyDecision(TargetDecision(rules, onAc, hot, running, customProfiles, fullscreenApp, hasExternalDisplay, sessionLocked, userIdleDuration, localNow));
     }
 
     /// <returns>O modo a aplicar agora usando processos já normalizados por <see cref="NormalizeSet"/>, ou null para não mexer.</returns>
     public PowerMode? Decide(AutoRules? rules, bool onAc, bool hot, IReadOnlySet<string> running,
-        IEnumerable<CustomPowerProfile>? customProfiles = null, bool fullscreenApp = false, bool hasExternalDisplay = false) =>
-        DecideWithReason(rules, onAc, hot, running, customProfiles, fullscreenApp, hasExternalDisplay).Mode;
+        IEnumerable<CustomPowerProfile>? customProfiles = null, bool fullscreenApp = false, bool hasExternalDisplay = false,
+        bool sessionLocked = false, TimeSpan? userIdleDuration = null, DateTime? localNow = null) =>
+        DecideWithReason(rules, onAc, hot, running, customProfiles, fullscreenApp, hasExternalDisplay, sessionLocked, userIdleDuration, localNow).Mode;
 
     private AutoModeDecision ApplyDecision(AutoModeDecision decision)
     {

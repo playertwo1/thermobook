@@ -448,7 +448,7 @@ internal sealed class TrayApp : ApplicationContext
         _processTimer = new System.Threading.Timer(_ => PollProcesses(), null, procDue, procPeriod);
         // Primeira procura 30 s depois de abrir (não disputa a partida); depois confere de hora em hora se já passou um dia.
         _updateTimer = new System.Threading.Timer(_ => StartUpdateCheck(), null, 30_000, 3_600_000);
-        _activityMonitor = new SystemActivityMonitor(OnPlanChanged, OnActivityModeChanged, OnPowerStatusChanged);
+        _activityMonitor = new SystemActivityMonitor(OnPlanChanged, OnActivityModeChanged, OnPowerStatusChanged, OnSessionLockChanged);
         _displaySyncDebouncer = new DisplaySyncDebouncer(OnDisplayOrPowerDebounced, CanRunDisplayDebouncer);
         SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
         SystemEvents.PowerModeChanged += OnPowerModeChanged;
@@ -583,6 +583,24 @@ internal sealed class TrayApp : ApplicationContext
         ApplyActivityModeChange(previous, current);
     }
 
+    /// <summary>Reavalia o modo automático imediatamente ao bloquear/desbloquear mesmo quando a tela já estava desligada.</summary>
+    private void OnSessionLockChanged(bool _)
+    {
+        if (IsExiting || _panel.IsDisposed) return;
+        if (_panel.InvokeRequired)
+        {
+            PostToUi(ApplySessionLockChange);
+            return;
+        }
+        ApplySessionLockChange();
+    }
+
+    private void ApplySessionLockChange()
+    {
+        if (IsExiting || _panel.IsDisposed || ActivityMode == SystemActivityMode.Suspended) return;
+        RunAutoMode();
+    }
+
     private void ApplyActivityModeChange(SystemActivityMode previous, SystemActivityMode current)
     {
         if (IsExiting || _panel.IsDisposed) return;
@@ -612,6 +630,8 @@ internal sealed class TrayApp : ApplicationContext
             SyncDisplayState();
             _sensors.Wake();
         }
+
+        RunAutoMode();
     }
 
     /// <summary>Indica se o bloqueio de tela suspenso por "Desligar a tela" deve ser liberado ao mudar o estado de atividade.</summary>
@@ -2203,8 +2223,14 @@ internal sealed class TrayApp : ApplicationContext
             bool hot = _settings.AutoCool && _alert.Active;
             bool hasExternalDisplay = !string.IsNullOrWhiteSpace(_settings.Auto.OnExternalDisplay)
                 && (_displayCache.GetOrQueryExternalDisplay(DisplayService.HasExternalDisplay, required: true) ?? false);
+            bool sessionLocked = _activityMonitor?.SessionLocked ?? false;
+            TimeSpan? userIdleDuration = BackgroundTimers.ShouldPollUserIdleAuto(_settings)
+                ? UserInactivityReader.ReadIdleDuration()
+                : null;
+            DateTime localNow = DateTime.Now;
             var before = _auto.WantedDecision;
-            var decision = _auto.DecideWithReason(_settings.Auto, onAc, hot, _running, _settings.CustomProfiles, _fullscreenApp, hasExternalDisplay);
+            var decision = _auto.DecideWithReason(_settings.Auto, onAc, hot, _running, _settings.CustomProfiles,
+                _fullscreenApp, hasExternalDisplay, sessionLocked, userIdleDuration, localNow);
             if (decision.Mode is { } mode && _modeState.State?.Mode != mode)
             {
                 if (ApplyMode(mode)) ShowModeToast(mode, isAuto: true, reason: decision.FormatReason());
