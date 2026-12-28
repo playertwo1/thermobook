@@ -422,4 +422,114 @@ public class HotkeyUxTests
         Assert.Null(TrayApp.ActiveShortcutText(previous, TrayApp.HotkeyAction.DisplayOff, states));
         Assert.Equal(HotkeyRegistrationStatus.Active, states[TrayApp.HotkeyAction.CycleMode].Status);
     }
+
+    [Fact]
+    public void PreviousPowerMode_percorre_catalogo_para_tras_com_perfis_personalizados_e_wrap()
+    {
+        var custom = new[] { new CustomPowerProfile("Reunião", Turbo: 0, CpuMax: 70) };
+        var all = PowerService.AllModes(custom);
+
+        Assert.Equal(all[^1], TrayApp.PreviousPowerMode(null, custom));
+        Assert.Equal(all[^1], TrayApp.PreviousPowerMode(all[0], custom));
+        for (int i = 1; i < all.Length; i++)
+            Assert.Equal(all[i - 1], TrayApp.PreviousPowerMode(all[i], custom));
+    }
+
+    [Fact]
+    public void Novos_atalhos_opcionais_padrao_vazio_sem_conflitos_e_detectam_colisao_entre_todos_os_13_slots()
+    {
+        var registered = new Dictionary<TrayApp.HotkeyAction, string>();
+        bool Register(TrayApp.HotkeyAction action, string? text)
+        {
+            if (string.IsNullOrWhiteSpace(text)) { registered.Remove(action); return true; }
+            registered[action] = text;
+            return true;
+        }
+
+        // Padrão: apenas os 3 atalhos existentes ficam ativos; os 10 novos começam desativados sem erro.
+        var defaults = new Settings();
+        string? initErr = TrayApp.RegisterInitialHotkeys(defaults, Register, out var states);
+        Assert.Null(initErr);
+        Assert.Equal(3, registered.Count);
+        Assert.Equal(13, states.Count);
+        Assert.Equal(HotkeyRegistrationStatus.Disabled, states[TrayApp.HotkeyAction.CycleModeBackward].Status);
+        Assert.Equal(HotkeyRegistrationStatus.Disabled, states[TrayApp.HotkeyAction.TogglePill].Status);
+        Assert.Equal(HotkeyRegistrationStatus.Disabled, states[TrayApp.HotkeyAction.TogglePillClickThrough].Status);
+        Assert.Equal(HotkeyRegistrationStatus.Disabled, states[TrayApp.HotkeyAction.ToggleBackground].Status);
+        Assert.Equal(HotkeyRegistrationStatus.Disabled, states[TrayApp.HotkeyAction.ModeEconomia].Status);
+        Assert.Equal(HotkeyRegistrationStatus.Disabled, states[TrayApp.HotkeyAction.ModeMaximo].Status);
+
+        // Atribuir um atalho já usado por outro slot é rejeitado nomeando a ação conflitante.
+        var colliding = defaults with { ModeAltoHotkey = HotkeyService.DefaultCycleMode };
+        var (resolved, conflictErr) = TrayApp.ReconcileHotkeys(
+            defaults,
+            colliding,
+            Register,
+            isRegistered: a => registered.ContainsKey(a),
+            slotStates: states);
+        Assert.NotNull(conflictErr);
+        Assert.Contains("alternar modo", conflictErr);
+        Assert.Equal("", resolved.ModeAltoHotkey);
+
+        // Atribuir atalhos válidos aos novos slots registra e ativa ActiveShortcutText.
+        var valid = defaults with
+        {
+            TogglePillHotkey = "Ctrl+Alt+Shift+O",
+            TogglePillClickThroughHotkey = "Ctrl+Alt+Shift+C",
+            ToggleBackgroundHotkey = "Ctrl+Alt+Shift+B",
+            ModeFrioHotkey = "Ctrl+Alt+Shift+2",
+        };
+        var (resolvedValid, okErr) = TrayApp.ReconcileHotkeys(
+            defaults,
+            valid,
+            Register,
+            isRegistered: a => registered.ContainsKey(a),
+            slotStates: states);
+        Assert.Null(okErr);
+        Assert.Equal("Ctrl+Alt+Shift+O", TrayApp.ActiveShortcutText(resolvedValid, TrayApp.HotkeyAction.TogglePill, states));
+        Assert.Equal("Ctrl+Alt+Shift+C", TrayApp.ActiveShortcutText(resolvedValid, TrayApp.HotkeyAction.TogglePillClickThrough, states));
+        Assert.Equal("Ctrl+Alt+Shift+B", TrayApp.ActiveShortcutText(resolvedValid, TrayApp.HotkeyAction.ToggleBackground, states));
+        Assert.Equal("Ctrl+Alt+Shift+2", TrayApp.ActiveShortcutText(resolvedValid, TrayApp.HotkeyAction.ModeFrio, states));
+    }
+
+    [Fact]
+    public void ApplyTrayShortcutHints_exibe_atalhos_diretos_pilula_e_segundo_plano()
+    {
+        using var displayOff = new ToolStripMenuItem("Desligar a tela");
+        using var quickPanel = new ToolStripMenuItem("Painel rápido");
+        using var pillItem = new ToolStripMenuItem("Mostrar pílula");
+        using var clickThroughItem = new ToolStripMenuItem("Ignorar cliques na pílula");
+        using var backgroundItem = new ToolStripMenuItem("Modo segundo plano");
+        var frio = PowerService.ModeByName("Frio")!;
+        using var frioItem = new ToolStripMenuItem(frio.Name);
+        var profiles = new Dictionary<PowerMode, ToolStripMenuItem> { [frio] = frioItem };
+        var direct = new Dictionary<string, string?> { ["Frio"] = "Ctrl+Alt+Shift+2" };
+
+        TrayApp.ApplyTrayShortcutHints(
+            displayOff,
+            quickPanel,
+            profiles,
+            "Ctrl+Alt+Shift+D",
+            "Ctrl+Alt+Shift+M",
+            "Ctrl+Alt+Shift+P",
+            cycleModeBackwardShortcut: "Ctrl+Alt+Shift+B",
+            pillItem: pillItem,
+            togglePillShortcut: "Ctrl+Alt+Shift+O",
+            pillClickThroughItem: clickThroughItem,
+            togglePillClickThroughShortcut: "Ctrl+Alt+Shift+C",
+            backgroundItem: backgroundItem,
+            toggleBackgroundShortcut: "Ctrl+Alt+Shift+K",
+            directModeShortcuts: direct);
+
+        Assert.Equal("Ctrl+Alt+Shift+2", frioItem.ShortcutKeyDisplayString);
+        Assert.Contains("Atalho: Ctrl+Alt+Shift+2.", frioItem.ToolTipText);
+        Assert.Contains("Alternar modo: Ctrl+Alt+Shift+M.", frioItem.ToolTipText);
+        Assert.Contains("Modo anterior: Ctrl+Alt+Shift+B.", frioItem.ToolTipText);
+        Assert.Equal("Ctrl+Alt+Shift+O", pillItem.ShortcutKeyDisplayString);
+        Assert.Contains("Ctrl+Alt+Shift+O", pillItem.ToolTipText);
+        Assert.Equal("Ctrl+Alt+Shift+C", clickThroughItem.ShortcutKeyDisplayString);
+        Assert.Contains("Ctrl+Alt+Shift+C", clickThroughItem.ToolTipText);
+        Assert.Equal("Ctrl+Alt+Shift+K", backgroundItem.ShortcutKeyDisplayString);
+        Assert.Contains("Ctrl+Alt+Shift+K", backgroundItem.ToolTipText);
+    }
 }

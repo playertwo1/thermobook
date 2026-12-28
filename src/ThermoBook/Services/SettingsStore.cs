@@ -16,10 +16,21 @@ internal sealed record PortableSettings(
     string Hotkey = HotkeyService.Default,
     string CycleModeHotkey = HotkeyService.DefaultCycleMode,
     string QuickPanelHotkey = HotkeyService.DefaultQuickPanel,
+    string CycleModeBackwardHotkey = "",
+    string TogglePillHotkey = "",
+    string TogglePillClickThroughHotkey = "",
+    string ToggleBackgroundHotkey = "",
+    string ModeEconomiaHotkey = "",
+    string ModeFrioHotkey = "",
+    string ModeEficienciaHotkey = "",
+    string ModeEquilibradoHotkey = "",
+    string ModeAltoHotkey = "",
+    string ModeMaximoHotkey = "",
     bool ShowPill = true,
     List<string>? PillMetrics = null,
     bool PillLockPosition = false,
     bool PillClickThrough = false,
+    int PillOpacityPercent = SettingsStore.MaxPillOpacityPercent,
     bool ShowModeOsd = true,
     double AlertCelsius = 90,
     int AlertSeconds = 30,
@@ -74,6 +85,17 @@ internal sealed record PortableSettingsBackup(
 /// <param name="PillMetrics">IDs dos indicadores exibidos na pílula em ordem fixa; null = padrão de 6 indicadores.</param>
 /// <param name="PillLockPosition">Trava a posição da pílula para impedir arraste acidental (cliques continuam funcionando).</param>
 /// <param name="PillClickThrough">Faz cliques e interações do mouse atravessarem a pílula.</param>
+/// <param name="PillOpacityPercent">Opacidade da pílula flutuante em porcentagem (40 a 100).</param>
+/// <param name="CycleModeBackwardHotkey">Atalho global opcional para alternar para o modo de energia anterior.</param>
+/// <param name="TogglePillHotkey">Atalho global opcional para mostrar ou ocultar a pílula flutuante.</param>
+/// <param name="TogglePillClickThroughHotkey">Atalho global opcional para alternar o click-through da pílula.</param>
+/// <param name="ToggleBackgroundHotkey">Atalho global opcional para ligar ou desligar o modo segundo plano.</param>
+/// <param name="ModeEconomiaHotkey">Atalho global opcional para ativar diretamente o modo Economia.</param>
+/// <param name="ModeFrioHotkey">Atalho global opcional para ativar diretamente o modo Frio.</param>
+/// <param name="ModeEficienciaHotkey">Atalho global opcional para ativar diretamente o modo Eficiência.</param>
+/// <param name="ModeEquilibradoHotkey">Atalho global opcional para ativar diretamente o modo Equilibrado.</param>
+/// <param name="ModeAltoHotkey">Atalho global opcional para ativar diretamente o modo Alto.</param>
+/// <param name="ModeMaximoHotkey">Atalho global opcional para ativar diretamente o modo Máximo.</param>
 internal sealed record Settings(string? Profile = null, double AlertCelsius = 90, int AlertSeconds = 30, bool AutoCool = false, string Hotkey = HotkeyService.Default,
     Dictionary<string, Dictionary<string, PairValue>>? BackgroundPlans = null,
     string? PillMonitor = null, Dictionary<string, PillPosition>? PillPositions = null,
@@ -90,7 +112,18 @@ internal sealed record Settings(string? Profile = null, double AlertCelsius = 90
     int AutoBrightnessAc = DisplayService.DefaultAcBrightnessPercent,
     List<string>? PillMetrics = null,
     bool PillLockPosition = false,
-    bool PillClickThrough = false);
+    bool PillClickThrough = false,
+    int PillOpacityPercent = SettingsStore.MaxPillOpacityPercent,
+    string CycleModeBackwardHotkey = "",
+    string TogglePillHotkey = "",
+    string TogglePillClickThroughHotkey = "",
+    string ToggleBackgroundHotkey = "",
+    string ModeEconomiaHotkey = "",
+    string ModeFrioHotkey = "",
+    string ModeEficienciaHotkey = "",
+    string ModeEquilibradoHotkey = "",
+    string ModeAltoHotkey = "",
+    string ModeMaximoHotkey = "");
 
 /// <summary>Guarda as configurações em %AppData%\ThermoBook\settings.json.</summary>
 internal sealed class SettingsStore(string path)
@@ -100,6 +133,11 @@ internal sealed class SettingsStore(string path)
     internal const double MaxAlertCelsius = 105;
     internal const int MinAlertSeconds = 5;
     internal const int MaxAlertSeconds = 600;
+    internal const int MinPillOpacityPercent = 40;
+    internal const int MaxPillOpacityPercent = 100;
+
+    internal static int ClampPillOpacity(int percent) =>
+        Math.Clamp(percent, MinPillOpacityPercent, MaxPillOpacityPercent);
 
     private static readonly JsonSerializerOptions IndentedJson = new() { WriteIndented = true };
     private static readonly JsonSerializerOptions CaseInsensitiveJson = new() { PropertyNameCaseInsensitive = true };
@@ -116,7 +154,12 @@ internal sealed class SettingsStore(string path)
         {
             var loaded = JsonSerializer.Deserialize<Settings>(File.ReadAllText(path));
             if (loaded is not null)
-                return loaded;
+            {
+                int clampedOpacity = ClampPillOpacity(loaded.PillOpacityPercent);
+                return clampedOpacity == loaded.PillOpacityPercent
+                    ? loaded
+                    : loaded with { PillOpacityPercent = clampedOpacity };
+            }
 
             TryBackupCorruptFile();
             return new();
@@ -139,10 +182,21 @@ internal sealed class SettingsStore(string path)
         Hotkey: settings.Hotkey,
         CycleModeHotkey: settings.CycleModeHotkey,
         QuickPanelHotkey: settings.QuickPanelHotkey,
+        CycleModeBackwardHotkey: settings.CycleModeBackwardHotkey,
+        TogglePillHotkey: settings.TogglePillHotkey,
+        TogglePillClickThroughHotkey: settings.TogglePillClickThroughHotkey,
+        ToggleBackgroundHotkey: settings.ToggleBackgroundHotkey,
+        ModeEconomiaHotkey: settings.ModeEconomiaHotkey,
+        ModeFrioHotkey: settings.ModeFrioHotkey,
+        ModeEficienciaHotkey: settings.ModeEficienciaHotkey,
+        ModeEquilibradoHotkey: settings.ModeEquilibradoHotkey,
+        ModeAltoHotkey: settings.ModeAltoHotkey,
+        ModeMaximoHotkey: settings.ModeMaximoHotkey,
         ShowPill: settings.ShowPill,
         PillMetrics: settings.PillMetrics is null ? null : ThermoBook.PillMetrics.NormalizeToIds(settings.PillMetrics),
         PillLockPosition: settings.PillLockPosition,
         PillClickThrough: settings.PillClickThrough,
+        PillOpacityPercent: ClampPillOpacity(settings.PillOpacityPercent),
         ShowModeOsd: settings.ShowModeOsd,
         AlertCelsius: settings.AlertCelsius,
         AlertSeconds: settings.AlertSeconds,
@@ -299,6 +353,7 @@ internal sealed class SettingsStore(string path)
         int alertSeconds = Math.Clamp(raw.AlertSeconds, MinAlertSeconds, MaxAlertSeconds);
         int autoBrightnessBattery = DisplayService.ClampBrightness(raw.AutoBrightnessBattery);
         int autoBrightnessAc = DisplayService.ClampBrightness(raw.AutoBrightnessAc);
+        int pillOpacityPercent = ClampPillOpacity(raw.PillOpacityPercent);
         List<string>? pillMetrics = raw.PillMetrics is null ? null : ThermoBook.PillMetrics.NormalizeToIds(raw.PillMetrics);
 
         return new PortableSettings(
@@ -308,10 +363,21 @@ internal sealed class SettingsStore(string path)
             Hotkey: raw.Hotkey?.Trim() ?? "",
             CycleModeHotkey: raw.CycleModeHotkey?.Trim() ?? "",
             QuickPanelHotkey: raw.QuickPanelHotkey?.Trim() ?? "",
+            CycleModeBackwardHotkey: raw.CycleModeBackwardHotkey?.Trim() ?? "",
+            TogglePillHotkey: raw.TogglePillHotkey?.Trim() ?? "",
+            TogglePillClickThroughHotkey: raw.TogglePillClickThroughHotkey?.Trim() ?? "",
+            ToggleBackgroundHotkey: raw.ToggleBackgroundHotkey?.Trim() ?? "",
+            ModeEconomiaHotkey: raw.ModeEconomiaHotkey?.Trim() ?? "",
+            ModeFrioHotkey: raw.ModeFrioHotkey?.Trim() ?? "",
+            ModeEficienciaHotkey: raw.ModeEficienciaHotkey?.Trim() ?? "",
+            ModeEquilibradoHotkey: raw.ModeEquilibradoHotkey?.Trim() ?? "",
+            ModeAltoHotkey: raw.ModeAltoHotkey?.Trim() ?? "",
+            ModeMaximoHotkey: raw.ModeMaximoHotkey?.Trim() ?? "",
             ShowPill: raw.ShowPill,
             PillMetrics: pillMetrics,
             PillLockPosition: raw.PillLockPosition,
             PillClickThrough: raw.PillClickThrough,
+            PillOpacityPercent: pillOpacityPercent,
             ShowModeOsd: raw.ShowModeOsd,
             AlertCelsius: alertCelsius,
             AlertSeconds: alertSeconds,
@@ -339,10 +405,21 @@ internal sealed class SettingsStore(string path)
             Hotkey = clean.Hotkey,
             CycleModeHotkey = clean.CycleModeHotkey,
             QuickPanelHotkey = clean.QuickPanelHotkey,
+            CycleModeBackwardHotkey = clean.CycleModeBackwardHotkey,
+            TogglePillHotkey = clean.TogglePillHotkey,
+            TogglePillClickThroughHotkey = clean.TogglePillClickThroughHotkey,
+            ToggleBackgroundHotkey = clean.ToggleBackgroundHotkey,
+            ModeEconomiaHotkey = clean.ModeEconomiaHotkey,
+            ModeFrioHotkey = clean.ModeFrioHotkey,
+            ModeEficienciaHotkey = clean.ModeEficienciaHotkey,
+            ModeEquilibradoHotkey = clean.ModeEquilibradoHotkey,
+            ModeAltoHotkey = clean.ModeAltoHotkey,
+            ModeMaximoHotkey = clean.ModeMaximoHotkey,
             ShowPill = clean.ShowPill,
             PillMetrics = clean.PillMetrics,
             PillLockPosition = clean.PillLockPosition,
             PillClickThrough = clean.PillClickThrough,
+            PillOpacityPercent = clean.PillOpacityPercent,
             ShowModeOsd = clean.ShowModeOsd,
             AlertCelsius = clean.AlertCelsius,
             AlertSeconds = clean.AlertSeconds,

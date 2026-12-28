@@ -16,7 +16,7 @@ internal sealed record SettingsImportResult(
 /// Aba Configurações: pílula, atalho, alerta e iniciar com o Windows. Não guarda estado: cada mudança vai para o TrayApp,
 /// que salva e devolve o resultado por <see cref="Show"/> (o mesmo caminho do menu da bandeja).
 /// </summary>
-internal sealed class SettingsPage : UserControl, IDpiScalable
+internal sealed class SettingsPage : ScrollablePage
 {
     private readonly Func<Func<Settings, Settings>, string?> _change;
     private readonly Func<TrayApp.HotkeyAction, Func<Settings, Settings>, string?>? _applyHotkey;
@@ -25,22 +25,16 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
     private readonly Func<string, SettingsImportResult>? _importSettings;
     private readonly Func<string?> _pickExportPath;
     private readonly Func<string?> _pickImportPath;
-    private readonly Theme.DpiFontSet _fonts = new();
     private readonly ToolTip _tip = new();
-    private readonly FlowLayoutPanel _list;
-    private readonly List<Label> _wrapLabels = [];
-    private readonly List<FlowLayoutPanel> _wrapRows = [];
-    private readonly List<CheckBox> _wrapChecks = [];
     private Settings _shown = new();
     private bool _syncing;
     private bool _capturingHotkey;
     private bool _brightnessProbed;
     private BrightnessInfo? _brightnessInfo;
-    private int _lastViewportWidth = -1;
-    private int _currentDpi;
     private string? _lastProgramToolTip;
     private readonly HotkeyBinding _displayHotkey, _cycleModeHotkey, _quickPanelHotkey;
     private readonly HotkeyBinding[] _hotkeyBindings;
+    private readonly Dictionary<TrayApp.HotkeyAction, HotkeyBinding> _hotkeyBindingsByAction;
     private readonly System.Windows.Forms.Timer _numericDebounceTimer;
     private PendingNumericEdit _pendingNumericEdits;
     private bool _disposed;
@@ -53,8 +47,10 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
         AlertSeconds = 1 << 1,
         AutoBrightnessBattery = 1 << 2,
         AutoBrightnessAc = 1 << 3,
+        PillOpacity = 1 << 4,
     }
 
+    internal static readonly int[] PillOpacityPresets = TrayApp.PillOpacityPresets;
     internal const int NumericDebounceMs = 300;
     internal const int ProgramsMaxWidth = 330;
     internal const int ProgramsLogicalHeight = 84;
@@ -65,28 +61,29 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
 
     internal readonly CheckBox Pill, PillLockPosition, PillClickThrough, ModeOsd, Startup, AutoCool, AutoOn, AutoRefreshRate, AutoBrightness, AutoClamshell, History, CheckUpdates, UpdateBeta;
     internal readonly Dictionary<PillMetric, CheckBox> PillMetricChecks = [];
+    internal readonly Dictionary<int, Button> PillOpacityPresetButtons = [];
     internal readonly CheckBox ProgramKeepAwake, ProgramKeepScreenOn;
-    internal readonly Label UpdateStatus, RefreshRateStatus, BrightnessStatus, ClamshellStatus, BackupStatus;
+    internal readonly Label PillClickThroughNote, UpdateStatus, RefreshRateStatus, BrightnessStatus, ClamshellStatus, BackupStatus;
     internal readonly UpdateProgressBar UpdateProgress;
     internal readonly Button CheckNow, UpdateNow, ExportSettings, ImportSettings;
     internal readonly ComboBox OnBattery, OnAc, OnFullscreen, OnExternalDisplay, ProgramName, ProgramMode;
     internal readonly ListBox Programs;
     internal readonly Label ProgramsEmptyState, ProgramStatus;
     internal readonly Button ProgramAdd, ProgramEdit, ProgramRemove, ProgramMoveUp, ProgramMoveDown;
-    internal readonly NumericUpDown AlertCelsius, AlertSeconds, AutoBrightnessBattery, AutoBrightnessAc;
+    internal readonly NumericUpDown PillOpacity, AlertCelsius, AlertSeconds, AutoBrightnessBattery, AutoBrightnessAc;
     internal readonly HotkeyCaptureBox Hotkey, CycleModeHotkey, QuickPanelHotkey;
     internal readonly Button HotkeyApply, HotkeyClear, HotkeyReset;
     internal readonly Button CycleModeHotkeyApply, CycleModeHotkeyClear, CycleModeHotkeyReset;
     internal readonly Button QuickPanelHotkeyApply, QuickPanelHotkeyClear, QuickPanelHotkeyReset;
     internal readonly Label HotkeyStatus, CycleModeHotkeyStatus, QuickPanelHotkeyStatus;
-    internal Font HeaderFont => _fonts.Get(Theme.FontRole.Header);
-    internal FlowLayoutPanel ListPanel => _list;
-    internal IReadOnlyList<FlowLayoutPanel> WrapRows => _wrapRows;
-    internal IReadOnlyList<CheckBox> WrapChecks => _wrapChecks;
-    internal int CurrentDpi => _currentDpi;
     internal bool HasPendingNumericChanges => _pendingNumericEdits != PendingNumericEdit.None;
     internal bool IsNumericDebounceTimerRunning => !_disposed && _numericDebounceTimer.Enabled;
     internal string? GetToolTip(Control control) => _tip.GetToolTip(control);
+    internal HotkeyCaptureBox GetHotkeyInput(TrayApp.HotkeyAction action) => _hotkeyBindingsByAction[action].Input;
+    internal Label GetHotkeyStatus(TrayApp.HotkeyAction action) => _hotkeyBindingsByAction[action].Status;
+    internal void ApplyHotkeyAction(TrayApp.HotkeyAction action) => ApplyHotkeyBinding(_hotkeyBindingsByAction[action]);
+    internal void ClearHotkeyAction(TrayApp.HotkeyAction action) => ClearHotkeyBinding(_hotkeyBindingsByAction[action]);
+    internal void ResetHotkeyAction(TrayApp.HotkeyAction action) => ResetHotkeyBinding(_hotkeyBindingsByAction[action]);
 
     /// <param name="change">Aplica uma mudança nas configurações; devolve a mensagem de erro, ou null.</param>
     /// <param name="setStartup">Liga/desliga a Run key (não fica no settings.json).</param>
@@ -119,13 +116,7 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
         _pickImportPath = pickImportPath ?? ShowImportFileDialog;
         _numericDebounceTimer = new System.Windows.Forms.Timer { Interval = NumericDebounceMs };
         _numericDebounceTimer.Tick += OnNumericDebounceTick;
-        _currentDpi = Math.Max(96, DeviceDpi);
         SuspendLayout();
-        BackColor = Theme.Bg;
-        ForeColor = Theme.Fg;
-
-        _list = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoScroll = true, Padding = new Padding(12) };
-        Theme.ApplyDarkExplorer(_list);
 
         Label AddNote(string text)
         {
@@ -175,12 +166,36 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
         PillLockPosition.CheckedChanged += (_, _) => Change(s => s with { PillLockPosition = PillLockPosition.Checked });
         PillClickThrough = AddCheck("Ignorar cliques do mouse na pílula (click-through)");
         PillClickThrough.CheckedChanged += (_, _) => Change(s => s with { PillClickThrough = PillClickThrough.Checked });
-        AddNote("Quando ativo, cliques atravessam a pílula para a janela de baixo. Para desativar, use o menu da bandeja (Preferências) ou esta aba.");
+        PillClickThroughNote = AddNote(FormatPillClickThroughNote(null));
+        PillOpacity = Theme.Number(SettingsStore.MinPillOpacityPercent, SettingsStore.MaxPillOpacityPercent);
+        PillOpacity.Increment = 5;
+        PillOpacity.Value = SettingsStore.MaxPillOpacityPercent;
+        PillOpacity.AccessibleName = "Opacidade da pílula em porcentagem";
+        PillOpacity.ValueChanged += (_, _) => ScheduleNumericChange(PendingNumericEdit.PillOpacity);
+        PillOpacity.Leave += (_, _) => FlushPendingNumericChanges();
+        var opacityRowControls = new List<Control> { Theme.Caption("Opacidade da pílula:"), PillOpacity, Theme.Caption("%") };
+        foreach (int preset in PillOpacityPresets)
+        {
+            int value = preset;
+            var btn = Theme.Button($"{value}%");
+            btn.AccessibleName = $"Definir opacidade da pílula em {value}%";
+            btn.Click += (_, _) => ApplyPillOpacityPreset(value);
+            PillOpacityPresetButtons[value] = btn;
+            opacityRowControls.Add(btn);
+        }
+        AddWrapRow([.. opacityRowControls]);
         ModeOsd = AddCheck("Mostrar aviso na tela ao trocar de modo");
         ModeOsd.CheckedChanged += (_, _) => Change(s => s with { ShowModeOsd = ModeOsd.Checked });
         AddNote("Exibe brevemente o aviso na tela ao alternar de modo por atalho, no modo automático ou ao ativar/desativar o modo tampa fechada automático.");
 
         _list.Controls.Add(Theme.Header("Atalhos globais", _fonts));
+
+        void AddSubHeader(string text)
+        {
+            var sub = _fonts.Bind(new Label { Text = text, AutoSize = true, ForeColor = Theme.Fg, Margin = new Padding(12, 8, 3, 2) }, Theme.FontRole.SubHeader);
+            _wrapLabels.Add(sub);
+            _list.Controls.Add(sub);
+        }
 
         HotkeyBinding AddHotkeyRow(
             TrayApp.HotkeyAction action,
@@ -205,7 +220,8 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
             var clear = Theme.Button("Limpar");
             clear.AccessibleName = $"Limpar {accessibleName.ToLowerInvariant()}";
             var reset = Theme.Button("Padrão");
-            reset.AccessibleName = $"Restaurar {accessibleName.ToLowerInvariant()} padrão ({defaultBinding})";
+            string defaultLabel = string.IsNullOrEmpty(defaultBinding) ? "desligado" : defaultBinding;
+            reset.AccessibleName = $"Restaurar {accessibleName.ToLowerInvariant()} padrão ({defaultLabel})";
             var status = new Label
             {
                 AutoSize = true,
@@ -238,10 +254,42 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
             return binding;
         }
 
+        AddSubHeader("Ações principais");
         _displayHotkey = AddHotkeyRow(TrayApp.HotkeyAction.DisplayOff, "Desligar a tela", "Atalho para desligar a tela", HotkeyService.Default, s => s.Hotkey, (s, v) => s with { Hotkey = v });
         _cycleModeHotkey = AddHotkeyRow(TrayApp.HotkeyAction.CycleMode, "Alternar modo de energia", "Atalho para alternar modo de energia", HotkeyService.DefaultCycleMode, s => s.CycleModeHotkey, (s, v) => s with { CycleModeHotkey = v });
+        var cycleModeBackwardHotkey = AddHotkeyRow(TrayApp.HotkeyAction.CycleModeBackward, "Modo de energia anterior", "Atalho para o modo de energia anterior", "", s => s.CycleModeBackwardHotkey, (s, v) => s with { CycleModeBackwardHotkey = v });
         _quickPanelHotkey = AddHotkeyRow(TrayApp.HotkeyAction.QuickPanel, "Abrir/fechar painel rápido", "Atalho para abrir ou fechar o painel rápido", HotkeyService.DefaultQuickPanel, s => s.QuickPanelHotkey, (s, v) => s with { QuickPanelHotkey = v });
-        _hotkeyBindings = [_displayHotkey, _cycleModeHotkey, _quickPanelHotkey];
+
+        AddSubHeader("Pílula e segundo plano");
+        var togglePillHotkey = AddHotkeyRow(TrayApp.HotkeyAction.TogglePill, "Mostrar/ocultar pílula flutuante", "Atalho para mostrar ou ocultar a pílula flutuante", "", s => s.TogglePillHotkey, (s, v) => s with { TogglePillHotkey = v });
+        var togglePillClickThroughHotkey = AddHotkeyRow(TrayApp.HotkeyAction.TogglePillClickThrough, "Alternar ignorar cliques na pílula (click-through)", "Atalho para alternar ignorar cliques na pílula", "", s => s.TogglePillClickThroughHotkey, (s, v) => s with { TogglePillClickThroughHotkey = v });
+        var toggleBackgroundHotkey = AddHotkeyRow(TrayApp.HotkeyAction.ToggleBackground, "Alternar modo segundo plano", "Atalho para ligar ou desligar o modo segundo plano", "", s => s.ToggleBackgroundHotkey, (s, v) => s with { ToggleBackgroundHotkey = v });
+
+        AddSubHeader("Modos de energia diretos");
+        var modeEconomiaHotkey = AddHotkeyRow(TrayApp.HotkeyAction.ModeEconomia, "Modo Economia", "Atalho direto para o modo Economia", "", s => s.ModeEconomiaHotkey, (s, v) => s with { ModeEconomiaHotkey = v });
+        var modeFrioHotkey = AddHotkeyRow(TrayApp.HotkeyAction.ModeFrio, "Modo Frio", "Atalho direto para o modo Frio", "", s => s.ModeFrioHotkey, (s, v) => s with { ModeFrioHotkey = v });
+        var modeEficienciaHotkey = AddHotkeyRow(TrayApp.HotkeyAction.ModeEficiencia, "Modo Eficiência", "Atalho direto para o modo Eficiência", "", s => s.ModeEficienciaHotkey, (s, v) => s with { ModeEficienciaHotkey = v });
+        var modeEquilibradoHotkey = AddHotkeyRow(TrayApp.HotkeyAction.ModeEquilibrado, "Modo Equilibrado", "Atalho direto para o modo Equilibrado", "", s => s.ModeEquilibradoHotkey, (s, v) => s with { ModeEquilibradoHotkey = v });
+        var modeAltoHotkey = AddHotkeyRow(TrayApp.HotkeyAction.ModeAlto, "Modo Alto", "Atalho direto para o modo Alto", "", s => s.ModeAltoHotkey, (s, v) => s with { ModeAltoHotkey = v });
+        var modeMaximoHotkey = AddHotkeyRow(TrayApp.HotkeyAction.ModeMaximo, "Modo Máximo", "Atalho direto para o modo Máximo", "", s => s.ModeMaximoHotkey, (s, v) => s with { ModeMaximoHotkey = v });
+
+        _hotkeyBindings =
+        [
+            _displayHotkey,
+            _cycleModeHotkey,
+            cycleModeBackwardHotkey,
+            _quickPanelHotkey,
+            togglePillHotkey,
+            togglePillClickThroughHotkey,
+            toggleBackgroundHotkey,
+            modeEconomiaHotkey,
+            modeFrioHotkey,
+            modeEficienciaHotkey,
+            modeEquilibradoHotkey,
+            modeAltoHotkey,
+            modeMaximoHotkey,
+        ];
+        _hotkeyBindingsByAction = _hotkeyBindings.ToDictionary(b => b.Action);
         (Hotkey, HotkeyApply, HotkeyClear, HotkeyReset, HotkeyStatus) = (_displayHotkey.Input, _displayHotkey.Apply, _displayHotkey.Clear, _displayHotkey.Reset, _displayHotkey.Status);
         (CycleModeHotkey, CycleModeHotkeyApply, CycleModeHotkeyClear, CycleModeHotkeyReset, CycleModeHotkeyStatus) = (_cycleModeHotkey.Input, _cycleModeHotkey.Apply, _cycleModeHotkey.Clear, _cycleModeHotkey.Reset, _cycleModeHotkey.Status);
         (QuickPanelHotkey, QuickPanelHotkeyApply, QuickPanelHotkeyClear, QuickPanelHotkeyReset, QuickPanelHotkeyStatus) = (_quickPanelHotkey.Input, _quickPanelHotkey.Apply, _quickPanelHotkey.Clear, _quickPanelHotkey.Reset, _quickPanelHotkey.Status);
@@ -464,60 +512,24 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
         UpdateWrap();
     }
 
-    /// <summary>Calcula a largura máxima de quebra de um rótulo dentro do viewport sem ativar rolagem horizontal.</summary>
-    internal static int ComputeWrapWidth(int viewportWidth, int paddingHorizontal, int labelMarginHorizontal) =>
-        Math.Max(120, viewportWidth - paddingHorizontal - labelMarginHorizontal);
-
-    internal void UpdateWrap(bool force = false)
+    protected override void OnUpdateListWrap(int viewportW, int listPaddingH)
     {
-        if (IsDisposed || Disposing) return;
-
-        int viewportW = _list.ClientSize.Width > 0 ? _list.ClientSize.Width : ClientSize.Width;
-        if (viewportW <= 0 || (!force && viewportW == _lastViewportWidth)) return;
-        _lastViewportWidth = viewportW;
-
-        int padH = _list.Padding.Horizontal;
-        _list.SuspendLayout();
-        foreach (var label in _wrapLabels)
-            label.MaximumSize = new Size(ComputeWrapWidth(viewportW, padH, label.Margin.Horizontal), 0);
-        foreach (var check in _wrapChecks)
-            check.MaximumSize = new Size(ComputeWrapWidth(viewportW, padH, check.Margin.Horizontal), 0);
-        foreach (var row in _wrapRows)
-            row.MaximumSize = new Size(ComputeWrapWidth(viewportW, padH, row.Margin.Horizontal), 0);
         int programsMax = Theme.Scale(ProgramsMaxWidth, _currentDpi);
         int progressMax = Theme.Scale(UpdateProgressMaxWidth, _currentDpi);
-        Programs.Width = Math.Min(programsMax, ComputeWrapWidth(viewportW, padH, Programs.Margin.Horizontal));
+        Programs.Width = Math.Min(programsMax, ComputeWrapWidth(viewportW, listPaddingH, Programs.Margin.Horizontal));
         Programs.Height = Theme.Scale(ProgramsLogicalHeight, _currentDpi);
         ProgramsEmptyState.Width = Programs.Width;
         ProgramsEmptyState.Height = Programs.Height;
         UpdateProgramsHorizontalExtent();
-        UpdateProgress.Width = Math.Min(progressMax, ComputeWrapWidth(viewportW, padH, UpdateProgress.Margin.Horizontal));
-        ClampRowInputWidth(Hotkey, HotkeyInputMaxWidth, viewportW, padH);
-        ClampRowInputWidth(CycleModeHotkey, HotkeyInputMaxWidth, viewportW, padH);
-        ClampRowInputWidth(QuickPanelHotkey, HotkeyInputMaxWidth, viewportW, padH);
-        ClampRowInputWidth(ProgramName, ProgramNameMaxWidth, viewportW, padH);
-        ClampRowInputWidth(OnBattery, ModeBoxMaxWidth, viewportW, padH);
-        ClampRowInputWidth(OnAc, ModeBoxMaxWidth, viewportW, padH);
-        ClampRowInputWidth(OnFullscreen, ModeBoxMaxWidth, viewportW, padH);
-        ClampRowInputWidth(OnExternalDisplay, ModeBoxMaxWidth, viewportW, padH);
-        ClampRowInputWidth(ProgramMode, ModeBoxMaxWidth, viewportW, padH);
-        _list.ResumeLayout(true);
-    }
-
-    private void ClampRowInputWidth(Control control, int logicalMaxWidth, int viewportW, int listPaddingH)
-    {
-        int scaledMax = Theme.Scale(logicalMaxWidth, _currentDpi);
-        int extraH = control.Parent is FlowLayoutPanel parent && parent != _list
-            ? parent.Margin.Horizontal + parent.Padding.Horizontal
-            : 0;
-        control.Width = Math.Min(scaledMax, ComputeWrapWidth(viewportW, listPaddingH, control.Margin.Horizontal + extraH));
-    }
-
-    public void RescaleDpi(int oldDpi, int newDpi)
-    {
-        if (!_fonts.Rescale(oldDpi, newDpi)) return;
-        _currentDpi = Math.Max(96, newDpi);
-        UpdateWrap(force: true);
+        UpdateProgress.Width = Math.Min(progressMax, ComputeWrapWidth(viewportW, listPaddingH, UpdateProgress.Margin.Horizontal));
+        foreach (var binding in _hotkeyBindings)
+            ClampRowInputWidth(binding.Input, HotkeyInputMaxWidth, viewportW, listPaddingH);
+        ClampRowInputWidth(ProgramName, ProgramNameMaxWidth, viewportW, listPaddingH);
+        ClampRowInputWidth(OnBattery, ModeBoxMaxWidth, viewportW, listPaddingH);
+        ClampRowInputWidth(OnAc, ModeBoxMaxWidth, viewportW, listPaddingH);
+        ClampRowInputWidth(OnFullscreen, ModeBoxMaxWidth, viewportW, listPaddingH);
+        ClampRowInputWidth(OnExternalDisplay, ModeBoxMaxWidth, viewportW, listPaddingH);
+        ClampRowInputWidth(ProgramMode, ModeBoxMaxWidth, viewportW, listPaddingH);
     }
 
     protected override void Dispose(bool disposing)
@@ -534,7 +546,6 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
         base.Dispose(disposing);
         if (!disposing) return;
         _tip.Dispose();
-        _fonts.Dispose();
     }
 
     /// <summary>Mostra as configurações salvas sem disparar mudanças, mantendo conflitos persistentes visíveis inline.</summary>
@@ -548,6 +559,10 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
             SyncPillMetricChecks(s.PillMetrics);
             PillLockPosition.Checked = s.PillLockPosition;
             PillClickThrough.Checked = s.PillClickThrough;
+            PillClickThroughNote.Text = FormatPillClickThroughNote(
+                TrayApp.ActiveShortcutText(s, TrayApp.HotkeyAction.TogglePillClickThrough, hotkeyStates));
+            if ((_pendingNumericEdits & PendingNumericEdit.PillOpacity) == 0)
+                PillOpacity.Value = Math.Clamp(SettingsStore.ClampPillOpacity(s.PillOpacityPercent), PillOpacity.Minimum, PillOpacity.Maximum);
             ModeOsd.Checked = s.ShowModeOsd;
             AutoCool.Checked = s.AutoCool;
             History.Checked = s.History;
@@ -819,19 +834,39 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
     private void UpdateBrightnessStatusPreview() =>
         BrightnessStatus.Text = FormatBrightnessStatus(_brightnessInfo, EffectiveBrightnessBattery(), EffectiveBrightnessAc(), _brightnessProbed);
 
+    internal static string FormatPillClickThroughNote(string? shortcut) =>
+        string.IsNullOrWhiteSpace(shortcut)
+            ? "Quando ativo, cliques atravessam a pílula para a janela de baixo. Para desativar, use o menu da bandeja (Preferências), esta aba ou configure o atalho opcional abaixo."
+            : $"Quando ativo, cliques atravessam a pílula para a janela de baixo. Para desativar, use o atalho {shortcut}, o menu da bandeja (Preferências) ou esta aba.";
+
+    private void ApplyPillOpacityPreset(int percent)
+    {
+        if (_syncing || _disposed || IsDisposed) return;
+        int clamped = SettingsStore.ClampPillOpacity(percent);
+        _pendingNumericEdits &= ~PendingNumericEdit.PillOpacity;
+        if (_pendingNumericEdits == PendingNumericEdit.None)
+            _numericDebounceTimer.Stop();
+        _syncing = true;
+        try { PillOpacity.Value = Math.Clamp(clamped, PillOpacity.Minimum, PillOpacity.Maximum); }
+        finally { _syncing = false; }
+        Change(s => s with { PillOpacityPercent = clamped });
+    }
+
     /// <summary>Aplica apenas os campos numéricos pendentes sobre o estado salvo mais recente.</summary>
     internal static Settings ApplyNumericEdits(
         Settings settings,
         double? alertCelsius = null,
         int? alertSeconds = null,
         int? autoBrightnessBattery = null,
-        int? autoBrightnessAc = null) =>
+        int? autoBrightnessAc = null,
+        int? pillOpacityPercent = null) =>
         settings with
         {
             AlertCelsius = alertCelsius ?? settings.AlertCelsius,
             AlertSeconds = alertSeconds ?? settings.AlertSeconds,
             AutoBrightnessBattery = autoBrightnessBattery ?? settings.AutoBrightnessBattery,
             AutoBrightnessAc = autoBrightnessAc ?? settings.AutoBrightnessAc,
+            PillOpacityPercent = pillOpacityPercent is { } op ? SettingsStore.ClampPillOpacity(op) : settings.PillOpacityPercent,
         };
 
     /// <summary>Confirma imediatamente todas as edições numéricas pendentes em uma única chamada ao callback de configurações.</summary>
@@ -847,8 +882,9 @@ internal sealed class SettingsPage : UserControl, IDpiScalable
         int? alertSeconds = (dirty & PendingNumericEdit.AlertSeconds) != 0 ? (int)AlertSeconds.Value : null;
         int? brightnessBattery = (dirty & PendingNumericEdit.AutoBrightnessBattery) != 0 ? (int)AutoBrightnessBattery.Value : null;
         int? brightnessAc = (dirty & PendingNumericEdit.AutoBrightnessAc) != 0 ? (int)AutoBrightnessAc.Value : null;
+        int? pillOpacity = (dirty & PendingNumericEdit.PillOpacity) != 0 ? (int)PillOpacity.Value : null;
 
-        _change(s => ApplyNumericEdits(s, alertCelsius, alertSeconds, brightnessBattery, brightnessAc));
+        _change(s => ApplyNumericEdits(s, alertCelsius, alertSeconds, brightnessBattery, brightnessAc, pillOpacity));
     }
 
     /// <summary>Descarta edições numéricas pendentes e interrompe o timer de debounce (ex.: antes de importar configurações).</summary>

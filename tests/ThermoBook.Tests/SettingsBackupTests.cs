@@ -44,7 +44,18 @@ public class SettingsBackupTests
         AutoBrightnessBattery: 35,
         AutoBrightnessAc: 85,
         PillLockPosition: true,
-        PillClickThrough: true);
+        PillClickThrough: true,
+        PillOpacityPercent: 60,
+        CycleModeBackwardHotkey: "Ctrl+Alt+Shift+B",
+        TogglePillHotkey: "Ctrl+Alt+Shift+O",
+        TogglePillClickThroughHotkey: "Ctrl+Alt+Shift+C",
+        ToggleBackgroundHotkey: "Ctrl+Alt+Shift+K",
+        ModeEconomiaHotkey: "Ctrl+Alt+Shift+1",
+        ModeFrioHotkey: "Ctrl+Alt+Shift+2",
+        ModeEficienciaHotkey: "Ctrl+Alt+Shift+3",
+        ModeEquilibradoHotkey: "Ctrl+Alt+Shift+4",
+        ModeAltoHotkey: "Ctrl+Alt+Shift+5",
+        ModeMaximoHotkey: "Ctrl+Alt+Shift+6");
 
     [Fact]
     public void ExportPortable_grava_todos_campos_portaveis_metadados_e_nenhum_snapshot_local()
@@ -71,7 +82,9 @@ public class SettingsBackupTests
             string[] expectedPortableFields =
             [
                 "Profile", "CustomProfiles", "Auto", "Hotkey", "CycleModeHotkey", "QuickPanelHotkey",
-                "ShowPill", "PillLockPosition", "PillClickThrough", "ShowModeOsd", "AlertCelsius", "AlertSeconds", "AutoCool",
+                "CycleModeBackwardHotkey", "TogglePillHotkey", "TogglePillClickThroughHotkey", "ToggleBackgroundHotkey",
+                "ModeEconomiaHotkey", "ModeFrioHotkey", "ModeEficienciaHotkey", "ModeEquilibradoHotkey", "ModeAltoHotkey", "ModeMaximoHotkey",
+                "ShowPill", "PillLockPosition", "PillClickThrough", "PillOpacityPercent", "ShowModeOsd", "AlertCelsius", "AlertSeconds", "AutoCool",
                 "AutoRefreshRate", "AutoBrightness", "AutoBrightnessBattery", "AutoBrightnessAc",
                 "AutoClamshell", "History", "CheckUpdates", "UpdateBeta",
                 "BackgroundKeepScreenOn",
@@ -615,6 +628,62 @@ public class SettingsBackupTests
             Assert.Equal(
                 new TrayApp.PostSavePowerReconciliation(ReapplySavedProfile: false, SyncKeepAwakeLock: true),
                 postSavePlan);
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void SettingsStore_Load_e_PortableBackup_limitam_PillOpacityPercent_e_mantem_compatibilidade_v1()
+    {
+        var dir = TempDir();
+        try
+        {
+            Directory.CreateDirectory(dir);
+            string settingsPath = Path.Combine(dir, "settings.json");
+            File.WriteAllText(settingsPath, """{"PillOpacityPercent": 15}""");
+            var store = new SettingsStore(settingsPath);
+            var loadedLow = store.Load();
+            Assert.Equal(SettingsStore.MinPillOpacityPercent, loadedLow.PillOpacityPercent);
+            Assert.Equal("", loadedLow.CycleModeBackwardHotkey);
+            Assert.Equal("", loadedLow.TogglePillHotkey);
+            Assert.Equal("", loadedLow.ModeEconomiaHotkey);
+
+            File.WriteAllText(settingsPath, """{"PillOpacityPercent": 200}""");
+            Assert.Equal(SettingsStore.MaxPillOpacityPercent, store.Load().PillOpacityPercent);
+
+            // Backup v1 legado sem os 10 novos atalhos nem PillOpacityPercent usa padrões seguros.
+            string legacyV1 = """
+                {
+                  "schemaVersion": 1,
+                  "appVersion": "0.3.0",
+                  "exportedAtUtc": "2026-12-20T00:00:00Z",
+                  "settings": {
+                    "Profile": "Frio",
+                    "Hotkey": "Ctrl+Alt+D"
+                  }
+                }
+                """;
+            Assert.True(SettingsStore.TryParsePortableBackup(legacyV1, out var parsed, out var err), err);
+            var merged = SettingsStore.MergePortableSettings(new Settings(), parsed!.Settings);
+            Assert.Equal(SettingsStore.MaxPillOpacityPercent, merged.PillOpacityPercent);
+            Assert.Equal("", merged.CycleModeBackwardHotkey);
+            Assert.Equal("", merged.TogglePillHotkey);
+            Assert.Equal("", merged.TogglePillClickThroughHotkey);
+            Assert.Equal("", merged.ToggleBackgroundHotkey);
+            Assert.Equal("", merged.ModeEconomiaHotkey);
+            Assert.Equal("", merged.ModeMaximoHotkey);
+
+            // Sanitização faz trim nos novos atalhos e limita PillOpacityPercent.
+            var sanitized = SettingsStore.SanitizePortableSettings(new PortableSettings(
+                PillOpacityPercent: 10,
+                TogglePillHotkey: "  Ctrl+Alt+Shift+O  ",
+                ModeFrioHotkey: "  F17  "));
+            Assert.Equal(SettingsStore.MinPillOpacityPercent, sanitized.PillOpacityPercent);
+            Assert.Equal("Ctrl+Alt+Shift+O", sanitized.TogglePillHotkey);
+            Assert.Equal("F17", sanitized.ModeFrioHotkey);
         }
         finally
         {

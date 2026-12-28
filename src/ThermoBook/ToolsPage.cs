@@ -11,7 +11,7 @@ namespace ThermoBook;
 /// cada seção com seus próprios botões e status inline, tudo desmarcado por padrão, e o status do Defender no rodapé.
 /// Ajustes de HKCU e remoção de apps rodam aqui, sem administrador; limpeza, agendamento, Delivery Optimization e TRIM vão para o processo elevado (11.1).
 /// </summary>
-internal sealed class ToolsPage : UserControl, IDpiScalable
+internal sealed class ToolsPage : ScrollablePage
 {
     internal const string RemoveWarning = "Isso não pode ser desfeito pelo ThermoBook; reinstale pela Microsoft Store.";
     internal const string RecycleWarning = "Isto também esvazia a Lixeira de todas as unidades. Não tem volta. Continuar?";
@@ -44,14 +44,9 @@ internal sealed class ToolsPage : UserControl, IDpiScalable
     internal readonly Dictionary<Tweak, CheckBox> TweakBoxes = [];
     internal readonly CheckBox Trim;
     internal readonly List<(BloatApp App, CheckBox Box)> AppBoxes = [];
-    private readonly FlowLayoutPanel _list, _appsList, _bottom, _scheduleRow;
-    private readonly List<Label> _wrapLabels = [];
-    private readonly List<FlowLayoutPanel> _wrapRows = [];
-    private readonly List<CheckBox> _wrapChecks = [];
+    private readonly FlowLayoutPanel _appsList, _bottom, _scheduleRow;
     private readonly List<Panel> _separators = [];
-    private int _lastViewportWidth = -1, _lastBottomWidth = -1;
-    private int _currentDpi;
-    private readonly Theme.DpiFontSet _fonts = new();
+    private int _lastBottomWidth = -1;
     private readonly ToolTip _tip = new();
     private string? _lastAppsToolTip, _lastDefenderToolTip;
     private readonly Label _scheduleAt, _scheduleColon, _appsNote, _defender;
@@ -65,11 +60,7 @@ internal sealed class ToolsPage : UserControl, IDpiScalable
     internal Label AppsNote => _appsNote;
     internal Label DefenderLabel => _defender;
     internal Control BottomBar => _bottom;
-    internal FlowLayoutPanel ListPanel => _list;
     internal FlowLayoutPanel ScheduleRow => _scheduleRow;
-    internal IReadOnlyList<Label> WrapLabels => _wrapLabels;
-    internal IReadOnlyList<FlowLayoutPanel> WrapRows => _wrapRows;
-    internal IReadOnlyList<CheckBox> WrapChecks => _wrapChecks;
     internal IReadOnlyList<Panel> Separators => _separators;
     internal Button CleanButton => _clean;
     internal Button ApplyTweaksButton => _applyTweaks;
@@ -80,9 +71,7 @@ internal sealed class ToolsPage : UserControl, IDpiScalable
     internal Button RetryDefenderButton => _retryDefender;
     internal Task AppsLoadTask => _appsLoadTask;
     internal Task DefenderLoadTask => _defenderLoadTask;
-    internal Font HeaderFont => _fonts.Get(Theme.FontRole.Header);
     internal Font SubHeaderFont => _fonts.Get(Theme.FontRole.SubHeader);
-    internal int CurrentDpi => _currentDpi;
     internal bool IsScheduleDirty => _scheduleDirty;
     internal string? GetToolTip(Control control) => _tip.GetToolTip(control);
 
@@ -105,14 +94,8 @@ internal sealed class ToolsPage : UserControl, IDpiScalable
         _defenderStatus = defenderStatus ?? Tweaks.DefenderStatus;
         _confirm = confirm ?? (text => MessageBox.Show(this, text, "ThermoBook", MessageBoxButtons.OKCancel,
             MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) == DialogResult.OK);
-        _currentDpi = Math.Max(96, DeviceDpi);
 
         SuspendLayout();
-        BackColor = Theme.Bg;
-        ForeColor = Theme.Fg;
-
-        _list = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoScroll = true, Padding = new Padding(12) };
-        Theme.ApplyDarkExplorer(_list);
 
         Label AddNote(string text)
         {
@@ -240,42 +223,20 @@ internal sealed class ToolsPage : UserControl, IDpiScalable
         UpdateWrap();
     }
 
-    /// <summary>Calcula a largura máxima de quebra de um controle dentro do viewport sem ativar rolagem horizontal.</summary>
-    internal static int ComputeWrapWidth(int viewportWidth, int paddingHorizontal, int marginHorizontal) =>
-        Math.Max(120, viewportWidth - paddingHorizontal - marginHorizontal);
-
-    internal void UpdateWrap(bool force = false)
+    protected override void OnUpdateListWrap(int viewportW, int listPaddingH)
     {
-        if (IsDisposed || Disposing) return;
+        foreach (var (_, box) in AppBoxes)
+            box.MaximumSize = new Size(ComputeWrapWidth(viewportW, listPaddingH, box.Margin.Horizontal), 0);
+        ClampRowInputWidth(ScheduleKind, ScheduleComboMaxWidth, viewportW, listPaddingH);
+        ClampRowInputWidth(ScheduleDay, ScheduleComboMaxWidth, viewportW, listPaddingH);
+        ClampRowInputWidth(ScheduleHour, ScheduleNumberMaxWidth, viewportW, listPaddingH);
+        ClampRowInputWidth(ScheduleMinute, ScheduleNumberMaxWidth, viewportW, listPaddingH);
+        foreach (var sep in _separators)
+            sep.Width = ComputeWrapWidth(viewportW, listPaddingH, sep.Margin.Horizontal);
+    }
 
-        int viewportW = _list.ClientSize.Width > 0 ? _list.ClientSize.Width : ClientSize.Width;
-        if (viewportW > 0 && (force || viewportW != _lastViewportWidth))
-        {
-            _lastViewportWidth = viewportW;
-            int padH = _list.Padding.Horizontal;
-            _list.SuspendLayout();
-            foreach (var label in _wrapLabels)
-            {
-                int extraH = label.Parent is FlowLayoutPanel parent && parent != _list
-                    ? parent.Margin.Horizontal + parent.Padding.Horizontal
-                    : 0;
-                label.MaximumSize = new Size(ComputeWrapWidth(viewportW, padH, label.Margin.Horizontal + extraH), 0);
-            }
-            foreach (var check in _wrapChecks)
-                check.MaximumSize = new Size(ComputeWrapWidth(viewportW, padH, check.Margin.Horizontal), 0);
-            foreach (var (_, box) in AppBoxes)
-                box.MaximumSize = new Size(ComputeWrapWidth(viewportW, padH, box.Margin.Horizontal), 0);
-            foreach (var row in _wrapRows)
-                row.MaximumSize = new Size(ComputeWrapWidth(viewportW, padH, row.Margin.Horizontal), 0);
-            ClampRowInputWidth(ScheduleKind, ScheduleComboMaxWidth, viewportW, padH);
-            ClampRowInputWidth(ScheduleDay, ScheduleComboMaxWidth, viewportW, padH);
-            ClampRowInputWidth(ScheduleHour, ScheduleNumberMaxWidth, viewportW, padH);
-            ClampRowInputWidth(ScheduleMinute, ScheduleNumberMaxWidth, viewportW, padH);
-            foreach (var sep in _separators)
-                sep.Width = ComputeWrapWidth(viewportW, padH, sep.Margin.Horizontal);
-            _list.ResumeLayout(true);
-        }
-
+    protected override void OnUpdateAdditionalWrap(bool force)
+    {
         int bottomW = _bottom.ClientSize.Width > 0 ? _bottom.ClientSize.Width : ClientSize.Width;
         if (bottomW > 0 && (force || bottomW != _lastBottomWidth))
         {
@@ -286,22 +247,6 @@ internal sealed class ToolsPage : UserControl, IDpiScalable
         }
     }
 
-    private void ClampRowInputWidth(Control control, int logicalMaxWidth, int viewportW, int listPaddingH)
-    {
-        int scaledMax = Theme.Scale(logicalMaxWidth, _currentDpi);
-        int extraH = control.Parent is FlowLayoutPanel parent && parent != _list
-            ? parent.Margin.Horizontal + parent.Padding.Horizontal
-            : 0;
-        control.Width = Math.Min(scaledMax, ComputeWrapWidth(viewportW, listPaddingH, control.Margin.Horizontal + extraH));
-    }
-
-    public void RescaleDpi(int oldDpi, int newDpi)
-    {
-        if (!_fonts.Rescale(oldDpi, newDpi)) return;
-        _currentDpi = Math.Max(96, newDpi);
-        UpdateWrap(force: true);
-    }
-
     protected override void Dispose(bool disposing)
     {
         if (disposing && _retryDefender.Parent is null && !_retryDefender.IsDisposed)
@@ -309,7 +254,6 @@ internal sealed class ToolsPage : UserControl, IDpiScalable
         base.Dispose(disposing);
         if (!disposing) return;
         _tip.Dispose();
-        _fonts.Dispose();
     }
 
     private enum StatusTone { Neutral, Active, Ok, Warm, Error }
@@ -665,18 +609,21 @@ internal sealed class ToolsPage : UserControl, IDpiScalable
         {
             var lines = new List<string>();
             int applied = 0, failedUser = 0;
-            foreach (var (t, box) in TweakBoxes)
+            var userTweaks = TweakBoxes.Where(x => !x.Key.Machine && x.Value.Checked).ToList();
+            if (userTweaks.Count > 0)
             {
-                if (t.Machine || !box.Checked) continue;
-                if (Tweaks.Apply(_userRoot, t, _backup, Persist))
+                foreach (var (t, ok) in Tweaks.Apply(_userRoot, userTweaks.Select(x => x.Key), _backup, Persist))
                 {
-                    applied++;
-                    box.Checked = false;
-                }
-                else
-                {
-                    failedUser++;
-                    lines.Add($"Não aplicado: {t.Label}.");
+                    if (ok)
+                    {
+                        applied++;
+                        TweakBoxes[t].Checked = false;
+                    }
+                    else
+                    {
+                        failedUser++;
+                        lines.Add($"Não aplicado: {t.Label}.");
+                    }
                 }
             }
             if (applied > 0) lines.Insert(0, $"{applied} ajuste(s) aplicado(s). Alguns só aparecem depois de sair e entrar na conta.");

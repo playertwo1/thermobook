@@ -480,6 +480,131 @@ public class TweaksTests
     }
 
     [Fact]
+    public void Apply_em_lote_salva_uma_unica_vez_antes_de_gravar_no_registro()
+    {
+        var tweaks = Tweaks.All.Where(t => !t.Machine).Take(3).ToArray();
+        using var raiz = new Raiz();
+        raiz.Gravar(tweaks[0], 10);
+        raiz.Gravar(tweaks[1], 20);
+        // tweaks[2] não existe previamente (null no backup)
+
+        var backup = new Dictionary<string, int?>();
+        int saveCount = 0;
+        object?[] valoresNaHoraDeSalvar = [];
+        var results = Tweaks.Apply(raiz.Key, tweaks, backup, () =>
+        {
+            saveCount++;
+            valoresNaHoraDeSalvar = [raiz.Valor(tweaks[0]), raiz.Valor(tweaks[1]), raiz.Valor(tweaks[2])];
+        });
+
+        Assert.Equal(1, saveCount);
+        Assert.Equal(new object?[] { 10, 20, null }, valoresNaHoraDeSalvar);
+        Assert.All(results, r => Assert.True(r.Applied));
+        Assert.Equal(3, backup.Count);
+        Assert.Equal(10, backup[tweaks[0].Key]);
+        Assert.Equal(20, backup[tweaks[1].Key]);
+        Assert.Null(backup[tweaks[2].Key]);
+        foreach (var t in tweaks) Assert.Equal(t.Value, raiz.Valor(t));
+    }
+
+    [Fact]
+    public void Apply_em_lote_nao_chama_save_quando_todos_ja_estao_no_backup_ou_sao_invalidos()
+    {
+        var tweaks = Tweaks.All.Where(t => !t.Machine).Take(2).ToArray();
+        using var raiz = new Raiz();
+        raiz.Gravar(tweaks[0], 1);
+        raiz.Gravar(tweaks[1], "texto-nao-dword");
+
+        var backup = new Dictionary<string, int?> { [tweaks[0].Key] = 1 };
+        int saveCount = 0;
+        var results = Tweaks.Apply(raiz.Key, tweaks, backup, () => saveCount++);
+
+        Assert.Equal(0, saveCount);
+        Assert.True(results[0].Applied);
+        Assert.False(results[1].Applied);
+        Assert.Equal(tweaks[0].Value, raiz.Valor(tweaks[0]));
+        Assert.Equal("texto-nao-dword", raiz.Valor(tweaks[1]));
+    }
+
+    [Fact]
+    public void Falha_ao_salvar_no_Apply_em_lote_remove_novos_backups_e_nao_grava_no_registro()
+    {
+        var tweaks = Tweaks.All.Where(t => !t.Machine).Take(3).ToArray();
+        using var raiz = new Raiz();
+        raiz.Gravar(tweaks[0], 7);
+        raiz.Gravar(tweaks[1], 8);
+        var backup = new Dictionary<string, int?>();
+
+        var results = Tweaks.Apply(raiz.Key, tweaks, backup, () => throw new IOException("disco cheio"));
+
+        Assert.All(results, r => Assert.False(r.Applied));
+        Assert.Empty(backup);
+        Assert.Equal(7, raiz.Valor(tweaks[0]));
+        Assert.Equal(8, raiz.Valor(tweaks[1]));
+        Assert.Null(raiz.Valor(tweaks[2]));
+    }
+
+    [Fact]
+    public void Undo_em_lote_salva_uma_unica_vez_e_restaura_backup_em_caso_de_falha()
+    {
+        var tweaks = Tweaks.All.Where(t => !t.Machine).Take(3).ToArray();
+        using var raiz = new Raiz();
+        raiz.Gravar(tweaks[0], 11);
+        raiz.Gravar(tweaks[1], 22);
+        var backup = new Dictionary<string, int?>();
+        Tweaks.Apply(raiz.Key, tweaks, backup, () => { });
+
+        // Falha ao salvar no Undo: devolve todos os itens restaurados ao backup em memória e retorna 0
+        int failedUndone = Tweaks.Undo(raiz.Key, tweaks, backup, () => throw new IOException("falha de disco"));
+        Assert.Equal(0, failedUndone);
+        Assert.Equal(3, backup.Count);
+        Assert.Equal(11, backup[tweaks[0].Key]);
+        Assert.Equal(22, backup[tweaks[1].Key]);
+        Assert.Null(backup[tweaks[2].Key]);
+
+        // Reaplica e desfaz com sucesso: apenas 1 chamada a save()
+        Tweaks.Apply(raiz.Key, tweaks, backup, () => { });
+        int undoSaves = 0;
+        int okUndone = Tweaks.Undo(raiz.Key, tweaks, backup, () => undoSaves++);
+        Assert.Equal(3, okUndone);
+        Assert.Equal(1, undoSaves);
+        Assert.Empty(backup);
+        Assert.Equal(11, raiz.Valor(tweaks[0]));
+        Assert.Equal(22, raiz.Valor(tweaks[1]));
+        Assert.Null(raiz.Valor(tweaks[2]));
+    }
+
+    [Fact]
+    public async Task ToolsPage_Apply_e_Undo_com_varios_ajustes_HKCU_persistem_uma_unica_vez()
+    {
+        using var raiz = new Raiz();
+        var backup = new Dictionary<string, int?>();
+        int persistCalls = 0;
+        using var pagina = new ToolsPage(
+            backup,
+            _ => persistCalls++,
+            raiz.Key,
+            elevated: _ => Task.FromResult(new TaskReport(TaskOutcome.Ok, "ok")),
+            listApps: () => [],
+            removeApp: _ => Task.CompletedTask,
+            defenderStatus: () => "",
+            confirm: _ => true);
+
+        var userTweaks = Tweaks.All.Where(t => !t.Machine).Take(4).ToArray();
+        foreach (var t in userTweaks) pagina.TweakBoxes[t].Checked = true;
+
+        await pagina.ApplyTweaksAsync();
+        Assert.Equal(1, persistCalls);
+        Assert.Equal(4, backup.Count);
+        Assert.All(userTweaks, t => Assert.False(pagina.TweakBoxes[t].Checked));
+
+        persistCalls = 0;
+        await pagina.UndoAsync();
+        Assert.Equal(1, persistCalls);
+        Assert.Empty(backup);
+    }
+
+    [Fact]
     public void Ajustes_de_maquina_guardam_o_backup_na_raiz_e_desfazem()
     {
         var t = Tweaks.All.Single(x => x.Machine);
