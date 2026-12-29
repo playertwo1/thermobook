@@ -72,7 +72,7 @@ public class ToolsPageWrapTests
         Assert.True(tools.ScheduleRow.AutoSize);
         Assert.Equal(AutoSizeMode.GrowAndShrink, tools.ScheduleRow.AutoSizeMode);
         Assert.Contains(tools.ScheduleRow, tools.WrapRows);
-        Assert.Equal(6, tools.WrapRows.Count); // scheduleRow + appsNoteRow + 4 ActionRows
+        Assert.Equal(7, tools.WrapRows.Count); // scheduleRow + appsNoteRow + 5 ActionRows
         Assert.Equal(3, tools.Separators.Count);
         Assert.All(tools.WrapRows, row =>
         {
@@ -117,6 +117,7 @@ public class ToolsPageWrapTests
         Assert.True(larga.CleanStatus.MaximumSize.Width > 420);
         Assert.True(larga.ScheduleStatus.MaximumSize.Width > 420);
         Assert.True(larga.TweaksStatus.MaximumSize.Width > 420);
+        Assert.True(larga.TrimStatus.MaximumSize.Width > 420);
         Assert.True(larga.AppsStatus.MaximumSize.Width > 420);
         Assert.All(larga.WrapRows, row => Assert.True(row.MaximumSize.Width > 640));
         Assert.All(larga.Separators, sep => Assert.True(sep.Width > 620));

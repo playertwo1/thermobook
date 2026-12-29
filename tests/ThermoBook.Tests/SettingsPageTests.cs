@@ -917,6 +917,7 @@ public class SettingsPageTests
     {
         List<Settings> salvas = [];
         using var pagina = Pagina(salvas);
+        pagina.AutoOn.Checked = true;
 
         Assert.False(pagina.ProgramAdd.Enabled);
         Assert.False(pagina.ProgramRemove.Enabled);
@@ -1002,6 +1003,7 @@ public class SettingsPageTests
     {
         List<Settings> salvas = [];
         using var pagina = Pagina(salvas);
+        pagina.AutoOn.Checked = true;
 
         pagina.ProgramName.Text = "obs";
         pagina.ProgramMode.SelectedItem = "Alto";
@@ -1054,6 +1056,7 @@ public class SettingsPageTests
     {
         List<Settings> salvas = [];
         using var pagina = Pagina(salvas);
+        pagina.AutoOn.Checked = true;
 
         pagina.FillRunning(() => ["obs", "OBS", "ffmpeg", "  ", "blender"]);
         Assert.Equal(["blender", "ffmpeg", "obs"], pagina.ProgramName.Items.Cast<string>());
@@ -1222,7 +1225,7 @@ public class SettingsPageTests
     [Fact]
     public void Regras_de_programa_suportam_edicao_feedback_estado_vazio_rolagem_horizontal_e_tooltip()
     {
-        var current = new Settings(Auto: new AutoRules(Programs: []));
+        var current = new Settings(Auto: new AutoRules(Enabled: true, Programs: []));
         using var pagina = new SettingsPage(edit => { current = edit(current); return null; }, _ => { });
 
         // Estado vazio visível quando não há regras cadastradas
@@ -1392,5 +1395,281 @@ public class SettingsPageTests
         pagina.GetHotkeyInput(TrayApp.HotkeyAction.ModeAlto).Text = "Ctrl+Alt+Shift+5";
         pagina.ApplyHotkeyAction(TrayApp.HotkeyAction.ModeAlto);
         Assert.Equal("Ctrl+Alt+Shift+5", salvas[^1].ModeAltoHotkey);
+    }
+
+    [Fact]
+    public void Separadores_entre_secoes_e_subheaders_do_modo_automatico_escalam_no_UpdateWrap()
+    {
+        List<Settings> salvas = [];
+        using var pagina = Pagina(salvas);
+
+        Assert.Equal(7, pagina.Separators.Count);
+        Assert.All(pagina.Separators, sep =>
+        {
+            Assert.Equal(1, sep.Height);
+            Assert.Equal(Theme.Border, sep.BackColor);
+            Assert.Same(pagina.ListPanel, sep.Parent);
+        });
+
+        var expectedHeaders = new[]
+        {
+            "Pílula",
+            "Atalhos globais",
+            "Alerta de temperatura",
+            "Modo automático",
+            "Histórico",
+            "Atualizações",
+            "Inicialização",
+            "Backup e restauração",
+        };
+        var headerIndices = expectedHeaders
+            .Select(title => pagina.ListPanel.Controls.Cast<Control>().ToList()
+                .FindIndex(c => c is Label lbl && lbl.Text == title && ReferenceEquals(lbl.Font, pagina.HeaderFont)))
+            .ToArray();
+        Assert.All(headerIndices, idx => Assert.True(idx >= 0));
+        for (int i = 0; i < pagina.Separators.Count; i++)
+        {
+            int sepIndex = pagina.ListPanel.Controls.GetChildIndex(pagina.Separators[i]);
+            Assert.True(sepIndex > headerIndices[i] && sepIndex < headerIndices[i + 1]);
+        }
+
+        int autoStart = headerIndices[3];
+        int autoEnd = headerIndices[4];
+        var autoSubHeaders = pagina.ListPanel.Controls.Cast<Control>()
+            .Skip(autoStart + 1)
+            .Take(autoEnd - autoStart - 1)
+            .OfType<Label>()
+            .Where(lbl => ReferenceEquals(lbl.Font, pagina.SubHeaderFont))
+            .Select(lbl => lbl.Text)
+            .ToArray();
+        Assert.Equal(
+            ["Modos por energia", "Regras por programa", "Taxa de atualização", "Brilho da tela", "Modo tampa fechada"],
+            autoSubHeaders);
+
+        pagina.Size = new Size(1000, 600);
+        pagina.ListPanel.Size = new Size(1000, 600);
+        pagina.UpdateWrap(force: true);
+        int expectedWide = SettingsPage.ComputeWrapWidth(
+            pagina.ListPanel.ClientSize.Width,
+            pagina.ListPanel.Padding.Horizontal,
+            pagina.Separators[0].Margin.Horizontal);
+        Assert.All(pagina.Separators, sep => Assert.Equal(expectedWide, sep.Width));
+
+        pagina.Size = new Size(280, 600);
+        pagina.ListPanel.Size = new Size(280, 600);
+        pagina.UpdateWrap(force: true);
+        int expectedNarrow = SettingsPage.ComputeWrapWidth(
+            pagina.ListPanel.ClientSize.Width,
+            pagina.ListPanel.Padding.Horizontal,
+            pagina.Separators[0].Margin.Horizontal);
+        Assert.All(pagina.Separators, sep => Assert.Equal(expectedNarrow, sep.Width));
+    }
+
+    [Fact]
+    public void AutoOn_desabilita_e_reabilita_controles_dependentes_imediatamente()
+    {
+        List<Settings> salvas = [];
+        using var pagina = Pagina(salvas);
+
+        Assert.False(pagina.AutoOn.Checked);
+        Assert.False(pagina.OnBattery.Enabled);
+        Assert.False(pagina.OnAc.Enabled);
+        Assert.False(pagina.OnFullscreen.Enabled);
+        Assert.False(pagina.OnExternalDisplay.Enabled);
+        Assert.False(pagina.Programs.Enabled);
+        Assert.False(pagina.ProgramName.Enabled);
+        Assert.False(pagina.ProgramMode.Enabled);
+        Assert.False(pagina.ProgramKeepAwake.Enabled);
+        Assert.False(pagina.ProgramKeepScreenOn.Enabled);
+        Assert.False(pagina.ProgramAdd.Enabled);
+        Assert.False(pagina.ProgramCancel.Enabled);
+        Assert.False(pagina.ProgramEdit.Enabled);
+        Assert.False(pagina.ProgramRemove.Enabled);
+        Assert.False(pagina.ProgramMoveUp.Enabled);
+        Assert.False(pagina.ProgramMoveDown.Enabled);
+
+        pagina.AutoOn.Checked = true;
+        Assert.True(pagina.OnBattery.Enabled);
+        Assert.True(pagina.OnAc.Enabled);
+        Assert.True(pagina.OnFullscreen.Enabled);
+        Assert.True(pagina.OnExternalDisplay.Enabled);
+        Assert.True(pagina.Programs.Enabled);
+        Assert.True(pagina.ProgramName.Enabled);
+        Assert.True(pagina.ProgramMode.Enabled);
+        Assert.True(pagina.ProgramKeepAwake.Enabled);
+        Assert.False(pagina.ProgramKeepScreenOn.Enabled);
+
+        pagina.ProgramKeepAwake.Checked = true;
+        Assert.True(pagina.ProgramKeepScreenOn.Enabled);
+
+        pagina.Programs.SelectedIndex = 0;
+        Assert.True(pagina.ProgramEdit.Enabled);
+        Assert.True(pagina.ProgramRemove.Enabled);
+
+        pagina.AutoOn.Checked = false;
+        Assert.False(pagina.OnBattery.Enabled);
+        Assert.False(pagina.OnAc.Enabled);
+        Assert.False(pagina.OnFullscreen.Enabled);
+        Assert.False(pagina.OnExternalDisplay.Enabled);
+        Assert.False(pagina.Programs.Enabled);
+        Assert.False(pagina.ProgramName.Enabled);
+        Assert.False(pagina.ProgramMode.Enabled);
+        Assert.False(pagina.ProgramKeepAwake.Enabled);
+        Assert.False(pagina.ProgramKeepScreenOn.Enabled);
+        Assert.False(pagina.ProgramAdd.Enabled);
+        Assert.False(pagina.ProgramEdit.Enabled);
+        Assert.False(pagina.ProgramRemove.Enabled);
+        Assert.False(pagina.ProgramMoveUp.Enabled);
+        Assert.False(pagina.ProgramMoveDown.Enabled);
+    }
+
+    [Fact]
+    public void AutoBrightness_e_status_WMI_controlam_habilitacao_dos_campos_de_brilho()
+    {
+        List<Settings> salvas = [];
+        using var pagina = Pagina(salvas);
+
+        Assert.False(pagina.AutoBrightness.Checked);
+        Assert.False(pagina.AutoBrightnessBattery.Enabled);
+        Assert.False(pagina.AutoBrightnessAc.Enabled);
+
+        pagina.AutoBrightness.Checked = true;
+        Assert.True(pagina.AutoBrightnessBattery.Enabled);
+        Assert.True(pagina.AutoBrightnessAc.Enabled);
+
+        pagina.ShowBrightnessStatus(null);
+        Assert.False(pagina.AutoBrightnessBattery.Enabled);
+        Assert.False(pagina.AutoBrightnessAc.Enabled);
+
+        pagina.Show(new Settings(AutoBrightness: true), startup: false);
+        Assert.False(pagina.AutoBrightnessBattery.Enabled);
+        Assert.False(pagina.AutoBrightnessAc.Enabled);
+
+        pagina.ShowBrightnessStatus(new BrightnessInfo(70, [0, 50, 70, 100]));
+        Assert.True(pagina.AutoBrightnessBattery.Enabled);
+        Assert.True(pagina.AutoBrightnessAc.Enabled);
+
+        pagina.AutoBrightness.Checked = false;
+        Assert.False(pagina.AutoBrightnessBattery.Enabled);
+        Assert.False(pagina.AutoBrightnessAc.Enabled);
+    }
+
+    [Fact]
+    public void Editar_regra_de_programa_renomeia_no_lugar_remove_duplicata_e_suporta_cancelar_e_Escape()
+    {
+        List<Settings> salvas = [];
+        using var pagina = Pagina(salvas);
+        pagina.AutoOn.Checked = true;
+        pagina.ProgramName.Text = "obs";
+        pagina.ProgramMode.SelectedItem = "Alto";
+        pagina.AddProgram();
+        pagina.ProgramName.Text = "vlc";
+        pagina.ProgramMode.SelectedItem = "Economia";
+        pagina.AddProgram();
+
+        // Renomeia a regra no índice 0 sem duplicar.
+        pagina.Programs.SelectedIndex = 0;
+        pagina.LoadSelectedProgramForEdit();
+        Assert.Equal(0, pagina.EditingProgramIndex);
+        Assert.True(pagina.ProgramCancel.Visible);
+        Assert.True(pagina.ProgramCancel.Enabled);
+        Assert.Equal("Atualizar", pagina.ProgramAdd.Text);
+
+        pagina.ProgramName.Text = "handbrake";
+        pagina.ProgramMode.SelectedItem = "Máximo";
+        Assert.Equal("Atualizar", pagina.ProgramAdd.Text);
+        pagina.AddProgram();
+
+        Assert.Null(pagina.EditingProgramIndex);
+        Assert.False(pagina.ProgramCancel.Visible);
+        Assert.Equal(
+            [new ProgramRule("handbrake", "Máximo"), new ProgramRule("obs", "Alto"), new ProgramRule("vlc", "Economia")],
+            salvas[^1].Auto!.Programs!);
+
+        // Renomear para um processo que já existe em outra linha substitui no índice editado e remove a duplicata.
+        pagina.Programs.SelectedIndex = 0;
+        pagina.LoadSelectedProgramForEdit();
+        pagina.ProgramName.Text = "VLC.exe";
+        pagina.ProgramMode.SelectedItem = "Frio";
+        pagina.AddProgram();
+
+        Assert.Equal(
+            [new ProgramRule("VLC.exe", "Frio"), new ProgramRule("obs", "Alto")],
+            salvas[^1].Auto!.Programs!);
+
+        // Cancelar pelo botão ProgramCancel restaura o editor sem alterar regras salvas.
+        int salvasAntesCancelar = salvas.Count;
+        pagina.Programs.SelectedIndex = 1;
+        pagina.LoadSelectedProgramForEdit();
+        pagina.ProgramName.Text = "editado";
+        pagina.ProgramKeepAwake.Checked = true;
+        pagina.ProgramCancel.PerformClick();
+
+        Assert.Null(pagina.EditingProgramIndex);
+        Assert.False(pagina.ProgramCancel.Visible);
+        Assert.Equal("", pagina.ProgramName.Text);
+        Assert.Equal("Frio", pagina.ProgramMode.SelectedItem);
+        Assert.False(pagina.ProgramKeepAwake.Checked);
+        Assert.False(pagina.ProgramKeepScreenOn.Checked);
+        Assert.False(pagina.ProgramStatus.Visible);
+        Assert.Equal(salvasAntesCancelar, salvas.Count);
+
+        // Cancelar via Escape nos campos do editor.
+        foreach (Control editorInput in new Control[] { pagina.ProgramName, pagina.ProgramMode, pagina.ProgramKeepAwake, pagina.ProgramKeepScreenOn })
+        {
+            pagina.Programs.SelectedIndex = 0;
+            pagina.LoadSelectedProgramForEdit();
+            Assert.Equal(0, pagina.EditingProgramIndex);
+
+            var esc = EnviarKeyDown(editorInput, Keys.Escape);
+            Assert.True(esc.Handled);
+            Assert.True(esc.SuppressKeyPress);
+            Assert.Null(pagina.EditingProgramIndex);
+            Assert.False(pagina.ProgramCancel.Visible);
+            Assert.Equal("", pagina.ProgramName.Text);
+            Assert.Equal(salvasAntesCancelar, salvas.Count);
+        }
+    }
+
+    [Fact]
+    public void Remover_mover_ou_Show_externo_invalida_indice_de_edicao_de_regra()
+    {
+        List<Settings> salvas = [];
+        using var pagina = Pagina(salvas);
+        pagina.AutoOn.Checked = true;
+        pagina.ProgramName.Text = "obs";
+        pagina.ProgramMode.SelectedItem = "Alto";
+        pagina.AddProgram();
+        var inicial = salvas[^1];
+
+        // Show com as mesmas regras preserva o índice em edição.
+        pagina.Programs.SelectedIndex = 0;
+        pagina.LoadSelectedProgramForEdit();
+        pagina.Show(inicial with { ShowModeOsd = false }, startup: false);
+        Assert.Equal(0, pagina.EditingProgramIndex);
+        Assert.True(pagina.ProgramCancel.Visible);
+
+        // MoveProgram invalida o índice em edição.
+        pagina.Programs.SelectedIndex = 0;
+        pagina.MoveProgram(1);
+        Assert.Null(pagina.EditingProgramIndex);
+        Assert.False(pagina.ProgramCancel.Visible);
+
+        // RemoveProgram invalida o índice em edição.
+        pagina.Programs.SelectedIndex = 0;
+        pagina.LoadSelectedProgramForEdit();
+        pagina.Programs.SelectedIndex = 0;
+        pagina.RemoveProgram();
+        Assert.Null(pagina.EditingProgramIndex);
+        Assert.False(pagina.ProgramCancel.Visible);
+
+        // Show externo com lista alterada invalida o índice em edição.
+        pagina.Programs.SelectedIndex = 0;
+        pagina.LoadSelectedProgramForEdit();
+        Assert.Equal(0, pagina.EditingProgramIndex);
+        pagina.Show(new Settings(Auto: new AutoRules(Enabled: true, Programs: [])), startup: false);
+        Assert.Null(pagina.EditingProgramIndex);
+        Assert.False(pagina.ProgramCancel.Visible);
+        Assert.False(pagina.ProgramStatus.Visible);
     }
 }

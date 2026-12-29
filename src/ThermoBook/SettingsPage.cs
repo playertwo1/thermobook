@@ -31,7 +31,10 @@ internal sealed class SettingsPage : ScrollablePage
     private bool _capturingHotkey;
     private bool _brightnessProbed;
     private BrightnessInfo? _brightnessInfo;
+    private int? _editingProgramIndex;
+    private ProgramRule? _editingProgramRule;
     private string? _lastProgramToolTip;
+    private readonly List<Panel> _separators = [];
     private readonly HotkeyBinding _displayHotkey, _cycleModeHotkey, _quickPanelHotkey;
     private readonly HotkeyBinding[] _hotkeyBindings;
     private readonly Dictionary<TrayApp.HotkeyAction, HotkeyBinding> _hotkeyBindingsByAction;
@@ -69,7 +72,7 @@ internal sealed class SettingsPage : ScrollablePage
     internal readonly ComboBox OnBattery, OnAc, OnFullscreen, OnExternalDisplay, ProgramName, ProgramMode;
     internal readonly ListBox Programs;
     internal readonly Label ProgramsEmptyState, ProgramStatus;
-    internal readonly Button ProgramAdd, ProgramEdit, ProgramRemove, ProgramMoveUp, ProgramMoveDown;
+    internal readonly Button ProgramAdd, ProgramCancel, ProgramEdit, ProgramRemove, ProgramMoveUp, ProgramMoveDown;
     internal readonly NumericUpDown PillOpacity, AlertCelsius, AlertSeconds, AutoBrightnessBattery, AutoBrightnessAc;
     internal readonly HotkeyCaptureBox Hotkey, CycleModeHotkey, QuickPanelHotkey;
     internal readonly Button HotkeyApply, HotkeyClear, HotkeyReset;
@@ -78,6 +81,9 @@ internal sealed class SettingsPage : ScrollablePage
     internal readonly Label HotkeyStatus, CycleModeHotkeyStatus, QuickPanelHotkeyStatus;
     internal bool HasPendingNumericChanges => _pendingNumericEdits != PendingNumericEdit.None;
     internal bool IsNumericDebounceTimerRunning => !_disposed && _numericDebounceTimer.Enabled;
+    internal IReadOnlyList<Panel> Separators => _separators;
+    internal Font SubHeaderFont => _fonts.Get(Theme.FontRole.SubHeader);
+    internal int? EditingProgramIndex => _editingProgramIndex;
     internal string? GetToolTip(Control control) => _tip.GetToolTip(control);
     internal HotkeyCaptureBox GetHotkeyInput(TrayApp.HotkeyAction action) => _hotkeyBindingsByAction[action].Input;
     internal Label GetHotkeyStatus(TrayApp.HotkeyAction action) => _hotkeyBindingsByAction[action].Status;
@@ -142,6 +148,21 @@ internal sealed class SettingsPage : ScrollablePage
             return row;
         }
 
+        void AddSubHeader(string text)
+        {
+            var sub = _fonts.Bind(new Label { Text = text, AutoSize = true, ForeColor = Theme.Fg, Margin = new Padding(12, 8, 3, 2) }, Theme.FontRole.SubHeader);
+            _wrapLabels.Add(sub);
+            _list.Controls.Add(sub);
+        }
+
+        Panel AddSeparator()
+        {
+            var sep = new Panel { Height = 1, Width = 620, BackColor = Theme.Border, Margin = new Padding(0, 8, 0, 2) };
+            _separators.Add(sep);
+            _list.Controls.Add(sep);
+            return sep;
+        }
+
         _list.Controls.Add(Theme.Header("Pílula", _fonts));
         Pill = AddCheck("Mostrar a pílula flutuante");
         Pill.CheckedChanged += (_, _) => Change(s => s with { ShowPill = Pill.Checked });
@@ -187,15 +208,9 @@ internal sealed class SettingsPage : ScrollablePage
         ModeOsd = AddCheck("Mostrar aviso na tela ao trocar de modo");
         ModeOsd.CheckedChanged += (_, _) => Change(s => s with { ShowModeOsd = ModeOsd.Checked });
         AddNote("Exibe brevemente o aviso na tela ao alternar de modo por atalho, no modo automático ou ao ativar/desativar o modo tampa fechada automático.");
+        AddSeparator();
 
         _list.Controls.Add(Theme.Header("Atalhos globais", _fonts));
-
-        void AddSubHeader(string text)
-        {
-            var sub = _fonts.Bind(new Label { Text = text, AutoSize = true, ForeColor = Theme.Fg, Margin = new Padding(12, 8, 3, 2) }, Theme.FontRole.SubHeader);
-            _wrapLabels.Add(sub);
-            _list.Controls.Add(sub);
-        }
 
         HotkeyBinding AddHotkeyRow(
             TrayApp.HotkeyAction action,
@@ -294,6 +309,7 @@ internal sealed class SettingsPage : ScrollablePage
         (CycleModeHotkey, CycleModeHotkeyApply, CycleModeHotkeyClear, CycleModeHotkeyReset, CycleModeHotkeyStatus) = (_cycleModeHotkey.Input, _cycleModeHotkey.Apply, _cycleModeHotkey.Clear, _cycleModeHotkey.Reset, _cycleModeHotkey.Status);
         (QuickPanelHotkey, QuickPanelHotkeyApply, QuickPanelHotkeyClear, QuickPanelHotkeyReset, QuickPanelHotkeyStatus) = (_quickPanelHotkey.Input, _quickPanelHotkey.Apply, _quickPanelHotkey.Clear, _quickPanelHotkey.Reset, _quickPanelHotkey.Status);
         AddNote("Clique no campo e pressione a combinação desejada (Ctrl, Alt, Shift ou Win + letra, número ou F1–F24). Use Limpar para desligar ou Padrão para restaurar.");
+        AddSeparator();
 
         _list.Controls.Add(Theme.Header("Alerta de temperatura", _fonts));
         AlertCelsius = Theme.Number(60, 105);
@@ -307,10 +323,16 @@ internal sealed class SettingsPage : ScrollablePage
         AddWrapRow(Theme.Caption("Avisar acima de"), AlertCelsius, Theme.Caption("°C por"), AlertSeconds, Theme.Caption("segundos seguidos"));
         AutoCool = AddCheck("No aviso, trocar sozinho para o modo Frio");
         AutoCool.CheckedChanged += (_, _) => Change(s => s with { AutoCool = AutoCool.Checked });
+        AddSeparator();
 
         _list.Controls.Add(Theme.Header("Modo automático", _fonts));
         AutoOn = AddCheck("Trocar de modo sozinho");
-        AutoOn.CheckedChanged += (_, _) => ChangeRules(r => r with { Enabled = AutoOn.Checked });
+        AutoOn.CheckedChanged += (_, _) =>
+        {
+            if (!_syncing) SyncAutomationControlStates();
+            ChangeRules(r => r with { Enabled = AutoOn.Checked });
+        };
+        AddSubHeader("Modos por energia");
         OnBattery = ModeBox(true);
         OnBattery.AccessibleName = "Modo na bateria";
         OnAc = ModeBox(true);
@@ -326,6 +348,7 @@ internal sealed class SettingsPage : ScrollablePage
         AddWrapRow(Theme.Caption("Na bateria:"), OnBattery, Theme.Caption("Na tomada:"), OnAc);
         AddWrapRow(Theme.Caption("Em tela cheia:"), OnFullscreen);
         AddWrapRow(Theme.Caption("Em monitor externo:"), OnExternalDisplay);
+        AddSubHeader("Regras por programa");
         Programs = new ListBox { Width = ProgramsMaxWidth, Height = ProgramsLogicalHeight, HorizontalScrollbar = true, BackColor = Theme.Raised, ForeColor = Theme.Fg, BorderStyle = BorderStyle.FixedSingle, Margin = new Padding(12, 6, 3, 3), AccessibleName = "Regras por programa" };
         Theme.ApplyDarkExplorer(Programs);
         Programs.SelectedIndexChanged += (_, _) => SyncProgramButtons();
@@ -373,29 +396,57 @@ internal sealed class SettingsPage : ScrollablePage
         };
         _list.Controls.Add(Programs);
         _list.Controls.Add(ProgramsEmptyState);
+        void HandleProgramEditorEscape(object? sender, KeyEventArgs e)
+        {
+            if (e.KeyCode == Keys.Escape && _editingProgramIndex is not null)
+            {
+                CancelProgramEdit();
+                e.Handled = true;
+                e.SuppressKeyPress = true;
+            }
+        }
+
         ProgramName = new ComboBox { Width = ProgramNameMaxWidth, BackColor = Theme.Raised, ForeColor = Theme.Fg, FlatStyle = FlatStyle.Flat, Margin = new Padding(12, 6, 4, 3), AccessibleName = "Nome do programa" };
         Theme.ApplyDarkComboBox(ProgramName);
         ProgramName.DropDown += (_, _) => FillRunning();
         ProgramName.TextChanged += (_, _) => SyncProgramButtons();
-        ProgramName.KeyDown += (_, e) => { if (e.KeyCode == Keys.Enter) { AddProgram(); e.SuppressKeyPress = true; } };
+        ProgramName.KeyDown += (_, e) =>
+        {
+            if (e.KeyCode == Keys.Enter)
+            {
+                AddProgram();
+                e.SuppressKeyPress = true;
+            }
+            else
+            {
+                HandleProgramEditorEscape(ProgramName, e);
+            }
+        };
         ProgramMode = ModeBox(true);
         ProgramMode.AccessibleName = "Modo para o programa";
         Select(ProgramMode, "Frio", includeNone: true);
         ProgramMode.SelectedIndexChanged += (_, _) => SyncProgramButtons();
+        ProgramMode.KeyDown += HandleProgramEditorEscape;
         ProgramKeepAwake = Theme.Check("Manter acordado");
         ProgramKeepAwake.Margin = new Padding(12, 4, 8, 3);
+        ProgramKeepAwake.KeyDown += HandleProgramEditorEscape;
         ProgramKeepScreenOn = Theme.Check("Manter tela ligada");
         ProgramKeepScreenOn.Margin = new Padding(4, 4, 4, 3);
         ProgramKeepScreenOn.Enabled = false;
+        ProgramKeepScreenOn.KeyDown += HandleProgramEditorEscape;
         ProgramKeepAwake.CheckedChanged += (_, _) =>
         {
-            ProgramKeepScreenOn.Enabled = ProgramKeepAwake.Checked;
+            ProgramKeepScreenOn.Enabled = AutoOn.Checked && ProgramKeepAwake.Checked;
             if (!ProgramKeepAwake.Checked) ProgramKeepScreenOn.Checked = false;
             SyncProgramButtons();
         };
         ProgramAdd = Theme.Button("Adicionar");
         ProgramAdd.AccessibleName = "Adicionar regra do programa";
         ProgramAdd.Click += (_, _) => AddProgram();
+        ProgramCancel = Theme.Button("Cancelar");
+        ProgramCancel.AccessibleName = "Cancelar edição da regra";
+        ProgramCancel.Visible = false;
+        ProgramCancel.Click += (_, _) => CancelProgramEdit();
         ProgramEdit = Theme.Button("Editar");
         ProgramEdit.AccessibleName = "Editar regra selecionada";
         ProgramEdit.Click += (_, _) => LoadSelectedProgramForEdit();
@@ -407,7 +458,7 @@ internal sealed class SettingsPage : ScrollablePage
         ProgramMoveDown = Theme.Button("Descer");
         ProgramMoveDown.AccessibleName = "Descer prioridade do programa";
         ProgramMoveDown.Click += (_, _) => MoveProgram(1);
-        AddWrapRow(ProgramName, Theme.Caption("→"), ProgramMode, ProgramAdd, ProgramEdit, ProgramRemove, ProgramMoveUp, ProgramMoveDown);
+        AddWrapRow(ProgramName, Theme.Caption("→"), ProgramMode, ProgramAdd, ProgramCancel, ProgramEdit, ProgramRemove, ProgramMoveUp, ProgramMoveDown);
         AddWrapRow(ProgramKeepAwake, ProgramKeepScreenOn);
         ProgramStatus = new Label
         {
@@ -420,11 +471,17 @@ internal sealed class SettingsPage : ScrollablePage
         _wrapLabels.Add(ProgramStatus);
         _list.Controls.Add(ProgramStatus);
         AddNote("Programa aberto vence tomada/bateria; o primeiro da lista vale. Escreva o nome do .exe ou abra a lista para escolher um processo aberto. Trocar o modo à mão vale até as regras pedirem outro.");
+        AddSubHeader("Taxa de atualização");
         AutoRefreshRate = AddCheck("Trocar taxa da tela automaticamente (60 Hz na bateria, máxima na tomada)");
         AutoRefreshRate.CheckedChanged += (_, _) => Change(s => s with { AutoRefreshRate = AutoRefreshRate.Checked });
         RefreshRateStatus = AddNote("Usa 60 Hz na bateria e a taxa máxima na tomada. Trocar à mão no painel rápido vale até a energia mudar.");
+        AddSubHeader("Brilho da tela");
         AutoBrightness = AddCheck("Ajustar brilho da tela interna automaticamente");
-        AutoBrightness.CheckedChanged += (_, _) => Change(s => s with { AutoBrightness = AutoBrightness.Checked });
+        AutoBrightness.CheckedChanged += (_, _) =>
+        {
+            if (!_syncing) SyncAutomationControlStates();
+            Change(s => s with { AutoBrightness = AutoBrightness.Checked });
+        };
         AutoBrightnessBattery = Theme.Number(DisplayService.MinBrightnessPercent, DisplayService.MaxBrightnessPercent);
         AutoBrightnessBattery.AccessibleName = "Brilho na bateria em porcentagem";
         AutoBrightnessAc = Theme.Number(DisplayService.MinBrightnessPercent, DisplayService.MaxBrightnessPercent);
@@ -437,14 +494,17 @@ internal sealed class SettingsPage : ScrollablePage
             Theme.Caption("Na bateria:"), AutoBrightnessBattery, Theme.Caption("%"),
             Theme.Caption("Na tomada:"), AutoBrightnessAc, Theme.Caption("%"));
         BrightnessStatus = AddNote(FormatBrightnessStatus(null, _shown.AutoBrightnessBattery, _shown.AutoBrightnessAc, probed: false));
+        AddSubHeader("Modo tampa fechada");
         AutoClamshell = AddCheck("Modo tampa fechada automático (monitor externo na tomada)");
         AutoClamshell.CheckedChanged += (_, _) => Change(s => s with { AutoClamshell = AutoClamshell.Checked });
         ClamshellStatus = AddNote("Quando há monitor externo ativo e o notebook está na tomada, fechar a tampa não suspende. Só altera a tomada; na bateria segue o padrão do Windows.");
+        AddSeparator();
 
         _list.Controls.Add(Theme.Header("Histórico", _fonts));
         History = AddCheck("Gravar o histórico (um minuto por linha, 30 dias)");
         History.CheckedChanged += (_, _) => Change(s => s with { History = History.Checked });
         AddNote("Arquivos CSV em %AppData%\\ThermoBook\\historico, um por dia. Abrem direto no Excel.");
+        AddSeparator();
 
         _list.Controls.Add(Theme.Header("Atualizações", _fonts));
         CheckUpdates = AddCheck("Procurar versão nova ao abrir e uma vez por dia");
@@ -469,10 +529,12 @@ internal sealed class SettingsPage : ScrollablePage
         AddWrapRow(CheckNow, UpdateNow);
         AddNote("Só consulta a página de Releases do GitHub, sem enviar dado seu. Nada é baixado sem o seu clique; o instalador é conferido pelo SHA-256 da Release.");
         ShowUpdate(UpdateUiState.Idle());
+        AddSeparator();
 
         _list.Controls.Add(Theme.Header("Inicialização", _fonts));
         Startup = AddCheck("Iniciar com o Windows");
         Startup.CheckedChanged += (_, _) => { if (!_syncing) setStartup(Startup.Checked); };
+        AddSeparator();
 
         _list.Controls.Add(Theme.Header("Backup e restauração", _fonts));
         ExportSettings = Theme.Button("Exportar configurações...");
@@ -507,7 +569,7 @@ internal sealed class SettingsPage : ScrollablePage
         };
 
         Controls.Add(_list);
-        SyncProgramButtons();
+        SyncAutomationControlStates();
         ResumeLayout();
         UpdateWrap();
     }
@@ -530,6 +592,8 @@ internal sealed class SettingsPage : ScrollablePage
         ClampRowInputWidth(OnFullscreen, ModeBoxMaxWidth, viewportW, listPaddingH);
         ClampRowInputWidth(OnExternalDisplay, ModeBoxMaxWidth, viewportW, listPaddingH);
         ClampRowInputWidth(ProgramMode, ModeBoxMaxWidth, viewportW, listPaddingH);
+        foreach (var sep in _separators)
+            sep.Width = ComputeWrapWidth(viewportW, listPaddingH, sep.Margin.Horizontal);
     }
 
     protected override void Dispose(bool disposing)
@@ -590,6 +654,19 @@ internal sealed class SettingsPage : ScrollablePage
             bool hasPrograms = Programs.Items.Count > 0;
             Programs.Visible = hasPrograms;
             ProgramsEmptyState.Visible = !hasPrograms;
+            if (_editingProgramIndex is int editIdx)
+            {
+                var nextPrograms = rules.Programs;
+                if (nextPrograms is null
+                    || editIdx < 0
+                    || editIdx >= nextPrograms.Count
+                    || !Equals(nextPrograms[editIdx], _editingProgramRule))
+                {
+                    _editingProgramIndex = null;
+                    _editingProgramRule = null;
+                    SetProgramStatus(null);
+                }
+            }
             UpdateProgramsHorizontalExtent();
             if ((_pendingNumericEdits & PendingNumericEdit.AlertCelsius) == 0)
                 AlertCelsius.Value = Math.Clamp((decimal)s.AlertCelsius, AlertCelsius.Minimum, AlertCelsius.Maximum);
@@ -615,7 +692,7 @@ internal sealed class SettingsPage : ScrollablePage
                         SetHotkeyStatus(binding, "", isError: false);
                 }
             }
-            SyncProgramButtons();
+            SyncAutomationControlStates();
         }
         finally { _syncing = false; }
     }
@@ -639,6 +716,7 @@ internal sealed class SettingsPage : ScrollablePage
         _brightnessProbed = true;
         _brightnessInfo = info;
         UpdateBrightnessStatusPreview();
+        SyncAutomationControlStates();
     }
 
     internal static string FormatBrightnessStatus(BrightnessInfo? info, int batteryPercent, int acPercent, bool probed = true) =>
@@ -1049,6 +1127,26 @@ internal sealed class SettingsPage : ScrollablePage
         _tip.SetToolTip(Programs, tip ?? "");
     }
 
+    internal void SyncAutomationControlStates()
+    {
+        bool autoEnabled = AutoOn.Checked;
+        OnBattery.Enabled = autoEnabled;
+        OnAc.Enabled = autoEnabled;
+        OnFullscreen.Enabled = autoEnabled;
+        OnExternalDisplay.Enabled = autoEnabled;
+        Programs.Enabled = autoEnabled;
+        ProgramName.Enabled = autoEnabled;
+        ProgramMode.Enabled = autoEnabled;
+        ProgramKeepAwake.Enabled = autoEnabled;
+        ProgramKeepScreenOn.Enabled = autoEnabled && ProgramKeepAwake.Checked;
+        SyncProgramButtons();
+
+        bool brightnessSupported = !_brightnessProbed || _brightnessInfo is not null;
+        bool brightnessEnabled = AutoBrightness.Checked && brightnessSupported;
+        AutoBrightnessBattery.Enabled = brightnessEnabled;
+        AutoBrightnessAc.Enabled = brightnessEnabled;
+    }
+
     internal void LoadSelectedProgramForEdit()
     {
         int index = Programs.SelectedIndex;
@@ -1056,32 +1154,56 @@ internal sealed class SettingsPage : ScrollablePage
         if (programs is null || index < 0 || index >= programs.Count) return;
 
         var rule = programs[index];
+        _editingProgramIndex = index;
+        _editingProgramRule = rule;
         ProgramName.Text = rule.Process;
         Select(ProgramMode, rule.Mode, includeNone: true);
         ProgramKeepAwake.Checked = rule.KeepAwake;
-        ProgramKeepScreenOn.Enabled = rule.KeepAwake;
+        ProgramKeepScreenOn.Enabled = AutoOn.Checked && rule.KeepAwake;
         ProgramKeepScreenOn.Checked = rule.KeepAwake && rule.KeepScreenOn;
         SetProgramStatus($"Editando regra de {rule.Process}.");
         SyncProgramButtons();
         ProgramMode.Focus();
     }
 
+    internal void CancelProgramEdit()
+    {
+        if (_editingProgramIndex is null) return;
+        _editingProgramIndex = null;
+        _editingProgramRule = null;
+        ProgramName.Text = "";
+        Select(ProgramMode, "Frio", includeNone: true);
+        ProgramKeepAwake.Checked = false;
+        ProgramKeepScreenOn.Checked = false;
+        SetProgramStatus(null);
+        SyncProgramButtons();
+    }
+
     internal void SyncProgramButtons()
     {
+        bool autoEnabled = AutoOn.Checked;
         int index = Programs.SelectedIndex;
         int count = Programs.Items.Count;
         string trimmedName = ProgramName.Text.Trim();
         bool hasMode = ProgramMode.SelectedIndex >= 0 && ModeOf(ProgramMode) is not null;
         var programs = (_shown.Auto ?? AutoRules.Default).Programs;
-        bool isUpdate = trimmedName.Length > 0 && programs is not null && programs.Any(p => SameProcess(p.Process, trimmedName));
+        if (_editingProgramIndex is int editIdx && (programs is null || editIdx < 0 || editIdx >= programs.Count))
+        {
+            _editingProgramIndex = null;
+            _editingProgramRule = null;
+        }
+        bool isEditing = _editingProgramIndex is not null;
+        bool isUpdate = isEditing || (trimmedName.Length > 0 && programs is not null && programs.Any(p => SameProcess(p.Process, trimmedName)));
 
         ProgramAdd.Text = isUpdate ? "Atualizar" : "Adicionar";
         ProgramAdd.AccessibleName = isUpdate ? "Atualizar regra do programa" : "Adicionar regra do programa";
-        ProgramAdd.Enabled = trimmedName.Length > 0 && (hasMode || ProgramKeepAwake.Checked);
-        ProgramEdit.Enabled = index >= 0 && index < count;
-        ProgramRemove.Enabled = index >= 0 && index < count;
-        ProgramMoveUp.Enabled = index > 0 && index < count;
-        ProgramMoveDown.Enabled = index >= 0 && index < count - 1;
+        ProgramAdd.Enabled = autoEnabled && trimmedName.Length > 0 && (hasMode || ProgramKeepAwake.Checked);
+        ProgramCancel.Visible = isEditing;
+        ProgramCancel.Enabled = autoEnabled && isEditing;
+        ProgramEdit.Enabled = autoEnabled && index >= 0 && index < count;
+        ProgramRemove.Enabled = autoEnabled && index >= 0 && index < count;
+        ProgramMoveUp.Enabled = autoEnabled && index > 0 && index < count;
+        ProgramMoveDown.Enabled = autoEnabled && index >= 0 && index < count - 1;
     }
 
     private void SetProgramStatus(string? text)
@@ -1097,23 +1219,37 @@ internal sealed class SettingsPage : ScrollablePage
         bool keepAwake = ProgramKeepAwake.Checked;
         bool keepScreenOn = keepAwake && ProgramKeepScreenOn.Checked;
         if (name.Length == 0 || (mode is null && !keepAwake)) return;
+        int? editIndex = _editingProgramIndex;
+        _editingProgramIndex = null;
+        _editingProgramRule = null;
         bool updatedExisting = false;
         ChangeRules(r =>
         {
             var list = new List<ProgramRule>(r.Programs ?? []);
-            int existing = list.FindIndex(p => SameProcess(p.Process, name));
             var updated = new ProgramRule(name, mode, keepAwake, keepScreenOn);
-            if (existing >= 0)
+            if (editIndex is int target && target >= 0 && target < list.Count)
             {
                 updatedExisting = true;
-                list[existing] = updated;
-                for (int i = list.Count - 1; i > existing; i--)
-                    if (SameProcess(list[i].Process, name))
+                list[target] = updated;
+                for (int i = list.Count - 1; i >= 0; i--)
+                    if (i != target && SameProcess(list[i].Process, name))
                         list.RemoveAt(i);
             }
             else
             {
-                list.Add(updated);
+                int existing = list.FindIndex(p => SameProcess(p.Process, name));
+                if (existing >= 0)
+                {
+                    updatedExisting = true;
+                    list[existing] = updated;
+                    for (int i = list.Count - 1; i > existing; i--)
+                        if (SameProcess(list[i].Process, name))
+                            list.RemoveAt(i);
+                }
+                else
+                {
+                    list.Add(updated);
+                }
             }
             return r with { Programs = list };
         });
@@ -1128,6 +1264,8 @@ internal sealed class SettingsPage : ScrollablePage
     {
         int i = Programs.SelectedIndex;
         if (i < 0) return;
+        _editingProgramIndex = null;
+        _editingProgramRule = null;
         string? removedProcess = null;
         ChangeRules(r =>
         {
@@ -1149,6 +1287,8 @@ internal sealed class SettingsPage : ScrollablePage
         int to = from + delta;
         if (from < 0 || to < 0 || to >= Programs.Items.Count) return;
 
+        _editingProgramIndex = null;
+        _editingProgramRule = null;
         ChangeRules(r =>
         {
             var list = new List<ProgramRule>(r.Programs ?? []);
