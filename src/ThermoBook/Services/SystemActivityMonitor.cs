@@ -36,9 +36,12 @@ internal sealed class SystemActivityPolicy
         : (displayOff || sessionLocked) ? SystemActivityMode.Idle
         : SystemActivityMode.Active;
 
-    /// <summary>Indica se algum recurso em segundo plano (histórico, resfriamento ou modo automático) precisa de leituras sem UI.</summary>
+    /// <summary>Indica se algum recurso em segundo plano (histórico, resfriamento, modo automático ou alertas de GPU, RAM e bateria) precisa de leituras sem UI.</summary>
     public static bool NeedsBackgroundSensors(Settings settings) =>
-        settings.History || settings.AutoCool || settings.Auto is { Enabled: true };
+        settings.History || settings.AutoCool || settings.Auto is { Enabled: true }
+        || settings.GpuAlertCelsius is not null
+        || settings.RamAlertPercent is not null
+        || settings.LowBatteryAlertPercent is not null;
 
     /// <summary>Indica se o <see cref="SensorService"/> deve ficar completamente pausado no modo e nas configurações atuais.</summary>
     public static bool ShouldPauseSensors(Settings settings, SystemActivityMode mode) => mode switch
@@ -115,6 +118,7 @@ internal sealed class SystemActivityMonitor : IDisposable
     private readonly Action _onPlanChanged;
     private readonly Action<SystemActivityMode, SystemActivityMode> _onModeChanged;
     private readonly Action? _onPowerStatusChanged;
+    private readonly Action<bool>? _onSessionLockChanged;
     private readonly Func<Guid> _getActivePlan;
     private readonly ActivityWindow? _window;
     private IntPtr _planRegistration;
@@ -130,8 +134,9 @@ internal sealed class SystemActivityMonitor : IDisposable
     public SystemActivityMonitor(
         Action onPlanChanged,
         Action<SystemActivityMode, SystemActivityMode> onModeChanged,
-        Action? onPowerStatusChanged = null)
-        : this(onPlanChanged, onModeChanged, PowerService.ActivePlan, createWindow: true, onPowerStatusChanged)
+        Action? onPowerStatusChanged = null,
+        Action<bool>? onSessionLockChanged = null)
+        : this(onPlanChanged, onModeChanged, PowerService.ActivePlan, createWindow: true, onPowerStatusChanged, onSessionLockChanged)
     {
     }
 
@@ -141,11 +146,13 @@ internal sealed class SystemActivityMonitor : IDisposable
         Action<SystemActivityMode, SystemActivityMode> onModeChanged,
         Func<Guid> getActivePlan,
         bool createWindow,
-        Action? onPowerStatusChanged = null)
+        Action? onPowerStatusChanged = null,
+        Action<bool>? onSessionLockChanged = null)
     {
         _onPlanChanged = onPlanChanged;
         _onModeChanged = onModeChanged;
         _onPowerStatusChanged = onPowerStatusChanged;
+        _onSessionLockChanged = onSessionLockChanged;
         _getActivePlan = getActivePlan;
         _plan = _getActivePlan();
 
@@ -163,8 +170,12 @@ internal sealed class SystemActivityMonitor : IDisposable
     {
         if (Volatile.Read(ref _disposed) != 0) return;
         if (SystemActivityPolicy.SessionSwitchToLocked(reason) is not { } locked) return;
-        if (_policy.SetSessionLocked(locked, out var previous, out var current))
+        bool wasLocked = _policy.SessionLocked;
+        bool modeChanged = _policy.SetSessionLocked(locked, out var previous, out var current);
+        if (modeChanged)
             _onModeChanged(previous, current);
+        if (wasLocked != locked)
+            _onSessionLockChanged?.Invoke(locked);
     }
 
     private void HandlePowerBroadcast(int wParam, IntPtr lParam)

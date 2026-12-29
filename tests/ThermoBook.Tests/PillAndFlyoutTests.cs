@@ -1120,4 +1120,82 @@ public class TrayAppBalloonAndVisibilityTests
         TrayApp.ClearBalloon(ref active);
         Assert.Equal(TrayBalloonKind.None, active);
     }
+
+    [Fact]
+    public void PillForm_ColorFor_aplica_cores_de_aviso_por_metrica_e_suprime_bateria_na_tomada()
+    {
+        var thresholds = new MetricThresholds(
+            CpuAlertCelsius: 80,
+            GpuAlertCelsius: 80,
+            RamAlertPercent: 85,
+            LowBatteryAlertPercent: 20);
+
+        // Faixa normal
+        var normal = new PillState(Temp: 60, Cpu: 50, Gpu: 40, Ram: 70, Disk: 10, Battery: 50, GpuTemp: 60, BatteryPlugged: false);
+        Assert.Equal(Theme.TempOk, PillForm.ColorFor(PillMetric.Temp, normal, thresholds));
+        Assert.Equal(Theme.Gpu, PillForm.ColorFor(PillMetric.Gpu, normal, thresholds));
+        Assert.Equal(Theme.Ram, PillForm.ColorFor(PillMetric.Ram, normal, thresholds));
+        Assert.Equal(Theme.TempOk, PillForm.ColorFor(PillMetric.Battery, normal, thresholds));
+
+        // Faixa de alerta intermediário (Warm)
+        var warm = new PillState(Temp: 68, Cpu: 50, Gpu: 40, Ram: 78, Disk: 10, Battery: 25, GpuTemp: 68, BatteryPlugged: false);
+        Assert.Equal(Theme.TempWarm, PillForm.ColorFor(PillMetric.Temp, warm, thresholds));
+        Assert.Equal(Theme.TempWarm, PillForm.ColorFor(PillMetric.Gpu, warm, thresholds));
+        Assert.Equal(Theme.TempWarm, PillForm.ColorFor(PillMetric.Ram, warm, thresholds));
+        Assert.Equal(Theme.TempWarm, PillForm.ColorFor(PillMetric.Battery, warm, thresholds));
+
+        // Faixa crítica (Hot)
+        var hot = new PillState(Temp: 82, Cpu: 50, Gpu: 40, Ram: 90, Disk: 10, Battery: 15, GpuTemp: 85, BatteryPlugged: false);
+        Assert.Equal(Theme.TempHot, PillForm.ColorFor(PillMetric.Temp, hot, thresholds));
+        Assert.Equal(Theme.TempHot, PillForm.ColorFor(PillMetric.Gpu, hot, thresholds));
+        Assert.Equal(Theme.TempHot, PillForm.ColorFor(PillMetric.Ram, hot, thresholds));
+        Assert.Equal(Theme.TempHot, PillForm.ColorFor(PillMetric.Battery, hot, thresholds));
+
+        // Na tomada, aviso de bateria baixa é suprimido mesmo em 15%.
+        var plugged = hot with { BatteryPlugged = true };
+        Assert.Equal(Theme.TempOk, PillForm.ColorFor(PillMetric.Battery, plugged, thresholds));
+
+        // Sem limites extras configurados, GPU/RAM/Bateria mantêm as cores estáticas.
+        Assert.Equal(Theme.Gpu, PillForm.ColorFor(PillMetric.Gpu, hot, MetricThresholds.Default));
+        Assert.Equal(Theme.Ram, PillForm.ColorFor(PillMetric.Ram, hot, MetricThresholds.Default));
+        Assert.Equal(Theme.TempOk, PillForm.ColorFor(PillMetric.Battery, hot, MetricThresholds.Default));
+    }
+
+    [Fact]
+    public void FlyoutText_usa_limites_personalizados_em_Heat_e_Lines()
+    {
+        Assert.Equal("normal", FlyoutText.Heat(64.9, 80));
+        Assert.Equal("quente", FlyoutText.Heat(65.0, 80));
+        Assert.Equal("quente demais", FlyoutText.Heat(80.0, 80));
+
+        var snap = new Snapshot(
+            CpuUse: 35, CpuGHz: 2.8, CpuPerf: 100,
+            Gpu: 55, Gpu3D: 50, GpuVideo: 5, GpuMem: 3e9,
+            RamUsed: 29e9, RamTotal: 32e9,
+            DiskActive: 10, DiskRead: 1e6, DiskWrite: 1e6, CFree: 200e9,
+            Temps: [82],
+            GpuTemp: 81,
+            Battery: new BatteryTelemetry(HasBattery: true, Percent: 15, Plugged: false, Charging: false, SecondsLeft: 1200));
+
+        var thresholds = new MetricThresholds(CpuAlertCelsius: 80, GpuAlertCelsius: 80, RamAlertPercent: 90, LowBatteryAlertPercent: 20);
+        var lines = FlyoutText.Lines(snap, PowerService.ModeByName("Equilibrado"), background: false, thresholds: thresholds);
+
+        var tempLine = Assert.Single(lines, l => l.Text.StartsWith("Temperatura:"));
+        Assert.Contains("quente demais", tempLine.Text);
+        Assert.Equal(Theme.TempHot, tempLine.TextColor);
+
+        var gpuLine = Assert.Single(lines, l => l.Text.StartsWith("GPU NVIDIA:"));
+        Assert.Contains("quente demais", gpuLine.Text);
+        Assert.Equal(Theme.TempHot, gpuLine.TextColor);
+
+        var ramLine = Assert.Single(lines, l => l.Text.StartsWith("RAM:"));
+        Assert.Equal(Theme.TempHot, ramLine.TextColor);
+
+        var batLine = Assert.Single(lines, l => l.Text.StartsWith("Bateria:"));
+        Assert.Equal(Theme.TempHot, batLine.TextColor);
+
+        // Na tomada, a linha de bateria não recebe cor de aviso.
+        var pluggedLines = FlyoutText.Lines(snap with { Battery = snap.Battery! with { Plugged = true } }, null, false, thresholds: thresholds);
+        Assert.Null(Assert.Single(pluggedLines, l => l.Text.StartsWith("Bateria:")).TextColor);
+    }
 }

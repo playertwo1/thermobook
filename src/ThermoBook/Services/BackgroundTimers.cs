@@ -18,6 +18,9 @@ internal static class BackgroundTimers
     public static bool ShouldPollFullscreenAuto(Settings settings) =>
         settings.Auto is { Enabled: true } auto && !string.IsNullOrWhiteSpace(auto.OnFullscreen);
 
+    public static bool ShouldPollUserIdleAuto(Settings settings) =>
+        settings.Auto is { Enabled: true } auto && !string.IsNullOrWhiteSpace(auto.OnIdle);
+
     /// <summary>Calcula (dueTime, period) para um <see cref="System.Threading.Timer"/>; pausado usa <see cref="Timeout.Infinite"/>.</summary>
     public static (int DueTime, int Period) Schedule(bool enabled, int dueTimeWhenEnabled, int periodWhenEnabled) =>
         enabled ? (dueTimeWhenEnabled, periodWhenEnabled) : (Timeout.Infinite, Timeout.Infinite);

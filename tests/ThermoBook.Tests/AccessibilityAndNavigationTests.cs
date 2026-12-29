@@ -18,11 +18,27 @@ public class AccessibilityAndNavigationTests
     public void SettingsPage_todos_os_campos_tem_AccessibleName_em_portugues()
     {
         using var page = new SettingsPage(_ => null, _ => { });
-        Control[] inputs = [page.Hotkey, page.AlertCelsius, page.AlertSeconds, page.OnBattery, page.OnAc, page.Programs, page.ProgramName, page.ProgramMode];
+        Control[] inputs =
+        [
+            page.Hotkey,
+            page.AlertCelsius,
+            page.AlertSeconds,
+            page.GpuAlertCelsius,
+            page.RamAlertPercent,
+            page.LowBatteryAlertPercent,
+            page.OnBattery,
+            page.OnAc,
+            page.Programs,
+            page.ProgramName,
+            page.ProgramMode,
+        ];
         Assert.All(inputs, c => Assert.False(string.IsNullOrWhiteSpace(c.AccessibleName)));
         Assert.Equal("Atalho para desligar a tela", page.Hotkey.AccessibleName);
-        Assert.Equal("Temperatura limite do alerta em graus Celsius", page.AlertCelsius.AccessibleName);
+        Assert.Equal("Temperatura limite do alerta de CPU em graus Celsius", page.AlertCelsius.AccessibleName);
         Assert.Equal("Duração do alerta em segundos", page.AlertSeconds.AccessibleName);
+        Assert.Equal("Temperatura limite do alerta de GPU em graus Celsius", page.GpuAlertCelsius.AccessibleName);
+        Assert.Equal("Limite de alerta de uso de RAM em porcentagem", page.RamAlertPercent.AccessibleName);
+        Assert.Equal("Limite de alerta de bateria baixa em porcentagem", page.LowBatteryAlertPercent.AccessibleName);
         Assert.Equal("Modo na bateria", page.OnBattery.AccessibleName);
         Assert.Equal("Modo na tomada", page.OnAc.AccessibleName);
         Assert.Equal("Regras por programa", page.Programs.AccessibleName);
@@ -761,14 +777,15 @@ public class ThemeTests
         Assert.Equal("Seção 1", first.Text);
         Assert.Equal("Seção 2", second.Text);
         Assert.True(first.AutoSize);
-        Assert.Equal("Segoe UI Semibold", first.Font.FontFamily.Name);
+        using var expectedFont = Theme.UiSemiboldFont(11f);
+        Assert.Equal(expectedFont.FontFamily.Name, first.Font.FontFamily.Name);
         Assert.Equal(11f, first.Font.Size);
         Assert.Equal(Theme.Fg, first.ForeColor);
         Assert.Equal(new Padding(0, 10, 0, 4), first.Margin);
 
         first.Dispose();
 
-        Assert.Equal("Segoe UI Semibold", second.Font.FontFamily.Name);
+        Assert.Equal(expectedFont.FontFamily.Name, second.Font.FontFamily.Name);
         Assert.Equal(11f, second.Font.Size);
         Assert.True(second.Font.Height > 0);
 

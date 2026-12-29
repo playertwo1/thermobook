@@ -545,6 +545,39 @@ public class TweaksTests
     }
 
     [Fact]
+    public void RollbackFailedFresh_restaura_backup_em_memoria_quando_save_lanca_IOException()
+    {
+        var t0 = Tweaks.All[0];
+        var t1 = Tweaks.All[1];
+        var backup = new Dictionary<string, int?>
+        {
+            [t0.Key] = 10,
+            [t1.Key] = null,
+            ["existente"] = 99,
+        };
+        var failedFresh = new Dictionary<string, int?>
+        {
+            [t0.Key] = 10,
+            [t1.Key] = null,
+        };
+
+        // swallowExpectedErrors: true absorve IOException mas devolve entradas ao backup em memória
+        Tweaks.RollbackFailedFresh(backup, failedFresh, () => throw new IOException("disco cheio"), swallowExpectedErrors: true);
+        Assert.Equal(3, backup.Count);
+        Assert.Equal(10, backup[t0.Key]);
+        Assert.Null(backup[t1.Key]);
+        Assert.Equal(99, backup["existente"]);
+
+        // swallowExpectedErrors: false também restaura entradas e repropaga a exceção
+        Assert.Throws<IOException>(() =>
+            Tweaks.RollbackFailedFresh(backup, failedFresh, () => throw new IOException("disco cheio"), swallowExpectedErrors: false));
+        Assert.Equal(3, backup.Count);
+        Assert.Equal(10, backup[t0.Key]);
+        Assert.Null(backup[t1.Key]);
+        Assert.Equal(99, backup["existente"]);
+    }
+
+    [Fact]
     public void Undo_em_lote_salva_uma_unica_vez_e_restaura_backup_em_caso_de_falha()
     {
         var tweaks = Tweaks.All.Where(t => !t.Machine).Take(3).ToArray();
@@ -599,7 +632,7 @@ public class TweaksTests
         Assert.All(userTweaks, t => Assert.False(pagina.TweakBoxes[t].Checked));
 
         persistCalls = 0;
-        await pagina.UndoAsync();
+        await pagina.UndoAllAsync();
         Assert.Equal(1, persistCalls);
         Assert.Empty(backup);
     }
@@ -651,10 +684,15 @@ public class TweaksTests
         tela.ShowApps(Apps);
 
         Assert.All(tela.TweakBoxes.Values, b => Assert.False(b.Checked));
-        Assert.False(tela.Trim.Checked);
         Assert.False(tela.Recycle.Checked);
         Assert.All(tela.AppBoxes, a => Assert.False(a.Box.Checked));
         Assert.Same(tela.DefenderLabel, Assert.Single(tela.BottomBar.Controls.Cast<Control>()));
+        Assert.True(tela.TrimButton.Enabled);
+        Assert.False(tela.ApplyTweaksButton.Enabled);
+        Assert.False(tela.UndoTweaksButton.Enabled);
+        Assert.False(tela.UndoAllTweaksButton.Enabled);
+        Assert.True(tela.SelectUnappliedButton.Enabled);
+        Assert.False(tela.RemoveAppsButton.Enabled);
 
         await tela.ApplyTweaksAsync();
         Assert.Equal("Nada marcado.", tela.TweaksStatus.Text);
@@ -870,7 +908,6 @@ public class TweaksTests
         List<string> elevadas = [], removidos = [], perguntas = [];
         using var tela = Tela(raiz, elevadas, removidos, confirma: true, perguntas);
         foreach (var (t, box) in tela.TweakBoxes) box.Checked = !t.Machine;
-        tela.Trim.Checked = false;
 
         await tela.ApplyTweaksAsync();
         Assert.Empty(elevadas);
@@ -880,13 +917,17 @@ public class TweaksTests
             Assert.EndsWith("(aplicado)", tela.TweakBoxes[t].Text);
             Assert.False(tela.TweakBoxes[t].Checked);
         });
+        Assert.False(tela.SelectUnappliedButton.Enabled);
+        Assert.True(tela.UndoAllTweaksButton.Enabled);
 
-        await tela.UndoAsync();
+        await tela.UndoAllAsync();
         Assert.Single(perguntas);
         Assert.Contains("Não pede permissão de administrador", perguntas[0]);
         Assert.Empty(elevadas); // nada de máquina no backup: não pede UAC
         Assert.All(Tweaks.All, t => Assert.Null(raiz.Valor(t)));
         Assert.All(Tweaks.All.Where(t => !t.Machine), t => Assert.DoesNotContain("(aplicado)", tela.TweakBoxes[t].Text));
+        Assert.True(tela.SelectUnappliedButton.Enabled);
+        Assert.False(tela.UndoAllTweaksButton.Enabled);
     }
 
     [Fact]
@@ -925,7 +966,7 @@ public class TweaksTests
         Assert.False(tela.TweakBoxes[primeiro].Checked);
         Assert.All(Tweaks.All.Where(t => !t.Machine && t != primeiro), t => Assert.True(tela.TweakBoxes[t].Checked));
         Assert.All(Tweaks.All.Where(t => t.Machine), t => Assert.False(tela.TweakBoxes[t].Checked));
-        Assert.False(tela.Trim.Checked);
+        Assert.True(tela.ApplyTweaksButton.Enabled);
         Assert.Empty(elevadas);
     }
 
@@ -962,7 +1003,7 @@ public class TweaksTests
     }
 
     [Fact]
-    public async Task Desfazer_sem_marcados_pede_confirmacao_e_respeita_cancelamento()
+    public async Task Desfazer_todos_pede_confirmacao_e_respeita_cancelamento()
     {
         using var raiz = new Raiz();
         List<string> elevadas = [], removidos = [], perguntas = [];
@@ -972,8 +1013,9 @@ public class TweaksTests
             listApps: () => [], removeApp: n => { removidos.Add(n); return Task.CompletedTask; },
             defenderStatus: () => "", confirm: q => { perguntas.Add(q); return confirma; });
 
-        // Sem nenhum backup: não pergunta nada nem chama UAC
-        await tela.UndoAsync();
+        // Sem nenhum backup: botão desabilitado, não pergunta nada nem chama UAC
+        Assert.False(tela.UndoAllTweaksButton.Enabled);
+        await tela.UndoAllAsync();
         Assert.Empty(perguntas);
         Assert.Equal("Nenhum ajuste aplicado para desfazer.", tela.TweaksStatus.Text);
 
@@ -982,16 +1024,24 @@ public class TweaksTests
         await tela.ApplyTweaksAsync();
         Assert.True(Tweaks.ApplyMachine(raiz.Key));
 
-        // Cancelar confirmação mantém tudo aplicado e não chama UAC
+        // UndoAsync sem seleção não cai mais em desfazer todos
         await tela.UndoAsync();
+        Assert.Empty(perguntas);
+        Assert.Equal(primeiro.Value, raiz.Valor(primeiro));
+        Assert.Empty(elevadas);
+
+        // Cancelar confirmação no UndoAll mantém tudo aplicado e não chama UAC
+        Assert.True(tela.UndoAllTweaksButton.Enabled);
+        await tela.UndoAllAsync();
         Assert.Single(perguntas);
+        Assert.Contains("2 ajuste(s) aplicados", perguntas[0]);
         Assert.Contains("administrador", perguntas[0]);
         Assert.Equal(primeiro.Value, raiz.Valor(primeiro));
         Assert.Empty(elevadas);
 
         // Confirmar reverte HKCU e chama otimizacao-desfazer
         confirma = true;
-        await tela.UndoAsync();
+        await tela.UndoAllAsync();
         Assert.Null(raiz.Valor(primeiro));
         Assert.Equal(["otimizacao-desfazer"], elevadas);
     }
@@ -1007,8 +1057,13 @@ public class TweaksTests
             listApps: () => [], removeApp: _ => Task.CompletedTask, defenderStatus: () => "", confirm: _ => true,
             getSchedule: () => salva, setSchedule: s => salva = s, readLog: () => null);
         tela.ShowApps(Apps);
+        var primeiro = Tweaks.All.First(t => !t.Machine);
+        tela.TweakBoxes[primeiro].Checked = true;
+        await tela.ApplyTweaksAsync();
+        tela.TweakBoxes[primeiro].Checked = true;
+        tela.AppBoxes[0].Box.Checked = true;
 
-        Button[] acoes = [tela.CleanButton, tela.ScheduleApply, tela.ApplyTweaksButton, tela.UndoTweaksButton, tela.SelectUnappliedButton, tela.RemoveAppsButton];
+        Button[] acoes = [tela.CleanButton, tela.ScheduleApply, tela.TrimButton, tela.ApplyTweaksButton, tela.UndoTweaksButton, tela.UndoAllTweaksButton, tela.SelectUnappliedButton, tela.RemoveAppsButton];
 
         var limpeza = tela.CleanAsync();
         Assert.Equal("Trabalhando...", tela.CleanStatus.Text);
@@ -1105,6 +1160,8 @@ public class TweaksTests
         Assert.Equal(Apps.Length, tela.AppBoxes.Count);
         Assert.Equal(Theme.Muted, tela.AppsNote.ForeColor);
         Assert.False(tela.RetryAppsButton.Visible);
+        Assert.False(tela.RemoveAppsButton.Enabled);
+        tela.AppBoxes[0].Box.Checked = true;
         Assert.True(tela.RemoveAppsButton.Enabled);
     }
 
@@ -1166,7 +1223,11 @@ public class TweaksTests
 
         retorno = Apps;
         await tela.LoadAppsAsync();
+        Assert.False(tela.RemoveAppsButton.Enabled);
+        tela.AppBoxes[0].Box.Checked = true;
         Assert.True(tela.RemoveAppsButton.Enabled);
+        tela.AppBoxes[0].Box.Checked = false;
+        Assert.False(tela.RemoveAppsButton.Enabled);
     }
 
     [Fact]
@@ -1193,12 +1254,15 @@ public class TweaksTests
             await tela.ApplyScheduleAsync();
             Assert.Equal(corEsperada, tela.ScheduleStatus.ForeColor);
 
-            tela.Trim.Checked = true;
+            await tela.RunTrimAsync();
+            Assert.Equal(corEsperada, tela.TrimStatus.ForeColor);
+
+            var machine = Tweaks.All.First(t => t.Machine);
+            tela.TweakBoxes[machine].Checked = true;
             await tela.ApplyTweaksAsync();
             Assert.Equal(corEsperada, tela.TweaksStatus.ForeColor);
 
             Assert.True(Tweaks.ApplyMachine(raiz.Key));
-            var machine = Tweaks.All.First(t => t.Machine);
             tela.TweakBoxes[machine].Checked = true;
             await tela.UndoAsync();
             Assert.Equal(corEsperada, tela.TweaksStatus.ForeColor);
@@ -1299,10 +1363,13 @@ public class TweaksTests
         Assert.Equal(Theme.TempWarm, tela.TweaksStatus.ForeColor);
         Assert.Contains("Nenhum dos ajustes marcados", tela.TweaksStatus.Text);
 
-        // Desmarcando tudo, preserva o fluxo de confirmação para desfazer todos os aplicados
+        // Desmarcando tudo, UndoAsync não desfaz todos; UndoAllAsync faz o fluxo explícito de confirmação
         tela.TweakBoxes[hkcu[1]].Checked = false;
         await tela.UndoAsync();
+        Assert.Empty(perguntas);
+        Assert.Equal(hkcu[0].Value, raiz.Valor(hkcu[0]));
 
+        await tela.UndoAllAsync();
         Assert.Single(perguntas);
         Assert.Null(raiz.Valor(hkcu[0]));
         Assert.Equal(Theme.TempOk, tela.TweaksStatus.ForeColor);
@@ -1371,18 +1438,16 @@ public class TweaksTests
     {
         using var raiz = new Raiz();
         using var tela = new ToolsPage(new(), _ => { }, raiz.Key,
-            elevated: _ => Task.FromResult(new TaskReport(TaskOutcome.Failed, "Delivery Optimization desligado. TRIM falhou: erro WMI")),
+            elevated: _ => Task.FromResult(new TaskReport(TaskOutcome.Failed, "Não consegui desligar o Delivery Optimization.")),
             listApps: () => [], removeApp: _ => Task.CompletedTask, defenderStatus: () => "", confirm: _ => true);
 
         var machine = Tweaks.All.First(t => t.Machine);
         tela.TweakBoxes[machine].Checked = true;
-        tela.Trim.Checked = true;
 
         await tela.ApplyTweaksAsync();
 
         Assert.True(tela.TweakBoxes[machine].Checked);
-        Assert.True(tela.Trim.Checked);
-        Assert.Contains("TRIM falhou", tela.TweaksStatus.Text);
+        Assert.Contains("Delivery Optimization", tela.TweaksStatus.Text);
     }
 
     [Fact]
@@ -1419,12 +1484,24 @@ public class TweaksTests
             Assert.Equal(new CleanupSchedule(ScheduleFrequency.Weekly, 2, 10, 15), salva);
         }
 
+        // RunTrimAsync após Dispose
+        {
+            var tcs = new TaskCompletionSource<TaskReport>();
+            var tela = new ToolsPage(new(), _ => { }, raiz.Key, elevated: _ => tcs.Task,
+                listApps: () => [], removeApp: _ => Task.CompletedTask, defenderStatus: () => "", confirm: _ => true);
+            var task = tela.RunTrimAsync();
+            tela.Dispose();
+            tcs.SetResult(new(TaskOutcome.Ok, "TRIM: C: ok."));
+            await task;
+        }
+
         // ApplyTweaksAsync após Dispose
         {
             var tcs = new TaskCompletionSource<TaskReport>();
             var tela = new ToolsPage(new(), _ => { }, raiz.Key, elevated: _ => tcs.Task,
                 listApps: () => [], removeApp: _ => Task.CompletedTask, defenderStatus: () => "", confirm: _ => true);
-            tela.Trim.Checked = true;
+            var machine = Tweaks.All.First(t => t.Machine);
+            tela.TweakBoxes[machine].Checked = true;
             var task = tela.ApplyTweaksAsync();
             tela.Dispose();
             tcs.SetResult(new(TaskOutcome.Ok, "ok"));
@@ -1440,6 +1517,18 @@ public class TweaksTests
             var machine = Tweaks.All.First(t => t.Machine);
             tela.TweakBoxes[machine].Checked = true;
             var task = tela.UndoAsync();
+            tela.Dispose();
+            tcs.SetResult(new(TaskOutcome.Ok, "ok"));
+            await task;
+        }
+
+        // UndoAllAsync após Dispose
+        {
+            Assert.True(Tweaks.ApplyMachine(raiz.Key));
+            var tcs = new TaskCompletionSource<TaskReport>();
+            var tela = new ToolsPage(new(), _ => { }, raiz.Key, elevated: _ => tcs.Task,
+                listApps: () => [], removeApp: _ => Task.CompletedTask, defenderStatus: () => "", confirm: _ => true);
+            var task = tela.UndoAllAsync();
             tela.Dispose();
             tcs.SetResult(new(TaskOutcome.Ok, "ok"));
             await task;
@@ -1488,49 +1577,113 @@ public class TweaksTests
     }
 
     [Fact]
-    public async Task Desfazer_com_apenas_Trim_marcado_avisa_sem_confirmar_nem_desfazer_ajustes()
+    public async Task Trim_dedicado_roda_otimizacao_trim_com_status_proprio_e_bloqueio_de_acoes()
     {
         using var raiz = new Raiz();
-        List<string> elevadas = [], removidos = [], perguntas = [];
-        using var tela = Tela(raiz, elevadas, removidos, confirma: true, perguntas);
+        var pendente = new TaskCompletionSource<TaskReport>();
+        List<string> elevadas = [];
+        using var tela = new ToolsPage(new(), _ => { }, raiz.Key,
+            elevated: task => { elevadas.Add(task); return pendente.Task; },
+            listApps: () => [], removeApp: _ => Task.CompletedTask, defenderStatus: () => "", confirm: _ => true);
 
-        var primeiro = Tweaks.All.First(t => !t.Machine);
-        tela.TweakBoxes[primeiro].Checked = true;
-        await tela.ApplyTweaksAsync();
+        Assert.True(tela.TrimButton.Enabled);
+        var execucao = tela.RunTrimAsync();
+        Assert.Equal(["otimizacao-trim"], elevadas);
+        Assert.Equal("Trabalhando...", tela.TrimStatus.Text);
+        Assert.Equal(Theme.Accent, tela.TrimStatus.ForeColor);
+        Assert.False(tela.TrimButton.Enabled);
+        Assert.False(tela.CleanButton.Enabled);
+        Assert.False(tela.SelectUnappliedButton.Enabled);
 
-        tela.Trim.Checked = true;
-        await tela.UndoAsync();
+        pendente.SetResult(new(TaskOutcome.Ok, "TRIM: C: ok."));
+        await execucao;
 
-        Assert.Empty(perguntas);
-        Assert.Empty(elevadas);
-        Assert.Equal(primeiro.Value, raiz.Valor(primeiro));
-        Assert.Equal(Theme.TempWarm, tela.TweaksStatus.ForeColor);
-        Assert.Equal(ToolsPage.TrimUndoWarning, tela.TweaksStatus.Text);
+        Assert.Equal("TRIM: C: ok.", tela.TrimStatus.Text);
+        Assert.Equal(Theme.TempOk, tela.TrimStatus.ForeColor);
+        Assert.Equal("", tela.TweaksStatus.Text);
+        Assert.True(tela.TrimButton.Enabled);
+        Assert.True(tela.CleanButton.Enabled);
+        Assert.True(tela.SelectUnappliedButton.Enabled);
+        Assert.All(Tweaks.All, t => Assert.Null(raiz.Valor(t)));
     }
 
     [Fact]
-    public async Task Desfazer_com_Trim_e_ajuste_aplicado_avisa_sobre_Trim_e_desfaz_so_o_ajuste_marcado()
+    public async Task Botoes_de_ajustes_e_apps_habilitam_conforme_selecao_e_estado_aplicado()
     {
         using var raiz = new Raiz();
         List<string> elevadas = [], removidos = [], perguntas = [];
         using var tela = Tela(raiz, elevadas, removidos, confirma: true, perguntas);
+        var hkcu = Tweaks.All.Where(t => !t.Machine).ToArray();
+        var machine = Tweaks.All.Single(t => t.Machine);
 
-        var hkcu = Tweaks.All.Where(t => !t.Machine).Take(2).ToArray();
+        // Estado inicial: nada marcado e nada aplicado
+        Assert.False(tela.ApplyTweaksButton.Enabled);
+        Assert.False(tela.UndoTweaksButton.Enabled);
+        Assert.False(tela.UndoAllTweaksButton.Enabled);
+        Assert.True(tela.SelectUnappliedButton.Enabled);
+        Assert.True(tela.TrimButton.Enabled);
+        Assert.False(tela.RemoveAppsButton.Enabled);
+
+        // Marcar ajuste não aplicado habilita só Aplicar
         tela.TweakBoxes[hkcu[0]].Checked = true;
-        tela.TweakBoxes[hkcu[1]].Checked = true;
+        Assert.True(tela.ApplyTweaksButton.Enabled);
+        Assert.False(tela.UndoTweaksButton.Enabled);
+        Assert.False(tela.UndoAllTweaksButton.Enabled);
+
+        // Desmarcar volta Aplicar para desabilitado
+        tela.TweakBoxes[hkcu[0]].Checked = false;
+        Assert.False(tela.ApplyTweaksButton.Enabled);
+
+        // Aplicar 1 ajuste HKCU: caixa desmarca, Aplicar e Desfazer selecionados desabilitam, Desfazer todos habilita
+        tela.TweakBoxes[hkcu[0]].Checked = true;
         await tela.ApplyTweaksAsync();
+        Assert.False(tela.ApplyTweaksButton.Enabled);
+        Assert.False(tela.UndoTweaksButton.Enabled);
+        Assert.True(tela.UndoAllTweaksButton.Enabled);
+        Assert.True(tela.SelectUnappliedButton.Enabled);
 
+        // Marcar ajuste já aplicado habilita Desfazer selecionados (e Aplicar)
         tela.TweakBoxes[hkcu[0]].Checked = true;
-        tela.Trim.Checked = true;
-        await tela.UndoAsync();
+        Assert.True(tela.ApplyTweaksButton.Enabled);
+        Assert.True(tela.UndoTweaksButton.Enabled);
 
-        Assert.Single(perguntas);
-        Assert.Contains(ToolsPage.TrimUndoWarning, perguntas[0]);
-        Assert.Empty(elevadas);
-        Assert.Null(raiz.Valor(hkcu[0]));
-        Assert.Equal(hkcu[1].Value, raiz.Valor(hkcu[1]));
-        Assert.Contains(ToolsPage.TrimUndoWarning, tela.TweaksStatus.Text);
-        Assert.Contains("1 ajuste(s) desfeito(s).", tela.TweaksStatus.Text);
+        // Desfazer selecionados reverte só o marcado e volta tudo para estado inicial
+        await tela.UndoAsync();
+        Assert.False(tela.ApplyTweaksButton.Enabled);
+        Assert.False(tela.UndoTweaksButton.Enabled);
+        Assert.False(tela.UndoAllTweaksButton.Enabled);
+        Assert.True(tela.SelectUnappliedButton.Enabled);
+
+        // Aplicar todos os HKCU desabilita Marcar não aplicados automaticamente
+        tela.SelectUnappliedTweaks();
+        Assert.True(tela.ApplyTweaksButton.Enabled);
+        await tela.ApplyTweaksAsync();
+        Assert.False(tela.SelectUnappliedButton.Enabled);
+        Assert.True(tela.UndoAllTweaksButton.Enabled);
+
+        // Desfazer todos reabilita Marcar não aplicados e desabilita Desfazer todos
+        await tela.UndoAllAsync();
+        Assert.True(tela.SelectUnappliedButton.Enabled);
+        Assert.False(tela.UndoAllTweaksButton.Enabled);
+        Assert.False(tela.UndoTweaksButton.Enabled);
+
+        // Ajuste de máquina aplicado no backup habilita Desfazer todos e, quando marcado, Desfazer selecionados
+        Assert.True(Tweaks.ApplyMachine(raiz.Key));
+        tela.TweakBoxes[machine].Checked = true;
+        Assert.True(tela.UndoTweaksButton.Enabled);
+        Assert.True(tela.UndoAllTweaksButton.Enabled);
+        tela.TweakBoxes[machine].Checked = false;
+        Assert.False(tela.UndoTweaksButton.Enabled);
+        Assert.True(tela.UndoAllTweaksButton.Enabled);
+
+        // Apps: só habilita quando pelo menos um app está marcado, e desabilita após remover os marcados
+        tela.ShowApps(Apps);
+        Assert.False(tela.RemoveAppsButton.Enabled);
+        tela.AppBoxes[0].Box.Checked = true;
+        Assert.True(tela.RemoveAppsButton.Enabled);
+        await tela.RemoveAppsAsync();
+        Assert.Single(tela.AppBoxes);
+        Assert.False(tela.RemoveAppsButton.Enabled);
     }
 
     [Theory]

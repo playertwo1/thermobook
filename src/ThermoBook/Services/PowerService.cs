@@ -16,10 +16,13 @@ internal sealed record CustomProfileAutoImpact(
     IReadOnlyList<string> Programs,
     IReadOnlyList<string>? PreservedKeepAwakePrograms = null,
     bool OnFullscreen = false,
-    bool OnExternalDisplay = false)
+    bool OnExternalDisplay = false,
+    bool OnSessionLock = false,
+    bool OnIdle = false,
+    bool OnSchedule = false)
 {
     public IReadOnlyList<string> PreservedPrograms => PreservedKeepAwakePrograms ?? [];
-    public bool HasAny => OnBattery || OnAc || OnFullscreen || OnExternalDisplay || Programs.Count > 0 || PreservedPrograms.Count > 0;
+    public bool HasAny => OnBattery || OnAc || OnFullscreen || OnExternalDisplay || OnSessionLock || OnIdle || OnSchedule || Programs.Count > 0 || PreservedPrograms.Count > 0;
 }
 
 /// <summary>
@@ -162,10 +165,23 @@ internal static partial class PowerService
                 string? onAc = string.Equals(nextAuto.OnAc, replaceTrimmed, StringComparison.OrdinalIgnoreCase) ? trimmed : nextAuto.OnAc;
                 string? onFullscreen = string.Equals(nextAuto.OnFullscreen, replaceTrimmed, StringComparison.OrdinalIgnoreCase) ? trimmed : nextAuto.OnFullscreen;
                 string? onExternalDisplay = string.Equals(nextAuto.OnExternalDisplay, replaceTrimmed, StringComparison.OrdinalIgnoreCase) ? trimmed : nextAuto.OnExternalDisplay;
+                string? onSessionLock = string.Equals(nextAuto.OnSessionLock, replaceTrimmed, StringComparison.OrdinalIgnoreCase) ? trimmed : nextAuto.OnSessionLock;
+                string? onIdle = string.Equals(nextAuto.OnIdle, replaceTrimmed, StringComparison.OrdinalIgnoreCase) ? trimmed : nextAuto.OnIdle;
+                string? onSchedule = string.Equals(nextAuto.OnSchedule, replaceTrimmed, StringComparison.OrdinalIgnoreCase) ? trimmed : nextAuto.OnSchedule;
                 List<ProgramRule>? programs = nextAuto.Programs is null
                     ? null
                     : nextAuto.Programs.Select(r => string.Equals(r.Mode, replaceTrimmed, StringComparison.OrdinalIgnoreCase) ? r with { Mode = trimmed } : r).ToList();
-                nextAuto = nextAuto with { OnBattery = onBattery, OnAc = onAc, OnFullscreen = onFullscreen, OnExternalDisplay = onExternalDisplay, Programs = programs };
+                nextAuto = nextAuto with
+                {
+                    OnBattery = onBattery,
+                    OnAc = onAc,
+                    OnFullscreen = onFullscreen,
+                    OnExternalDisplay = onExternalDisplay,
+                    OnSessionLock = onSessionLock,
+                    OnIdle = onIdle,
+                    OnSchedule = onSchedule,
+                    Programs = programs,
+                };
             }
         }
 
@@ -189,6 +205,9 @@ internal static partial class PowerService
         bool onAc = string.Equals(auto.OnAc, trimmed, StringComparison.OrdinalIgnoreCase);
         bool onFullscreen = string.Equals(auto.OnFullscreen, trimmed, StringComparison.OrdinalIgnoreCase);
         bool onExternalDisplay = string.Equals(auto.OnExternalDisplay, trimmed, StringComparison.OrdinalIgnoreCase);
+        bool onSessionLock = string.Equals(auto.OnSessionLock, trimmed, StringComparison.OrdinalIgnoreCase);
+        bool onIdle = string.Equals(auto.OnIdle, trimmed, StringComparison.OrdinalIgnoreCase);
+        bool onSchedule = string.Equals(auto.OnSchedule, trimmed, StringComparison.OrdinalIgnoreCase);
         List<string> programs = [];
         List<string> preservedKeepAwake = [];
         if (auto.Programs is not null)
@@ -205,7 +224,8 @@ internal static partial class PowerService
                 }
             }
         }
-        return new CustomProfileAutoImpact(onBattery, onAc, programs, preservedKeepAwake.Count > 0 ? preservedKeepAwake : null, onFullscreen, onExternalDisplay);
+        return new CustomProfileAutoImpact(onBattery, onAc, programs, preservedKeepAwake.Count > 0 ? preservedKeepAwake : null,
+            onFullscreen, onExternalDisplay, onSessionLock, onIdle, onSchedule);
     }
 
     /// <summary>Formata a mensagem de confirmação para exclusão de um perfil personalizado, listando regras do modo automático afetadas.</summary>
@@ -220,6 +240,9 @@ internal static partial class PowerService
         if (impact.OnAc) affected.Add("Na tomada (modo será limpo)");
         if (impact.OnFullscreen) affected.Add("Em tela cheia (modo será limpo)");
         if (impact.OnExternalDisplay) affected.Add("Em monitor externo (modo será limpo)");
+        if (impact.OnSessionLock) affected.Add("Ao bloquear a sessão (modo será limpo)");
+        if (impact.OnIdle) affected.Add("Após inatividade (modo será limpo)");
+        if (impact.OnSchedule) affected.Add("Em horário agendado (modo será limpo)");
         foreach (var program in impact.Programs)
             affected.Add($"Programa: {program} (regra será removida)");
         foreach (var program in impact.PreservedPrograms)
@@ -246,6 +269,9 @@ internal static partial class PowerService
             string? onAc = string.Equals(nextAuto.OnAc, trimmed, StringComparison.OrdinalIgnoreCase) ? null : nextAuto.OnAc;
             string? onFullscreen = string.Equals(nextAuto.OnFullscreen, trimmed, StringComparison.OrdinalIgnoreCase) ? null : nextAuto.OnFullscreen;
             string? onExternalDisplay = string.Equals(nextAuto.OnExternalDisplay, trimmed, StringComparison.OrdinalIgnoreCase) ? null : nextAuto.OnExternalDisplay;
+            string? onSessionLock = string.Equals(nextAuto.OnSessionLock, trimmed, StringComparison.OrdinalIgnoreCase) ? null : nextAuto.OnSessionLock;
+            string? onIdle = string.Equals(nextAuto.OnIdle, trimmed, StringComparison.OrdinalIgnoreCase) ? null : nextAuto.OnIdle;
+            string? onSchedule = string.Equals(nextAuto.OnSchedule, trimmed, StringComparison.OrdinalIgnoreCase) ? null : nextAuto.OnSchedule;
             List<ProgramRule>? programs = null;
             if (nextAuto.Programs is not null)
             {
@@ -261,7 +287,17 @@ internal static partial class PowerService
                         programs.Add(rule with { Mode = null });
                 }
             }
-            nextAuto = nextAuto with { OnBattery = onBattery, OnAc = onAc, OnFullscreen = onFullscreen, OnExternalDisplay = onExternalDisplay, Programs = programs };
+            nextAuto = nextAuto with
+            {
+                OnBattery = onBattery,
+                OnAc = onAc,
+                OnFullscreen = onFullscreen,
+                OnExternalDisplay = onExternalDisplay,
+                OnSessionLock = onSessionLock,
+                OnIdle = onIdle,
+                OnSchedule = onSchedule,
+                Programs = programs,
+            };
         }
 
         var nextSettings = settings with

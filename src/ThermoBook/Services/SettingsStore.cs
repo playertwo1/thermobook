@@ -32,7 +32,7 @@ internal sealed record PortableSettings(
     bool PillClickThrough = false,
     int PillOpacityPercent = SettingsStore.MaxPillOpacityPercent,
     bool ShowModeOsd = true,
-    double AlertCelsius = 90,
+    double AlertCelsius = SettingsStore.DefaultAlertCelsius,
     int AlertSeconds = 30,
     bool AutoCool = false,
     bool AutoRefreshRate = false,
@@ -43,7 +43,10 @@ internal sealed record PortableSettings(
     bool History = true,
     bool CheckUpdates = true,
     bool UpdateBeta = false,
-    bool BackgroundKeepScreenOn = false);
+    bool BackgroundKeepScreenOn = false,
+    double? GpuAlertCelsius = null,
+    int? RamAlertPercent = null,
+    int? LowBatteryAlertPercent = null);
 
 /// <summary>Envelope versionado de backup portável das configurações do ThermoBook.</summary>
 internal sealed record PortableSettingsBackup(
@@ -96,7 +99,10 @@ internal sealed record PortableSettingsBackup(
 /// <param name="ModeEquilibradoHotkey">Atalho global opcional para ativar diretamente o modo Equilibrado.</param>
 /// <param name="ModeAltoHotkey">Atalho global opcional para ativar diretamente o modo Alto.</param>
 /// <param name="ModeMaximoHotkey">Atalho global opcional para ativar diretamente o modo Máximo.</param>
-internal sealed record Settings(string? Profile = null, double AlertCelsius = 90, int AlertSeconds = 30, bool AutoCool = false, string Hotkey = HotkeyService.Default,
+/// <param name="GpuAlertCelsius">Limite opcional de temperatura da GPU NVIDIA em °C para alerta e cor de aviso; null = desativado.</param>
+/// <param name="RamAlertPercent">Limite opcional de uso de RAM em % para alerta e cor de aviso; null = desativado.</param>
+/// <param name="LowBatteryAlertPercent">Limite opcional de bateria baixa em % (fora da tomada) para alerta e cor de aviso; null = desativado.</param>
+internal sealed record Settings(string? Profile = null, double AlertCelsius = SettingsStore.DefaultAlertCelsius, int AlertSeconds = 30, bool AutoCool = false, string Hotkey = HotkeyService.Default,
     Dictionary<string, Dictionary<string, PairValue>>? BackgroundPlans = null,
     string? PillMonitor = null, Dictionary<string, PillPosition>? PillPositions = null,
     bool ShowPill = true, Dictionary<string, int?>? TweakBackup = null, AutoRules? Auto = null,
@@ -123,14 +129,27 @@ internal sealed record Settings(string? Profile = null, double AlertCelsius = 90
     string ModeEficienciaHotkey = "",
     string ModeEquilibradoHotkey = "",
     string ModeAltoHotkey = "",
-    string ModeMaximoHotkey = "");
+    string ModeMaximoHotkey = "",
+    double? GpuAlertCelsius = null,
+    int? RamAlertPercent = null,
+    int? LowBatteryAlertPercent = null);
 
 /// <summary>Guarda as configurações em %AppData%\ThermoBook\settings.json.</summary>
 internal sealed class SettingsStore(string path)
 {
     internal const int CurrentBackupSchemaVersion = 1;
+    internal const double DefaultAlertCelsius = 90;
     internal const double MinAlertCelsius = 60;
     internal const double MaxAlertCelsius = 105;
+    internal const double DefaultGpuAlertCelsius = 85;
+    internal const double MinGpuAlertCelsius = 60;
+    internal const double MaxGpuAlertCelsius = 105;
+    internal const int DefaultRamAlertPercent = 90;
+    internal const int MinRamAlertPercent = 50;
+    internal const int MaxRamAlertPercent = 99;
+    internal const int DefaultLowBatteryAlertPercent = 20;
+    internal const int MinLowBatteryAlertPercent = 5;
+    internal const int MaxLowBatteryAlertPercent = 50;
     internal const int MinAlertSeconds = 5;
     internal const int MaxAlertSeconds = 600;
     internal const int MinPillOpacityPercent = 40;
@@ -138,6 +157,15 @@ internal sealed class SettingsStore(string path)
 
     internal static int ClampPillOpacity(int percent) =>
         Math.Clamp(percent, MinPillOpacityPercent, MaxPillOpacityPercent);
+
+    internal static double? ClampGpuAlertCelsius(double? celsius) =>
+        celsius is { } c && double.IsFinite(c) ? Math.Clamp(c, MinGpuAlertCelsius, MaxGpuAlertCelsius) : null;
+
+    internal static int? ClampRamAlertPercent(int? percent) =>
+        percent is { } p ? Math.Clamp(p, MinRamAlertPercent, MaxRamAlertPercent) : null;
+
+    internal static int? ClampLowBatteryAlertPercent(int? percent) =>
+        percent is { } p ? Math.Clamp(p, MinLowBatteryAlertPercent, MaxLowBatteryAlertPercent) : null;
 
     private static readonly JsonSerializerOptions IndentedJson = new() { WriteIndented = true };
     private static readonly JsonSerializerOptions CaseInsensitiveJson = new() { PropertyNameCaseInsensitive = true };
@@ -156,9 +184,28 @@ internal sealed class SettingsStore(string path)
             if (loaded is not null)
             {
                 int clampedOpacity = ClampPillOpacity(loaded.PillOpacityPercent);
-                return clampedOpacity == loaded.PillOpacityPercent
+                double? clampedGpu = ClampGpuAlertCelsius(loaded.GpuAlertCelsius);
+                int? clampedRam = ClampRamAlertPercent(loaded.RamAlertPercent);
+                int? clampedBattery = ClampLowBatteryAlertPercent(loaded.LowBatteryAlertPercent);
+                var result = clampedOpacity == loaded.PillOpacityPercent
+                    && clampedGpu == loaded.GpuAlertCelsius
+                    && clampedRam == loaded.RamAlertPercent
+                    && clampedBattery == loaded.LowBatteryAlertPercent
                     ? loaded
-                    : loaded with { PillOpacityPercent = clampedOpacity };
+                    : loaded with
+                    {
+                        PillOpacityPercent = clampedOpacity,
+                        GpuAlertCelsius = clampedGpu,
+                        RamAlertPercent = clampedRam,
+                        LowBatteryAlertPercent = clampedBattery,
+                    };
+                if (result.Auto is { } loadedAuto)
+                {
+                    int clampedIdle = AutoMode.ClampIdleMinutes(loadedAuto.IdleMinutes);
+                    if (clampedIdle != loadedAuto.IdleMinutes)
+                        result = result with { Auto = loadedAuto with { IdleMinutes = clampedIdle } };
+                }
+                return result;
             }
 
             TryBackupCorruptFile();
@@ -209,7 +256,10 @@ internal sealed class SettingsStore(string path)
         History: settings.History,
         CheckUpdates: settings.CheckUpdates,
         UpdateBeta: settings.UpdateBeta,
-        BackgroundKeepScreenOn: settings.BackgroundKeepScreenOn);
+        BackgroundKeepScreenOn: settings.BackgroundKeepScreenOn,
+        GpuAlertCelsius: ClampGpuAlertCelsius(settings.GpuAlertCelsius),
+        RamAlertPercent: ClampRamAlertPercent(settings.RamAlertPercent),
+        LowBatteryAlertPercent: ClampLowBatteryAlertPercent(settings.LowBatteryAlertPercent));
 
     /// <summary>Cria o envelope versionado de backup portável com metadados de versão e data UTC.</summary>
     internal static PortableSettingsBackup CreatePortableBackup(Settings settings, string appVersion, DateTime? exportedAtUtc = null)
@@ -327,6 +377,19 @@ internal sealed class SettingsStore(string path)
             string? onExternalDisplay = string.IsNullOrWhiteSpace(rawAuto.OnExternalDisplay)
                 ? null
                 : PowerService.ModeByName(rawAuto.OnExternalDisplay, customProfiles)?.Name;
+            string? onSessionLock = string.IsNullOrWhiteSpace(rawAuto.OnSessionLock)
+                ? null
+                : PowerService.ModeByName(rawAuto.OnSessionLock, customProfiles)?.Name;
+            string? onIdle = string.IsNullOrWhiteSpace(rawAuto.OnIdle)
+                ? null
+                : PowerService.ModeByName(rawAuto.OnIdle, customProfiles)?.Name;
+            int idleMinutes = AutoMode.ClampIdleMinutes(rawAuto.IdleMinutes);
+            string? onSchedule = string.IsNullOrWhiteSpace(rawAuto.OnSchedule)
+                ? null
+                : PowerService.ModeByName(rawAuto.OnSchedule, customProfiles)?.Name;
+            string scheduleStart = AutoMode.NormalizeScheduleTime(rawAuto.ScheduleStart) ?? AutoMode.DefaultScheduleStart;
+            string scheduleEnd = AutoMode.NormalizeScheduleTime(rawAuto.ScheduleEnd) ?? AutoMode.DefaultScheduleEnd;
+            List<DayOfWeek>? scheduleDays = AutoMode.NormalizeScheduleDays(rawAuto.ScheduleDays);
 
             List<ProgramRule>? programs = rawAuto.Programs is null
                 ? null
@@ -344,13 +407,17 @@ internal sealed class SettingsStore(string path)
                     .Where(p => p.Mode is not null || p.KeepAwake)
                     .ToList();
 
-            auto = new AutoRules(rawAuto.Enabled, onBattery, onAc, programs, onFullscreen, onExternalDisplay);
+            auto = new AutoRules(rawAuto.Enabled, onBattery, onAc, programs, onFullscreen, onExternalDisplay,
+                onSessionLock, onIdle, idleMinutes, onSchedule, scheduleStart, scheduleEnd, scheduleDays);
         }
 
         double alertCelsius = double.IsFinite(raw.AlertCelsius)
             ? Math.Clamp(raw.AlertCelsius, MinAlertCelsius, MaxAlertCelsius)
-            : 90;
+            : DefaultAlertCelsius;
         int alertSeconds = Math.Clamp(raw.AlertSeconds, MinAlertSeconds, MaxAlertSeconds);
+        double? gpuAlertCelsius = ClampGpuAlertCelsius(raw.GpuAlertCelsius);
+        int? ramAlertPercent = ClampRamAlertPercent(raw.RamAlertPercent);
+        int? lowBatteryAlertPercent = ClampLowBatteryAlertPercent(raw.LowBatteryAlertPercent);
         int autoBrightnessBattery = DisplayService.ClampBrightness(raw.AutoBrightnessBattery);
         int autoBrightnessAc = DisplayService.ClampBrightness(raw.AutoBrightnessAc);
         int pillOpacityPercent = ClampPillOpacity(raw.PillOpacityPercent);
@@ -390,7 +457,10 @@ internal sealed class SettingsStore(string path)
             History: raw.History,
             CheckUpdates: raw.CheckUpdates,
             UpdateBeta: raw.UpdateBeta,
-            BackgroundKeepScreenOn: raw.BackgroundKeepScreenOn);
+            BackgroundKeepScreenOn: raw.BackgroundKeepScreenOn,
+            GpuAlertCelsius: gpuAlertCelsius,
+            RamAlertPercent: ramAlertPercent,
+            LowBatteryAlertPercent: lowBatteryAlertPercent);
     }
 
     /// <summary>Aplica as configurações portáveis higienizadas preservando todos os snapshots e campos locais da máquina.</summary>
@@ -433,6 +503,9 @@ internal sealed class SettingsStore(string path)
             CheckUpdates = clean.CheckUpdates,
             UpdateBeta = clean.UpdateBeta,
             BackgroundKeepScreenOn = clean.BackgroundKeepScreenOn,
+            GpuAlertCelsius = clean.GpuAlertCelsius,
+            RamAlertPercent = clean.RamAlertPercent,
+            LowBatteryAlertPercent = clean.LowBatteryAlertPercent,
         };
     }
 

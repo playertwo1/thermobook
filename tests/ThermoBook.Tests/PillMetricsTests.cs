@@ -342,4 +342,37 @@ public class PillMetricsTests
         Assert.Equal(["battery"], configured);
         Assert.True(items[PillMetric.Battery].Checked);
     }
+
+    [Fact]
+    public void PillForm_Push_ignora_repintura_de_metricas_ocultas_e_exibe_valor_atual_ao_habilitar()
+    {
+        static Snapshot Snap(double temp, double cpu, double gpu, double disk, double? gpuTemp = null, double? bat = null, bool plugged = false) =>
+            new(cpu, 2.4, 100, gpu, 0, 0, 0, disk, 100, 0, 0, 8e9, 16e9, [temp],
+                GpuTemp: gpuTemp,
+                Battery: bat is { } p ? new BatteryTelemetry(true, p, plugged, false, 3600) : null);
+
+        using var pill = new PillForm();
+        pill.SetMetrics([PillMetric.Temp, PillMetric.Cpu]);
+
+        pill.Push(Snap(temp: 55, cpu: 20, gpu: 10, disk: 5, gpuTemp: 50, bat: 80));
+        Assert.Equal(1, pill.PushInvalidationCount);
+
+        // Mudanças apenas em GPU, Disco e Bateria (ocultas) não repintam a pílula.
+        pill.Push(Snap(temp: 55, cpu: 20, gpu: 90, disk: 85, gpuTemp: 82, bat: 40));
+        Assert.Equal(1, pill.PushInvalidationCount);
+
+        // Mudança em métrica visível (CPU) dispara repintura.
+        pill.Push(Snap(temp: 55, cpu: 25, gpu: 90, disk: 85, gpuTemp: 82, bat: 40));
+        Assert.Equal(2, pill.PushInvalidationCount);
+
+        // Ao habilitar GPU com alerta configurado, mudança apenas de GpuTemp repinta para atualizar cor de aviso.
+        pill.SetThresholds(new MetricThresholds(CpuAlertCelsius: 85, GpuAlertCelsius: 80, RamAlertPercent: null, LowBatteryAlertPercent: 20));
+        pill.SetMetrics([PillMetric.Temp, PillMetric.Gpu, PillMetric.Battery]);
+        pill.Push(Snap(temp: 55, cpu: 25, gpu: 90, disk: 85, gpuTemp: 84, bat: 40, plugged: false));
+        Assert.Equal(3, pill.PushInvalidationCount);
+
+        // Mudança de BatteryPlugged com alerta de bateria configurado também repinta quando Bateria está visível.
+        pill.Push(Snap(temp: 55, cpu: 25, gpu: 90, disk: 85, gpuTemp: 84, bat: 40, plugged: true));
+        Assert.Equal(4, pill.PushInvalidationCount);
+    }
 }

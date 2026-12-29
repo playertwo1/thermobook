@@ -144,7 +144,9 @@ internal sealed partial class SensorService : IDisposable
         bool pillVisible,
         bool flyoutActive,
         bool pillShowsDisk = true,
-        bool pillShowsBattery = false)
+        bool pillShowsBattery = false,
+        bool gpuAlertEnabled = false,
+        bool batteryAlertEnabled = false)
     {
         var demand = SensorDemand.None;
         if (monitorVisible || pillVisible || flyoutActive)
@@ -156,6 +158,10 @@ internal sealed partial class SensorService : IDisposable
         if (flyoutActive)
             demand |= SensorDemand.NvidiaTemp | SensorDemand.Battery;
         if (pillVisible && pillShowsBattery)
+            demand |= SensorDemand.Battery;
+        if (gpuAlertEnabled)
+            demand |= SensorDemand.NvidiaTemp;
+        if (batteryAlertEnabled)
             demand |= SensorDemand.Battery;
         return demand;
     }

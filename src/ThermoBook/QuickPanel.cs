@@ -35,9 +35,7 @@ internal sealed class QuickPanel : FloatingForm
     private AutoModeState _autoState;
     private string? _autoReason;
     private bool _backgroundMenuOpen;
-    private string? _displayOffShortcut;
-    private string? _cycleModeShortcut;
-    private string? _quickPanelShortcut;
+    private HotkeyHintSet _shortcuts = HotkeyHintSet.Empty;
 
     private const int LogicalMinWidth = 280;
     private const int LogicalMaxWidth = 360;
@@ -47,6 +45,7 @@ internal sealed class QuickPanel : FloatingForm
     private const int ModeButtonLogicalMargin = 2;
     private const int ModeButtonLogicalPadding = 4;
     private const string ScreenTip = "Desliga o monitor sem suspender o PC. Mexer o mouse religa.";
+    private const string BackgroundStaticTip = "Tampa fechada e inatividade não suspendem o PC.";
 
     private int? _scaledDpi;
     private int EffectiveDpi => Math.Max(96, _scaledDpi ?? DeviceDpi);
@@ -241,12 +240,34 @@ internal sealed class QuickPanel : FloatingForm
     }
 
     /// <summary>Formata o tooltip de um botão de modo com nome completo, descrição e atalho global quando houver.</summary>
-    internal static string FormatModeToolTip(PowerMode mode, string? cycleModeShortcut)
+    internal static string FormatModeToolTip(PowerMode mode, string? cycleModeShortcut) =>
+        FormatModeToolTip(mode, new HotkeyHintSet(CycleMode: cycleModeShortcut));
+
+    /// <summary>Formata o tooltip de um botão de modo com nome completo, descrição e atalhos globais ativos.</summary>
+    internal static string FormatModeToolTip(PowerMode mode, HotkeyHintSet shortcuts)
     {
-        string baseTip = $"{mode.Name}\n{mode.Description}";
-        return string.IsNullOrWhiteSpace(cycleModeShortcut)
-            ? baseTip
-            : $"{baseTip}\nAlternar modo: {cycleModeShortcut}";
+        var normalized = (shortcuts ?? HotkeyHintSet.Empty).Normalized();
+        var lines = new List<string> { mode.Name, mode.Description };
+        if (normalized.ForMode(mode.Name) is { } direct)
+            lines.Add($"Atalho: {direct}");
+        if (normalized.CycleMode is { } cycle)
+            lines.Add($"Alternar modo: {cycle}");
+        if (normalized.CycleModeBackward is { } cycleBack)
+            lines.Add($"Modo anterior: {cycleBack}");
+        return string.Join("\n", lines);
+    }
+
+    internal static string FormatModeAccessibleDescription(PowerMode mode, HotkeyHintSet shortcuts)
+    {
+        var normalized = (shortcuts ?? HotkeyHintSet.Empty).Normalized();
+        var parts = new List<string> { mode.Description };
+        if (normalized.ForMode(mode.Name) is { } direct)
+            parts.Add($"Atalho: {direct}.");
+        if (normalized.CycleMode is { } cycle)
+            parts.Add($"Atalho para alternar modo: {cycle}.");
+        if (normalized.CycleModeBackward is { } cycleBack)
+            parts.Add($"Modo anterior: {cycleBack}.");
+        return string.Join(" ", parts);
     }
 
     /// <summary>Reconstrói a grade de modos e as linhas de navegação por teclado ao alterar perfis personalizados.</summary>
@@ -283,10 +304,8 @@ internal sealed class QuickPanel : FloatingForm
                 var m = modes[i];
                 var b = MakeButton(m.Name, modeMinSize, modeMargin, tabIndex++, maxSize: modeMaxSize, padding: modePadding, autoEllipsis: true);
                 b.Click += (_, _) => _applyMode(m);
-                b.AccessibleDescription = _cycleModeShortcut is not null
-                    ? $"{m.Description} Atalho para alternar modo: {_cycleModeShortcut}."
-                    : m.Description;
-                _tip.SetToolTip(b, FormatModeToolTip(m, _cycleModeShortcut));
+                b.AccessibleDescription = FormatModeAccessibleDescription(m, _shortcuts);
+                _tip.SetToolTip(b, FormatModeToolTip(m, _shortcuts));
                 Theme.Highlight(b, m == _currentMode);
                 _modeButtons[m] = b;
                 modeGrid[i] = b;
@@ -429,38 +448,53 @@ internal sealed class QuickPanel : FloatingForm
     }
 
     /// <summary>Atualiza as dicas de atalhos globais ativos no cabeçalho e nos tooltips do painel rápido.</summary>
-    public void SetShortcuts(string? displayOff, string? cycleMode, string? quickPanel)
-    {
-        _displayOffShortcut = string.IsNullOrWhiteSpace(displayOff) ? null : displayOff;
-        _cycleModeShortcut = string.IsNullOrWhiteSpace(cycleMode) ? null : cycleMode;
-        _quickPanelShortcut = string.IsNullOrWhiteSpace(quickPanel) ? null : quickPanel;
+    public void SetShortcuts(string? displayOff, string? cycleMode, string? quickPanel) =>
+        SetShortcuts(new HotkeyHintSet(DisplayOff: displayOff, CycleMode: cycleMode, QuickPanel: quickPanel));
 
-        _modeCaption.Text = FormatModeCaption(_currentMode, _auto, _cycleModeShortcut, _autoState, _autoReason);
-        _tip.SetToolTip(_modeCaption, _cycleModeShortcut is not null ? $"Alternar modo de energia: {_cycleModeShortcut}" : "");
+    /// <summary>Atualiza todas as dicas de atalhos globais ativos no painel rápido.</summary>
+    public void SetShortcuts(HotkeyHintSet shortcuts)
+    {
+        _shortcuts = (shortcuts ?? HotkeyHintSet.Empty).Normalized();
+
+        _modeCaption.Text = FormatModeCaption(_currentMode, _auto, _shortcuts.CycleMode, _autoState, _autoReason);
+        var captionParts = new List<string>();
+        if (_shortcuts.CycleMode is { } cycle) captionParts.Add($"Alternar modo de energia: {cycle}");
+        if (_shortcuts.CycleModeBackward is { } cycleBack) captionParts.Add($"Modo anterior: {cycleBack}");
+        _tip.SetToolTip(_modeCaption, string.Join("\n", captionParts));
 
         foreach (var (m, b) in _modeButtons)
         {
-            _tip.SetToolTip(b, FormatModeToolTip(m, _cycleModeShortcut));
-            b.AccessibleDescription = _cycleModeShortcut is not null
-                ? $"{m.Description} Atalho para alternar modo: {_cycleModeShortcut}."
-                : m.Description;
+            _tip.SetToolTip(b, FormatModeToolTip(m, _shortcuts));
+            b.AccessibleDescription = FormatModeAccessibleDescription(m, _shortcuts);
         }
 
-        string screenTip = _displayOffShortcut is not null
-            ? $"{ScreenTip}\nAtalho: {_displayOffShortcut}"
+        _backgroundUiSync.SetToggleShortcut(_shortcuts.ToggleBackground);
+        if (_backgroundMenu is null)
+        {
+            string bgTip = _shortcuts.ToggleBackground is not null
+                ? $"{BackgroundStaticTip}\nAtalho: {_shortcuts.ToggleBackground}."
+                : BackgroundStaticTip;
+            _tip.SetToolTip(_background, bgTip);
+            _background.AccessibleDescription = _shortcuts.ToggleBackground is not null
+                ? $"{BackgroundStaticTip} Atalho: {_shortcuts.ToggleBackground}."
+                : BackgroundStaticTip;
+        }
+
+        string screenTip = _shortcuts.DisplayOff is not null
+            ? $"{ScreenTip}\nAtalho: {_shortcuts.DisplayOff}"
             : ScreenTip;
         _tip.SetToolTip(_screen, screenTip);
-        _screen.AccessibleDescription = _displayOffShortcut is not null
-            ? $"{ScreenTip} Atalho: {_displayOffShortcut}."
+        _screen.AccessibleDescription = _shortcuts.DisplayOff is not null
+            ? $"{ScreenTip} Atalho: {_shortcuts.DisplayOff}."
             : ScreenTip;
 
-        string quickTip = _quickPanelShortcut is not null
-            ? $"Abrir/fechar painel rápido: {_quickPanelShortcut}"
+        string quickTip = _shortcuts.QuickPanel is not null
+            ? $"Abrir/fechar painel rápido: {_shortcuts.QuickPanel}"
             : "";
         _tip.SetToolTip(this, quickTip);
         _tip.SetToolTip(_full, quickTip);
-        AccessibleDescription = _quickPanelShortcut is not null
-            ? $"Atalho para abrir ou fechar o painel rápido: {_quickPanelShortcut}."
+        AccessibleDescription = _shortcuts.QuickPanel is not null
+            ? $"Atalho para abrir ou fechar o painel rápido: {_shortcuts.QuickPanel}."
             : "";
     }
 
@@ -509,7 +543,7 @@ internal sealed class QuickPanel : FloatingForm
         _auto = auto;
         _autoState = AutoMode.ResolveEffectiveState(autoState, auto);
         _autoReason = autoReason;
-        _modeCaption.Text = FormatModeCaption(current, auto, _cycleModeShortcut, _autoState, _autoReason);
+        _modeCaption.Text = FormatModeCaption(current, auto, _shortcuts.CycleMode, _autoState, _autoReason);
         bool showResume = _autoState == AutoModeState.Overridden;
         _resumeAuto.Visible = showResume;
         if (showResume)

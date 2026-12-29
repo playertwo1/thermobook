@@ -49,6 +49,7 @@ internal sealed class BackgroundUiSync
     private readonly bool _dynamicToolTipEnabled;
     private BackgroundUiState _state;
     private string? _lastToolTip;
+    private string? _toggleShortcut;
 
     public BackgroundUiSync(
         Button button,
@@ -186,6 +187,16 @@ internal sealed class BackgroundUiSync
             isAutoProcessLease: _state.IsAutoLease,
             autoProcessName: _state.AutoProcessName);
 
+    /// <summary>Atualiza a dica de atalho global do modo segundo plano exibida no tooltip dinâmico.</summary>
+    public void SetToggleShortcut(string? shortcut)
+    {
+        string? normalized = HotkeyHintSet.Normalize(shortcut);
+        if (string.Equals(_toggleShortcut, normalized, StringComparison.Ordinal)) return;
+        _toggleShortcut = normalized;
+        if (_dynamicToolTipEnabled)
+            UpdateToolTip();
+    }
+
     /// <summary>Atualiza o tooltip dinâmico e a descrição acessível com throttling para evitar piscadas.</summary>
     public void UpdateToolTip(DateTime? nowUtc = null)
     {
@@ -197,6 +208,8 @@ internal sealed class BackgroundUiSync
             keepScreenOn: _state.KeepScreenOn,
             isAutoProcessLease: _state.IsAutoLease,
             autoProcessName: _state.AutoProcessName);
+        if (_toggleShortcut is not null)
+            tip = $"{tip}\nAtalho: {_toggleShortcut}.";
         if (!ShouldUpdateToolTip(ref _lastToolTip, tip)) return;
         _toolTip.SetToolTip(_button, tip);
         _button.AccessibleDescription = tip.Replace('\n', ' ');

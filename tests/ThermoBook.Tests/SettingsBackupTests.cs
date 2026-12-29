@@ -55,7 +55,10 @@ public class SettingsBackupTests
         ModeEficienciaHotkey: "Ctrl+Alt+Shift+3",
         ModeEquilibradoHotkey: "Ctrl+Alt+Shift+4",
         ModeAltoHotkey: "Ctrl+Alt+Shift+5",
-        ModeMaximoHotkey: "Ctrl+Alt+Shift+6");
+        ModeMaximoHotkey: "Ctrl+Alt+Shift+6",
+        GpuAlertCelsius: 82,
+        RamAlertPercent: 88,
+        LowBatteryAlertPercent: 18);
 
     [Fact]
     public void ExportPortable_grava_todos_campos_portaveis_metadados_e_nenhum_snapshot_local()
@@ -87,7 +90,7 @@ public class SettingsBackupTests
                 "ShowPill", "PillLockPosition", "PillClickThrough", "PillOpacityPercent", "ShowModeOsd", "AlertCelsius", "AlertSeconds", "AutoCool",
                 "AutoRefreshRate", "AutoBrightness", "AutoBrightnessBattery", "AutoBrightnessAc",
                 "AutoClamshell", "History", "CheckUpdates", "UpdateBeta",
-                "BackgroundKeepScreenOn",
+                "BackgroundKeepScreenOn", "GpuAlertCelsius", "RamAlertPercent", "LowBatteryAlertPercent",
             ];
             foreach (string field in expectedPortableFields)
                 Assert.True(settingsEl.TryGetProperty(field, out _), $"Campo portável ausente: {field}");
@@ -164,6 +167,9 @@ public class SettingsBackupTests
             Assert.Equal(source.CheckUpdates, merged.CheckUpdates);
             Assert.Equal(source.UpdateBeta, merged.UpdateBeta);
             Assert.Equal(source.BackgroundKeepScreenOn, merged.BackgroundKeepScreenOn);
+            Assert.Equal(source.GpuAlertCelsius, merged.GpuAlertCelsius);
+            Assert.Equal(source.RamAlertPercent, merged.RamAlertPercent);
+            Assert.Equal(source.LowBatteryAlertPercent, merged.LowBatteryAlertPercent);
 
             // Todos os campos locais da máquina foram preservados intactos
             Assert.Same(localMachine.BackgroundPlans, merged.BackgroundPlans);
@@ -228,7 +234,10 @@ public class SettingsBackupTests
             AlertCelsius: 200,
             AlertSeconds: 1,
             AutoBrightnessBattery: -10,
-            AutoBrightnessAc: 150);
+            AutoBrightnessAc: 150,
+            GpuAlertCelsius: 150,
+            RamAlertPercent: 120,
+            LowBatteryAlertPercent: 2);
 
         var clean = SettingsStore.SanitizePortableSettings(raw);
 
@@ -242,6 +251,9 @@ public class SettingsBackupTests
         Assert.Equal(5, clean.AlertSeconds);
         Assert.Equal(0, clean.AutoBrightnessBattery);
         Assert.Equal(100, clean.AutoBrightnessAc);
+        Assert.Equal(SettingsStore.MaxGpuAlertCelsius, clean.GpuAlertCelsius);
+        Assert.Equal(SettingsStore.MaxRamAlertPercent, clean.RamAlertPercent);
+        Assert.Equal(SettingsStore.MinLowBatteryAlertPercent, clean.LowBatteryAlertPercent);
 
         Assert.NotNull(clean.Auto);
         Assert.Null(clean.Auto!.OnBattery);

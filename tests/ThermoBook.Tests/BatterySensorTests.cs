@@ -734,6 +734,38 @@ public sealed class BatterySensorTests
     }
 
     [Fact]
+    public void TrayApp_PrepareTrayText_adia_status_com_menu_fechado_e_sincroniza_ao_abrir()
+    {
+        static Snapshot Snap(double temp, double cpu) =>
+            new(cpu, 2.4, 100, 10, 10, 0, 0, 50, 100, 0, 0, 0, 100e9, [temp]);
+
+        string? shownStatus = null;
+        TrayApp.TrayTooltipThrottleState tipState = default;
+
+        // Com menu fechado (includeStatus: false), não atualiza shownStatus nem formata resumo do menu.
+        var closed1 = TrayApp.PrepareTrayText(Snap(60, 20), "Equilibrado", null, force: false, 10_000, ref shownStatus, ref tipState, includeStatus: false);
+        Assert.False(closed1.StatusChanged);
+        Assert.Null(shownStatus);
+        Assert.True(closed1.TipChanged);
+
+        // Dentro da janela de 5 s sem mudança urgente, nem tooltip nem status são formatados.
+        var closed2 = TrayApp.PrepareTrayText(Snap(60, 45), "Equilibrado", null, force: false, 11_000, ref shownStatus, ref tipState, includeStatus: false);
+        Assert.False(closed2.StatusChanged);
+        Assert.False(closed2.TipChanged);
+        Assert.Equal(closed1.Tip, closed2.Tip);
+        Assert.Null(shownStatus);
+
+        // Ao abrir o menu, SyncMenuStatus sincroniza imediatamente o texto mais recente.
+        Assert.True(TrayApp.SyncMenuStatus(Snap(60, 45), null, ref shownStatus, out string synced));
+        Assert.Contains("60 °C", synced);
+        Assert.Contains("CPU 45%", synced);
+        Assert.Equal(synced, shownStatus);
+
+        // Chamada repetida com mesmo snapshot não marca mudança.
+        Assert.False(TrayApp.SyncMenuStatus(Snap(60, 45), null, ref shownStatus, out _));
+    }
+
+    [Fact]
     public async Task InvalidateDeviceCache_retorna_sem_bloquear_durante_Read_e_forca_reenumeracao_na_proxima_leitura()
     {
         using var entered = new ManualResetEventSlim(false);
