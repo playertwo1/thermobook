@@ -171,6 +171,7 @@ internal sealed class TrayApp : ApplicationContext
     private int _exiting;
     private Snapshot? _lastPushedSnapshot;
     private Snapshot? _lastPillSnapshot;
+    private PillMetric[] _pillMetrics;
     private string? _lastSensorError;
     private volatile string _modeName = "";
     private DateTime _pruned;
@@ -182,6 +183,7 @@ internal sealed class TrayApp : ApplicationContext
     {
         _store = store;
         _settings = store.Load();
+        _pillMetrics = PillMetrics.Resolve(_settings.PillMetrics);
         _alert = new TempAlert(_settings.AlertCelsius, TimeSpan.FromSeconds(_settings.AlertSeconds));
         _gpuAlert = CreateGpuAlert(_settings);
         _ramAlert = CreateRamAlert(_settings);
@@ -380,7 +382,7 @@ internal sealed class TrayApp : ApplicationContext
         _quick.DpiChanged += (_, _) => { if (_quick.Visible) PositionQuickPanel(); };
         _quick.VisibleChanged += OnQuickVisibilityChanged;
         _pill.Clicked += ToggleQuickPanel;
-        _pill.SetMetrics(PillMetrics.Resolve(_settings.PillMetrics));
+        _pill.SetMetrics(_pillMetrics);
         _pill.LockPosition = _settings.PillLockPosition;
         _pill.ClickThrough = _settings.PillClickThrough;
         _pill.OpacityPercent = SettingsStore.ClampPillOpacity(_settings.PillOpacityPercent);
@@ -395,6 +397,8 @@ internal sealed class TrayApp : ApplicationContext
         {
             if (IsExiting || _panel.IsDisposed) return;
             _menuOpen = true;
+            if (SyncMenuStatus(_sensors.Latest, _sensors.LastError, ref _shownStatus, out string statusText))
+                _status.Text = statusText;
             if (!ExpireBackgroundIfDue())
                 CheckBackgroundPreExpiry();
             UpdateBackgroundMenu(BackgroundMode.IsOn(_settings), _settings.BackgroundUntilUtc);
@@ -500,7 +504,7 @@ internal sealed class TrayApp : ApplicationContext
 
     private SensorDemand ComputeSensorDemand(bool monitorVisible, bool pillVisible, bool flyoutActive)
     {
-        var metrics = PillMetrics.Resolve(_settings.PillMetrics);
+        var metrics = _pillMetrics;
         return SensorService.ComputeDemand(
             monitorVisible,
             pillVisible,
@@ -1316,7 +1320,7 @@ internal sealed class TrayApp : ApplicationContext
                     ApplyMetricThresholds(committed);
                     UpdateIcon(force: true);
                 }
-                _pill.SetMetrics(PillMetrics.Resolve(committed.PillMetrics));
+                _pill.SetMetrics(_pillMetrics);
                 _pill.LockPosition = committed.PillLockPosition;
                 _pill.ClickThrough = committed.PillClickThrough;
                 _pill.OpacityPercent = SettingsStore.ClampPillOpacity(committed.PillOpacityPercent);
@@ -1570,6 +1574,52 @@ internal sealed class TrayApp : ApplicationContext
         return HotkeyService.TryFormat(raw, out string normalized, out _) ? normalized : null;
     }
 
+    /// <summary>Monta o conjunto unificado de dicas de atalhos globais atualmente ativos.</summary>
+    internal static HotkeyHintSet BuildHotkeyHints(
+        Settings settings,
+        IReadOnlyDictionary<HotkeyAction, HotkeySlotState> states) => new HotkeyHintSet(
+            DisplayOff: ActiveShortcutText(settings, HotkeyAction.DisplayOff, states),
+            CycleMode: ActiveShortcutText(settings, HotkeyAction.CycleMode, states),
+            CycleModeBackward: ActiveShortcutText(settings, HotkeyAction.CycleModeBackward, states),
+            QuickPanel: ActiveShortcutText(settings, HotkeyAction.QuickPanel, states),
+            TogglePill: ActiveShortcutText(settings, HotkeyAction.TogglePill, states),
+            TogglePillClickThrough: ActiveShortcutText(settings, HotkeyAction.TogglePillClickThrough, states),
+            ToggleBackground: ActiveShortcutText(settings, HotkeyAction.ToggleBackground, states),
+            ModeEconomia: ActiveShortcutText(settings, HotkeyAction.ModeEconomia, states),
+            ModeFrio: ActiveShortcutText(settings, HotkeyAction.ModeFrio, states),
+            ModeEficiencia: ActiveShortcutText(settings, HotkeyAction.ModeEficiencia, states),
+            ModeEquilibrado: ActiveShortcutText(settings, HotkeyAction.ModeEquilibrado, states),
+            ModeAlto: ActiveShortcutText(settings, HotkeyAction.ModeAlto, states),
+            ModeMaximo: ActiveShortcutText(settings, HotkeyAction.ModeMaximo, states)).Normalized();
+
+    /// <summary>Atualiza as dicas de atalhos globais ativos nos itens do menu da bandeja a partir de <see cref="HotkeyHintSet"/>.</summary>
+    internal static void ApplyTrayShortcutHints(
+        HotkeyHintSet shortcuts,
+        ToolStripMenuItem displayOffItem,
+        ToolStripMenuItem quickPanelItem,
+        IReadOnlyDictionary<PowerMode, ToolStripMenuItem> profileItems,
+        ToolStripMenuItem? pillItem = null,
+        ToolStripMenuItem? pillClickThroughItem = null,
+        ToolStripMenuItem? backgroundItem = null)
+    {
+        var s = (shortcuts ?? HotkeyHintSet.Empty).Normalized();
+        ApplyTrayShortcutHints(
+            displayOffItem,
+            quickPanelItem,
+            profileItems,
+            s.DisplayOff,
+            s.CycleMode,
+            s.QuickPanel,
+            cycleModeBackwardShortcut: s.CycleModeBackward,
+            pillItem: pillItem,
+            togglePillShortcut: s.TogglePill,
+            pillClickThroughItem: pillClickThroughItem,
+            togglePillClickThroughShortcut: s.TogglePillClickThrough,
+            backgroundItem: backgroundItem,
+            toggleBackgroundShortcut: s.ToggleBackground,
+            directModeShortcuts: s.ToDirectModeDictionary());
+    }
+
     /// <summary>Atualiza as dicas de atalhos globais ativos nos itens do menu da bandeja.</summary>
     internal static void ApplyTrayShortcutHints(
         ToolStripMenuItem displayOffItem,
@@ -1657,38 +1707,17 @@ internal sealed class TrayApp : ApplicationContext
         if (_updateItem is not null) ShowUpdate(); // ligar/desligar a procura esconde ou mostra o aviso na hora
         _autoCoolItem.Text = $"Trocar para Frio acima de {_settings.AlertCelsius:0} °C";
         _autoCoolItem.ToolTipText = $"Quando passar de {_settings.AlertCelsius:0} °C por {_settings.AlertSeconds} s, desliga o turbo sozinho.";
-        string? displayShortcut = ActiveShortcutText(_settings, HotkeyAction.DisplayOff, _hotkeyStates);
-        string? cycleShortcut = ActiveShortcutText(_settings, HotkeyAction.CycleMode, _hotkeyStates);
-        string? quickPanelShortcut = ActiveShortcutText(_settings, HotkeyAction.QuickPanel, _hotkeyStates);
-        string? cycleBackwardShortcut = ActiveShortcutText(_settings, HotkeyAction.CycleModeBackward, _hotkeyStates);
-        string? togglePillShortcut = ActiveShortcutText(_settings, HotkeyAction.TogglePill, _hotkeyStates);
-        string? togglePillClickThroughShortcut = ActiveShortcutText(_settings, HotkeyAction.TogglePillClickThrough, _hotkeyStates);
-        string? toggleBackgroundShortcut = ActiveShortcutText(_settings, HotkeyAction.ToggleBackground, _hotkeyStates);
-        var directModeShortcuts = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase)
-        {
-            ["Economia"] = ActiveShortcutText(_settings, HotkeyAction.ModeEconomia, _hotkeyStates),
-            ["Frio"] = ActiveShortcutText(_settings, HotkeyAction.ModeFrio, _hotkeyStates),
-            ["Eficiência"] = ActiveShortcutText(_settings, HotkeyAction.ModeEficiencia, _hotkeyStates),
-            ["Equilibrado"] = ActiveShortcutText(_settings, HotkeyAction.ModeEquilibrado, _hotkeyStates),
-            ["Alto"] = ActiveShortcutText(_settings, HotkeyAction.ModeAlto, _hotkeyStates),
-            ["Máximo"] = ActiveShortcutText(_settings, HotkeyAction.ModeMaximo, _hotkeyStates),
-        };
+        var shortcuts = BuildHotkeyHints(_settings, _hotkeyStates);
         ApplyTrayShortcutHints(
+            shortcuts,
             _displayOffItem,
             _quickPanelItem,
             _profileItems,
-            displayShortcut,
-            cycleShortcut,
-            quickPanelShortcut,
-            cycleModeBackwardShortcut: cycleBackwardShortcut,
             pillItem: _pillItem,
-            togglePillShortcut: togglePillShortcut,
             pillClickThroughItem: _pillClickThroughItem,
-            togglePillClickThroughShortcut: togglePillClickThroughShortcut,
-            backgroundItem: _background,
-            toggleBackgroundShortcut: toggleBackgroundShortcut,
-            directModeShortcuts: directModeShortcuts);
-        _quick.SetShortcuts(displayShortcut, cycleShortcut, quickPanelShortcut);
+            backgroundItem: _background);
+        _quick.SetShortcuts(shortcuts);
+        _panel.SetShortcuts(shortcuts);
 
         _panel.SetHistoryEnabled(_settings.History);
         _settingsPage.Show(_settings, startup, _hotkeyStates);
@@ -1716,11 +1745,19 @@ internal sealed class TrayApp : ApplicationContext
         }
     }
 
+    private void CommitSettings(Settings committed)
+    {
+        var previousMetrics = _settings.PillMetrics;
+        _settings = committed;
+        if (!ReferenceEquals(committed.PillMetrics, previousMetrics))
+            _pillMetrics = PillMetrics.Resolve(committed.PillMetrics);
+    }
+
     private void PersistSettings(Settings settings) =>
-        PersistSettingsCore(settings, _store.Save, committed => _settings = committed);
+        PersistSettingsCore(settings, _store.Save, CommitSettings);
 
     private bool TrySaveSettings(Settings settings) =>
-        TryPersistSettings(settings, _store.Save, committed => _settings = committed,
+        TryPersistSettings(settings, _store.Save, CommitSettings,
             message => ShowError($"Não consegui salvar as configurações: {message}"));
 
     /// <summary>Executa a leitura do plano de energia e encaminha sucesso ou erro aos callbacks.</summary>
@@ -2104,9 +2141,14 @@ internal sealed class TrayApp : ApplicationContext
                 if (!_panel.InvokeRequired) ShowUpdate();
                 else PostToUi(ShowUpdate);
             },
-            confirm: () => MessageBox.Show(
-                $"Instalar o ThermoBook {info.Version} agora?\n\nO app baixa o instalador, confere o SHA-256 e fecha para atualizar; depois volta sozinho. Suas configurações ficam.",
-                "ThermoBook", MessageBoxButtons.OKCancel, MessageBoxIcon.Question) == DialogResult.OK,
+            confirm: () => ConfirmDialog.Show(
+                owner: _panel.Visible && !_panel.IsDisposed ? _panel : null,
+                message: $"Instalar o ThermoBook {info.Version} agora?\n\nO app baixa o instalador, confere o SHA-256 e fecha para atualizar; depois volta sozinho. Suas configurações ficam.",
+                title: "Atualizar ThermoBook",
+                confirmText: "Instalar",
+                cancelText: "Cancelar",
+                tone: ConfirmTone.Question,
+                defaultToCancel: false),
             getShutdownToken: () => _shutdown.Token,
             onDownloadStart: () =>
             {
@@ -3285,9 +3327,19 @@ internal sealed class TrayApp : ApplicationContext
         }
 
         var (statusChanged, summary, tipChanged, tip) = PrepareTrayText(
-            s, _profileLabel, error, force, Environment.TickCount64, ref _shownStatus, ref _trayTipState, clamshell);
+            s, _profileLabel, error, force, Environment.TickCount64, ref _shownStatus, ref _trayTipState, clamshell, includeStatus: _menuOpen);
         if (statusChanged) _status.Text = summary;
         if (tipChanged) _tray.Text = tip;
+    }
+
+    /// <summary>Atualiza o resumo do item de status do menu da bandeja (ex.: ao abrir o menu após diferimento).</summary>
+    internal static bool SyncMenuStatus(Snapshot? s, string? sensorError, ref string? shownStatus, out string statusText)
+    {
+        statusText = FormatTrayMenuStatus(s, sensorError);
+        if (string.Equals(shownStatus, statusText, StringComparison.Ordinal))
+            return false;
+        shownStatus = statusText;
+        return true;
     }
 
     /// <summary>Formata o status e o tooltip da bandeja (limitado a 127 caracteres) cobrindo sensores ausentes/erros WMI e indica o que mudou em relação ao que já está exibido.</summary>
@@ -3309,19 +3361,17 @@ internal sealed class TrayApp : ApplicationContext
     /// <summary>
     /// Formata o status e o tooltip da bandeja aplicando intervalo mínimo de <see cref="TrayTooltipMinIntervalMs"/>
     /// para atualizações não forçadas de <c>NotifyIcon.Text</c>, salvo mudança de erro, temperatura, bateria ou tampa fechada.
+    /// Quando <paramref name="includeStatus"/> é false (menu fechado), adia a formatação do resumo do menu.
     /// </summary>
     internal static (bool StatusChanged, string Summary, bool TipChanged, string Tip) PrepareTrayText(
         Snapshot? s, string profileLabel, string? sensorError,
         bool force, long nowMs,
-        ref string? shownStatus, ref TrayTooltipThrottleState tipState, bool clamshell = false)
+        ref string? shownStatus, ref TrayTooltipThrottleState tipState, bool clamshell = false, bool includeStatus = true)
     {
-        var (summary, tip) = FormatTrayStatus(s, profileLabel, sensorError, clamshell);
-
-        bool statusChanged = !string.Equals(shownStatus, summary, StringComparison.Ordinal);
-        if (statusChanged) shownStatus = summary;
-
-        if (string.Equals(tipState.ShownTip, tip, StringComparison.Ordinal))
-            return (statusChanged, summary, TipChanged: false, tip);
+        bool statusChanged = false;
+        string summary = shownStatus ?? "";
+        if (includeStatus)
+            statusChanged = SyncMenuStatus(s, sensorError, ref shownStatus, out summary);
 
         string? normalizedError = string.IsNullOrWhiteSpace(sensorError) ? null : sensorError.Trim();
         double? temp = s?.TempMax is { } t ? Math.Round(t) : null;
@@ -3338,6 +3388,10 @@ internal sealed class TrayApp : ApplicationContext
             || nowMs - tipState.LastUpdateMs >= TrayTooltipMinIntervalMs;
 
         if (!urgent)
+            return (statusChanged, summary, TipChanged: false, tipState.ShownTip ?? "");
+
+        string tip = FormatTrayTooltip(s, profileLabel, sensorError, clamshell);
+        if (string.Equals(tipState.ShownTip, tip, StringComparison.Ordinal))
             return (statusChanged, summary, TipChanged: false, tip);
 
         tipState.ShownTip = tip;
@@ -3350,41 +3404,48 @@ internal sealed class TrayApp : ApplicationContext
         return (statusChanged, summary, TipChanged: true, tip);
     }
 
-    /// <summary>Monta o resumo do menu e o tooltip da bandeja (máx. 127 caracteres), cobrindo sensores ausentes e erros WMI.</summary>
-    internal static (string StatusText, string TooltipText) FormatTrayStatus(Snapshot? s, string profileLabel, string? sensorError, bool clamshell = false)
+    /// <summary>Formata apenas a linha de resumo exibida no topo do menu de contexto da bandeja.</summary>
+    internal static string FormatTrayMenuStatus(Snapshot? s, string? sensorError)
     {
         bool hasError = !string.IsNullOrWhiteSpace(sensorError);
-        string status, tip;
+        if (s is null)
+            return hasError ? "Erro ao ler sensores (WMI)" : "Lendo sensores...";
+
+        string tempText = s.TempMax is { } t ? $"{Math.Round(t):0} °C" : "--";
+        string ramText = s.RamPercent is { } r ? $"{r:0}%" : "--";
+        string summary = $"{tempText} · CPU {s.CpuUse:0}% · GPU {s.Gpu:0}% · RAM {ramText}";
+        return hasError ? $"{summary} · Erro WMI" : summary;
+    }
+
+    /// <summary>Formata apenas o tooltip da bandeja (máx. 127 caracteres).</summary>
+    internal static string FormatTrayTooltip(Snapshot? s, string profileLabel, string? sensorError, bool clamshell = false)
+    {
+        bool hasError = !string.IsNullOrWhiteSpace(sensorError);
         string clamshellSuffix = clamshell ? " · Tampa fechada" : "";
+        string tip;
 
         if (s is null)
         {
-            if (hasError)
-            {
-                status = "Erro ao ler sensores (WMI)";
-                tip = $"ThermoBook - Erro nos sensores\n{sensorError!.Trim()}\nPerfil: {profileLabel}{clamshellSuffix}";
-            }
-            else
-            {
-                status = "Lendo sensores...";
-                tip = clamshell ? "ThermoBook\nTampa fechada ativa" : "ThermoBook";
-            }
+            tip = hasError
+                ? $"ThermoBook - Erro nos sensores\n{sensorError!.Trim()}\nPerfil: {profileLabel}{clamshellSuffix}"
+                : (clamshell ? "ThermoBook\nTampa fechada ativa" : "ThermoBook");
         }
         else
         {
             string tempText = s.TempMax is { } t ? $"{Math.Round(t):0} °C" : "--";
             string ramText = s.RamPercent is { } r ? $"{r:0}%" : "--";
-            string summary = $"{tempText} · CPU {s.CpuUse:0}% · GPU {s.Gpu:0}% · RAM {ramText}";
-            status = hasError ? $"{summary} · Erro WMI" : summary;
             string batLine = s.Battery is { HasBattery: true } bat ? $"\n{BatteryFormatter.FormatTraySegment(bat)}" : "";
             tip = hasError
                 ? $"ThermoBook - {tempText}\nCPU {s.CpuUse:0}% · GPU {s.Gpu:0}% · RAM {ramText}{batLine}\nAviso: erro nos sensores\nPerfil: {profileLabel}{clamshellSuffix}"
                 : $"ThermoBook - {tempText}\nCPU {s.CpuUse:0}% · GPU {s.Gpu:0}% · RAM {ramText}{batLine}\nPerfil: {profileLabel}{clamshellSuffix}";
         }
 
-        if (tip.Length > 127) tip = tip[..127]; // limite do Windows para o tooltip
-        return (status, tip);
+        return tip.Length > 127 ? tip[..127] : tip;
     }
+
+    /// <summary>Monta o resumo do menu e o tooltip da bandeja (máx. 127 caracteres), cobrindo sensores ausentes e erros WMI.</summary>
+    internal static (string StatusText, string TooltipText) FormatTrayStatus(Snapshot? s, string profileLabel, string? sensorError, bool clamshell = false) =>
+        (FormatTrayMenuStatus(s, sensorError), FormatTrayTooltip(s, profileLabel, sensorError, clamshell));
 
     private void ShowError(string message)
     {

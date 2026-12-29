@@ -93,8 +93,14 @@ internal sealed class ToolsPage : ScrollablePage
         _listApps = listApps ?? Tweaks.InstalledBloat;
         _removeApp = removeApp ?? Tweaks.RemoveApp;
         _defenderStatus = defenderStatus ?? Tweaks.DefenderStatus;
-        _confirm = confirm ?? (text => MessageBox.Show(this, text, "ThermoBook", MessageBoxButtons.OKCancel,
-            MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) == DialogResult.OK);
+        _confirm = confirm ?? (text => ConfirmDialog.Show(
+            FindForm() ?? (IWin32Window)this,
+            text,
+            title: "ThermoBook",
+            confirmText: "Continuar",
+            cancelText: "Cancelar",
+            tone: ConfirmTone.Warning,
+            defaultToCancel: true));
 
         SuspendLayout();
 

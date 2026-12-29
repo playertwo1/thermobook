@@ -545,6 +545,39 @@ public class TweaksTests
     }
 
     [Fact]
+    public void RollbackFailedFresh_restaura_backup_em_memoria_quando_save_lanca_IOException()
+    {
+        var t0 = Tweaks.All[0];
+        var t1 = Tweaks.All[1];
+        var backup = new Dictionary<string, int?>
+        {
+            [t0.Key] = 10,
+            [t1.Key] = null,
+            ["existente"] = 99,
+        };
+        var failedFresh = new Dictionary<string, int?>
+        {
+            [t0.Key] = 10,
+            [t1.Key] = null,
+        };
+
+        // swallowExpectedErrors: true absorve IOException mas devolve entradas ao backup em memória
+        Tweaks.RollbackFailedFresh(backup, failedFresh, () => throw new IOException("disco cheio"), swallowExpectedErrors: true);
+        Assert.Equal(3, backup.Count);
+        Assert.Equal(10, backup[t0.Key]);
+        Assert.Null(backup[t1.Key]);
+        Assert.Equal(99, backup["existente"]);
+
+        // swallowExpectedErrors: false também restaura entradas e repropaga a exceção
+        Assert.Throws<IOException>(() =>
+            Tweaks.RollbackFailedFresh(backup, failedFresh, () => throw new IOException("disco cheio"), swallowExpectedErrors: false));
+        Assert.Equal(3, backup.Count);
+        Assert.Equal(10, backup[t0.Key]);
+        Assert.Null(backup[t1.Key]);
+        Assert.Equal(99, backup["existente"]);
+    }
+
+    [Fact]
     public void Undo_em_lote_salva_uma_unica_vez_e_restaura_backup_em_caso_de_falha()
     {
         var tweaks = Tweaks.All.Where(t => !t.Machine).Take(3).ToArray();

@@ -761,14 +761,15 @@ public class ThemeTests
         Assert.Equal("Seção 1", first.Text);
         Assert.Equal("Seção 2", second.Text);
         Assert.True(first.AutoSize);
-        Assert.Equal("Segoe UI Semibold", first.Font.FontFamily.Name);
+        using var expectedFont = Theme.UiSemiboldFont(11f);
+        Assert.Equal(expectedFont.FontFamily.Name, first.Font.FontFamily.Name);
         Assert.Equal(11f, first.Font.Size);
         Assert.Equal(Theme.Fg, first.ForeColor);
         Assert.Equal(new Padding(0, 10, 0, 4), first.Margin);
 
         first.Dispose();
 
-        Assert.Equal("Segoe UI Semibold", second.Font.FontFamily.Name);
+        Assert.Equal(expectedFont.FontFamily.Name, second.Font.FontFamily.Name);
         Assert.Equal(11f, second.Font.Size);
         Assert.True(second.Font.Height > 0);
 

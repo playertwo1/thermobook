@@ -285,12 +285,52 @@ internal sealed class PillForm : FloatingForm
         if (!IsDisposed) Invalidate();
     }
 
-    /// <summary>Chamado a cada segundo; só redesenha se algum valor arredondado mudou.</summary>
+    internal int PushInvalidationCount { get; private set; }
+
+    /// <summary>Indica se a mudança entre dois estados altera algum indicador atualmente visível na pílula.</summary>
+    internal static bool HasVisibleChange(PillState? previous, PillState next, ReadOnlySpan<PillMetric> metrics, MetricThresholds thresholds)
+    {
+        if (previous is not { } prev) return true;
+        if (prev == next) return false;
+
+        foreach (var metric in metrics)
+        {
+            switch (metric)
+            {
+                case PillMetric.Temp:
+                    if (prev.Temp != next.Temp) return true;
+                    break;
+                case PillMetric.Cpu:
+                    if (prev.Cpu != next.Cpu) return true;
+                    break;
+                case PillMetric.Gpu:
+                    if (prev.Gpu != next.Gpu) return true;
+                    if (thresholds.GpuAlertCelsius is not null && prev.GpuTemp != next.GpuTemp) return true;
+                    break;
+                case PillMetric.Ram:
+                    if (prev.Ram != next.Ram) return true;
+                    break;
+                case PillMetric.Disk:
+                    if (prev.Disk != next.Disk) return true;
+                    break;
+                case PillMetric.Battery:
+                    if (prev.Battery != next.Battery) return true;
+                    if (thresholds.LowBatteryAlertPercent is not null && prev.BatteryPlugged != next.BatteryPlugged) return true;
+                    break;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>Chamado a cada segundo; só redesenha se algum indicador visível mudou.</summary>
     public void Push(Snapshot s)
     {
         var next = PillState.From(s);
-        if (_state == next) return;
+        var prev = _state;
         _state = next;
+        if (!HasVisibleChange(prev, next, _metrics, _thresholds)) return;
+        PushInvalidationCount++;
         Invalidate();
     }
 

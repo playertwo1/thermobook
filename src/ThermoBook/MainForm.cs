@@ -191,6 +191,7 @@ internal sealed class MainForm : Form
     internal Label ClamshellBadge => _clamshellBadge;
     internal Button BackgroundButton => _backgroundButton;
     internal Button DisplayOffButton => _displayOffButton;
+    internal IReadOnlyDictionary<PowerMode, Button> ProfileButtons => _profileButtons;
     internal ContextMenuStrip BackgroundMenu => _backgroundMenu;
     internal FlowLayoutPanel ModesStatusFlow => _modesStatusFlow;
     internal FlowLayoutPanel ModesActionsFlow => _modesActionsFlow;
@@ -412,8 +413,14 @@ internal sealed class MainForm : Form
         _saveCustomProfile = saveCustomProfile;
         _deleteCustomProfile = deleteCustomProfile;
         _getCustomProfileAutoImpact = getCustomProfileAutoImpact;
-        _confirm = confirm ?? (text => MessageBox.Show(this, text, "ThermoBook", MessageBoxButtons.OKCancel,
-            MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) == DialogResult.OK);
+        _confirm = confirm ?? (text => ConfirmDialog.Show(
+            this,
+            text,
+            title: "ThermoBook",
+            confirmText: "Excluir",
+            cancelText: "Cancelar",
+            tone: ConfirmTone.Warning,
+            defaultToCancel: true));
         if (readHistoryResult is not null)
         {
             _readHistory = readHistoryResult;
@@ -436,7 +443,7 @@ internal sealed class MainForm : Form
         Text = "ThermoBook";
         _icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
         Icon = _icon;
-        _baseFont = new Font("Segoe UI", 9.5f);
+        _baseFont = Theme.UiFont(9.5f);
         Font = _baseFont;
         BackColor = Bg;
         ForeColor = Fg;
@@ -586,12 +593,11 @@ internal sealed class MainForm : Form
             _backgroundMenu.Show(_backgroundButton, new Point(0, _backgroundButton.Height));
         };
 
-        const string displayOffTip = "Desliga o monitor sem suspender o PC. Mexer o mouse religa.";
         _displayOffButton = Theme.Button("Desligar a tela");
         _displayOffButton.Height = 34;
         _displayOffButton.AccessibleName = "Desligar a tela";
-        _displayOffButton.AccessibleDescription = displayOffTip;
-        _tip.SetToolTip(_displayOffButton, displayOffTip);
+        _displayOffButton.AccessibleDescription = DisplayOffTip;
+        _tip.SetToolTip(_displayOffButton, DisplayOffTip);
         _displayOffButton.Click += (_, _) => turnOffDisplay?.Invoke();
 
         _modesActionsFlow = new FlowLayoutPanel
@@ -1614,6 +1620,30 @@ internal sealed class MainForm : Form
         SyncCustomProfileButtons();
     }
 
+    private const string DisplayOffTip = "Desliga o monitor sem suspender o PC. Mexer o mouse religa.";
+
+    /// <summary>Atualiza as dicas de atalhos globais ativos nos botões de modo, segundo plano e desligar tela.</summary>
+    public void SetShortcuts(HotkeyHintSet shortcuts)
+    {
+        var normalized = (shortcuts ?? HotkeyHintSet.Empty).Normalized();
+
+        foreach (var (mode, button) in _profileButtons)
+        {
+            _tip.SetToolTip(button, QuickPanel.FormatModeToolTip(mode, normalized));
+            button.AccessibleDescription = QuickPanel.FormatModeAccessibleDescription(mode, normalized);
+        }
+
+        _backgroundSync.SetToggleShortcut(normalized.ToggleBackground);
+
+        string displayOffTip = normalized.DisplayOff is not null
+            ? $"{DisplayOffTip}\nAtalho: {normalized.DisplayOff}"
+            : DisplayOffTip;
+        _tip.SetToolTip(_displayOffButton, displayOffTip);
+        _displayOffButton.AccessibleDescription = normalized.DisplayOff is not null
+            ? $"{DisplayOffTip} Atalho: {normalized.DisplayOff}."
+            : DisplayOffTip;
+    }
+
     private void ApplyAutoModeBadge(AutoModeState state, string? reason, PowerMode? wantedMode)
     {
         if (state == AutoModeState.Disabled)
@@ -2488,9 +2518,9 @@ internal sealed class MainForm : Form
             AccessibleRole = AccessibleRole.Grouping;
             AccessibleName = title;
             AccessibleDescription = "Aguardando leitura";
-            _valueFont = new Font("Segoe UI Semibold", 22);
-            _titleFont = new Font("Segoe UI Semibold", 10);
-            _dayFont = new Font("Segoe UI", 8f);
+            _valueFont = Theme.UiSemiboldFont(22);
+            _titleFont = Theme.UiSemiboldFont(10);
+            _dayFont = Theme.UiFont(8f);
             _detail = new Label { Dock = DockStyle.Top, AutoSize = true, Padding = new Padding(0, 0, 0, 2), ForeColor = Dim, Text = "...", AutoEllipsis = true };
             _value = new Label { Dock = DockStyle.Top, AutoSize = true, Padding = new Padding(0, 2, 0, 2), Font = _valueFont, ForeColor = color, Text = "--" };
             _titleLabel = new Label
