@@ -176,15 +176,33 @@ internal sealed class ConfirmDialog : Form
         return (hasOwner ? dialog.ShowDialog(owner) : dialog.ShowDialog()) == DialogResult.OK;
     }
 
+    protected override void OnLoad(EventArgs e)
+    {
+        base.OnLoad(e);
+        CenterInTargetWorkingArea();
+    }
+
+    protected override void OnVisibleChanged(EventArgs e)
+    {
+        base.OnVisibleChanged(e);
+        if (Visible)
+            CenterInTargetWorkingArea();
+    }
+
     protected override void OnShown(EventArgs e)
     {
         base.OnShown(e);
-        if (_targetWorkingArea is { } area)
-            Location = CustomBackgroundDialog.ComputeCenteredLocation(Size, area);
+        CenterInTargetWorkingArea();
         if (!_hasOwner)
             Activate();
         ActiveControl = _initialFocusButton;
         _initialFocusButton.Focus();
+    }
+
+    private void CenterInTargetWorkingArea()
+    {
+        if (StartPosition == FormStartPosition.Manual && _targetWorkingArea is { } area)
+            Location = CustomBackgroundDialog.ComputeCenteredLocation(Size, area);
     }
 
     protected override void OnDpiChanged(DpiChangedEventArgs e)
@@ -208,8 +226,7 @@ internal sealed class ConfirmDialog : Form
 
         _messageLabel.MaximumSize = new Size(Theme.Scale(MessageLogicalMaxWidth, _currentDpi), 0);
         PerformLayout();
-        if (_targetWorkingArea is { } area)
-            Location = CustomBackgroundDialog.ComputeCenteredLocation(Size, area);
+        CenterInTargetWorkingArea();
     }
 
     protected override void Dispose(bool disposing)
