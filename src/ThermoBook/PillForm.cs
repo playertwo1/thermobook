@@ -6,11 +6,21 @@ using ThermoBook.Services;
 namespace ThermoBook;
 
 /// <summary>Valores já arredondados da pílula (null = indisponível, mostra "–"): a janela só se redesenha quando algum muda.</summary>
-internal readonly record struct PillState(int? Temp, int? Cpu, int? Gpu, int? Ram, int? Disk, int? Battery = null)
+internal readonly record struct PillState(
+    int? Temp,
+    int? Cpu,
+    int? Gpu,
+    int? Ram,
+    int? Disk,
+    int? Battery = null,
+    int? GpuTemp = null,
+    bool BatteryPlugged = false)
 {
     public static PillState From(Snapshot s) => new(
         Round(s.TempMax), Round(s.CpuUse), Round(s.Gpu), Round(s.RamPercent), Round(s.DiskActive),
-        s.Battery is { HasBattery: true } b ? Round(b.Percent) : null);
+        s.Battery is { HasBattery: true } b ? Round(b.Percent) : null,
+        Round(s.GpuTemp),
+        s.Battery is { HasBattery: true, Plugged: true });
 
     private static int? Round(double? v) => v is { } d && double.IsFinite(d) ? (int)Math.Round(d) : null;
 }
@@ -27,6 +37,7 @@ internal sealed class PillForm : FloatingForm
         CpuColor = Theme.Cpu, GpuColor = Theme.Gpu, RamColor = Theme.Ram, DiskColor = Theme.Disk, BatteryColor = Theme.TempOk;
 
     private PillState? _state;
+    private MetricThresholds _thresholds = MetricThresholds.Default;
     private string? _monitor;
     private Dictionary<string, PillPosition>? _positions;
     private Point _dragOffset;
@@ -266,6 +277,14 @@ internal sealed class PillForm : FloatingForm
     internal AutoModeState AutoState { get; private set; }
     internal string? AutoReason { get; private set; }
 
+    /// <summary>Atualiza os limites de aviso por métrica e força o redesenho imediato da pílula.</summary>
+    public void SetThresholds(MetricThresholds thresholds)
+    {
+        if (_thresholds == thresholds) return;
+        _thresholds = thresholds;
+        if (!IsDisposed) Invalidate();
+    }
+
     /// <summary>Chamado a cada segundo; só redesenha se algum valor arredondado mudou.</summary>
     public void Push(Snapshot s)
     {
@@ -315,11 +334,12 @@ internal sealed class PillForm : FloatingForm
                 continue;
             }
             int? value = ValueFor(metric, st);
-            Color color = ColorFor(metric, st);
+            Color color = ColorFor(metric, st, _thresholds);
             string text = value is { } v
                 ? (metric == PillMetric.Temp ? $"{v}°" : v.ToString(System.Globalization.CultureInfo.InvariantCulture))
                 : "–";
-            var brush = BrushFor(value is null ? Muted : metric == PillMetric.Temp ? color : Fg);
+            bool isWarningColor = color == Theme.TempWarm || color == Theme.TempHot;
+            var brush = BrushFor(value is null ? Muted : (metric == PillMetric.Temp || isWarningColor) ? color : Fg);
             g.DrawString(text, Font, brush, item.Value, _fmt);
             if (item.Meter is { } m) DrawMeter(g, m, value, color);
         }
@@ -336,16 +356,26 @@ internal sealed class PillForm : FloatingForm
         _ => null,
     };
 
-    private static Color ColorFor(PillMetric metric, PillState st) => metric switch
+    internal static Color ColorFor(PillMetric metric, PillState st, MetricThresholds? thresholds = null)
     {
-        PillMetric.Temp => st.Temp is { } t ? TrayIconRenderer.TempColor(t) : Muted,
-        PillMetric.Cpu => CpuColor,
-        PillMetric.Gpu => GpuColor,
-        PillMetric.Ram => RamColor,
-        PillMetric.Disk => DiskColor,
-        PillMetric.Battery => BatteryColor,
-        _ => Muted,
-    };
+        var th = thresholds ?? MetricThresholds.Default;
+        return metric switch
+        {
+            PillMetric.Temp => st.Temp is { } t ? TrayIconRenderer.TempColor(t, th.CpuAlertCelsius) : Muted,
+            PillMetric.Cpu => CpuColor,
+            PillMetric.Gpu => st.GpuTemp is { } gt
+                ? TrayIconRenderer.GpuWarningColor(gt, th.GpuAlertCelsius) ?? GpuColor
+                : GpuColor,
+            PillMetric.Ram => st.Ram is { } r
+                ? TrayIconRenderer.RamWarningColor(r, th.RamAlertPercent) ?? RamColor
+                : RamColor,
+            PillMetric.Disk => DiskColor,
+            PillMetric.Battery => st.Battery is { } b
+                ? TrayIconRenderer.BatteryWarningColor(b, st.BatteryPlugged, th.LowBatteryAlertPercent) ?? BatteryColor
+                : BatteryColor,
+            _ => Muted,
+        };
+    }
 
     private void DrawMeter(Graphics g, Rectangle m, int? percent, Color color)
     {

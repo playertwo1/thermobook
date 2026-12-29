@@ -51,6 +51,9 @@ internal sealed class SettingsPage : ScrollablePage
         AutoBrightnessBattery = 1 << 2,
         AutoBrightnessAc = 1 << 3,
         PillOpacity = 1 << 4,
+        GpuAlertCelsius = 1 << 5,
+        RamAlertPercent = 1 << 6,
+        LowBatteryAlertPercent = 1 << 7,
     }
 
     internal static readonly int[] PillOpacityPresets = TrayApp.PillOpacityPresets;
@@ -62,7 +65,7 @@ internal sealed class SettingsPage : ScrollablePage
     internal const int ProgramNameMaxWidth = 150;
     internal const int ModeBoxMaxWidth = 130;
 
-    internal readonly CheckBox Pill, PillLockPosition, PillClickThrough, ModeOsd, Startup, AutoCool, AutoOn, AutoRefreshRate, AutoBrightness, AutoClamshell, History, CheckUpdates, UpdateBeta;
+    internal readonly CheckBox Pill, PillLockPosition, PillClickThrough, ModeOsd, Startup, AutoCool, GpuAlertEnabled, RamAlertEnabled, LowBatteryAlertEnabled, AutoOn, AutoRefreshRate, AutoBrightness, AutoClamshell, History, CheckUpdates, UpdateBeta;
     internal readonly Dictionary<PillMetric, CheckBox> PillMetricChecks = [];
     internal readonly Dictionary<int, Button> PillOpacityPresetButtons = [];
     internal readonly CheckBox ProgramKeepAwake, ProgramKeepScreenOn;
@@ -73,7 +76,7 @@ internal sealed class SettingsPage : ScrollablePage
     internal readonly ListBox Programs;
     internal readonly Label ProgramsEmptyState, ProgramStatus;
     internal readonly Button ProgramAdd, ProgramCancel, ProgramEdit, ProgramRemove, ProgramMoveUp, ProgramMoveDown;
-    internal readonly NumericUpDown PillOpacity, AlertCelsius, AlertSeconds, AutoBrightnessBattery, AutoBrightnessAc;
+    internal readonly NumericUpDown PillOpacity, AlertCelsius, AlertSeconds, GpuAlertCelsius, RamAlertPercent, LowBatteryAlertPercent, AutoBrightnessBattery, AutoBrightnessAc;
     internal readonly HotkeyCaptureBox Hotkey, CycleModeHotkey, QuickPanelHotkey;
     internal readonly Button HotkeyApply, HotkeyClear, HotkeyReset;
     internal readonly Button CycleModeHotkeyApply, CycleModeHotkeyClear, CycleModeHotkeyReset;
@@ -311,18 +314,79 @@ internal sealed class SettingsPage : ScrollablePage
         AddNote("Clique no campo e pressione a combinação desejada (Ctrl, Alt, Shift ou Win + letra, número ou F1–F24). Use Limpar para desligar ou Padrão para restaurar.");
         AddSeparator();
 
-        _list.Controls.Add(Theme.Header("Alerta de temperatura", _fonts));
-        AlertCelsius = Theme.Number(60, 105);
-        AlertCelsius.AccessibleName = "Temperatura limite do alerta em graus Celsius";
-        AlertSeconds = Theme.Number(5, 600);
+        _list.Controls.Add(Theme.Header("Alertas e limites", _fonts));
+        AlertCelsius = Theme.Number((int)SettingsStore.MinAlertCelsius, (int)SettingsStore.MaxAlertCelsius);
+        AlertCelsius.AccessibleName = "Temperatura limite do alerta de CPU em graus Celsius";
+        AlertSeconds = Theme.Number(SettingsStore.MinAlertSeconds, SettingsStore.MaxAlertSeconds);
         AlertSeconds.AccessibleName = "Duração do alerta em segundos";
         AlertCelsius.ValueChanged += (_, _) => ScheduleNumericChange(PendingNumericEdit.AlertCelsius);
         AlertSeconds.ValueChanged += (_, _) => ScheduleNumericChange(PendingNumericEdit.AlertSeconds);
         AlertCelsius.Leave += (_, _) => FlushPendingNumericChanges();
         AlertSeconds.Leave += (_, _) => FlushPendingNumericChanges();
-        AddWrapRow(Theme.Caption("Avisar acima de"), AlertCelsius, Theme.Caption("°C por"), AlertSeconds, Theme.Caption("segundos seguidos"));
-        AutoCool = AddCheck("No aviso, trocar sozinho para o modo Frio");
+        AddWrapRow(Theme.Caption("Avisar CPU acima de"), AlertCelsius, Theme.Caption("°C por"), AlertSeconds, Theme.Caption("segundos seguidos"));
+        AutoCool = AddCheck("No aviso de CPU, trocar sozinho para o modo Frio");
         AutoCool.CheckedChanged += (_, _) => Change(s => s with { AutoCool = AutoCool.Checked });
+
+        GpuAlertEnabled = Theme.Check("Avisar GPU NVIDIA acima de");
+        GpuAlertEnabled.Margin = new Padding(12, 4, 4, 2);
+        GpuAlertCelsius = Theme.Number((int)SettingsStore.MinGpuAlertCelsius, (int)SettingsStore.MaxGpuAlertCelsius);
+        GpuAlertCelsius.Value = (decimal)SettingsStore.DefaultGpuAlertCelsius;
+        GpuAlertCelsius.Enabled = false;
+        GpuAlertCelsius.AccessibleName = "Temperatura limite do alerta de GPU em graus Celsius";
+        GpuAlertCelsius.ValueChanged += (_, _) =>
+        {
+            if (GpuAlertEnabled.Checked) ScheduleNumericChange(PendingNumericEdit.GpuAlertCelsius);
+        };
+        GpuAlertCelsius.Leave += (_, _) => FlushPendingNumericChanges();
+        GpuAlertEnabled.CheckedChanged += (_, _) =>
+        {
+            GpuAlertCelsius.Enabled = GpuAlertEnabled.Checked;
+            if (_syncing) return;
+            _pendingNumericEdits &= ~PendingNumericEdit.GpuAlertCelsius;
+            Change(s => s with { GpuAlertCelsius = GpuAlertEnabled.Checked ? (double)GpuAlertCelsius.Value : null });
+        };
+        AddWrapRow(GpuAlertEnabled, GpuAlertCelsius, Theme.Caption("°C"));
+
+        RamAlertEnabled = Theme.Check("Avisar RAM acima de");
+        RamAlertEnabled.Margin = new Padding(12, 4, 4, 2);
+        RamAlertPercent = Theme.Number(SettingsStore.MinRamAlertPercent, SettingsStore.MaxRamAlertPercent);
+        RamAlertPercent.Value = SettingsStore.DefaultRamAlertPercent;
+        RamAlertPercent.Enabled = false;
+        RamAlertPercent.AccessibleName = "Limite de alerta de uso de RAM em porcentagem";
+        RamAlertPercent.ValueChanged += (_, _) =>
+        {
+            if (RamAlertEnabled.Checked) ScheduleNumericChange(PendingNumericEdit.RamAlertPercent);
+        };
+        RamAlertPercent.Leave += (_, _) => FlushPendingNumericChanges();
+        RamAlertEnabled.CheckedChanged += (_, _) =>
+        {
+            RamAlertPercent.Enabled = RamAlertEnabled.Checked;
+            if (_syncing) return;
+            _pendingNumericEdits &= ~PendingNumericEdit.RamAlertPercent;
+            Change(s => s with { RamAlertPercent = RamAlertEnabled.Checked ? (int)RamAlertPercent.Value : null });
+        };
+        AddWrapRow(RamAlertEnabled, RamAlertPercent, Theme.Caption("%"));
+
+        LowBatteryAlertEnabled = Theme.Check("Avisar bateria abaixo de");
+        LowBatteryAlertEnabled.Margin = new Padding(12, 4, 4, 2);
+        LowBatteryAlertPercent = Theme.Number(SettingsStore.MinLowBatteryAlertPercent, SettingsStore.MaxLowBatteryAlertPercent);
+        LowBatteryAlertPercent.Value = SettingsStore.DefaultLowBatteryAlertPercent;
+        LowBatteryAlertPercent.Enabled = false;
+        LowBatteryAlertPercent.AccessibleName = "Limite de alerta de bateria baixa em porcentagem";
+        LowBatteryAlertPercent.ValueChanged += (_, _) =>
+        {
+            if (LowBatteryAlertEnabled.Checked) ScheduleNumericChange(PendingNumericEdit.LowBatteryAlertPercent);
+        };
+        LowBatteryAlertPercent.Leave += (_, _) => FlushPendingNumericChanges();
+        LowBatteryAlertEnabled.CheckedChanged += (_, _) =>
+        {
+            LowBatteryAlertPercent.Enabled = LowBatteryAlertEnabled.Checked;
+            if (_syncing) return;
+            _pendingNumericEdits &= ~PendingNumericEdit.LowBatteryAlertPercent;
+            Change(s => s with { LowBatteryAlertPercent = LowBatteryAlertEnabled.Checked ? (int)LowBatteryAlertPercent.Value : null });
+        };
+        AddWrapRow(LowBatteryAlertEnabled, LowBatteryAlertPercent, Theme.Caption("% (fora da tomada)"));
+        AddNote("Os limites configurados também destacam os valores na bandeja, pílula, detalhes e cartões do Monitor.");
         AddSeparator();
 
         _list.Controls.Add(Theme.Header("Modo automático", _fonts));
@@ -672,6 +736,18 @@ internal sealed class SettingsPage : ScrollablePage
                 AlertCelsius.Value = Math.Clamp((decimal)s.AlertCelsius, AlertCelsius.Minimum, AlertCelsius.Maximum);
             if ((_pendingNumericEdits & PendingNumericEdit.AlertSeconds) == 0)
                 AlertSeconds.Value = Math.Clamp(s.AlertSeconds, AlertSeconds.Minimum, AlertSeconds.Maximum);
+            GpuAlertEnabled.Checked = s.GpuAlertCelsius is not null;
+            GpuAlertCelsius.Enabled = GpuAlertEnabled.Checked;
+            if ((_pendingNumericEdits & PendingNumericEdit.GpuAlertCelsius) == 0)
+                GpuAlertCelsius.Value = Math.Clamp((decimal)(s.GpuAlertCelsius ?? SettingsStore.DefaultGpuAlertCelsius), GpuAlertCelsius.Minimum, GpuAlertCelsius.Maximum);
+            RamAlertEnabled.Checked = s.RamAlertPercent is not null;
+            RamAlertPercent.Enabled = RamAlertEnabled.Checked;
+            if ((_pendingNumericEdits & PendingNumericEdit.RamAlertPercent) == 0)
+                RamAlertPercent.Value = Math.Clamp(s.RamAlertPercent ?? SettingsStore.DefaultRamAlertPercent, RamAlertPercent.Minimum, RamAlertPercent.Maximum);
+            LowBatteryAlertEnabled.Checked = s.LowBatteryAlertPercent is not null;
+            LowBatteryAlertPercent.Enabled = LowBatteryAlertEnabled.Checked;
+            if ((_pendingNumericEdits & PendingNumericEdit.LowBatteryAlertPercent) == 0)
+                LowBatteryAlertPercent.Value = Math.Clamp(s.LowBatteryAlertPercent ?? SettingsStore.DefaultLowBatteryAlertPercent, LowBatteryAlertPercent.Minimum, LowBatteryAlertPercent.Maximum);
             foreach (var binding in _hotkeyBindings)
             {
                 if (!binding.Input.Focused)
@@ -937,7 +1013,10 @@ internal sealed class SettingsPage : ScrollablePage
         int? alertSeconds = null,
         int? autoBrightnessBattery = null,
         int? autoBrightnessAc = null,
-        int? pillOpacityPercent = null) =>
+        int? pillOpacityPercent = null,
+        double? gpuAlertCelsius = null,
+        int? ramAlertPercent = null,
+        int? lowBatteryAlertPercent = null) =>
         settings with
         {
             AlertCelsius = alertCelsius ?? settings.AlertCelsius,
@@ -945,6 +1024,9 @@ internal sealed class SettingsPage : ScrollablePage
             AutoBrightnessBattery = autoBrightnessBattery ?? settings.AutoBrightnessBattery,
             AutoBrightnessAc = autoBrightnessAc ?? settings.AutoBrightnessAc,
             PillOpacityPercent = pillOpacityPercent is { } op ? SettingsStore.ClampPillOpacity(op) : settings.PillOpacityPercent,
+            GpuAlertCelsius = gpuAlertCelsius is { } gpu ? SettingsStore.ClampGpuAlertCelsius(gpu) : settings.GpuAlertCelsius,
+            RamAlertPercent = ramAlertPercent is { } ram ? SettingsStore.ClampRamAlertPercent(ram) : settings.RamAlertPercent,
+            LowBatteryAlertPercent = lowBatteryAlertPercent is { } bat ? SettingsStore.ClampLowBatteryAlertPercent(bat) : settings.LowBatteryAlertPercent,
         };
 
     /// <summary>Confirma imediatamente todas as edições numéricas pendentes em uma única chamada ao callback de configurações.</summary>
@@ -961,8 +1043,11 @@ internal sealed class SettingsPage : ScrollablePage
         int? brightnessBattery = (dirty & PendingNumericEdit.AutoBrightnessBattery) != 0 ? (int)AutoBrightnessBattery.Value : null;
         int? brightnessAc = (dirty & PendingNumericEdit.AutoBrightnessAc) != 0 ? (int)AutoBrightnessAc.Value : null;
         int? pillOpacity = (dirty & PendingNumericEdit.PillOpacity) != 0 ? (int)PillOpacity.Value : null;
+        double? gpuAlertCelsius = (dirty & PendingNumericEdit.GpuAlertCelsius) != 0 && GpuAlertEnabled.Checked ? (double)GpuAlertCelsius.Value : null;
+        int? ramAlertPercent = (dirty & PendingNumericEdit.RamAlertPercent) != 0 && RamAlertEnabled.Checked ? (int)RamAlertPercent.Value : null;
+        int? lowBatteryAlertPercent = (dirty & PendingNumericEdit.LowBatteryAlertPercent) != 0 && LowBatteryAlertEnabled.Checked ? (int)LowBatteryAlertPercent.Value : null;
 
-        _change(s => ApplyNumericEdits(s, alertCelsius, alertSeconds, brightnessBattery, brightnessAc, pillOpacity));
+        _change(s => ApplyNumericEdits(s, alertCelsius, alertSeconds, brightnessBattery, brightnessAc, pillOpacity, gpuAlertCelsius, ramAlertPercent, lowBatteryAlertPercent));
     }
 
     /// <summary>Descarta edições numéricas pendentes e interrompe o timer de debounce (ex.: antes de importar configurações).</summary>

@@ -101,6 +101,9 @@ internal sealed class TrayApp : ApplicationContext
     private readonly SensorService _sensors = new();
     private readonly StartupService _startup = new();
     private TempAlert _alert;
+    private TempAlert? _gpuAlert;
+    private TempAlert? _ramAlert;
+    private TempAlert? _batteryAlert;
     private readonly MainForm _panel;
     private readonly SettingsPage _settingsPage;
     private readonly ToolStripMenuItem _pillItem, _pillLockItem, _pillClickThroughItem, _pillOpacityMenu, _pillMetricsMenu, _startupItem, _autoCoolItem, _autoModeItem, _autoRefreshRateItem, _autoBrightnessItem, _autoClamshellItem, _displayOffItem, _quickPanelItem;
@@ -135,6 +138,7 @@ internal sealed class TrayApp : ApplicationContext
     private Icon _icon;
     private double? _shownTemp;
     private bool _shownLidProtection;
+    private double _shownAlertCelsius = SettingsStore.DefaultAlertCelsius;
     private string? _shownStatus;
     private TrayTooltipThrottleState _trayTipState;
     private string _profileLabel = "?";
@@ -179,6 +183,9 @@ internal sealed class TrayApp : ApplicationContext
         _store = store;
         _settings = store.Load();
         _alert = new TempAlert(_settings.AlertCelsius, TimeSpan.FromSeconds(_settings.AlertSeconds));
+        _gpuAlert = CreateGpuAlert(_settings);
+        _ramAlert = CreateRamAlert(_settings);
+        _batteryAlert = CreateBatteryAlert(_settings);
 
         Action? openFan = Directory.Exists(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Packages", SamsungSettingsPackage))
             ? () => Process.Start("explorer.exe", $@"shell:AppsFolder\{SamsungSettingsPackage}!App")
@@ -377,6 +384,7 @@ internal sealed class TrayApp : ApplicationContext
         _pill.LockPosition = _settings.PillLockPosition;
         _pill.ClickThrough = _settings.PillClickThrough;
         _pill.OpacityPercent = SettingsStore.ClampPillOpacity(_settings.PillOpacityPercent);
+        ApplyMetricThresholds(_settings);
         _pill.Restore(_settings.PillMonitor, _settings.PillPositions);
         _pill.PlacementChanged += (key, pos) =>
             TrySaveSettings(_settings with { PillMonitor = key, PillPositions = new(_settings.PillPositions ?? []) { [key] = pos } });
@@ -401,7 +409,8 @@ internal sealed class TrayApp : ApplicationContext
             SyncSensorPolling();
         };
 
-        _icon = TrayIconRenderer.Render(null, IconSize, BackgroundMode.IsOn(_settings));
+        _icon = TrayIconRenderer.Render(null, IconSize, BackgroundMode.IsOn(_settings), _settings.AlertCelsius);
+        _shownAlertCelsius = _settings.AlertCelsius;
         _tray = new NotifyIcon { Icon = _icon, Text = "ThermoBook", ContextMenuStrip = _menu, Visible = true };
         _tray.MouseUp += (_, e) =>
         {
@@ -497,7 +506,9 @@ internal sealed class TrayApp : ApplicationContext
             pillVisible,
             flyoutActive,
             pillShowsDisk: PillMetrics.Contains(metrics, PillMetric.Disk),
-            pillShowsBattery: PillMetrics.Contains(metrics, PillMetric.Battery));
+            pillShowsBattery: PillMetrics.Contains(metrics, PillMetric.Battery),
+            gpuAlertEnabled: _settings.GpuAlertCelsius is not null,
+            batteryAlertEnabled: _settings.LowBatteryAlertPercent is not null);
     }
 
     private SensorDemand CurrentSensorDemand =>
@@ -1256,8 +1267,15 @@ internal sealed class TrayApp : ApplicationContext
             TrySaveSettings,
             commitRuntime: (committed, nextUpdate, nextUpdateState, invalidateUpdate) =>
             {
-                if (committed.AlertCelsius != previous.AlertCelsius || committed.AlertSeconds != previous.AlertSeconds)
+                bool durationChanged = committed.AlertSeconds != previous.AlertSeconds;
+                if (committed.AlertCelsius != previous.AlertCelsius || durationChanged)
                     _alert = new TempAlert(committed.AlertCelsius, TimeSpan.FromSeconds(committed.AlertSeconds));
+                if (committed.GpuAlertCelsius != previous.GpuAlertCelsius || durationChanged)
+                    _gpuAlert = CreateGpuAlert(committed);
+                if (committed.RamAlertPercent != previous.RamAlertPercent || durationChanged)
+                    _ramAlert = CreateRamAlert(committed);
+                if (committed.LowBatteryAlertPercent != previous.LowBatteryAlertPercent || durationChanged)
+                    _batteryAlert = CreateBatteryAlert(committed);
                 if (!CustomProfilesEqual(previous.CustomProfiles, committed.CustomProfiles) || !Equals(previous.Auto, committed.Auto))
                     _auto.Reset();
                 if (invalidateUpdate)
@@ -1269,6 +1287,15 @@ internal sealed class TrayApp : ApplicationContext
             {
                 if (!committed.ShowModeOsd)
                     _modeToast.HideToast();
+                bool thresholdsChanged = committed.AlertCelsius != previous.AlertCelsius
+                    || committed.GpuAlertCelsius != previous.GpuAlertCelsius
+                    || committed.RamAlertPercent != previous.RamAlertPercent
+                    || committed.LowBatteryAlertPercent != previous.LowBatteryAlertPercent;
+                if (thresholdsChanged)
+                {
+                    ApplyMetricThresholds(committed);
+                    UpdateIcon(force: true);
+                }
                 _pill.SetMetrics(PillMetrics.Resolve(committed.PillMetrics));
                 _pill.LockPosition = committed.PillLockPosition;
                 _pill.ClickThrough = committed.PillClickThrough;
@@ -2151,7 +2178,12 @@ internal sealed class TrayApp : ApplicationContext
         if (IsExiting) return;
         RecordHistory(s);
         var settings = _settings;
-        if (ActivityMode == SystemActivityMode.Idle && (settings.AutoCool || settings.Auto is { Enabled: true }))
+        if (ActivityMode == SystemActivityMode.Idle
+            && (settings.AutoCool
+                || settings.Auto is { Enabled: true }
+                || settings.GpuAlertCelsius is not null
+                || settings.RamAlertPercent is not null
+                || settings.LowBatteryAlertPercent is not null))
             PostToUi(() => RunIdleBackgroundChecks(s));
     }
 
@@ -2169,11 +2201,11 @@ internal sealed class TrayApp : ApplicationContext
         catch (Exception ex) { Debug.WriteLine(ex); } // exceção na gravação não derruba o loop de sensores
     }
 
-    /// <summary>Executa apenas proteção térmica e modo automático quando o timer da interface está pausado em modo ocioso.</summary>
+    /// <summary>Executa apenas proteção térmica, alertas de métricas e modo automático quando o timer da interface está pausado em modo ocioso.</summary>
     private void RunIdleBackgroundChecks(Snapshot s)
     {
         if (IsExiting || _panel.IsDisposed || ActivityMode != SystemActivityMode.Idle) return;
-        if (s.TempMax is { } temp && _alert.Check(temp, DateTime.Now)) OnOverheat(temp);
+        CheckMetricAlerts(s, DateTime.Now);
         RunAutoMode();
     }
 
@@ -3035,7 +3067,7 @@ internal sealed class TrayApp : ApplicationContext
         if (dispatch.PushPanel) _panel.Push(s);
         if (dispatch.PushPill) _pill.Push(s);
         if (dispatch.UpdateFlyout) _flyout.Update(s, error);
-        if (s.TempMax is { } temp && _alert.Check(temp, DateTime.Now)) OnOverheat(temp);
+        CheckMetricAlerts(s, DateTime.Now);
     }
 
     internal readonly record struct TickDispatch(
@@ -3150,6 +3182,42 @@ internal sealed class TrayApp : ApplicationContext
 
     private void OnBalloonTipClosed() => ClearBalloon(ref _activeBalloon);
 
+    private static TempAlert? CreateGpuAlert(Settings s) =>
+        s.GpuAlertCelsius is { } limit && double.IsFinite(limit)
+            ? new TempAlert(limit, TimeSpan.FromSeconds(s.AlertSeconds))
+            : null;
+
+    private static TempAlert? CreateRamAlert(Settings s) =>
+        s.RamAlertPercent is { } limit
+            ? new TempAlert(limit, TimeSpan.FromSeconds(s.AlertSeconds))
+            : null;
+
+    private static TempAlert? CreateBatteryAlert(Settings s) =>
+        s.LowBatteryAlertPercent is { } limit
+            ? new TempAlert(limit, TimeSpan.FromSeconds(s.AlertSeconds), hysteresis: 5, direction: ThresholdDirection.Below)
+            : null;
+
+    private void ApplyMetricThresholds(Settings settings)
+    {
+        var thresholds = MetricThresholds.From(settings);
+        _pill.SetThresholds(thresholds);
+        _flyout.SetThresholds(thresholds);
+        _panel.SetThresholds(thresholds);
+    }
+
+    private void CheckMetricAlerts(Snapshot s, DateTime now)
+    {
+        if (s.TempMax is { } temp && double.IsFinite(temp) && _alert.Check(temp, now))
+            OnOverheat(temp);
+        if (_gpuAlert is not null && s.GpuTemp is { } gpuTemp && double.IsFinite(gpuTemp) && _gpuAlert.Check(gpuTemp, now))
+            OnGpuOverheat(gpuTemp);
+        if (_ramAlert is not null && s.RamPercent is { } ramPct && double.IsFinite(ramPct) && _ramAlert.Check(ramPct, now))
+            OnHighRam(ramPct);
+        if (_batteryAlert is not null && s.Battery is { HasBattery: true } bat && double.IsFinite(bat.Percent)
+            && _batteryAlert.Check(bat.Percent, now, suppressed: bat.Plugged))
+            OnLowBattery(bat.Percent);
+    }
+
     private void OnOverheat(double celsius)
     {
         bool turboOn = _turbo is > 0; // Frio e Silencioso já estão com o turbo desligado
@@ -3158,22 +3226,36 @@ internal sealed class TrayApp : ApplicationContext
         ShowBalloon(kind, 10_000, "ThermoBook: temperatura alta", text, ToolTipIcon.Warning);
     }
 
+    private void OnGpuOverheat(double celsius) =>
+        ShowBalloon(TrayBalloonKind.None, 10_000, "ThermoBook: GPU quente",
+            $"GPU NVIDIA em {celsius:0} °C há mais de {_settings.AlertSeconds} s.", ToolTipIcon.Warning);
+
+    private void OnHighRam(double percent) =>
+        ShowBalloon(TrayBalloonKind.None, 10_000, "ThermoBook: memória RAM alta",
+            $"Uso de RAM em {percent:0}% há mais de {_settings.AlertSeconds} s.", ToolTipIcon.Warning);
+
+    private void OnLowBattery(double percent) =>
+        ShowBalloon(TrayBalloonKind.None, 10_000, "ThermoBook: bateria baixa",
+            $"Bateria em {percent:0}% (fora da tomada) há mais de {_settings.AlertSeconds} s.", ToolTipIcon.Warning);
+
     private void UpdateIcon(bool force, Snapshot? snapshot = null)
     {
         var s = snapshot ?? _sensors.Latest;
         var error = _sensors.LastError;
         bool clamshell = ClamshellMode.IsActive(_settings);
         bool lidProtection = BackgroundMode.IsOn(_settings) || clamshell;
+        double alertCelsius = _settings.AlertCelsius;
 
         double? temp = s?.TempMax is { } t ? Math.Round(t) : null;
-        if (force || temp != _shownTemp || lidProtection != _shownLidProtection)
+        if (force || temp != _shownTemp || lidProtection != _shownLidProtection || alertCelsius != _shownAlertCelsius)
         {
             var old = _icon;
-            _icon = TrayIconRenderer.Render(temp, IconSize, lidProtection);
+            _icon = TrayIconRenderer.Render(temp, IconSize, lidProtection, alertCelsius);
             _tray.Icon = _icon;
             old.Dispose();
             _shownTemp = temp;
             _shownLidProtection = lidProtection;
+            _shownAlertCelsius = alertCelsius;
         }
 
         var (statusChanged, summary, tipChanged, tip) = PrepareTrayText(
