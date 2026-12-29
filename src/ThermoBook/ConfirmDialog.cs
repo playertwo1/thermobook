@@ -22,6 +22,7 @@ internal sealed class ConfirmDialog : Form
     private readonly Label _messageLabel;
     private readonly Button _confirmButton;
     private readonly Button _cancelButton;
+    private readonly Button _initialFocusButton;
     private readonly bool _defaultToCancel;
     private readonly bool _hasOwner;
     private int _currentDpi;
@@ -31,6 +32,7 @@ internal sealed class ConfirmDialog : Form
     internal Label MessageLabel => _messageLabel;
     internal Button ConfirmButton => _confirmButton;
     internal Button CancelDialogButton => _cancelButton;
+    internal Button DefaultFocusButton => _initialFocusButton;
     internal Font BaseFont => _baseFont;
     internal Font BadgeFont => _badgeFont;
     internal bool DefaultToCancel => _defaultToCancel;
@@ -117,7 +119,7 @@ internal sealed class ConfirmDialog : Form
             _confirmButton.TabIndex = 1;
             AcceptButton = _cancelButton;
             CancelButton = _cancelButton;
-            ActiveControl = _cancelButton;
+            _initialFocusButton = _cancelButton;
         }
         else
         {
@@ -126,7 +128,7 @@ internal sealed class ConfirmDialog : Form
             _cancelButton.TabIndex = 1;
             AcceptButton = _confirmButton;
             CancelButton = _cancelButton;
-            ActiveControl = _confirmButton;
+            _initialFocusButton = _confirmButton;
         }
 
         var buttons = new FlowLayoutPanel
@@ -181,7 +183,8 @@ internal sealed class ConfirmDialog : Form
             Location = CustomBackgroundDialog.ComputeCenteredLocation(Size, area);
         if (!_hasOwner)
             Activate();
-        (_defaultToCancel ? _cancelButton : _confirmButton).Focus();
+        ActiveControl = _initialFocusButton;
+        _initialFocusButton.Focus();
     }
 
     protected override void OnDpiChanged(DpiChangedEventArgs e)

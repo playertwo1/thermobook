@@ -18,11 +18,27 @@ public class AccessibilityAndNavigationTests
     public void SettingsPage_todos_os_campos_tem_AccessibleName_em_portugues()
     {
         using var page = new SettingsPage(_ => null, _ => { });
-        Control[] inputs = [page.Hotkey, page.AlertCelsius, page.AlertSeconds, page.OnBattery, page.OnAc, page.Programs, page.ProgramName, page.ProgramMode];
+        Control[] inputs =
+        [
+            page.Hotkey,
+            page.AlertCelsius,
+            page.AlertSeconds,
+            page.GpuAlertCelsius,
+            page.RamAlertPercent,
+            page.LowBatteryAlertPercent,
+            page.OnBattery,
+            page.OnAc,
+            page.Programs,
+            page.ProgramName,
+            page.ProgramMode,
+        ];
         Assert.All(inputs, c => Assert.False(string.IsNullOrWhiteSpace(c.AccessibleName)));
         Assert.Equal("Atalho para desligar a tela", page.Hotkey.AccessibleName);
-        Assert.Equal("Temperatura limite do alerta em graus Celsius", page.AlertCelsius.AccessibleName);
+        Assert.Equal("Temperatura limite do alerta de CPU em graus Celsius", page.AlertCelsius.AccessibleName);
         Assert.Equal("Duração do alerta em segundos", page.AlertSeconds.AccessibleName);
+        Assert.Equal("Temperatura limite do alerta de GPU em graus Celsius", page.GpuAlertCelsius.AccessibleName);
+        Assert.Equal("Limite de alerta de uso de RAM em porcentagem", page.RamAlertPercent.AccessibleName);
+        Assert.Equal("Limite de alerta de bateria baixa em porcentagem", page.LowBatteryAlertPercent.AccessibleName);
         Assert.Equal("Modo na bateria", page.OnBattery.AccessibleName);
         Assert.Equal("Modo na tomada", page.OnAc.AccessibleName);
         Assert.Equal("Regras por programa", page.Programs.AccessibleName);

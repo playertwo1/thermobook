@@ -31,11 +31,14 @@ public class ConfirmDialogTests
         // Ação destrutiva: foco, Enter e Esc ficam em Cancelar
         Assert.Same(dialog.CancelDialogButton, dialog.AcceptButton);
         Assert.Same(dialog.CancelDialogButton, dialog.CancelButton);
-        Assert.Same(dialog.CancelDialogButton, dialog.ActiveControl);
+        Assert.Same(dialog.CancelDialogButton, dialog.DefaultFocusButton);
         Assert.Equal(0, dialog.CancelDialogButton.TabIndex);
         Assert.Equal(1, dialog.ConfirmButton.TabIndex);
         Assert.Equal(DialogResult.Cancel, dialog.CancelDialogButton.DialogResult);
         Assert.Equal(DialogResult.OK, dialog.ConfirmButton.DialogResult);
+
+        dialog.Show();
+        Assert.Same(dialog.CancelDialogButton, dialog.ActiveControl);
     }
 
     [Fact]
@@ -57,8 +60,12 @@ public class ConfirmDialogTests
         Assert.Equal(Theme.Accent, dialog.ConfirmButton.BackColor);
         Assert.Same(dialog.ConfirmButton, dialog.AcceptButton);
         Assert.Same(dialog.CancelDialogButton, dialog.CancelButton);
-        Assert.Same(dialog.ConfirmButton, dialog.ActiveControl);
+        Assert.Same(dialog.ConfirmButton, dialog.DefaultFocusButton);
         Assert.Equal(FormStartPosition.Manual, dialog.StartPosition);
+
+        dialog.Show();
+        Assert.Same(dialog.ConfirmButton, dialog.ActiveControl);
+        Assert.Equal(CustomBackgroundDialog.ComputeCenteredLocation(dialog.Size, workArea), dialog.Location);
     }
 
     [Fact]
