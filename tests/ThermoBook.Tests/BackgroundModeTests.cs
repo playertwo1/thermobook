@@ -739,12 +739,15 @@ public class SystemActivityMonitorTests
         Assert.True(SystemActivityPolicy.ShouldPauseSensors(allOff, SystemActivityMode.Suspended));
         Assert.True(SystemActivityPolicy.ShouldPauseSensors(allOn, SystemActivityMode.Suspended));
 
-        // Em Idle pausa apenas quando histórico, AutoCool e Auto estão desligados.
+        // Em Idle pausa apenas quando histórico, AutoCool, Auto e os alertas opcionais estão desligados.
         Assert.True(SystemActivityPolicy.ShouldPauseSensors(allOff, SystemActivityMode.Idle));
         Assert.True(SystemActivityPolicy.ShouldPauseSensors(autoDisabled, SystemActivityMode.Idle));
         Assert.False(SystemActivityPolicy.ShouldPauseSensors(onlyHistory, SystemActivityMode.Idle));
         Assert.False(SystemActivityPolicy.ShouldPauseSensors(onlyAutoCool, SystemActivityMode.Idle));
         Assert.False(SystemActivityPolicy.ShouldPauseSensors(onlyAutoMode, SystemActivityMode.Idle));
+        Assert.False(SystemActivityPolicy.ShouldPauseSensors(allOff with { GpuAlertCelsius = 85 }, SystemActivityMode.Idle));
+        Assert.False(SystemActivityPolicy.ShouldPauseSensors(allOff with { RamAlertPercent = 90 }, SystemActivityMode.Idle));
+        Assert.False(SystemActivityPolicy.ShouldPauseSensors(allOff with { LowBatteryAlertPercent = 20 }, SystemActivityMode.Idle));
         Assert.False(SystemActivityPolicy.ShouldPauseSensors(allOn, SystemActivityMode.Idle));
     }
 

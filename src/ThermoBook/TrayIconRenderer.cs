@@ -1,22 +1,59 @@
 using System.Drawing.Drawing2D;
 using System.Drawing.Text;
 using System.Runtime.InteropServices;
+using ThermoBook.Services;
 
 namespace ThermoBook;
 
-/// <summary>Desenha a temperatura como ícone da bandeja.</summary>
+/// <summary>Desenha a temperatura como ícone da bandeja e calcula cores de aviso por métrica.</summary>
 internal static partial class TrayIconRenderer
 {
-    public static Color TempColor(double celsius) => celsius switch
+    internal const double WarmOffsetCelsius = 15;
+    internal const double RamWarmOffsetPercent = 10;
+    internal const double BatteryWarmOffsetPercent = 10;
+
+    public static Color TempColor(double celsius, double alertCelsius = SettingsStore.DefaultAlertCelsius)
     {
-        >= 90 => Theme.TempHot,
-        >= 75 => Theme.TempWarm,
-        _ => Theme.TempOk,
-    };
+        double limit = double.IsFinite(alertCelsius) ? alertCelsius : SettingsStore.DefaultAlertCelsius;
+        if (celsius >= limit) return Theme.TempHot;
+        if (celsius >= limit - WarmOffsetCelsius) return Theme.TempWarm;
+        return Theme.TempOk;
+    }
+
+    /// <summary>Retorna cor de aviso para a temperatura da GPU quando o limite está configurado e atingido.</summary>
+    public static Color? GpuWarningColor(double gpuCelsius, double? gpuAlertCelsius)
+    {
+        if (gpuAlertCelsius is not { } limit || !double.IsFinite(limit) || !double.IsFinite(gpuCelsius))
+            return null;
+        if (gpuCelsius >= limit) return Theme.TempHot;
+        if (gpuCelsius >= limit - WarmOffsetCelsius) return Theme.TempWarm;
+        return null;
+    }
+
+    /// <summary>Retorna cor de aviso para o uso de RAM quando o limite está configurado e atingido.</summary>
+    public static Color? RamWarningColor(double ramPercent, int? ramAlertPercent)
+    {
+        if (ramAlertPercent is not { } limit || !double.IsFinite(ramPercent))
+            return null;
+        if (ramPercent >= limit) return Theme.TempHot;
+        if (ramPercent >= limit - RamWarmOffsetPercent) return Theme.TempWarm;
+        return null;
+    }
+
+    /// <summary>Retorna cor de aviso para bateria baixa fora da tomada quando o limite está configurado e atingido.</summary>
+    public static Color? BatteryWarningColor(double batteryPercent, bool plugged, int? lowBatteryAlertPercent)
+    {
+        if (plugged || lowBatteryAlertPercent is not { } limit || !double.IsFinite(batteryPercent))
+            return null;
+        if (batteryPercent <= limit) return Theme.TempHot;
+        if (batteryPercent <= limit + BatteryWarmOffsetPercent) return Theme.TempWarm;
+        return null;
+    }
 
     /// <param name="celsius">null enquanto ainda não houver leitura.</param>
     /// <param name="background">Proteção de tampa ativa (modo segundo plano ou tampa fechada automática): pontinho azul no canto.</param>
-    public static Icon Render(double? celsius, int size, bool background = false)
+    /// <param name="alertCelsius">Limite de alerta de temperatura da CPU usado para escolher a cor do número.</param>
+    public static Icon Render(double? celsius, int size, bool background = false, double alertCelsius = SettingsStore.DefaultAlertCelsius)
     {
         using var bmp = new Bitmap(size, size);
         using (var g = Graphics.FromImage(bmp))
@@ -46,7 +83,7 @@ internal static partial class TrayIconRenderer
                 font = new Font("Segoe UI", fontPx, FontStyle.Bold, GraphicsUnit.Pixel);
             }
             using (font)
-            using (var brush = new SolidBrush(celsius is null ? Color.Gainsboro : TempColor(celsius.Value)))
+            using (var brush = new SolidBrush(celsius is null ? Color.Gainsboro : TempColor(celsius.Value, alertCelsius)))
                 g.DrawString(text, font, brush, new RectangleF(0, size * 0.03f, size, size), fmt);
             if (background)
             {

@@ -15,7 +15,6 @@ internal sealed class ToolsPage : ScrollablePage
 {
     internal const string RemoveWarning = "Isso não pode ser desfeito pelo ThermoBook; reinstale pela Microsoft Store.";
     internal const string RecycleWarning = "Isto também esvazia a Lixeira de todas as unidades. Não tem volta. Continuar?";
-    internal const string TrimUndoWarning = "TRIM é uma ação pontual de disco e não pode ser desfeito.";
     internal const string ScheduleDirtyMessage = "Alterações não salvas — clique em Salvar agendamento para confirmar.";
     internal const string ScheduleUnchangedMessage = "O agendamento já está salvo sem alterações.";
     internal const int ScheduleComboMaxWidth = 130;
@@ -42,7 +41,6 @@ internal sealed class ToolsPage : ScrollablePage
 
     internal readonly CheckBox Recycle;
     internal readonly Dictionary<Tweak, CheckBox> TweakBoxes = [];
-    internal readonly CheckBox Trim;
     internal readonly List<(BloatApp App, CheckBox Box)> AppBoxes = [];
     private readonly FlowLayoutPanel _appsList, _bottom, _scheduleRow;
     private readonly List<Panel> _separators = [];
@@ -50,12 +48,13 @@ internal sealed class ToolsPage : ScrollablePage
     private readonly ToolTip _tip = new();
     private string? _lastAppsToolTip, _lastDefenderToolTip;
     private readonly Label _scheduleAt, _scheduleColon, _appsNote, _defender;
-    private readonly Label _cleanStatus, _scheduleStatus, _tweaksStatus, _appsStatus;
-    private readonly Button _clean, _applyTweaks, _undoTweaks, _selectUnapplied, _removeApps, _retryApps, _retryDefender;
+    private readonly Label _cleanStatus, _scheduleStatus, _tweaksStatus, _trimStatus, _appsStatus;
+    private readonly Button _clean, _applyTweaks, _undoTweaks, _undoAllTweaks, _selectUnapplied, _trim, _removeApps, _retryApps, _retryDefender;
 
     internal Label CleanStatus => _cleanStatus;
     internal Label ScheduleStatus => _scheduleStatus;
     internal Label TweaksStatus => _tweaksStatus;
+    internal Label TrimStatus => _trimStatus;
     internal Label AppsStatus => _appsStatus;
     internal Label AppsNote => _appsNote;
     internal Label DefenderLabel => _defender;
@@ -65,7 +64,9 @@ internal sealed class ToolsPage : ScrollablePage
     internal Button CleanButton => _clean;
     internal Button ApplyTweaksButton => _applyTweaks;
     internal Button UndoTweaksButton => _undoTweaks;
+    internal Button UndoAllTweaksButton => _undoAllTweaks;
     internal Button SelectUnappliedButton => _selectUnapplied;
+    internal Button TrimButton => _trim;
     internal Button RemoveAppsButton => _removeApps;
     internal Button RetryAppsButton => _retryApps;
     internal Button RetryDefenderButton => _retryDefender;
@@ -92,8 +93,14 @@ internal sealed class ToolsPage : ScrollablePage
         _listApps = listApps ?? Tweaks.InstalledBloat;
         _removeApp = removeApp ?? Tweaks.RemoveApp;
         _defenderStatus = defenderStatus ?? Tweaks.DefenderStatus;
-        _confirm = confirm ?? (text => MessageBox.Show(this, text, "ThermoBook", MessageBoxButtons.OKCancel,
-            MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) == DialogResult.OK);
+        _confirm = confirm ?? (text => ConfirmDialog.Show(
+            FindForm() ?? (IWin32Window)this,
+            text,
+            title: "ThermoBook",
+            confirmText: "Continuar",
+            cancelText: "Cancelar",
+            tone: ConfirmTone.Warning,
+            defaultToCancel: true));
 
         SuspendLayout();
 
@@ -167,21 +174,27 @@ internal sealed class ToolsPage : ScrollablePage
             foreach (var t in group)
             {
                 var box = AddCheck(t.Label, @checked: false);
+                box.CheckedChanged += (_, _) => UpdateActionStates();
                 TweakBoxes[t] = box;
                 _list.Controls.Add(box);
             }
         }
-        _list.Controls.Add(SubHeader("Disco"));
-        Trim = AddCheck("TRIM nos SSDs (administrador)", @checked: false);
-        _list.Controls.Add(Trim);
         _applyTweaks = Theme.Button("Aplicar ajustes");
-        _undoTweaks = Theme.Button("Desfazer ajustes");
+        _undoTweaks = Theme.Button("Desfazer selecionados");
+        _undoAllTweaks = Theme.Button("Desfazer todos");
         _selectUnapplied = Theme.Button("Marcar não aplicados");
         _applyTweaks.Click += async (_, _) => await ApplyTweaksAsync();
         _undoTweaks.Click += async (_, _) => await UndoAsync();
+        _undoAllTweaks.Click += async (_, _) => await UndoAllAsync();
         _selectUnapplied.Click += (_, _) => SelectUnappliedTweaks();
         _tweaksStatus = InlineStatus();
-        _list.Controls.Add(ActionRow(_applyTweaks, _undoTweaks, _selectUnapplied, _tweaksStatus));
+        _list.Controls.Add(ActionRow(_applyTweaks, _undoTweaks, _undoAllTweaks, _selectUnapplied, _tweaksStatus));
+        _list.Controls.Add(SubHeader("Disco"));
+        _list.Controls.Add(AddNote("Ação pontual de manutenção dos SSDs (não precisa desfazer). Pede permissão de administrador."));
+        _trim = Theme.Button("Executar TRIM nos SSDs (administrador)");
+        _trim.Click += async (_, _) => await RunTrimAsync();
+        _trimStatus = InlineStatus();
+        _list.Controls.Add(ActionRow(_trim, _trimStatus));
         _list.Controls.Add(Separator());
 
         // Seção 4: Apps pré-instalados
@@ -538,6 +551,7 @@ internal sealed class ToolsPage : ScrollablePage
         foreach (var app in apps)
         {
             var box = Theme.Check(app.DisplayName, @checked: false);
+            box.CheckedChanged += (_, _) => UpdateActionStates();
             if (viewportW > 0)
                 box.MaximumSize = new Size(ComputeWrapWidth(viewportW, _list.Padding.Horizontal, box.Margin.Horizontal), 0);
             AppBoxes.Add((app, box));
@@ -558,6 +572,7 @@ internal sealed class ToolsPage : ScrollablePage
             box.Text = (t.Machine ? machine : _backup).ContainsKey(t.Key) ? $"{t.Label} (aplicado)" : t.Label;
         _list.ResumeLayout(true);
         UpdateWrap(force: true);
+        UpdateActionStates();
     }
 
     private void Persist() => _persist(new(_backup));
@@ -575,6 +590,7 @@ internal sealed class ToolsPage : ScrollablePage
         SetStatus(_tweaksStatus, selected > 0
             ? $"{selected} ajuste(s) da conta marcado(s) (sem administrador)."
             : "Todos os ajustes da conta já estão aplicados.", StatusTone.Neutral);
+        UpdateActionStates();
     }
 
     /// <summary>Limpeza no processo elevado; a Lixeira só com a caixa marcada e depois de confirmar.</summary>
@@ -592,13 +608,25 @@ internal sealed class ToolsPage : ScrollablePage
         finally { SetBusy(false); }
     }
 
-    /// <summary>Aplica apenas os ajustes de registro e/ou TRIM marcados; nunca mexe nos apps pré-instalados.</summary>
+    /// <summary>Executa TRIM nos SSDs no processo elevado (ação pontual de disco, sem desfazer).</summary>
+    internal async Task RunTrimAsync()
+    {
+        SetBusy(true, _trimStatus);
+        try
+        {
+            var report = await _elevated("otimizacao-trim");
+            if (IsDisposed || Disposing) return;
+            SetStatus(_trimStatus, report.Message, ToneFor(report.Outcome));
+        }
+        finally { SetBusy(false); }
+    }
+
+    /// <summary>Aplica apenas os ajustes de registro marcados; nunca mexe nos apps pré-instalados.</summary>
     internal async Task ApplyTweaksAsync()
     {
         bool hasUser = TweakBoxes.Any(x => !x.Key.Machine && x.Value.Checked);
         bool delivery = TweakBoxes.Any(x => x.Key.Machine && x.Value.Checked);
-        bool trim = Trim.Checked;
-        if (!hasUser && !delivery && !trim)
+        if (!hasUser && !delivery)
         {
             SetStatus(_tweaksStatus, "Nada marcado.", StatusTone.Neutral);
             return;
@@ -629,19 +657,15 @@ internal sealed class ToolsPage : ScrollablePage
             if (applied > 0) lines.Insert(0, $"{applied} ajuste(s) aplicado(s). Alguns só aparecem depois de sair e entrar na conta.");
 
             TaskOutcome? elevatedOutcome = null;
-            if (delivery || trim)
+            if (delivery)
             {
-                var report = await _elevated("otimizacao" + (delivery ? "-entrega" : "") + (trim ? "-trim" : ""));
+                var report = await _elevated("otimizacao-entrega");
                 if (IsDisposed || Disposing) return;
                 elevatedOutcome = report.Outcome;
                 lines.Add(report.Message);
                 if (report.Outcome == TaskOutcome.Ok)
-                {
-                    if (delivery)
-                        foreach (var (t, box) in TweakBoxes)
-                            if (t.Machine && box.Checked) box.Checked = false;
-                    if (trim) Trim.Checked = false;
-                }
+                    foreach (var (t, box) in TweakBoxes)
+                        if (t.Machine && box.Checked) box.Checked = false;
             }
 
             StatusTone tone;
@@ -667,60 +691,60 @@ internal sealed class ToolsPage : ScrollablePage
         finally { SetBusy(false); }
     }
 
-    /// <summary>Desfaz ajustes aplicados: só os marcados (se houver) ou todos do backup, sempre com confirmação.</summary>
+    /// <summary>Desfaz apenas os ajustes marcados que estão aplicados, sempre com confirmação.</summary>
     internal async Task UndoAsync()
     {
         var machineBackup = Tweaks.LoadMachineBackup(_machineRoot);
-        bool trimChecked = Trim.Checked;
         bool anyChecked = TweakBoxes.Values.Any(b => b.Checked);
         var checkedApplied = TweakBoxes
             .Where(x => x.Value.Checked && (x.Key.Machine ? machineBackup : _backup).ContainsKey(x.Key.Key))
             .Select(x => x.Key)
             .ToList();
 
-        List<Tweak> userToUndo;
-        bool undoMachine;
-        if (checkedApplied.Count > 0)
+        if (checkedApplied.Count == 0)
         {
-            userToUndo = checkedApplied.Where(t => !t.Machine).ToList();
-            undoMachine = checkedApplied.Any(t => t.Machine);
-            string trimNote = trimChecked ? $"\n\n{TrimUndoWarning}" : "";
-            string uacNote = undoMachine
-                ? "\n\nVai pedir permissão de administrador (UAC) para desfazer o ajuste de máquina."
-                : "\n\nNão pede permissão de administrador.";
-            if (!_confirm($"Desfazer {checkedApplied.Count} ajuste(s) marcado(s)?{trimNote}{uacNote}"))
-                return;
-        }
-        else if (anyChecked)
-        {
-            string msg = trimChecked
-                ? $"Nenhum dos ajustes marcados está aplicado. {TrimUndoWarning}"
-                : "Nenhum dos ajustes marcados está aplicado.";
-            SetStatus(_tweaksStatus, msg, StatusTone.Warm);
+            SetStatus(_tweaksStatus, anyChecked
+                ? "Nenhum dos ajustes marcados está aplicado."
+                : "Nenhum ajuste aplicado marcado.", StatusTone.Warm);
             return;
-        }
-        else if (trimChecked)
-        {
-            SetStatus(_tweaksStatus, TrimUndoWarning, StatusTone.Warm);
-            return;
-        }
-        else
-        {
-            userToUndo = Tweaks.All.Where(t => !t.Machine && _backup.ContainsKey(t.Key)).ToList();
-            undoMachine = Tweaks.All.Any(t => t.Machine && machineBackup.ContainsKey(t.Key));
-            int total = userToUndo.Count + (undoMachine ? Tweaks.All.Count(t => t.Machine && machineBackup.ContainsKey(t.Key)) : 0);
-            if (total == 0)
-            {
-                SetStatus(_tweaksStatus, "Nenhum ajuste aplicado para desfazer.", StatusTone.Neutral);
-                return;
-            }
-            string uacNote = undoMachine
-                ? "\n\nVai pedir permissão de administrador (UAC) para desfazer ajustes de máquina."
-                : "\n\nNão pede permissão de administrador.";
-            if (!_confirm($"Nenhum ajuste aplicado está marcado. Desfazer todos os {total} ajuste(s) aplicados?{uacNote}"))
-                return;
         }
 
+        var userToUndo = checkedApplied.Where(t => !t.Machine).ToList();
+        bool undoMachine = checkedApplied.Any(t => t.Machine);
+        string uacNote = undoMachine
+            ? "\n\nVai pedir permissão de administrador (UAC) para desfazer o ajuste de máquina."
+            : "\n\nNão pede permissão de administrador.";
+        if (!_confirm($"Desfazer {checkedApplied.Count} ajuste(s) marcado(s)?{uacNote}"))
+            return;
+
+        await ExecuteUndoAsync(userToUndo, undoMachine);
+    }
+
+    /// <summary>Desfaz todos os ajustes aplicados (usuário e máquina) no backup, sempre com confirmação.</summary>
+    internal async Task UndoAllAsync()
+    {
+        var machineBackup = Tweaks.LoadMachineBackup(_machineRoot);
+        var userToUndo = Tweaks.All.Where(t => !t.Machine && _backup.ContainsKey(t.Key)).ToList();
+        int machineCount = Tweaks.All.Count(t => t.Machine && machineBackup.ContainsKey(t.Key));
+        bool undoMachine = machineCount > 0;
+        int total = userToUndo.Count + machineCount;
+        if (total == 0)
+        {
+            SetStatus(_tweaksStatus, "Nenhum ajuste aplicado para desfazer.", StatusTone.Neutral);
+            return;
+        }
+
+        string uacNote = undoMachine
+            ? "\n\nVai pedir permissão de administrador (UAC) para desfazer ajustes de máquina."
+            : "\n\nNão pede permissão de administrador.";
+        if (!_confirm($"Desfazer todos os {total} ajuste(s) aplicados?{uacNote}"))
+            return;
+
+        await ExecuteUndoAsync(userToUndo, undoMachine);
+    }
+
+    private async Task ExecuteUndoAsync(List<Tweak> userToUndo, bool undoMachine)
+    {
         SetBusy(true, _tweaksStatus);
         try
         {
@@ -745,8 +769,6 @@ internal sealed class ToolsPage : ScrollablePage
                     foreach (var (t, box) in TweakBoxes)
                         if (t.Machine) box.Checked = false;
             }
-            if (trimChecked)
-                lines.Add(TrimUndoWarning);
 
             var tone = elevatedOutcome is { } outcome
                 ? ToneFor(outcome)
@@ -809,8 +831,28 @@ internal sealed class ToolsPage : ScrollablePage
     private void UpdateActionStates()
     {
         if (IsDisposed || Disposing) return;
-        _clean.Enabled = ScheduleApply.Enabled = _applyTweaks.Enabled = _undoTweaks.Enabled = _selectUnapplied.Enabled = !_busy; // um UAC por vez
-        _removeApps.Enabled = !_busy && !_appsLoading && !_appsLoadFailed && AppBoxes.Count > 0;
+        if (_busy)
+        {
+            _clean.Enabled = ScheduleApply.Enabled = _trim.Enabled = _applyTweaks.Enabled =
+                _undoTweaks.Enabled = _undoAllTweaks.Enabled = _selectUnapplied.Enabled = _removeApps.Enabled = false;
+            return;
+        }
+
+        var machineBackup = Tweaks.LoadMachineBackup(_machineRoot);
+        bool IsApplied(Tweak t) => (t.Machine ? machineBackup : _backup).ContainsKey(t.Key);
+
+        bool anyTweakChecked = TweakBoxes.Values.Any(b => b.Checked);
+        bool anyCheckedApplied = TweakBoxes.Any(x => x.Value.Checked && IsApplied(x.Key));
+        bool anyApplied = TweakBoxes.Keys.Any(IsApplied);
+        bool anyUnappliedUser = TweakBoxes.Keys.Any(t => !t.Machine && !_backup.ContainsKey(t.Key));
+        bool anyAppChecked = AppBoxes.Any(a => a.Box.Checked);
+
+        _clean.Enabled = ScheduleApply.Enabled = _trim.Enabled = true; // um UAC por vez
+        _applyTweaks.Enabled = anyTweakChecked;
+        _undoTweaks.Enabled = anyCheckedApplied;
+        _undoAllTweaks.Enabled = anyApplied;
+        _selectUnapplied.Enabled = anyUnappliedUser;
+        _removeApps.Enabled = !_appsLoading && !_appsLoadFailed && anyAppChecked;
     }
 
     private void SetBusy(bool busy, Label? activeStatus = null)

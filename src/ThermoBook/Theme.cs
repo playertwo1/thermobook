@@ -36,8 +36,8 @@ internal static partial class Theme
         /// <summary>Cria a fonte correspondente ao papel semântico no fator de escala informado.</summary>
         internal static Font CreateRoleFont(FontRole role, float scale = 1f) => role switch
         {
-            FontRole.Header => new Font("Segoe UI Semibold", 11f * scale),
-            FontRole.SubHeader => new Font("Segoe UI Semibold", 9.5f * scale),
+            FontRole.Header => UiSemiboldFont(11f * scale),
+            FontRole.SubHeader => UiSemiboldFont(9.5f * scale),
             _ => throw new ArgumentOutOfRangeException(nameof(role), role, null),
         };
 
@@ -305,6 +305,20 @@ internal static partial class Theme
         if (f.Name == "Segoe UI Variable") return f;
         f.Dispose();
         return new Font("Segoe UI", size, style, unit);
+    }
+
+    /// <summary>Cria fonte semibold em Segoe UI Variable (Win11), caindo para Segoe UI Semibold ou Segoe UI quando indisponível.</summary>
+    public static Font UiSemiboldFont(float size, GraphicsUnit unit = GraphicsUnit.Point)
+    {
+        var variable = new Font("Segoe UI Variable", size, FontStyle.Bold, unit);
+        if (variable.Name == "Segoe UI Variable") return variable;
+        variable.Dispose();
+
+        var semibold = new Font("Segoe UI Semibold", size, FontStyle.Regular, unit);
+        if (semibold.Name == "Segoe UI Semibold") return semibold;
+        semibold.Dispose();
+
+        return new Font("Segoe UI", size, FontStyle.Bold, unit);
     }
 
     /// <summary>Aplica o tema AMOLED (fundo preto, texto claro, separadores escuros e check em <see cref="Accent"/>) ao menu de contexto.</summary>

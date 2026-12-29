@@ -532,4 +532,94 @@ public class HotkeyUxTests
         Assert.Equal("Ctrl+Alt+Shift+K", backgroundItem.ShortcutKeyDisplayString);
         Assert.Contains("Ctrl+Alt+Shift+K", backgroundItem.ToolTipText);
     }
+
+    [Fact]
+    public void HotkeyHintSet_propaga_atalhos_para_TrayApp_QuickPanel_MainForm_e_BackgroundUiSync()
+    {
+        var hints = new HotkeyHintSet(
+            DisplayOff: " Ctrl+Alt+Shift+D ",
+            CycleMode: "Ctrl+Alt+Shift+M",
+            CycleModeBackward: "Ctrl+Alt+Shift+N",
+            QuickPanel: "Ctrl+Alt+Shift+P",
+            TogglePill: "Ctrl+Alt+Shift+O",
+            TogglePillClickThrough: "Ctrl+Alt+Shift+C",
+            ToggleBackground: "Ctrl+Alt+Shift+K",
+            ModeFrio: "Ctrl+Alt+Shift+2",
+            ModeAlto: "Ctrl+Alt+Shift+5");
+
+        var frio = PowerService.ModeByName("Frio")!;
+        var alto = PowerService.ModeByName("Alto")!;
+        var economia = PowerService.ModeByName("Economia")!;
+
+        // TrayApp overload com HotkeyHintSet
+        using var displayOff = new ToolStripMenuItem("Desligar a tela");
+        using var quickPanelItem = new ToolStripMenuItem("Painel rápido");
+        using var pillItem = new ToolStripMenuItem("Mostrar pílula");
+        using var clickThroughItem = new ToolStripMenuItem("Ignorar cliques na pílula");
+        using var backgroundItem = new ToolStripMenuItem("Modo segundo plano");
+        var trayProfiles = PowerService.Modes.ToDictionary(m => m, m => new ToolStripMenuItem(m.Name));
+
+        TrayApp.ApplyTrayShortcutHints(hints, displayOff, quickPanelItem, trayProfiles, pillItem, clickThroughItem, backgroundItem);
+        Assert.Equal("Ctrl+Alt+Shift+D", displayOff.ShortcutKeyDisplayString);
+        Assert.Equal("Ctrl+Alt+Shift+2", trayProfiles[frio].ShortcutKeyDisplayString);
+        Assert.Equal("Ctrl+Alt+Shift+5", trayProfiles[alto].ShortcutKeyDisplayString);
+        Assert.Equal("", trayProfiles[economia].ShortcutKeyDisplayString);
+        Assert.Contains("Modo anterior: Ctrl+Alt+Shift+N.", trayProfiles[frio].ToolTipText);
+        Assert.Equal("Ctrl+Alt+Shift+K", backgroundItem.ShortcutKeyDisplayString);
+
+        // QuickPanel com menu de segundo plano (BackgroundUiSync dinâmico)
+        using var quick = new QuickPanel(
+            _ => { },
+            enableBackground: _ => { },
+            disableBackground: () => { },
+            turnOffDisplay: () => { },
+            openFull: () => { },
+            openTools: () => { });
+        quick.SetShortcuts(hints);
+
+        Assert.Contains("Atalho: Ctrl+Alt+Shift+2", quick.GetToolTip(quick.ModeButtons[frio]));
+        Assert.Contains("Alternar modo: Ctrl+Alt+Shift+M", quick.GetToolTip(quick.ModeButtons[frio]));
+        Assert.Contains("Modo anterior: Ctrl+Alt+Shift+N", quick.GetToolTip(quick.ModeButtons[frio]));
+        Assert.Contains("Atalho: Ctrl+Alt+Shift+2.", quick.ModeButtons[frio].AccessibleDescription);
+        Assert.DoesNotContain("Atalho:", quick.GetToolTip(quick.ModeButtons[economia]));
+        Assert.Contains("Atalho: Ctrl+Alt+Shift+K.", quick.GetToolTip(quick.BackgroundButton));
+        Assert.Contains("Atalho: Ctrl+Alt+Shift+K.", quick.BackgroundButton.AccessibleDescription);
+        int bgUpdatesAfterSet = quick.BackgroundToolTipUpdateCount;
+        quick.SetShortcuts(hints); // mesma dica: preserva throttling
+        Assert.Equal(bgUpdatesAfterSet, quick.BackgroundToolTipUpdateCount);
+
+        // Reconstrução de perfis personalizados preserva as dicas
+        quick.SetCustomProfiles([new CustomPowerProfile("Estudo", 0, 75)]);
+        Assert.Contains("Atalho: Ctrl+Alt+Shift+2", quick.GetToolTip(quick.ModeButtons[frio]));
+        Assert.Contains("Modo anterior: Ctrl+Alt+Shift+N", quick.GetToolTip(quick.ModeButtons[frio]));
+
+        // QuickPanel com alternância direta (tooltip estático no botão de segundo plano)
+        using var quickDirect = new QuickPanel(_ => { }, () => { }, () => { }, () => { }, () => { });
+        quickDirect.SetShortcuts(hints);
+        Assert.Contains("Atalho: Ctrl+Alt+Shift+K.", quickDirect.GetToolTip(quickDirect.BackgroundButton));
+        Assert.Contains("Atalho: Ctrl+Alt+Shift+K.", quickDirect.BackgroundButton.AccessibleDescription);
+
+        // MainForm propaga para botões de modo, segundo plano e desligar tela
+        using var main = new MainForm(_ => { }, (_, _) => { }, openFan: null, new Panel(), new Panel());
+        main.SetShortcuts(hints);
+        Assert.Contains("Atalho: Ctrl+Alt+Shift+2", main.GetToolTip(main.ProfileButtons[frio]));
+        Assert.Contains("Alternar modo: Ctrl+Alt+Shift+M", main.GetToolTip(main.ProfileButtons[frio]));
+        Assert.Contains("Modo anterior: Ctrl+Alt+Shift+N", main.GetToolTip(main.ProfileButtons[frio]));
+        Assert.Contains("Atalho: Ctrl+Alt+Shift+D", main.GetToolTip(main.DisplayOffButton));
+        Assert.Contains("Atalho: Ctrl+Alt+Shift+K.", main.GetToolTip(main.BackgroundButton));
+
+        // Limpar atalhos remove dicas em todas as superfícies
+        quick.SetShortcuts(HotkeyHintSet.Empty);
+        quickDirect.SetShortcuts(HotkeyHintSet.Empty);
+        main.SetShortcuts(HotkeyHintSet.Empty);
+        Assert.DoesNotContain("Atalho:", quick.GetToolTip(quick.ModeButtons[frio]));
+        Assert.DoesNotContain("Modo anterior:", quick.GetToolTip(quick.ModeButtons[frio]));
+        Assert.DoesNotContain("Atalho:", quick.GetToolTip(quick.BackgroundButton));
+        Assert.DoesNotContain("Atalho:", quickDirect.GetToolTip(quickDirect.BackgroundButton));
+        Assert.DoesNotContain("Atalho:", main.GetToolTip(main.ProfileButtons[frio]));
+        Assert.DoesNotContain("Atalho:", main.GetToolTip(main.DisplayOffButton));
+        Assert.DoesNotContain("Atalho:", main.GetToolTip(main.BackgroundButton));
+
+        foreach (var item in trayProfiles.Values) item.Dispose();
+    }
 }

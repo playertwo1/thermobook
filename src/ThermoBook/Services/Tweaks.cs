@@ -54,42 +54,8 @@ internal static class Tweaks
     /// Grava o ajuste em <paramref name="root"/>. O valor anterior (null = não existia) vai para <paramref name="backup"/>
     /// e <paramref name="save"/> é chamado ANTES de gravar. Aplicar de novo não sobrescreve o backup. Falha devolve false.
     /// </summary>
-    internal static bool Apply(RegistryKey root, Tweak t, Dictionary<string, int?> backup, Action save)
-    {
-        try
-        {
-            using var key = root.CreateSubKey(t.Path, writable: true);
-            object? current = key.GetValue(t.Name);
-            if (current is not (null or int)) return false; // tipo inesperado: não mexe para não perder o valor
-            bool fresh = backup.TryAdd(t.Key, (int?)current);
-            if (fresh)
-            {
-                try { save(); }
-                catch
-                {
-                    backup.Remove(t.Key);
-                    throw;
-                }
-            }
-            try { key.SetValue(t.Name, t.Value, RegistryValueKind.DWord); }
-            catch
-            {
-                if (fresh)
-                {
-                    backup.Remove(t.Key);
-                    try { save(); }
-                    catch
-                    {
-                        backup[t.Key] = (int?)current;
-                        throw;
-                    }
-                }
-                throw;
-            }
-            return true;
-        }
-        catch (Exception e) when (e is UnauthorizedAccessException or SecurityException or IOException) { return false; }
-    }
+    internal static bool Apply(RegistryKey root, Tweak t, Dictionary<string, int?> backup, Action save) =>
+        Apply(root, [t], backup, save)[0].Applied;
 
     /// <summary>
     /// Aplica um lote de ajustes em <paramref name="root"/> salvando os novos backups uma única vez antes de gravar no registro.
@@ -166,40 +132,39 @@ internal static class Tweaks
             catch
             {
                 if (fresh) failedFresh[t.Key] = prev;
-                if (failedFresh.Count > 0)
-                {
-                    foreach (var k in failedFresh.Keys) backup.Remove(k);
-                    try { save(); }
-                    catch
-                    {
-                        foreach (var (k, v) in failedFresh) backup[k] = v;
-                        throw;
-                    }
-                }
+                RollbackFailedFresh(backup, failedFresh, save, swallowExpectedErrors: false);
                 throw;
             }
         }
 
         // Fase 4: se algum ajuste novo falhou ao gravar no registro, desfaz seus backups em um único save().
-        if (failedFresh.Count > 0)
-        {
-            foreach (var k in failedFresh.Keys) backup.Remove(k);
-            try
-            {
-                save();
-            }
-            catch (Exception e) when (e is UnauthorizedAccessException or SecurityException or IOException)
-            {
-                foreach (var (k, v) in failedFresh) backup[k] = v;
-            }
-            catch
-            {
-                foreach (var (k, v) in failedFresh) backup[k] = v;
-                throw;
-            }
-        }
+        RollbackFailedFresh(backup, failedFresh, save, swallowExpectedErrors: true);
 
         return results;
+    }
+
+    internal static void RollbackFailedFresh(
+        Dictionary<string, int?> backup,
+        Dictionary<string, int?> failedFresh,
+        Action save,
+        bool swallowExpectedErrors)
+    {
+        if (failedFresh.Count == 0) return;
+
+        foreach (var k in failedFresh.Keys) backup.Remove(k);
+        try
+        {
+            save();
+        }
+        catch (Exception e) when (swallowExpectedErrors && e is UnauthorizedAccessException or SecurityException or IOException)
+        {
+            foreach (var (k, v) in failedFresh) backup[k] = v;
+        }
+        catch
+        {
+            foreach (var (k, v) in failedFresh) backup[k] = v;
+            throw;
+        }
     }
 
     /// <summary>Volta cada ajuste de <paramref name="tweaks"/> que está no backup ao valor anterior e salva uma única vez ao final. Devolve quantos voltaram.</summary>

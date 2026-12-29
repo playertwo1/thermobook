@@ -2,13 +2,17 @@ using ThermoBook.Services;
 
 namespace ThermoBook;
 
-/// <summary>Uma linha do flyout; <paramref name="Temp"/> != null pinta pela cor de temperatura e <paramref name="IsWarning"/> pinta em cor de aviso.</summary>
-internal readonly record struct FlyoutLine(string Text, double? Temp = null, bool IsWarning = false);
+/// <summary>Uma linha do flyout; <paramref name="TextColor"/> prevalece quando informada, <paramref name="Temp"/> != null pinta pela cor de temperatura e <paramref name="IsWarning"/> pinta em cor de aviso.</summary>
+internal readonly record struct FlyoutLine(string Text, double? Temp = null, bool IsWarning = false, Color? TextColor = null);
 
 /// <summary>Texto do flyout (DESIGN.md): o detalhe que não cabe na pílula.</summary>
 internal static class FlyoutText
 {
-    public static string Heat(double celsius) => celsius >= 90 ? "quente demais" : celsius >= 75 ? "quente" : "normal";
+    public static string Heat(double celsius, double alertCelsius = SettingsStore.DefaultAlertCelsius)
+    {
+        double limit = double.IsFinite(alertCelsius) ? alertCelsius : SettingsStore.DefaultAlertCelsius;
+        return celsius >= limit ? "quente demais" : celsius >= limit - TrayIconRenderer.WarmOffsetCelsius ? "quente" : "normal";
+    }
 
     private static string Pct(double v) => double.IsFinite(v) ? $"{v:0}%" : "–";
 
@@ -32,8 +36,9 @@ internal static class FlyoutText
 
     public static List<FlyoutLine> Lines(Snapshot s, PowerMode? mode, bool background, bool auto = false, TopApps? top = null,
         string? sensorError = null, DateTime? backgroundUntilUtc = null, DateTime? nowUtc = null, bool clamshell = false,
-        AutoModeState autoState = AutoModeState.Disabled, string? autoReason = null)
+        AutoModeState autoState = AutoModeState.Disabled, string? autoReason = null, MetricThresholds? thresholds = null)
     {
+        var th = thresholds ?? MetricThresholds.Default;
         var l = new List<FlyoutLine>();
         if (s.TempMax is null) l.Add(new("Temperatura: indisponível"));
         else
@@ -41,15 +46,22 @@ internal static class FlyoutText
             {
                 double t = s.Temps[i];
                 string zone = s.Temps.Length > 1 ? $" (zona {i + 1})" : "";
-                l.Add(new($"Temperatura{zone}: {t:0} °C, {Heat(t)}", t));
+                l.Add(new($"Temperatura{zone}: {t:0} °C, {Heat(t, th.CpuAlertCelsius)}", t, TextColor: TrayIconRenderer.TempColor(t, th.CpuAlertCelsius)));
             }
         l.Add(new($"CPU: {Pct(s.CpuUse)} · {s.CpuGHz:0.00} GHz{(s.InTurbo ? " · em turbo" : "")}"));
         l.Add(new($"GPU: 3D {Pct(s.Gpu3D)} · vídeo {Pct(s.GpuVideo)}"));
-        if (s.GpuTemp is { } g) l.Add(new($"GPU NVIDIA: {g:0} °C, {Heat(g)}", g));
-        l.Add(new(s.RamPercent is not null ? $"RAM: {MainForm.Bytes(s.RamUsed)} de {MainForm.Bytes(s.RamTotal)}" : "RAM: indisponível"));
+        if (s.GpuTemp is { } g && double.IsFinite(g))
+        {
+            double gpuLimit = th.GpuAlertCelsius ?? th.CpuAlertCelsius;
+            l.Add(new($"GPU NVIDIA: {g:0} °C, {Heat(g, gpuLimit)}", g, TextColor: TrayIconRenderer.TempColor(g, gpuLimit)));
+        }
+        if (s.RamPercent is { } ramPct && double.IsFinite(ramPct))
+            l.Add(new($"RAM: {MainForm.Bytes(s.RamUsed)} de {MainForm.Bytes(s.RamTotal)}", TextColor: TrayIconRenderer.RamWarningColor(ramPct, th.RamAlertPercent)));
+        else
+            l.Add(new("RAM: indisponível"));
         l.Add(new($"Disco: {Pct(s.DiskActive)}"));
         if (s.Battery is { HasBattery: true } bat)
-            l.Add(new(BatteryFormatter.FormatFlyoutLine(bat)));
+            l.Add(new(BatteryFormatter.FormatFlyoutLine(bat), TextColor: TrayIconRenderer.BatteryWarningColor(bat.Percent, bat.Plugged, th.LowBatteryAlertPercent)));
         string autoSuffix = AutoMode.FormatSuffix(autoState, auto, autoReason, " · ", "Auto (pausado)");
         l.Add(new($"Modo: {mode?.Name ?? "Personalizado"}{autoSuffix}"));
         string bgText = !background ? "desligado"
@@ -161,7 +173,8 @@ internal sealed class FlyoutForm : FloatingForm
         int textWidth = Math.Max(0, ClientSize.Width - 2 * pad);
         for (int i = 0; i < _lines.Count; i++)
         {
-            var color = _lines[i].Temp is { } t ? TrayIconRenderer.TempColor(t)
+            var color = _lines[i].TextColor is { } explicitColor ? explicitColor
+                : _lines[i].Temp is { } t ? TrayIconRenderer.TempColor(t)
                 : _lines[i].IsWarning ? Theme.TempWarm
                 : Fg;
             var rect = new Rectangle(pad, pad + i * lineH, textWidth, lineH);
@@ -229,6 +242,8 @@ internal sealed class PillFlyout : IDisposable
     private string? _renderedAutoReason;
     private bool _renderedClamshell;
     private string? _renderedBackgroundCountdown;
+    private MetricThresholds _thresholds = MetricThresholds.Default;
+    private MetricThresholds _renderedThresholds = MetricThresholds.Default;
     private bool _hasRendered;
     private bool _wasActive;
     private bool _disposed;
@@ -326,6 +341,14 @@ internal sealed class PillFlyout : IDisposable
         if (_form.Visible) Refresh();
     }
 
+    /// <summary>Atualiza os limites de aviso e redesenha imediatamente se o flyout estiver visível.</summary>
+    public void SetThresholds(MetricThresholds thresholds)
+    {
+        if (_disposed || _thresholds == thresholds) return;
+        _thresholds = thresholds;
+        if (_form.Visible) Refresh(force: true);
+    }
+
     /// <summary>Atualiza o flyout quando a contagem regressiva ou o estado do segundo plano mudam.</summary>
     public void RefreshCountdown()
     {
@@ -371,7 +394,8 @@ internal sealed class PillFlyout : IDisposable
                 topApps, _renderedTopApps, mode, _renderedMode, background, _renderedBackground, auto, _renderedAuto,
                 backgroundCountdown, _renderedBackgroundCountdown, clamshell, _renderedClamshell)
             && autoState == _renderedAutoState
-            && string.Equals(autoReason, _renderedAutoReason, StringComparison.Ordinal))
+            && string.Equals(autoReason, _renderedAutoReason, StringComparison.Ordinal)
+            && _thresholds == _renderedThresholds)
             return;
 
         _hasRendered = true;
@@ -385,12 +409,13 @@ internal sealed class PillFlyout : IDisposable
         _renderedAutoReason = autoReason;
         _renderedClamshell = clamshell;
         _renderedBackgroundCountdown = backgroundCountdown;
+        _renderedThresholds = _thresholds;
 
         float scale = _pill.DeviceDpi / 96f;
         var area = Screen.FromControl(_pill).WorkingArea;
         int maxWidth = FlyoutForm.ComputeMaxWidth(scale, area.Width);
         List<FlyoutLine> lines = _latest is not null
-            ? FlyoutText.Lines(_latest, mode, background, auto, topApps, _sensorError, backgroundUntilUtc, clamshell: clamshell, autoState: autoState, autoReason: autoReason)
+            ? FlyoutText.Lines(_latest, mode, background, auto, topApps, _sensorError, backgroundUntilUtc, clamshell: clamshell, autoState: autoState, autoReason: autoReason, thresholds: _thresholds)
             : [new($"Sensores: erro na leitura ({_sensorError!.Trim()})", IsWarning: true)];
         _form.SetLines(lines, scale, maxWidth);
         _form.Location = FlyoutPlacement.Place(_pill.Bounds, _pill.PillOrientation, _form.Size, area, (int)Math.Round(GapLogical * scale));
