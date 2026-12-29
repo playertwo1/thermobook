@@ -36,9 +36,12 @@ internal sealed class SystemActivityPolicy
         : (displayOff || sessionLocked) ? SystemActivityMode.Idle
         : SystemActivityMode.Active;
 
-    /// <summary>Indica se algum recurso em segundo plano (histórico, resfriamento ou modo automático) precisa de leituras sem UI.</summary>
+    /// <summary>Indica se algum recurso em segundo plano (histórico, resfriamento, modo automático ou alertas de GPU, RAM e bateria) precisa de leituras sem UI.</summary>
     public static bool NeedsBackgroundSensors(Settings settings) =>
-        settings.History || settings.AutoCool || settings.Auto is { Enabled: true };
+        settings.History || settings.AutoCool || settings.Auto is { Enabled: true }
+        || settings.GpuAlertCelsius is not null
+        || settings.RamAlertPercent is not null
+        || settings.LowBatteryAlertPercent is not null;
 
     /// <summary>Indica se o <see cref="SensorService"/> deve ficar completamente pausado no modo e nas configurações atuais.</summary>
     public static bool ShouldPauseSensors(Settings settings, SystemActivityMode mode) => mode switch
