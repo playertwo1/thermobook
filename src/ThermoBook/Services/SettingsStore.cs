@@ -187,7 +187,7 @@ internal sealed class SettingsStore(string path)
                 double? clampedGpu = ClampGpuAlertCelsius(loaded.GpuAlertCelsius);
                 int? clampedRam = ClampRamAlertPercent(loaded.RamAlertPercent);
                 int? clampedBattery = ClampLowBatteryAlertPercent(loaded.LowBatteryAlertPercent);
-                return clampedOpacity == loaded.PillOpacityPercent
+                var result = clampedOpacity == loaded.PillOpacityPercent
                     && clampedGpu == loaded.GpuAlertCelsius
                     && clampedRam == loaded.RamAlertPercent
                     && clampedBattery == loaded.LowBatteryAlertPercent
@@ -199,6 +199,13 @@ internal sealed class SettingsStore(string path)
                         RamAlertPercent = clampedRam,
                         LowBatteryAlertPercent = clampedBattery,
                     };
+                if (result.Auto is { } loadedAuto)
+                {
+                    int clampedIdle = AutoMode.ClampIdleMinutes(loadedAuto.IdleMinutes);
+                    if (clampedIdle != loadedAuto.IdleMinutes)
+                        result = result with { Auto = loadedAuto with { IdleMinutes = clampedIdle } };
+                }
+                return result;
             }
 
             TryBackupCorruptFile();
@@ -370,6 +377,19 @@ internal sealed class SettingsStore(string path)
             string? onExternalDisplay = string.IsNullOrWhiteSpace(rawAuto.OnExternalDisplay)
                 ? null
                 : PowerService.ModeByName(rawAuto.OnExternalDisplay, customProfiles)?.Name;
+            string? onSessionLock = string.IsNullOrWhiteSpace(rawAuto.OnSessionLock)
+                ? null
+                : PowerService.ModeByName(rawAuto.OnSessionLock, customProfiles)?.Name;
+            string? onIdle = string.IsNullOrWhiteSpace(rawAuto.OnIdle)
+                ? null
+                : PowerService.ModeByName(rawAuto.OnIdle, customProfiles)?.Name;
+            int idleMinutes = AutoMode.ClampIdleMinutes(rawAuto.IdleMinutes);
+            string? onSchedule = string.IsNullOrWhiteSpace(rawAuto.OnSchedule)
+                ? null
+                : PowerService.ModeByName(rawAuto.OnSchedule, customProfiles)?.Name;
+            string scheduleStart = AutoMode.NormalizeScheduleTime(rawAuto.ScheduleStart) ?? AutoMode.DefaultScheduleStart;
+            string scheduleEnd = AutoMode.NormalizeScheduleTime(rawAuto.ScheduleEnd) ?? AutoMode.DefaultScheduleEnd;
+            List<DayOfWeek>? scheduleDays = AutoMode.NormalizeScheduleDays(rawAuto.ScheduleDays);
 
             List<ProgramRule>? programs = rawAuto.Programs is null
                 ? null
@@ -387,7 +407,8 @@ internal sealed class SettingsStore(string path)
                     .Where(p => p.Mode is not null || p.KeepAwake)
                     .ToList();
 
-            auto = new AutoRules(rawAuto.Enabled, onBattery, onAc, programs, onFullscreen, onExternalDisplay);
+            auto = new AutoRules(rawAuto.Enabled, onBattery, onAc, programs, onFullscreen, onExternalDisplay,
+                onSessionLock, onIdle, idleMinutes, onSchedule, scheduleStart, scheduleEnd, scheduleDays);
         }
 
         double alertCelsius = double.IsFinite(raw.AlertCelsius)

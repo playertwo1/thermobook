@@ -1090,7 +1090,7 @@ public class SettingsPageTests
         pagina.PerformLayout();
         pagina.ListPanel.PerformLayout();
 
-        Assert.Equal(24, pagina.WrapRows.Count); // 9 linhas de opções (indicadores da pílula, opacidade da pílula, alerta, tomada/bateria, tela cheia, monitor externo, programa, manter acordado, brilho) + 13 linhas de captura de atalhos + 1 linha de botões de atualização + 1 linha de backup/restauração
+        Assert.Equal(31, pagina.WrapRows.Count); // 16 linhas de opções (indicadores da pílula, opacidade da pílula, alerta CPU, GPU, RAM, bateria, tomada/bateria, tela cheia, monitor externo, bloqueio, inatividade, horário, dias da semana, programa, manter acordado, brilho) + 13 linhas de captura de atalhos + 1 linha de botões de atualização + 1 linha de backup/restauração
         Assert.Equal(13, pagina.WrapChecks.Count);
         int viewportW = pagina.ListPanel.ClientSize.Width;
         foreach (var row in pagina.WrapRows)
@@ -1165,6 +1165,9 @@ public class SettingsPageTests
             paginaEstreita.OnAc,
             paginaEstreita.OnFullscreen,
             paginaEstreita.OnExternalDisplay,
+            paginaEstreita.OnSessionLock,
+            paginaEstreita.OnIdle,
+            paginaEstreita.OnSchedule,
             paginaEstreita.ProgramMode,
         })
         {
@@ -1415,7 +1418,7 @@ public class SettingsPageTests
         {
             "Pílula",
             "Atalhos globais",
-            "Alerta de temperatura",
+            "Alertas e limites",
             "Modo automático",
             "Histórico",
             "Atualizações",
@@ -1476,6 +1479,15 @@ public class SettingsPageTests
         Assert.False(pagina.OnAc.Enabled);
         Assert.False(pagina.OnFullscreen.Enabled);
         Assert.False(pagina.OnExternalDisplay.Enabled);
+        Assert.False(pagina.OnSessionLock.Enabled);
+        Assert.False(pagina.OnIdle.Enabled);
+        Assert.False(pagina.IdleMinutes.Enabled);
+        Assert.False(pagina.OnSchedule.Enabled);
+        Assert.False(pagina.ScheduleStartHour.Enabled);
+        Assert.False(pagina.ScheduleStartMinute.Enabled);
+        Assert.False(pagina.ScheduleEndHour.Enabled);
+        Assert.False(pagina.ScheduleEndMinute.Enabled);
+        Assert.All(pagina.ScheduleDayChecks.Values, cb => Assert.False(cb.Enabled));
         Assert.False(pagina.Programs.Enabled);
         Assert.False(pagina.ProgramName.Enabled);
         Assert.False(pagina.ProgramMode.Enabled);
@@ -1493,6 +1505,15 @@ public class SettingsPageTests
         Assert.True(pagina.OnAc.Enabled);
         Assert.True(pagina.OnFullscreen.Enabled);
         Assert.True(pagina.OnExternalDisplay.Enabled);
+        Assert.True(pagina.OnSessionLock.Enabled);
+        Assert.True(pagina.OnIdle.Enabled);
+        Assert.True(pagina.IdleMinutes.Enabled);
+        Assert.True(pagina.OnSchedule.Enabled);
+        Assert.True(pagina.ScheduleStartHour.Enabled);
+        Assert.True(pagina.ScheduleStartMinute.Enabled);
+        Assert.True(pagina.ScheduleEndHour.Enabled);
+        Assert.True(pagina.ScheduleEndMinute.Enabled);
+        Assert.All(pagina.ScheduleDayChecks.Values, cb => Assert.True(cb.Enabled));
         Assert.True(pagina.Programs.Enabled);
         Assert.True(pagina.ProgramName.Enabled);
         Assert.True(pagina.ProgramMode.Enabled);
