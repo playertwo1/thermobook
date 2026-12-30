@@ -194,7 +194,8 @@ Não é código: é verificação no notebook, feita pelo dono. Detalhes em [arc
 - [x] Forma presa à borda com curvas côncavas, anéis com ícone e cápsula quando solta (protótipo aprovado pelo dono em 2026-12-30).
 - [x] Detalhes e painel rápido crescem da própria pílula; animações de até 260 ms, desligadas junto com as do Windows.
 - [x] Arraste que assume a forma da borda; posição salva por versão anterior continua encaixada.
-- [ ] Conferir no notebook: curvas lisas nas 4 bordas, fluidez das animações, 100/150/200% de escala, troca de monitor com DPI diferente e CPU em repouso abaixo de ~1%.
+- [x] Conferir no notebook: curvas lisas nas 4 bordas, fluidez das animações, 100/150/200% de escala e CPU em repouso abaixo de ~1% (v0.12.1, confirmado pelo dono em 2026-12-30; CPU medida entre 0,02% e 0,19% do total).
+- [ ] Conferir a troca de monitor com DPI diferente (o dono estava sem outro monitor).
 - [x] Refazer `docs/img/banner.png`, `pilula.png`, `flyout.png` e `painel-rapido.png` com prints do Windows (tirados no CI, com dados de exemplo).
 
 **Pronto quando:** o dono usa a pílula nas 4 bordas do notebook sem estranhar a forma nem ver engasgo.
