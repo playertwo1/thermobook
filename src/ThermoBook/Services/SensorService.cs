@@ -21,8 +21,10 @@ internal enum SensorDemand
     NvidiaTemp = 1 << 3,
     /// <summary>Leitura contínua de telemetria detalhada de bateria via IOCTLs Win32.</summary>
     Battery = 1 << 4,
+    /// <summary>Leitura de velocidade de rede via IP Helper API (<c>GetIfTable2</c>).</summary>
+    Network = 1 << 5,
     /// <summary>Todos os sensores e cadência ativa (ex.: aba Monitor visível ou diagnóstico).</summary>
-    All = ActiveCadence | Disk | GpuMemory | NvidiaTemp | Battery,
+    All = ActiveCadence | Disk | GpuMemory | NvidiaTemp | Battery | Network,
 }
 
 /// <summary>Uma leitura de todos os sensores.</summary>
@@ -31,7 +33,7 @@ internal sealed record Snapshot(
     double Gpu, double Gpu3D, double GpuVideo, double GpuMem,
     double RamUsed, double RamTotal,
     double DiskActive, double DiskRead, double DiskWrite, double CFree,
-    double[] Temps, double? GpuTemp = null, BatteryTelemetry? Battery = null)
+    double[] Temps, double? GpuTemp = null, BatteryTelemetry? Battery = null, NetworkTelemetry? Network = null)
 {
     public double? TempMax => Temps.Length > 0 ? Temps.Max() : null;
     public double? RamPercent => RamTotal > 0 ? RamUsed / RamTotal * 100 : null;
@@ -89,10 +91,12 @@ internal sealed partial class SensorService : IDisposable
     private readonly int _joinTimeoutMs;
     private int _demand;
     private int _paused;
+    private int _networkAdaptersRequested;
     private volatile Snapshot? _latest;
     private volatile string? _lastError;
     private readonly NvidiaSensor _nvidia;
     private readonly BatterySensor _battery;
+    private readonly NetworkSensor _network;
     private readonly TimeSpan _batteryBackgroundCooldown;
     private readonly Func<DateTime> _utcNow;
     private readonly AppLogger _logger;
@@ -113,6 +117,9 @@ internal sealed partial class SensorService : IDisposable
     /// <summary>Disparado na thread de sensores logo após <see cref="Latest"/> receber uma nova leitura.</summary>
     public event Action<Snapshot>? SnapshotUpdated;
 
+    /// <summary>Disparado na thread de sensores com os adaptadores de rede pedidos por <see cref="RequestNetworkAdapters"/>.</summary>
+    public event Action<IReadOnlyList<string>>? NetworkAdaptersListed;
+
     public SensorService() : this((Func<SensorDemand, CancellationToken, Snapshot>?)null, null, DefaultJoinTimeoutMs, SensorDemand.None) { }
 
     /// <summary>Só nos testes: injeta leitor cancelável por demanda, sensor NVIDIA e tempo limite de espera no encerramento.</summary>
@@ -126,6 +133,7 @@ internal sealed partial class SensorService : IDisposable
         BatterySensor? battery = null,
         TimeSpan? batteryBackgroundCooldown = null,
         Func<DateTime>? utcNow = null,
+        NetworkSensor? network = null,
         AppLogger? logger = null,
         TimeSpan? errorLogRepeatInterval = null)
     {
@@ -134,6 +142,7 @@ internal sealed partial class SensorService : IDisposable
         _readSnapshot = readSnapshot ?? ((demand, ct) => Read(_wmi, demand, ct));
         _nvidia = nvidia ?? new NvidiaSensor();
         _battery = battery ?? new BatterySensor();
+        _network = network ?? new NetworkSensor();
         _batteryBackgroundCooldown = batteryBackgroundCooldown ?? DefaultBatteryBackgroundCooldown;
         _utcNow = utcNow ?? (() => DateTime.UtcNow);
         _logger = logger ?? AppLogger.Shared;
@@ -152,7 +161,8 @@ internal sealed partial class SensorService : IDisposable
         bool pillShowsDisk = true,
         bool pillShowsBattery = false,
         bool gpuAlertEnabled = false,
-        bool batteryAlertEnabled = false)
+        bool batteryAlertEnabled = false,
+        bool pillShowsNetwork = false)
     {
         var demand = SensorDemand.None;
         if (monitorVisible || pillVisible || flyoutActive)
@@ -160,11 +170,13 @@ internal sealed partial class SensorService : IDisposable
         if (monitorVisible || flyoutActive || (pillVisible && pillShowsDisk))
             demand |= SensorDemand.Disk;
         if (monitorVisible)
-            demand |= SensorDemand.GpuMemory | SensorDemand.NvidiaTemp | SensorDemand.Battery;
+            demand |= SensorDemand.GpuMemory | SensorDemand.NvidiaTemp | SensorDemand.Battery | SensorDemand.Network;
         if (flyoutActive)
-            demand |= SensorDemand.NvidiaTemp | SensorDemand.Battery;
+            demand |= SensorDemand.NvidiaTemp | SensorDemand.Battery | SensorDemand.Network;
         if (pillVisible && pillShowsBattery)
             demand |= SensorDemand.Battery;
+        if (pillVisible && pillShowsNetwork)
+            demand |= SensorDemand.Network;
         if (gpuAlertEnabled)
             demand |= SensorDemand.NvidiaTemp;
         if (batteryAlertEnabled)
@@ -230,6 +242,34 @@ internal sealed partial class SensorService : IDisposable
         Wake();
     }
 
+    /// <summary>Define o adaptador de rede monitorado (<c>null</c> = Automático) e acorda a coleta se a rede estiver em demanda.</summary>
+    public void SetNetworkAdapter(string? adapterName)
+    {
+        _network.SetPreferredAdapter(adapterName);
+        if (Demand.HasFlag(SensorDemand.Network))
+            Wake();
+    }
+
+    /// <summary>Pede a lista de adaptadores físicos para as Configurações. A leitura (~10 ms) roda na thread de sensores.</summary>
+    public void RequestNetworkAdapters()
+    {
+        Interlocked.Exchange(ref _networkAdaptersRequested, 1);
+        Wake();
+    }
+
+    private void PublishNetworkAdaptersIfRequested()
+    {
+        if (Interlocked.Exchange(ref _networkAdaptersRequested, 0) == 0) return;
+        try
+        {
+            NetworkAdaptersListed?.Invoke(_network.ListAdapters());
+        }
+        catch (Exception ex)
+        {
+            _logger.Error("SensorService", "Falha ao listar adaptadores de rede.", ex);
+        }
+    }
+
     private BatteryTelemetry ReadBatteryWithCooldown(SensorDemand demand)
     {
         var nowUtc = _utcNow();
@@ -282,6 +322,7 @@ internal sealed partial class SensorService : IDisposable
                 }
 
                 sw.Restart();
+                PublishNetworkAdaptersIfRequested();
                 Snapshot? published = null;
                 try
                 {
@@ -291,7 +332,8 @@ internal sealed partial class SensorService : IDisposable
                     if (Volatile.Read(ref _paused) != 0) continue;
                     double? gpuTemp = demand.HasFlag(SensorDemand.NvidiaTemp) ? _nvidia.Read() : null; // NVML só nesta thread e só sob demanda
                     var battery = snapshot.Battery ?? ReadBatteryWithCooldown(demand);
-                    published = snapshot with { GpuTemp = gpuTemp, Battery = battery };
+                    var network = snapshot.Network ?? (demand.HasFlag(SensorDemand.Network) ? _network.Read() : null);
+                    published = snapshot with { GpuTemp = gpuTemp, Battery = battery, Network = network };
                     _latest = published;
                     string? activeError = _wmi.ActiveError(demand);
                     _lastError = activeError;
@@ -348,7 +390,11 @@ internal sealed partial class SensorService : IDisposable
     }
 
     public static Snapshot Read(SensorDemand demand = SensorDemand.All) =>
-        Read(new WmiSessions(), demand, CancellationToken.None) with { Battery = new BatterySensor().Read() };
+        Read(new WmiSessions(), demand, CancellationToken.None) with
+        {
+            Battery = new BatterySensor().Read(),
+            Network = demand.HasFlag(SensorDemand.Network) ? new NetworkSensor().Read() : null,
+        };
 
     private static Snapshot Read(WmiSessions wmi, SensorDemand demand, CancellationToken cancellationToken = default)
     {

@@ -42,6 +42,8 @@ internal sealed record DetailModel(
         }
 
         var infos = new List<DetailInfo>();
+        if (s.Network is { } net) // null = ainda não lida
+            infos.Add(new("Rede", NetworkFormatter.FormatFlyoutLine(net)["Rede: ".Length..]));
         string suffix = AutoMode.FormatSuffix(autoState, auto, autoReason, "", "Auto (pausado)");
         if (suffix.Length > 0) infos.Add(new("Modo", $"{mode?.Name ?? "Personalizado"} · {suffix}"));
         foreach (var line in FlyoutText.AppLines(top))

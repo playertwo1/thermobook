@@ -46,7 +46,8 @@ internal sealed record PortableSettings(
     bool BackgroundKeepScreenOn = false,
     double? GpuAlertCelsius = null,
     int? RamAlertPercent = null,
-    int? LowBatteryAlertPercent = null);
+    int? LowBatteryAlertPercent = null,
+    string? NetworkAdapter = null);
 
 /// <summary>Envelope versionado de backup portável das configurações do ThermoBook.</summary>
 internal sealed record PortableSettingsBackup(
@@ -102,6 +103,7 @@ internal sealed record PortableSettingsBackup(
 /// <param name="GpuAlertCelsius">Limite opcional de temperatura da GPU NVIDIA em °C para alerta e cor de aviso; null = desativado.</param>
 /// <param name="RamAlertPercent">Limite opcional de uso de RAM em % para alerta e cor de aviso; null = desativado.</param>
 /// <param name="LowBatteryAlertPercent">Limite opcional de bateria baixa em % (fora da tomada) para alerta e cor de aviso; null = desativado.</param>
+/// <param name="NetworkAdapter">Nome do adaptador de rede fixado pelo usuário; null = automático (soma todos os adaptadores físicos ativos).</param>
 internal sealed record Settings(string? Profile = null, double AlertCelsius = SettingsStore.DefaultAlertCelsius, int AlertSeconds = 30, bool AutoCool = false, string Hotkey = HotkeyService.Default,
     Dictionary<string, Dictionary<string, PairValue>>? BackgroundPlans = null,
     string? PillMonitor = null, Dictionary<string, PillPosition>? PillPositions = null,
@@ -132,7 +134,8 @@ internal sealed record Settings(string? Profile = null, double AlertCelsius = Se
     string ModeMaximoHotkey = "",
     double? GpuAlertCelsius = null,
     int? RamAlertPercent = null,
-    int? LowBatteryAlertPercent = null);
+    int? LowBatteryAlertPercent = null,
+    string? NetworkAdapter = null);
 
 /// <summary>Guarda as configurações em %AppData%\ThermoBook\settings.json.</summary>
 internal sealed class SettingsStore(string path)
@@ -167,6 +170,9 @@ internal sealed class SettingsStore(string path)
     internal static int? ClampLowBatteryAlertPercent(int? percent) =>
         percent is { } p ? Math.Clamp(p, MinLowBatteryAlertPercent, MaxLowBatteryAlertPercent) : null;
 
+    internal static string? NormalizeNetworkAdapter(string? adapter) =>
+        NetworkSensor.NormalizeAdapterName(adapter);
+
     private static readonly JsonSerializerOptions IndentedJson = new() { WriteIndented = true };
     private static readonly JsonSerializerOptions CaseInsensitiveJson = new() { PropertyNameCaseInsensitive = true };
 
@@ -187,10 +193,12 @@ internal sealed class SettingsStore(string path)
                 double? clampedGpu = ClampGpuAlertCelsius(loaded.GpuAlertCelsius);
                 int? clampedRam = ClampRamAlertPercent(loaded.RamAlertPercent);
                 int? clampedBattery = ClampLowBatteryAlertPercent(loaded.LowBatteryAlertPercent);
+                string? normalizedNetwork = NormalizeNetworkAdapter(loaded.NetworkAdapter);
                 var result = clampedOpacity == loaded.PillOpacityPercent
                     && clampedGpu == loaded.GpuAlertCelsius
                     && clampedRam == loaded.RamAlertPercent
                     && clampedBattery == loaded.LowBatteryAlertPercent
+                    && string.Equals(normalizedNetwork, loaded.NetworkAdapter, StringComparison.Ordinal)
                     ? loaded
                     : loaded with
                     {
@@ -198,6 +206,7 @@ internal sealed class SettingsStore(string path)
                         GpuAlertCelsius = clampedGpu,
                         RamAlertPercent = clampedRam,
                         LowBatteryAlertPercent = clampedBattery,
+                        NetworkAdapter = normalizedNetwork,
                     };
                 if (result.Auto is { } loadedAuto)
                 {
@@ -259,7 +268,8 @@ internal sealed class SettingsStore(string path)
         BackgroundKeepScreenOn: settings.BackgroundKeepScreenOn,
         GpuAlertCelsius: ClampGpuAlertCelsius(settings.GpuAlertCelsius),
         RamAlertPercent: ClampRamAlertPercent(settings.RamAlertPercent),
-        LowBatteryAlertPercent: ClampLowBatteryAlertPercent(settings.LowBatteryAlertPercent));
+        LowBatteryAlertPercent: ClampLowBatteryAlertPercent(settings.LowBatteryAlertPercent),
+        NetworkAdapter: NormalizeNetworkAdapter(settings.NetworkAdapter));
 
     /// <summary>Cria o envelope versionado de backup portável com metadados de versão e data UTC.</summary>
     internal static PortableSettingsBackup CreatePortableBackup(Settings settings, string appVersion, DateTime? exportedAtUtc = null)
@@ -460,7 +470,8 @@ internal sealed class SettingsStore(string path)
             BackgroundKeepScreenOn: raw.BackgroundKeepScreenOn,
             GpuAlertCelsius: gpuAlertCelsius,
             RamAlertPercent: ramAlertPercent,
-            LowBatteryAlertPercent: lowBatteryAlertPercent);
+            LowBatteryAlertPercent: lowBatteryAlertPercent,
+            NetworkAdapter: NormalizeNetworkAdapter(raw.NetworkAdapter));
     }
 
     /// <summary>Aplica as configurações portáveis higienizadas preservando todos os snapshots e campos locais da máquina.</summary>
@@ -506,6 +517,7 @@ internal sealed class SettingsStore(string path)
             GpuAlertCelsius = clean.GpuAlertCelsius,
             RamAlertPercent = clean.RamAlertPercent,
             LowBatteryAlertPercent = clean.LowBatteryAlertPercent,
+            NetworkAdapter = clean.NetworkAdapter,
         };
     }
 

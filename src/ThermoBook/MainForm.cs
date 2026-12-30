@@ -97,7 +97,9 @@ internal sealed class MainForm : Form
     private readonly Func<string, CustomProfileAutoImpact>? _getCustomProfileAutoImpact;
     private readonly Func<string, bool> _confirm;
     private readonly Card _temp = new("Temperatura", Theme.TempOk, 30, 100), _cpu = new("Processador", Theme.Cpu), _gpu = new("GPU", Theme.Gpu),
-        _ram = new("Memória RAM", Theme.Ram), _disk = new("Disco (SSD)", Theme.Disk), _bat = new("Bateria", Theme.Fg);
+        _ram = new("Memória RAM", Theme.Ram), _disk = new("Disco (SSD)", Theme.Disk), _bat = new("Bateria", Theme.Fg),
+        _net = new("Rede", Theme.Network, autoScaleRate: true, wide: true);
+    private const int NetworkRowHeight = 122;
     private MetricThresholds _thresholds = MetricThresholds.Default;
     private readonly Dictionary<PowerMode, Button> _profileButtons = [];
     private readonly Dictionary<PowerMode, Button> _customProfileButtons = [];
@@ -188,6 +190,7 @@ internal sealed class MainForm : Form
     internal int TempHistoryCount => _temp.HistoryCount;
     internal int RamHistoryCount => _ram.HistoryCount;
     internal int BatteryHistoryCount => _bat.HistoryCount;
+    internal int NetworkHistoryCount => _net.HistoryCount;
     internal string TempValueText => _temp.ValueText;
     internal string TempDetailText => _temp.DetailText;
     internal string TempStatsText => _temp.StatsText;
@@ -199,6 +202,10 @@ internal sealed class MainForm : Form
     internal string GpuDetailText => _gpu.DetailText;
     internal string BatteryValueText => _bat.ValueText;
     internal string BatteryDetailText => _bat.DetailText;
+    internal string NetworkValueText => _net.ValueText;
+    internal string NetworkDetailText => _net.DetailText;
+    internal string NetworkStatsText => _net.StatsText;
+    internal double NetworkYAxisMax => _net.EffectiveMax;
     internal string TempLiveEmptyText => _temp.LiveEmptyDisplayText;
     internal string BatteryLiveEmptyText => _bat.LiveEmptyDisplayText;
     internal string StatusText => _status.Text;
@@ -241,9 +248,9 @@ internal sealed class MainForm : Form
     internal TableLayoutPanel CustomProfilesTable => _customTable;
     private int EffectiveDpi => Math.Max(96, _scaledDpi ?? DeviceDpi);
     internal int TotalGraphSummaryFormats => _temp.SummaryFormatCount + _cpu.SummaryFormatCount +
-        _gpu.SummaryFormatCount + _ram.SummaryFormatCount + _disk.SummaryFormatCount + _bat.SummaryFormatCount;
+        _gpu.SummaryFormatCount + _ram.SummaryFormatCount + _disk.SummaryFormatCount + _bat.SummaryFormatCount + _net.SummaryFormatCount;
     internal int TotalGraphInvalidations => _temp.GraphInvalidationCount + _cpu.GraphInvalidationCount +
-        _gpu.GraphInvalidationCount + _ram.GraphInvalidationCount + _disk.GraphInvalidationCount + _bat.GraphInvalidationCount;
+        _gpu.GraphInvalidationCount + _ram.GraphInvalidationCount + _disk.GraphInvalidationCount + _bat.GraphInvalidationCount + _net.GraphInvalidationCount;
     internal int PowerStatusReadCount { get; private set; }
     internal Control TempCard => _temp;
     internal Control TempGraph => _temp.GraphControl;
@@ -254,11 +261,14 @@ internal sealed class MainForm : Form
     internal Control CpuGraph => _cpu.GraphControl;
     internal Control DiskGraph => _disk.GraphControl;
     internal Control BatteryGraph => _bat.GraphControl;
-    internal Control[] AllGraphs => [_temp.GraphControl, _cpu.GraphControl, _gpu.GraphControl, _ram.GraphControl, _disk.GraphControl, _bat.GraphControl];
+    internal Control NetworkCard => _net;
+    internal Control NetworkGraph => _net.GraphControl;
+    internal Control[] AllGraphs => [_temp.GraphControl, _cpu.GraphControl, _gpu.GraphControl, _ram.GraphControl, _disk.GraphControl, _bat.GraphControl, _net.GraphControl];
     internal (TableLayoutPanel Header, Label Title, string FullTitle)[] AllCardHeaders =>
         [(_temp.HeaderPanel, _temp.TitleLabel, _temp.Title), (_cpu.HeaderPanel, _cpu.TitleLabel, _cpu.Title),
          (_gpu.HeaderPanel, _gpu.TitleLabel, _gpu.Title), (_ram.HeaderPanel, _ram.TitleLabel, _ram.Title),
-         (_disk.HeaderPanel, _disk.TitleLabel, _disk.Title), (_bat.HeaderPanel, _bat.TitleLabel, _bat.Title)];
+         (_disk.HeaderPanel, _disk.TitleLabel, _disk.Title), (_bat.HeaderPanel, _bat.TitleLabel, _bat.Title),
+         (_net.HeaderPanel, _net.TitleLabel, _net.Title)];
     internal bool HandleTempGraphKey(Keys key) => _temp.HandleGraphKey(key);
     internal void SimulateTempGraphHover(float x, float y) => _temp.SimulateMouseHover(x, y);
     internal void SimulateTempGraphMouseLeave() => _temp.SimulateMouseLeave();
@@ -288,20 +298,24 @@ internal sealed class MainForm : Form
     internal string? RamChartMessage => _ram.DayOverlayText;
     internal bool DiskLiveBadgeVisible => _disk.LiveBadgeVisible;
     internal bool BatteryLiveBadgeVisible => _bat.LiveBadgeVisible;
+    internal bool NetworkLiveBadgeVisible => _net.LiveBadgeVisible;
     internal string DiskLiveBadgeText => _disk.LiveBadgeText;
     internal string BatteryLiveBadgeText => _bat.LiveBadgeText;
+    internal string NetworkLiveBadgeText => _net.LiveBadgeText;
     internal (string Title, Color Color) TempCardMeta => (_temp.Title, _temp.CardColor);
     internal (string Title, Color Color) CpuCardMeta => (_cpu.Title, _cpu.CardColor);
     internal (string Title, Color Color) GpuCardMeta => (_gpu.Title, _gpu.CardColor);
     internal (string Title, Color Color) RamCardMeta => (_ram.Title, _ram.CardColor);
     internal (string Title, Color Color) DiskCardMeta => (_disk.Title, _disk.CardColor);
     internal (string Title, Color Color) BatteryCardMeta => (_bat.Title, _bat.CardColor);
+    internal (string Title, Color Color) NetworkCardMeta => (_net.Title, _net.CardColor);
     internal Font ActiveTabFont => _tabButtons[(int)Tab].Font;
     internal Font ModesHeaderFont => _fonts.Get(Theme.FontRole.Header);
     internal (Font Value, Font Title, Font Day)[] AllCardFonts =>
         [(_temp.ValueFont, _temp.TitleFont, _temp.DayFont), (_cpu.ValueFont, _cpu.TitleFont, _cpu.DayFont),
          (_gpu.ValueFont, _gpu.TitleFont, _gpu.DayFont), (_ram.ValueFont, _ram.TitleFont, _ram.DayFont),
-         (_disk.ValueFont, _disk.TitleFont, _disk.DayFont), (_bat.ValueFont, _bat.TitleFont, _bat.DayFont)];
+         (_disk.ValueFont, _disk.TitleFont, _disk.DayFont), (_bat.ValueFont, _bat.TitleFont, _bat.DayFont),
+         (_net.ValueFont, _net.TitleFont, _net.DayFont)];
 
     /// <summary>Os gráficos mostram as últimas 24 h do histórico em vez do último minuto.</summary>
     internal bool DayMode { get; private set; }
@@ -313,6 +327,7 @@ internal sealed class MainForm : Form
         Theme.Highlight(_day, on);
         _disk.SetLiveBadge(on);
         _bat.SetLiveBadge(on);
+        _net.SetLiveBadge(on);
         if (on)
         {
             LoadDay(showLoading: true);
@@ -497,11 +512,19 @@ internal sealed class MainForm : Form
         StartPosition = FormStartPosition.CenterScreen;
         _bold = new Font(_baseFont, FontStyle.Bold);
 
-        var grid = new TableLayoutPanel { Padding = new Padding(6), ColumnCount = 3, RowCount = 2 };
+        var grid = new TableLayoutPanel { Padding = new Padding(6), ColumnCount = 3, RowCount = 3 };
         for (int i = 0; i < 3; i++) grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 33.33f));
         for (int i = 0; i < 2; i++) grid.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
-        grid.Controls.AddRange([_temp, _cpu, _gpu, _ram, _disk, _bat]);
-        foreach (var card in new[] { _temp, _cpu, _gpu, _ram, _disk, _bat })
+        grid.RowStyles.Add(new RowStyle(SizeType.Absolute, NetworkRowHeight)); // baixa e larga: a altura fica para os outros cartões
+        grid.Controls.Add(_temp, 0, 0);
+        grid.Controls.Add(_cpu, 1, 0);
+        grid.Controls.Add(_gpu, 2, 0);
+        grid.Controls.Add(_ram, 0, 1);
+        grid.Controls.Add(_disk, 1, 1);
+        grid.Controls.Add(_bat, 2, 1);
+        grid.Controls.Add(_net, 0, 2);
+        grid.SetColumnSpan(_net, 3);
+        foreach (var card in new[] { _temp, _cpu, _gpu, _ram, _disk, _bat, _net })
             card.AttachToolTip(_tip);
 
         // Aba Modos: os 6 modos com descrição e, embaixo, os controles avançados da v0.1.
@@ -1172,7 +1195,7 @@ internal sealed class MainForm : Form
         _runtimeErrorSummary.Font = nextBold;
         prevBold.Dispose();
 
-        foreach (var card in new[] { _temp, _cpu, _gpu, _ram, _disk, _bat })
+        foreach (var card in new[] { _temp, _cpu, _gpu, _ram, _disk, _bat, _net })
             card.RescaleDpi(oldDpi, newDpi);
 
         foreach (var page in _pages)
@@ -1246,6 +1269,12 @@ internal sealed class MainForm : Form
         _bat.Record(battery.HasBattery ? battery.Percent : double.NaN);
         _bat.SetLiveEmptyMessage(battery.HasBattery ? null : "Sem bateria");
 
+        bool hasNet = s.Network is { IsAvailable: true } net
+            && double.IsFinite(net.DownloadBytesPerSec)
+            && double.IsFinite(net.UploadBytesPerSec);
+        _net.Record(hasNet ? s.Network!.DownloadBytesPerSec + s.Network!.UploadBytesPerSec : double.NaN);
+        _net.SetLiveEmptyMessage(hasNet ? null : NetworkEmptyText(s));
+
         if (!IsMonitorVisible)
         {
             _dirty = true;
@@ -1254,6 +1283,8 @@ internal sealed class MainForm : Form
 
         RenderSnapshot(s, battery);
     }
+
+    private static string NetworkEmptyText(Snapshot s) => s.Network is null ? "Aguardando leitura" : "Rede indisponível";
 
     private BatteryTelemetry ResolveBattery(Snapshot s)
     {
@@ -1542,6 +1573,18 @@ internal sealed class MainForm : Form
                 ? TrayIconRenderer.BatteryWarningColor(battery.Percent, battery.Plugged, _thresholds.LowBatteryAlertPercent) ?? Theme.Fg
                 : Theme.Muted;
             _bat.Render(double.IsFinite(battery.Percent) ? $"{battery.Percent:0}%" : "--", BatteryText(battery), batColor);
+        }
+
+        if (s.Network is { IsAvailable: true } net
+            && double.IsFinite(net.DownloadBytesPerSec)
+            && double.IsFinite(net.UploadBytesPerSec))
+        {
+            double totalBytesPerSec = net.DownloadBytesPerSec + net.UploadBytesPerSec;
+            _net.Render(NetworkFormatter.FormatRate(totalBytesPerSec), NetworkFormatter.FormatMonitorDetail(net), Theme.Network);
+        }
+        else
+        {
+            _net.Render("--", NetworkEmptyText(s), Theme.Muted, liveEmptyMessage: NetworkEmptyText(s));
         }
 
         if (DayMode && DayState != DayViewState.Loading && DateTime.Now - _dayLoaded > TimeSpan.FromMinutes(1))
@@ -2100,9 +2143,47 @@ internal sealed class MainForm : Form
             : new GraphStats(true, min, max, last, count);
     }
 
+    /// <summary>Calcula o teto "redondo" do eixo Y em bytes/s para o gráfico autoescalado de rede (mínimo de 100 KB/s).</summary>
+    internal static double ComputeAutoRateScaleMax(IReadOnlyList<double> history)
+    {
+        const double kb = 1024.0;
+        const double mb = 1024.0 * 1024.0;
+        const double gb = 1024.0 * 1024.0 * 1024.0;
+
+        double peak = 0;
+        for (int i = 0; i < history.Count; i++)
+        {
+            double v = history[i];
+            if (double.IsFinite(v) && v > peak) peak = v;
+        }
+
+        double[] steps =
+        [
+            100 * kb, 250 * kb, 500 * kb,
+            1 * mb, 2 * mb, 5 * mb, 10 * mb, 25 * mb, 50 * mb, 100 * mb, 250 * mb, 500 * mb,
+            1 * gb, 2 * gb, 5 * gb, 10 * gb,
+        ];
+
+        for (int i = 0; i < steps.Length; i++)
+        {
+            if (peak <= steps[i])
+                return steps[i];
+        }
+
+        double exponent = Math.Pow(10, Math.Floor(Math.Log10(peak / gb)));
+        double scaled = peak / gb / exponent;
+        double nice = scaled <= 1 ? 1 : scaled <= 2 ? 2 : scaled <= 5 ? 5 : 10;
+        return nice * exponent * gb;
+    }
+
     /// <summary>Formata o texto visível de mínimo e máximo exibido no cabeçalho de cada cartão.</summary>
-    internal static string? FormatMinMaxBadge(GraphStats stats, string unit) =>
-        stats.HasData ? $"Mín {stats.Min:0}{unit} · Máx {stats.Max:0}{unit}" : null;
+    internal static string? FormatMinMaxBadge(GraphStats stats, string unit, Func<double, string>? formatValue = null)
+    {
+        if (!stats.HasData) return null;
+        string minText = formatValue is not null ? formatValue(stats.Min) : $"{stats.Min:0}{unit}";
+        string maxText = formatValue is not null ? formatValue(stats.Max) : $"{stats.Max:0}{unit}";
+        return $"Mín {minText} · Máx {maxText}";
+    }
 
     /// <summary>Calcula o retângulo interno de plotagem reservando calhas para eixo Y à esquerda e eixo X embaixo.</summary>
     internal static GraphLayout ComputeGraphLayout(float width, float height, float leftGutter, float bottomGutter, float topPadding = 4f, float rightPadding = 4f)
@@ -2477,9 +2558,9 @@ internal sealed class MainForm : Form
     }
 
     /// <summary>Formata o texto da pílula de leitura ao passar o mouse ou navegar por teclado sobre o gráfico.</summary>
-    internal static string FormatHoverReadout(HoverSample sample, string unit, DateTime now)
+    internal static string FormatHoverReadout(HoverSample sample, string unit, DateTime now, Func<double, string>? formatValue = null)
     {
-        string valueText = $"{sample.Value:0}{unit}";
+        string valueText = formatValue is not null ? formatValue(sample.Value) : $"{sample.Value:0}{unit}";
         if (sample.IsDayMode)
         {
             if (sample.Timestamp == default)
@@ -2523,8 +2604,11 @@ internal sealed class MainForm : Form
         IReadOnlyList<IReadOnlyList<(DateTime Time, double Value)>>? daySegments,
         CardDayState dayState,
         bool liveOnlyInDayMode,
-        string? emptyMessage)
+        string? emptyMessage,
+        Func<double, string>? formatValue = null)
     {
+        string Fmt(double v) => formatValue is not null ? formatValue(v) : $"{v:0}{unit}";
+
         if (dayState == CardDayState.Loading)
             return $"{title}, últimas 24 horas: carregando histórico";
         if (dayState == CardDayState.Error)
@@ -2535,7 +2619,7 @@ internal sealed class MainForm : Form
             var dayStats = ComputeDayStats(daySegments);
             return !dayStats.HasData
                 ? $"{title}, últimas 24 horas: sem histórico disponível"
-                : $"{title}, últimas 24 horas: mínimo {dayStats.Min:0}{unit}, máximo {dayStats.Max:0}{unit} ({dayStats.Count} leituras)";
+                : $"{title}, últimas 24 horas: mínimo {Fmt(dayStats.Min)}, máximo {Fmt(dayStats.Max)} ({dayStats.Count} leituras)";
         }
 
         var liveStats = ComputeLiveStats(live);
@@ -2543,7 +2627,7 @@ internal sealed class MainForm : Form
         string empty = string.IsNullOrWhiteSpace(emptyMessage) ? "aguardando leituras" : emptyMessage.Trim();
         return !liveStats.HasData
             ? $"{title}, {scope}: {empty}"
-            : $"{title}, {scope}: atual {liveStats.Last:0}{unit}, mínimo {liveStats.Min:0}{unit}, máximo {liveStats.Max:0}{unit} ({liveStats.Count} leituras)";
+            : $"{title}, {scope}: atual {Fmt(liveStats.Last)}, mínimo {Fmt(liveStats.Min)}, máximo {Fmt(liveStats.Max)} ({liveStats.Count} leituras)";
     }
 
     /// <summary>Balde por coluna de pixel usado na decimação min/máx de 24 h.</summary>
@@ -2711,13 +2795,14 @@ internal sealed class MainForm : Form
         private static readonly float[] LabelRatios = [0f, 0.5f, 1f];
 
         private readonly string _title, _unit;
-        private readonly bool _isTemperature;
+        private readonly bool _isTemperature, _autoScaleRate;
         private readonly Label _titleLabel, _value, _detail, _liveBadge, _statsLabel;
         private readonly TableLayoutPanel _header;
         private readonly Graph _graph;
         private readonly List<double> _history = [];
         private readonly List<DateTime> _historyTimes = [];
         private readonly double _min, _max;
+        private double _dynamicMax = 100 * 1024.0;
         private Font _valueFont, _titleFont, _dayFont;
         private readonly Pen _gridPen = new(Color.FromArgb(45, 55, 55, 62));
         private readonly Pen _crosshairPen = new(Color.FromArgb(140, 244, 244, 246)) { DashStyle = DashStyle.Dot };
@@ -2764,11 +2849,11 @@ internal sealed class MainForm : Form
             if (_isTemperature) _graph.InvalidateGraph();
         }
 
-        public Card(string title, Color color, double min = 0, double max = 100)
+        public Card(string title, Color color, double min = 0, double max = 100, bool autoScaleRate = false, bool wide = false)
         {
-            (_title, _color, _min, _max) = (title, color, min, max);
+            (_title, _color, _min, _max, _autoScaleRate) = (title, color, min, max, autoScaleRate);
             _isTemperature = title == "Temperatura";
-            _unit = _isTemperature ? " °C" : "%";
+            _unit = _isTemperature ? " °C" : autoScaleRate ? "" : "%";
             _graph = new Graph(FormatCurrentGraphSummary) { Dock = DockStyle.Fill };
             Dock = DockStyle.Fill;
             BackColor = CardBg;
@@ -2844,7 +2929,13 @@ internal sealed class MainForm : Form
             _graph.MouseLeave += OnGraphMouseLeave;
             _graph.KeyDown += OnGraphKeyDown;
             _graph.LostFocus += OnGraphLostFocus;
-            Controls.AddRange([_graph, _detail, _value, _header]);
+            if (wide) // valores à esquerda, gráfico à direita
+            {
+                var values = new Panel { Dock = DockStyle.Left, Width = 290, BackColor = CardBg };
+                values.Controls.AddRange([_detail, _value]);
+                Controls.AddRange([_graph, values, _header]);
+            }
+            else Controls.AddRange([_graph, _detail, _value, _header]);
         }
 
         public void AttachToolTip(ToolTip tip) => tip.SetToolTip(_titleLabel, _title);
@@ -2858,6 +2949,7 @@ internal sealed class MainForm : Form
         public Font TitleFont => _titleFont;
         public Font DayFont => _dayFont;
         public int HistoryCount => _history.Count;
+        public double EffectiveMax => _autoScaleRate ? _dynamicMax : _max;
         public string ValueText => _value.Text;
         public string DetailText => _detail.Text;
         public string StatsText => _statsLabel.Text;
@@ -2887,11 +2979,12 @@ internal sealed class MainForm : Form
 
         private void RefreshStatsLabel()
         {
+            Func<double, string>? formatter = _autoScaleRate ? NetworkFormatter.FormatRate : null;
             string? text = _dayState switch
             {
                 CardDayState.Loading or CardDayState.Error => null,
-                CardDayState.Loaded => FormatMinMaxBadge(ComputeDayStats(_daySeries.Segments), _unit),
-                _ => FormatMinMaxBadge(ComputeLiveStats(_history), _unit),
+                CardDayState.Loaded => FormatMinMaxBadge(ComputeDayStats(_daySeries.Segments), _unit, formatter),
+                _ => FormatMinMaxBadge(ComputeLiveStats(_history), _unit, formatter),
             };
             bool visible = !string.IsNullOrEmpty(text);
             if (_statsLabel.Visible != visible) _statsLabel.Visible = visible;
@@ -2938,11 +3031,12 @@ internal sealed class MainForm : Form
         private string FormatCurrentGraphSummary()
         {
             SummaryFormatCount++;
-            string summary = FormatGraphSummary(_title, _unit, _history, _daySeries.Segments, _dayState == CardDayState.Loaded, _dayState, _liveBadge.Visible, _liveEmptyMessage);
+            Func<double, string>? formatter = _autoScaleRate ? NetworkFormatter.FormatRate : null;
+            string summary = FormatGraphSummaryCore(_title, _unit, _history, _dayState == CardDayState.Loaded, _daySeries.Segments, _dayState, _liveBadge.Visible, _liveEmptyMessage, formatter);
             if (_hover is { } sample && (_keyboardInspecting || _graph.Focused))
             {
                 DateTime referenceNow = sample.IsDayMode && _dayNow != default ? _dayNow : DateTime.Now;
-                string readout = FormatHoverReadout(sample, _unit, referenceNow);
+                string readout = FormatHoverReadout(sample, _unit, referenceNow, formatter);
                 return $"{summary}; leitura selecionada: {readout}";
             }
             return summary;
@@ -2963,9 +3057,11 @@ internal sealed class MainForm : Form
                 {
                     _hover = h.SampleIndex > 0
                         ? h with { SampleIndex = h.SampleIndex - 1 }
-                        : StepLiveSample(_history, _historyTimes, _lastLayout.PlotRect, _min, _max, null, Keys.Home);
+                        : StepLiveSample(_history, _historyTimes, _lastLayout.PlotRect, _min, EffectiveMax, null, Keys.Home);
                 }
             }
+            if (_autoScaleRate)
+                _dynamicMax = ComputeAutoRateScaleMax(_history);
         }
 
         public void Render(string value, string detail, Color? color = null, string? liveEmptyMessage = null)
@@ -3086,7 +3182,7 @@ internal sealed class MainForm : Form
             _keyboardInspecting = false;
             HoverSample? next = _dayState switch
             {
-                CardDayState.Live => HitTestLive(_history, _historyTimes, _lastLayout.PlotRect, _min, _max, x, y),
+                CardDayState.Live => HitTestLive(_history, _historyTimes, _lastLayout.PlotRect, _min, EffectiveMax, x, y),
                 CardDayState.Loaded => HitTestDay(_daySeries.Segments, _dayNow.AddHours(-24), _lastLayout.PlotRect, _min, _max, x, y),
                 _ => null,
             };
@@ -3135,7 +3231,7 @@ internal sealed class MainForm : Form
 
             HoverSample? next = _dayState switch
             {
-                CardDayState.Live => StepLiveSample(_history, _historyTimes, _lastLayout.PlotRect, _min, _max, _keyboardInspecting ? _hover?.SampleIndex : null, key),
+                CardDayState.Live => StepLiveSample(_history, _historyTimes, _lastLayout.PlotRect, _min, EffectiveMax, _keyboardInspecting ? _hover?.SampleIndex : null, key),
                 CardDayState.Loaded => StepDaySample(_daySeries.Segments, _dayNow.AddHours(-24), _lastLayout.PlotRect, _min, _max, _keyboardInspecting ? _hover?.SampleIndex : null, key),
                 _ => null,
             };
@@ -3186,14 +3282,25 @@ internal sealed class MainForm : Form
 
         private GraphLayout MeasureLayout(Graphics g, float w, float h)
         {
-            string maxLabel = $"{_max:0}{_unit}";
+            double max = EffectiveMax;
+            string maxLabel = _autoScaleRate ? NetworkFormatter.FormatAxisRate(max) : $"{max:0}{_unit}";
             float yLabelW = g.MeasureString(maxLabel, _dayFont).Width;
+            if (_autoScaleRate)
+                yLabelW = Math.Max(yLabelW, g.MeasureString(NetworkFormatter.FormatAxisRate(max * 0.5), _dayFont).Width);
             float leftGutter = yLabelW + Math.Max(4f, LogicalToDeviceUnits(4));
             float bottomGutter = _dayFont.Height + Math.Max(3f, LogicalToDeviceUnits(3));
             float topPad = Math.Max(3f, LogicalToDeviceUnits(3));
             float rightPad = Math.Max(4f, LogicalToDeviceUnits(4));
             return ComputeGraphLayout(w, h, leftGutter, bottomGutter, topPad, rightPad);
         }
+
+        /// <summary>Gráfico baixo: some primeiro o rótulo do meio, depois o de baixo, em vez de um cair sobre o outro.</summary>
+        internal static bool FitsAxisLabel(int index, float plotHeight, float textHeight) => index switch
+        {
+            0 => true,
+            1 => plotHeight >= 2.6f * textHeight,
+            _ => plotHeight >= 1.6f * textHeight,
+        };
 
         private void DrawYAxisAndGrid(Graphics g, GraphLayout layout)
         {
@@ -3204,12 +3311,14 @@ internal sealed class MainForm : Form
                 g.DrawLine(_gridPen, plot.Left, y, plot.Right, y);
             }
 
+            double max = EffectiveMax;
             float labelGap = Math.Max(3f, LogicalToDeviceUnits(3));
             for (int i = 0; i < LabelRatios.Length; i++)
             {
+                if (!FitsAxisLabel(i, plot.Height, _dayFont.Height)) continue;
                 float ratio = LabelRatios[i];
-                double val = _max - ratio * (_max - _min);
-                string text = $"{val:0}{_unit}";
+                double val = max - ratio * (max - _min);
+                string text = _autoScaleRate ? NetworkFormatter.FormatAxisRate(val) : $"{val:0}{_unit}";
                 SizeF sz = g.MeasureString(text, _dayFont);
                 float lineY = plot.Top + plot.Height * ratio;
                 float textY = Math.Clamp(lineY - sz.Height / 2f, 0f, Math.Max(0f, plot.Bottom - sz.Height));
@@ -3254,7 +3363,7 @@ internal sealed class MainForm : Form
                 ? plot.Left + (float)(Math.Clamp((sample.Timestamp - _dayNow.AddHours(-24)).TotalMinutes / (24 * 60.0), 0, 1) * plot.Width)
                 : plot.Right - Math.Max(0, _history.Count - 1 - sample.SampleIndex) * (plot.Width / (HistoryLength - 1));
             x = Math.Clamp(x, plot.Left, plot.Right);
-            float y = ValueToPlotY(sample.Value, _min, _max, plot);
+            float y = ValueToPlotY(sample.Value, _min, EffectiveMax, plot);
 
             float stroke = Math.Max(1f, LogicalToDeviceUnits(1));
             _crosshairPen.Width = stroke;
@@ -3267,7 +3376,7 @@ internal sealed class MainForm : Form
             g.DrawEllipse(_hoverRingPen, x - r, y - r, r * 2, r * 2);
 
             DateTime referenceNow = sample.IsDayMode && _dayNow != default ? _dayNow : DateTime.Now;
-            string text = FormatHoverReadout(sample, _unit, referenceNow);
+            string text = FormatHoverReadout(sample, _unit, referenceNow, _autoScaleRate ? NetworkFormatter.FormatRate : null);
             SizeF textSz = g.MeasureString(text, _dayFont);
             float padX = Math.Max(5f, LogicalToDeviceUnits(5));
             float padY = Math.Max(2f, LogicalToDeviceUnits(2));
@@ -3388,7 +3497,7 @@ internal sealed class MainForm : Form
             }
             if (_liveLineBuf.Length != n) _liveLineBuf = new PointF[n];
             if (_livePolyBuf.Length != n + 2) _livePolyBuf = new PointF[n + 2];
-            FillLiveBuffers(_history, plot, _min, _max, _liveLineBuf, _livePolyBuf);
+            FillLiveBuffers(_history, plot, _min, EffectiveMax, _liveLineBuf, _livePolyBuf);
 
             var state = g.Save();
             g.SetClip(plot);

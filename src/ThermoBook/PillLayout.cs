@@ -9,6 +9,7 @@ internal enum PillMetric
     Ram,
     Disk,
     Battery,
+    Network,
     Mode,
 }
 
@@ -24,6 +25,7 @@ internal static class PillMetrics
         PillMetric.Ram,
         PillMetric.Disk,
         PillMetric.Battery,
+        PillMetric.Network,
         PillMetric.Mode,
     ];
 
@@ -49,6 +51,7 @@ internal static class PillMetrics
         PillMetric.Ram => "ram",
         PillMetric.Disk => "disk",
         PillMetric.Battery => "battery",
+        PillMetric.Network => "network",
         PillMetric.Mode => "mode",
         _ => throw new ArgumentOutOfRangeException(nameof(metric), metric, null),
     };
@@ -68,6 +71,7 @@ internal static class PillMetrics
             case "ram": metric = PillMetric.Ram; return true;
             case "disk": metric = PillMetric.Disk; return true;
             case "battery": metric = PillMetric.Battery; return true;
+            case "network": metric = PillMetric.Network; return true;
             case "mode": metric = PillMetric.Mode; return true;
             default: metric = default; return false;
         }
@@ -82,6 +86,7 @@ internal static class PillMetrics
         PillMetric.Ram => "RAM",
         PillMetric.Disk => "Disco",
         PillMetric.Battery => "Bateria",
+        PillMetric.Network => "Rede",
         PillMetric.Mode => "Modo de energia",
         _ => throw new ArgumentOutOfRangeException(nameof(metric), metric, null),
     };
@@ -95,6 +100,7 @@ internal static class PillMetrics
         PillMetric.Ram => "Memória RAM",
         PillMetric.Disk => "Disco",
         PillMetric.Battery => "Bateria",
+        PillMetric.Network => "Rede",
         PillMetric.Mode => "Modo de energia",
         _ => throw new ArgumentOutOfRangeException(nameof(metric), metric, null),
     };
@@ -174,8 +180,8 @@ internal static class PillLayout
 
     internal const int VerticalThickness = 48, HorizontalThickness = 34;
     private const int EndPad = 10, DotPx = 8, ModeLong = 18;
-    private const int VerticalTemp = 26, VerticalMetric = 46, VerticalRing = 24, VerticalText = 15;
-    private const int HorizontalTemp = 42, HorizontalMetric = 57, HorizontalRing = 22, HorizontalText = 26;
+    private const int VerticalTemp = 26, VerticalMetric = 46, VerticalNetwork = 34, VerticalRing = 24, VerticalText = 15;
+    private const int HorizontalTemp = 42, HorizontalMetric = 57, HorizontalNetwork = 46, HorizontalRing = 22, HorizontalText = 26;
 
     public static (Size Size, PillItem[] Items) Compute(Orientation orientation, float scale) =>
         Compute(orientation, scale, PillMetrics.Default);
@@ -195,6 +201,7 @@ internal static class PillLayout
             {
                 PillMetric.Mode => ModeLong,
                 PillMetric.Temp => vertical ? VerticalTemp : HorizontalTemp,
+                PillMetric.Network => vertical ? VerticalNetwork : HorizontalNetwork,
                 _ => vertical ? VerticalMetric : HorizontalMetric,
             });
             var row = vertical ? new Rectangle(0, pos, thick, len) : new Rectangle(pos, 0, len, thick);
@@ -203,6 +210,8 @@ internal static class PillLayout
                 items[i] = new PillItem(row, Center(row, S(DotPx), S(DotPx)), null);
             else if (metric == PillMetric.Temp)
                 items[i] = new PillItem(row, Center(row, S(38), S(22)), null);
+            else if (metric == PillMetric.Network)
+                items[i] = new PillItem(row, Center(row, S(42), S(28)), null);
             else if (vertical)
             {
                 var ring = new Rectangle(row.X + (row.Width - S(VerticalRing)) / 2, row.Y + S(2), S(VerticalRing), S(VerticalRing));

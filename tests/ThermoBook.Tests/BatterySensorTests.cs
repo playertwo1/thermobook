@@ -894,8 +894,8 @@ public partial class SensorServiceTests
         [
             (false, false, false, SensorDemand.None),
             (false, true, false, SensorDemand.ActiveCadence | SensorDemand.Disk),
-            (false, true, true, SensorDemand.ActiveCadence | SensorDemand.Disk | SensorDemand.NvidiaTemp | SensorDemand.Battery),
-            (false, false, true, SensorDemand.ActiveCadence | SensorDemand.Disk | SensorDemand.NvidiaTemp | SensorDemand.Battery),
+            (false, true, true, SensorDemand.ActiveCadence | SensorDemand.Disk | SensorDemand.NvidiaTemp | SensorDemand.Battery | SensorDemand.Network),
+            (false, false, true, SensorDemand.ActiveCadence | SensorDemand.Disk | SensorDemand.NvidiaTemp | SensorDemand.Battery | SensorDemand.Network),
             (true, false, false, SensorDemand.All),
             (true, true, false, SensorDemand.All),
             (true, false, true, SensorDemand.All),

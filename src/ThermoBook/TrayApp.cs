@@ -214,6 +214,7 @@ internal sealed class TrayApp : ApplicationContext
             buildDiagnosticsReport: BuildDiagnosticsReportText,
             exportDiagnostics: ExportDiagnosticsToFile,
             openLogsFolder: OpenLogsFolder);
+        _sensors.SetNetworkAdapter(_settings.NetworkAdapter);
         _updateState = InitialUpdateState(_settings, DateTime.Now, Application.ProductVersion);
         _panel = new MainForm(
             m => ApplyMode(m),
@@ -474,6 +475,7 @@ internal sealed class TrayApp : ApplicationContext
         RefreshPowerState(syncControls: true);
         RefreshDisplayState();
         _sensors.SnapshotUpdated += OnSensorSnapshot;
+        _sensors.NetworkAdaptersListed += OnNetworkAdaptersListed;
         UpdatePillVisibility();
         _processTimerActive = BackgroundTimers.ShouldPollProcesses(_settings);
         var (procDue, procPeriod) = BackgroundTimers.Schedule(_processTimerActive, 0, BackgroundTimers.ProcessPollPeriodMs);
@@ -547,7 +549,8 @@ internal sealed class TrayApp : ApplicationContext
             pillShowsDisk: PillMetrics.Contains(metrics, PillMetric.Disk),
             pillShowsBattery: PillMetrics.Contains(metrics, PillMetric.Battery),
             gpuAlertEnabled: _settings.GpuAlertCelsius is not null,
-            batteryAlertEnabled: _settings.LowBatteryAlertPercent is not null);
+            batteryAlertEnabled: _settings.LowBatteryAlertPercent is not null,
+            pillShowsNetwork: PillMetrics.Contains(metrics, PillMetric.Network));
     }
 
     private SensorDemand CurrentSensorDemand =>
@@ -1433,6 +1436,8 @@ internal sealed class TrayApp : ApplicationContext
                 _pill.LockPosition = committed.PillLockPosition;
                 _pill.ClickThrough = committed.PillClickThrough;
                 _pill.OpacityPercent = SettingsStore.ClampPillOpacity(committed.PillOpacityPercent);
+                if (!string.Equals(committed.NetworkAdapter, previous.NetworkAdapter, StringComparison.OrdinalIgnoreCase))
+                    _sensors.SetNetworkAdapter(committed.NetworkAdapter);
                 if (committed.PillClickThrough)
                     _flyout.Hide();
                 SyncBackgroundTimers();
@@ -2728,9 +2733,16 @@ internal sealed class TrayApp : ApplicationContext
         _settingsVisible = visible;
         if (!visible) return;
         UpdateClamshellViews();
+        _sensors.RequestNetworkAdapters();
         RefreshBrightnessStatusAsync();
         RefreshDiagnosticsSummary();
     }
+
+    /// <summary>Chega pela thread de sensores; a lista das Configurações só muda na thread da interface.</summary>
+    private void OnNetworkAdaptersListed(IReadOnlyList<string> adapters) => PostToUi(() =>
+    {
+        if (!IsExiting && !_panel.IsDisposed) _settingsPage.UpdateNetworkAdapters(adapters);
+    });
 
     /// <summary>Evento do Windows disparado fora da thread da interface ao conectar/desconectar monitores ou mudar resolução/taxa.</summary>
     private void OnDisplaySettingsChanged(object? sender, EventArgs e)
@@ -3894,6 +3906,7 @@ internal sealed class TrayApp : ApplicationContext
         _timer.Stop();
         _timer.Dispose();
         _sensors.SnapshotUpdated -= OnSensorSnapshot;
+        _sensors.NetworkAdaptersListed -= OnNetworkAdaptersListed;
         _sensors.Dispose(); // encerra a thread de sensores antes de dar Flush no histórico
         var drainSw = Stopwatch.StartNew();
         bool timersDrained = BackgroundTimers.DrainAll(
