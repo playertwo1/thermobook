@@ -188,7 +188,7 @@ internal sealed class SettingsPage : ScrollablePage
 
         CheckBox AddCheck(string text)
         {
-            var check = Theme.Check(text);
+            var check = Theme.Check(text, isSwitch: true);
             _wrapChecks.Add(check);
             _list.Controls.Add(check);
             return check;
@@ -215,7 +215,7 @@ internal sealed class SettingsPage : ScrollablePage
 
         Panel AddSeparator()
         {
-            var sep = new Panel { Height = 1, Width = 620, BackColor = Theme.Border, Margin = new Padding(0, 8, 0, 2) };
+            var sep = new Panel { Height = 1, Width = 620, BackColor = Theme.Bg, Margin = new Padding(0, 14, 0, 12) };
             _separators.Add(sep);
             _list.Controls.Add(sep);
             return sep;
@@ -226,13 +226,13 @@ internal sealed class SettingsPage : ScrollablePage
             Dock = DockStyle.Top,
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            FlowDirection = FlowDirection.LeftToRight,
             WrapContents = true,
             BackColor = Theme.Bg,
-            Padding = new Padding(12, 8, 12, 8),
+            Padding = new Padding(12, 6, 12, 6),
             TabIndex = 0,
-            AccessibleName = "Seções de Configurações",
         };
+        var jumpSegments = new SegmentBar { Margin = Padding.Empty, AccessibleName = "Seções de Configurações" };
+        _jumpBar.Controls.Add(jumpSegments);
         foreach (var (section, label) in new (SettingsSection Section, string Label)[]
         {
             (SettingsSection.Pill, "Pílula"),
@@ -246,7 +246,7 @@ internal sealed class SettingsPage : ScrollablePage
             var jumpButton = Theme.Button(label);
             jumpButton.Click += (_, _) => JumpToSection(targetSection);
             SectionJumpButtons[targetSection] = jumpButton;
-            _jumpBar.Controls.Add(jumpButton);
+            jumpSegments.Controls.Add(jumpButton);
         }
         _jumpBarBorder = new Panel
         {
@@ -478,8 +478,8 @@ internal sealed class SettingsPage : ScrollablePage
             Margin = new Padding(8, 6, 3, 2),
         };
 
-        GpuAlertEnabled = Theme.Check("Avisar GPU NVIDIA acima de");
-        GpuAlertEnabled.Margin = new Padding(12, 4, 4, 2);
+        GpuAlertEnabled = Theme.Check("Avisar GPU NVIDIA acima de", isSwitch: true);
+        GpuAlertEnabled.Margin = new Padding(4, 4, 4, 2);
         GpuAlertCelsius = Theme.Number((int)SettingsStore.MinGpuAlertCelsius, (int)SettingsStore.MaxGpuAlertCelsius);
         GpuAlertCelsius.Value = (decimal)SettingsStore.DefaultGpuAlertCelsius;
         GpuAlertCelsius.Enabled = false;
@@ -498,8 +498,8 @@ internal sealed class SettingsPage : ScrollablePage
         };
         AddWrapRow(GpuAlertEnabled, GpuAlertCelsius, Theme.Caption("°C"), CreateAlertHint("Clique no aviso para aplicar Frio"));
 
-        RamAlertEnabled = Theme.Check("Avisar RAM acima de");
-        RamAlertEnabled.Margin = new Padding(12, 4, 4, 2);
+        RamAlertEnabled = Theme.Check("Avisar RAM acima de", isSwitch: true);
+        RamAlertEnabled.Margin = new Padding(4, 4, 4, 2);
         RamAlertPercent = Theme.Number(SettingsStore.MinRamAlertPercent, SettingsStore.MaxRamAlertPercent);
         RamAlertPercent.Value = SettingsStore.DefaultRamAlertPercent;
         RamAlertPercent.Enabled = false;
@@ -518,8 +518,8 @@ internal sealed class SettingsPage : ScrollablePage
         };
         AddWrapRow(RamAlertEnabled, RamAlertPercent, Theme.Caption("%"), CreateAlertHint("Clique no aviso para abrir o Monitor"));
 
-        LowBatteryAlertEnabled = Theme.Check("Avisar bateria abaixo de");
-        LowBatteryAlertEnabled.Margin = new Padding(12, 4, 4, 2);
+        LowBatteryAlertEnabled = Theme.Check("Avisar bateria abaixo de", isSwitch: true);
+        LowBatteryAlertEnabled.Margin = new Padding(4, 4, 4, 2);
         LowBatteryAlertPercent = Theme.Number(SettingsStore.MinLowBatteryAlertPercent, SettingsStore.MaxLowBatteryAlertPercent);
         LowBatteryAlertPercent.Value = SettingsStore.DefaultLowBatteryAlertPercent;
         LowBatteryAlertPercent.Enabled = false;
@@ -719,7 +719,7 @@ internal sealed class SettingsPage : ScrollablePage
             }
         }
 
-        ProgramName = new ComboBox { Width = ProgramNameMaxWidth, BackColor = Theme.Raised, ForeColor = Theme.Fg, FlatStyle = FlatStyle.Flat, Margin = new Padding(12, 6, 4, 3), AccessibleName = "Nome do programa" };
+        ProgramName = new DarkCombo { Width = ProgramNameMaxWidth, BackColor = Theme.Border, ForeColor = Theme.Fg, FlatStyle = FlatStyle.Flat, Margin = new Padding(12, 6, 4, 3), AccessibleName = "Nome do programa" };
         Theme.ApplyDarkComboBox(ProgramName);
         ProgramName.DropDown += (_, _) => FillRunning();
         ProgramName.TextChanged += (_, _) => SyncProgramButtons();

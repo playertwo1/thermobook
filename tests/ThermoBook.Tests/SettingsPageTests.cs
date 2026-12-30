@@ -1410,7 +1410,7 @@ public class SettingsPageTests
         Assert.All(pagina.Separators, sep =>
         {
             Assert.Equal(1, sep.Height);
-            Assert.Equal(Theme.Border, sep.BackColor);
+            Assert.Equal(Theme.Bg, sep.BackColor); // o vão preto entre dois cartões
             Assert.Same(pagina.ListPanel, sep.Parent);
         });
 
