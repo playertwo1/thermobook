@@ -2,8 +2,8 @@
 
 > Atualize este arquivo no mesmo commit de cada subfase concluída. Mantenha curto: o histórico fica no git e no [STATE arquivado da v0.2](archive/STATE-v0.2.md).
 
-**Atualizado em:** 2026-12-24
-**Versão publicada:** v0.7.0 (e v0.6.0, v0.5.0, v0.4.1, v0.4.0, v0.1.0 anterior; pré-lançamentos v0.2.0-beta.1 e v0.3.0-beta.2)
+**Atualizado em:** 2026-12-30
+**Versão publicada:** v0.10.0; v0.11.0 preparada, aguardando a tag (antes: v0.7.0, v0.6.0, v0.5.0, v0.4.1, v0.4.0, v0.1.0 anterior; pré-lançamentos v0.2.0-beta.1 e v0.3.0-beta.2)
 **Pendente da v0.2:** verificação no notebook pelo dono ([checklist](VERIFICACAO.md)) e tag `v0.2.0` com aprovação. As fases 0–12 estão em [archive/ROADMAP-v0.2.md](archive/ROADMAP-v0.2.md).
 **Próxima subfase:** [18.2 Release](ROADMAP.md#182-release): `v0.3.0-beta.2` publicada; falta o dono passar o [checklist da v0.3](VERIFICACAO-v0.3.md) (seções 1–4 no notebook; a 15 numa máquina com NVIDIA) e aprovar a `v0.3.0` final.
 
@@ -18,6 +18,7 @@
 | 16 Histórico em CSV e gráfico de 24 h | ⚠️ no `main` mas falta verificar (16.1–16.2 feitas; falta rodar o app por horas) |
 | 17 Atualização automática | ⚠️ no `main` mas falta verificar (17.1–17.2 feitas; falta atualizar de verdade pela Release) |
 | 18 Verificação e release | 🟨 em andamento (18.1 checklist feito; 18.2 espera o dono) |
+| 19 Redesign da pílula | ⚠️ código feito e desenho conferido no Wine; falta verificar no notebook (19.1) |
 
 Legenda: ⬜ não iniciada · 🟨 em andamento · ✅ no `main` · ⚠️ no `main` mas falta verificar no notebook
 
@@ -45,6 +46,7 @@ D1–D17 vêm da v0.2 e continuam valendo.
 | D16 | Menu da bandeja: um "Ferramentas..." que abre a aba | Decidido com o dono. |
 | D17 | Trabalho direto no `main`, sem branch nem PR | Pedido do dono (2026-11-18). |
 | D18 | Próxima versão: itens 1–5 do backlog (modo automático, limpeza agendada, GPU NVIDIA, histórico, atualização automática); tema claro, inglês e os outros scripts da `Bats` ficam fora | Decidido com o dono (2026-11-18). |
+| D19 | Pílula, detalhes e painel rápido são uma forma só que cresce da borda; animações de até 260 ms (antes 120 ms) | Protótipo aprovado pelo dono (2026-12-30): a pílula antiga ficava estranha presa ao topo e à base. |
 
 ## Decisões em aberto
 
@@ -71,6 +73,7 @@ Confirmar com o dono antes da subfase indicada. Se não houver resposta, siga a 
 
 ## Notas da última sessão
 
+- 19.1 (redesign da pílula): `PillShape` (forma), `Motion` (tempos), `MetricIcons`, `DetailModel` (conteúdo dos detalhes) e `PanelButton`. `FloatingForm` desenha com transparência por pixel; o painel rápido segue com `Region`. Conferido no Wine em 100% e 150% (4 bordas, solta, arraste, detalhes, painel). **Não rodei no Windows real**: faltam fluidez, curvas suavizadas, 200%, troca de monitor e consumo de CPU. As imagens de `docs/img/` ainda mostram a pílula antiga.
 - Extra (fora do roadmap): o flyout da pílula mostra os 3 apps que mais usam CPU, RAM e disco (agrupados por nome). `ProcessSampler` amostra a cada 2 s só enquanto o flyout está aberto. 407 testes. **Não rodei o app**: falta ver no PC se os valores batem com o Gerenciador de Tarefas.
 - 13.2: `TrayApp.RunAutoMode` (tique de 1 s) + `PollProcesses` (timer de 5 s fora da interface) + `ModeState.Auto` mostrado no flyout, painel rápido, pílula (leitor de tela) e dica da bandeja. Ligar só pelo `settings.json` até a 13.3. Não rodei o app. 281 testes.
 - 13.1: `AutoMode` (regras puras, edge-triggered: só pede troca quando o modo desejado muda), `AutoRules`/`ProgramRule`, `Settings.Auto` (null = nunca configurado) e `TempAlert.Active`. Nada ligado ao app ainda (13.2). 280 testes passando.

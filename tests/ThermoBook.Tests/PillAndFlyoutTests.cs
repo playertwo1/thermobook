@@ -20,15 +20,6 @@ public class NotchTests
         Assert.Equal((DockEdges)esperado, PillDock.Edges(new Rectangle(x, y, 36, 36), Area));
 
     [Fact]
-    public void Cantos_do_lado_da_tela_ficam_retos()
-    {
-        Assert.Equal((18, 0, 0, 18), PillDock.Corners(18, DockEdges.Right));
-        Assert.Equal((0, 0, 18, 18), PillDock.Corners(18, DockEdges.Top));
-        Assert.Equal((0, 0, 0, 18), PillDock.Corners(18, DockEdges.Top | DockEdges.Right));
-        Assert.Equal((18, 18, 18, 18), PillDock.Corners(18, DockEdges.None));
-    }
-
-    [Fact]
     public void CreateRoundedPath_gera_caminho_fechado_e_tolera_limites_vazios()
     {
         using var path = FloatingForm.CreateRoundedPath(new RectangleF(0.5f, 0.5f, 279f, 243f), 13.5f, 13.5f, 13.5f, 13.5f);
@@ -72,13 +63,13 @@ public class PillTests
         Assert.NotEqual(0, ex & 0x80 /* WS_EX_TOOLWINDOW */);
         Assert.NotEqual(0, ex & 0x08000000 /* WS_EX_NOACTIVATE */);
         Assert.Equal(0, ex & 0x20 /* WS_EX_TRANSPARENT */);
-        Assert.Equal(0, ex & 0x80000 /* WS_EX_LAYERED */);
+        Assert.NotEqual(0, ex & 0x80000 /* WS_EX_LAYERED: transparência por pixel, sempre ligada */);
         Assert.False(form.ShowInTaskbar);
         Assert.True(form.TopMost);
     }
 
     [Fact]
-    public void ClickThrough_alterna_WS_EX_TRANSPARENT_e_WS_EX_LAYERED_em_tempo_de_execucao_e_na_criacao()
+    public void ClickThrough_alterna_WS_EX_TRANSPARENT_e_preserva_WS_EX_LAYERED_em_tempo_de_execucao_e_na_criacao()
     {
         using var form = new PillForm();
         _ = form.Handle;
@@ -93,7 +84,7 @@ public class PillTests
         form.ClickThrough = false;
         int exOff = GetWindowLongW(form.Handle, -20 /* GWL_EXSTYLE */);
         Assert.Equal(0, exOff & 0x20 /* WS_EX_TRANSPARENT */);
-        Assert.Equal(0, exOff & 0x80000 /* WS_EX_LAYERED */);
+        Assert.NotEqual(0, exOff & 0x80000 /* WS_EX_LAYERED */);
         Assert.NotEqual(0, exOff & 0x80 /* WS_EX_TOOLWINDOW */);
         Assert.NotEqual(0, exOff & 0x08000000 /* WS_EX_NOACTIVATE */);
 
@@ -117,12 +108,12 @@ public class PillTests
     }
 
     [Fact]
-    public void OpacityPercent_desacopla_WS_EX_LAYERED_de_WS_EX_TRANSPARENT()
+    public void OpacityPercent_nao_mexe_em_WS_EX_TRANSPARENT_e_limita_o_intervalo()
     {
         using var form = new PillForm();
         _ = form.Handle;
 
-        // Opacidade < 100 sem click-through: ativa WS_EX_LAYERED sem WS_EX_TRANSPARENT.
+        // Opacidade < 100 sem click-through: continua WS_EX_LAYERED, sem WS_EX_TRANSPARENT.
         form.OpacityPercent = 60;
         Assert.Equal(60, form.OpacityPercent);
         int exDim = GetWindowLongW(form.Handle, -20 /* GWL_EXSTYLE */);
@@ -140,11 +131,11 @@ public class PillTests
         Assert.Equal(0, exStillDim & 0x20 /* WS_EX_TRANSPARENT */);
         Assert.NotEqual(0, exStillDim & 0x80000 /* WS_EX_LAYERED */);
 
-        // Voltar a 100% sem click-through remove WS_EX_LAYERED.
+        // Voltar a 100% mantém WS_EX_LAYERED: a janela é desenhada com transparência por pixel.
         form.OpacityPercent = 100;
         int exOpaque = GetWindowLongW(form.Handle, -20 /* GWL_EXSTYLE */);
         Assert.Equal(0, exOpaque & 0x20 /* WS_EX_TRANSPARENT */);
-        Assert.Equal(0, exOpaque & 0x80000 /* WS_EX_LAYERED */);
+        Assert.NotEqual(0, exOpaque & 0x80000 /* WS_EX_LAYERED */);
 
         // Valores fora do intervalo são limitados a 40..100.
         form.OpacityPercent = 5;
@@ -277,19 +268,18 @@ public class PillTests
     }
 
     [Fact]
-    public void Vertical_tem_40_px_de_largura_e_linhas_de_metrica_de_32()
+    public void Medidas_da_pilula_em_100_por_cento_incluem_as_curvas_da_borda()
     {
-        var (size, items) = PillLayout.Compute(Orientation.Vertical, 1f);
-        Assert.Equal(40, size.Width);
-        foreach (var i in new[] { PillLayout.Cpu, PillLayout.Gpu, PillLayout.Ram, PillLayout.Disk })
-            Assert.Equal(32, items[i].Row.Height);
-    }
+        Assert.Equal(48, PillLayout.Compute(Orientation.Vertical, 1f).Size.Width);
+        Assert.Equal(34, PillLayout.Compute(Orientation.Horizontal, 1f).Size.Height);
 
-    [Fact]
-    public void Horizontal_tem_40_px_de_altura()
-    {
-        var (size, _) = PillLayout.Compute(Orientation.Horizontal, 1f);
-        Assert.Equal(40, size.Height);
+        // Os itens nunca entram na sobra reservada para as curvas, nas duas pontas.
+        foreach (var o in new[] { Orientation.Vertical, Orientation.Horizontal })
+        {
+            var (size, items) = PillLayout.Compute(o, 1f);
+            var body = Rectangle.Round(PillShape.Body(size, o == Orientation.Horizontal, PillShape.EarLogical));
+            Assert.All(items, it => Assert.True(body.Contains(it.Row), $"{o}: {it.Row} fora do corpo {body}"));
+        }
     }
 
     [Fact]
@@ -758,41 +748,6 @@ public class FlyoutTests
         var lines = FlyoutText.Lines(s, null, false);
         Assert.Contains("GPU: 3D – · vídeo –", lines.Single(l => l.Text.StartsWith("GPU")).Text);
         Assert.DoesNotContain("NaN", string.Join("\n", lines.Select(l => l.Text)));
-    }
-
-    [Theory]
-    [InlineData(0, 400, Orientation.Vertical, 44, 356)]        // encostada à esquerda: abre à direita
-    [InlineData(1884, 400, Orientation.Vertical, 1576, 356)]   // encostada à direita: abre à esquerda
-    [InlineData(900, 0, Orientation.Horizontal, 826, 44)]      // encostada no topo: abre embaixo
-    [InlineData(900, 1004, Orientation.Horizontal, 826, 776)]  // encostada na base: abre em cima
-    public void Place_abre_do_lado_oposto_a_borda(int x, int y, Orientation o, int ex, int ey)
-    {
-        var p = FlyoutPlacement.Place(new Rectangle(new Point(x, y), PillSize(o)), o, FlyoutSize, Area, 8);
-        Assert.Equal(new Point(ex, ey), p);
-    }
-
-    [Theory]
-    [InlineData(0, 0, Orientation.Vertical)]
-    [InlineData(1884, 0, Orientation.Vertical)]
-    [InlineData(0, 908, Orientation.Vertical)]
-    [InlineData(1884, 908, Orientation.Vertical)]
-    [InlineData(0, 0, Orientation.Horizontal)]
-    [InlineData(1768, 0, Orientation.Horizontal)]
-    [InlineData(0, 1004, Orientation.Horizontal)]
-    [InlineData(1768, 1004, Orientation.Horizontal)]
-    public void Nos_quatro_cantos_o_flyout_fica_dentro_da_area_e_fora_da_pilula(int x, int y, Orientation o)
-    {
-        var pill = new Rectangle(new Point(x, y), PillSize(o));
-        var flyout = new Rectangle(FlyoutPlacement.Place(pill, o, FlyoutSize, Area, 8), FlyoutSize);
-        Assert.True(Area.Contains(flyout), $"flyout {flyout} fora da área");
-        Assert.False(flyout.IntersectsWith(pill), $"flyout {flyout} sobrepõe a pílula {pill}");
-    }
-
-    [Fact]
-    public void Flyout_maior_que_a_area_fica_no_canto_sem_lancar()
-    {
-        var p = FlyoutPlacement.Place(new Rectangle(0, 400, 36, 132), Orientation.Vertical, new Size(3000, 2000), Area, 8);
-        Assert.Equal(new Point(Area.Left, Area.Top), p);
     }
 
     [Fact]

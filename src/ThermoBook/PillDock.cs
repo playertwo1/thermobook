@@ -14,6 +14,9 @@ internal static class PillDock
 {
     public const int ThresholdLogical = 24;
 
+    /// <summary>Distância do cursor até a borda em que o arraste gruda.</summary>
+    public const int DragThresholdLogical = 56;
+
     public static string MonitorKey(string deviceName, Rectangle bounds) => $"{deviceName}|{bounds.Width}x{bounds.Height}";
 
     /// <summary>
@@ -53,7 +56,11 @@ internal static class PillDock
         {
             var o = saved.Horizontal ? Orientation.Horizontal : Orientation.Vertical;
             var size = saved.Horizontal ? horizontal : vertical;
-            return (monitor, new DockResult(Clamp(new Point(saved.X, saved.Y), size, scr.Area), o));
+            var at = Clamp(new Point(saved.X, saved.Y), size, scr.Area);
+            // Posição salva por versão antiga, com a pílula mais alta: ao soltar ela sempre encaixa a até 24 px, então uma folga menor é encaixe na base.
+            if (saved.Horizontal && at.Y > scr.Area.Top && scr.Area.Bottom - (at.Y + size.Height) <= ThresholdLogical)
+                at.Y = scr.Area.Bottom - size.Height;
+            return (monitor, new DockResult(at, o));
         }
         var primary = screens.FirstOrDefault(s => s.Key == primaryKey);
         var area = primary.Key is null ? screens[0].Area : primary.Area;
@@ -66,15 +73,27 @@ internal static class PillDock
         (bounds.Left <= area.Left ? DockEdges.Left : 0) | (bounds.Top <= area.Top ? DockEdges.Top : 0)
         | (bounds.Right >= area.Right ? DockEdges.Right : 0) | (bounds.Bottom >= area.Bottom ? DockEdges.Bottom : 0);
 
-    /// <summary>Raio de cada canto (sup. esq., sup. dir., inf. dir., inf. esq.): reto onde encosta na tela, como o notch do OpenUsage.</summary>
-    public static (int TopLeft, int TopRight, int BottomRight, int BottomLeft) Corners(int radius, DockEdges edges)
+    /// <summary>Borda única em que a pílula está presa: topo/base na horizontal, laterais na vertical (no canto vale só essa).</summary>
+    public static DockEdges MainEdge(DockEdges touched, Orientation orientation)
     {
-        int tl = radius, tr = radius, br = radius, bl = radius;
-        if (edges.HasFlag(DockEdges.Top)) tl = tr = 0;
-        if (edges.HasFlag(DockEdges.Bottom)) bl = br = 0;
-        if (edges.HasFlag(DockEdges.Left)) tl = bl = 0;
-        if (edges.HasFlag(DockEdges.Right)) tr = br = 0;
-        return (tl, tr, br, bl);
+        var (first, second) = orientation == Orientation.Horizontal ? (DockEdges.Top, DockEdges.Bottom) : (DockEdges.Right, DockEdges.Left);
+        return touched.HasFlag(first) ? first : touched.HasFlag(second) ? second : DockEdges.None;
+    }
+
+    /// <summary>
+    /// Pílula sob o cursor durante o arraste: a até <paramref name="threshold"/> da borda mais próxima gruda nela já com a orientação certa;
+    /// longe de todas fica solta, na horizontal.
+    /// </summary>
+    public static DockResult Drag(Point cursor, Size vertical, Size horizontal, Rectangle area, int threshold)
+    {
+        int left = cursor.X - area.Left, right = area.Right - cursor.X, top = cursor.Y - area.Top, bottom = area.Bottom - cursor.Y;
+        int near = Math.Min(Math.Min(left, right), Math.Min(top, bottom));
+        bool docked = near <= threshold;
+        bool side = docked && (near == left || near == right);
+        var size = side ? vertical : horizontal;
+        int x = side ? (near == left ? area.Left : area.Right - size.Width) : cursor.X - size.Width / 2;
+        int y = !docked || side ? cursor.Y - size.Height / 2 : near == top ? area.Top : area.Bottom - size.Height;
+        return new DockResult(Clamp(new Point(x, y), size, area), side ? Orientation.Vertical : Orientation.Horizontal);
     }
 
     private static Point Clamp(Point p, Size size, Rectangle area) => new(
