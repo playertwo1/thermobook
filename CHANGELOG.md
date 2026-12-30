@@ -1,0 +1,18 @@
+# Changelog
+
+Mudanças que afetam quem usa o ThermoBook. O histórico anterior à 0.11.0 está nas [Releases](https://github.com/playertwo1/thermobook/releases).
+
+## [0.11.0] - 2026-12-30
+
+### Novidades
+- **Avisos com ação:** clicar no aviso aplica o modo Frio (GPU quente com turbo ligado) ou Economia (bateria baixa), ou abre o Monitor. (#143)
+- **Erros visíveis:** aviso persistente na janela principal, com "Tentar novamente", detalhes e cópia. (#143)
+- **Diagnóstico e logs:** log local com rotação e seção em Configurações para copiar ou exportar o relatório. Nada é enviado. (#145)
+
+### Melhorias
+- **Alertas:** uma única duração vale para CPU, GPU, RAM e bateria. (#143)
+- **Configurações:** barra de salto entre seções, atalhos opcionais recolhidos e destaque da opacidade escolhida. (#141)
+- **Modo automático:** controles de inatividade e de horário só ficam ativos com um modo escolhido, com aviso na hora se o horário for inválido. (#142)
+
+### Validação
+- Testes automatizados verdes no Windows (CI). Instalação e uso em um PC real não foram testados.
