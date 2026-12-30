@@ -96,12 +96,12 @@ internal sealed class SettingsPage : ScrollablePage
     internal readonly Dictionary<SettingsSection, Button> SectionJumpButtons = [];
     internal readonly Button OptionalHotkeysToggle;
     internal readonly CheckBox ProgramKeepAwake, ProgramKeepScreenOn;
-    internal readonly Label PillClickThroughNote, UpdateStatus, RefreshRateStatus, BrightnessStatus, ClamshellStatus, BackupStatus, ScheduleStatus, DiagnosticsSummary, DiagnosticsStatus;
+    internal readonly Label PillClickThroughNote, UpdateStatus, RefreshRateStatus, BrightnessStatus, ClamshellStatus, BackupStatus, DiagnosticsSummary, DiagnosticsStatus;
     internal readonly UpdateProgressBar UpdateProgress;
     internal readonly Button CheckNow, UpdateNow, ExportSettings, ImportSettings, CopyDiagnostics, ExportDiagnostics, OpenLogsFolder;
     internal readonly ComboBox OnBattery, OnAc, OnFullscreen, OnExternalDisplay, OnSessionLock, OnIdle, OnSchedule, ProgramName, ProgramMode, NetworkAdapter;
     internal readonly ListBox Programs;
-    internal readonly Label ProgramsEmptyState, ProgramStatus;
+    internal readonly Label ProgramsEmptyState, ProgramStatus, ScheduleStatus;
     internal readonly Button ProgramAdd, ProgramCancel, ProgramEdit, ProgramRemove, ProgramMoveUp, ProgramMoveDown;
     internal readonly NumericUpDown PillOpacity, AlertCelsius, AlertSeconds, GpuAlertCelsius, RamAlertPercent, LowBatteryAlertPercent, AutoBrightnessBattery, AutoBrightnessAc;
     internal readonly NumericUpDown IdleMinutes, ScheduleStartHour, ScheduleStartMinute, ScheduleEndHour, ScheduleEndMinute;
@@ -562,18 +562,24 @@ internal sealed class SettingsPage : ScrollablePage
         {
             if (!_syncing)
             {
-                _pendingNumericEdits &= ~PendingNumericEdit.IdleMinutes;
+                if (ModeOf(OnIdle) is null)
+                    ClearPendingNumericEdits(PendingNumericEdit.IdleMinutes);
                 SyncAutomationControlStates();
             }
             ChangeRules(r => r with { OnIdle = ModeOf(OnIdle) });
         };
-        IdleMinutes.ValueChanged += (_, _) => ScheduleNumericChange(PendingNumericEdit.IdleMinutes);
+        IdleMinutes.ValueChanged += (_, _) =>
+        {
+            if (ModeOf(OnIdle) is not null)
+                ScheduleNumericChange(PendingNumericEdit.IdleMinutes);
+        };
         IdleMinutes.Leave += (_, _) => FlushPendingNumericChanges();
         OnSchedule.SelectedIndexChanged += (_, _) =>
         {
             if (!_syncing)
             {
-                _pendingNumericEdits &= ~(PendingNumericEdit.ScheduleStart | PendingNumericEdit.ScheduleEnd);
+                if (ModeOf(OnSchedule) is null)
+                    ClearPendingNumericEdits(PendingNumericEdit.ScheduleStart | PendingNumericEdit.ScheduleEnd);
                 _scheduleLastDayBlocked = false;
                 SyncAutomationControlStates();
             }
@@ -581,25 +587,25 @@ internal sealed class SettingsPage : ScrollablePage
         };
         ScheduleStartHour.ValueChanged += (_, _) =>
         {
-            UpdateScheduleStatus();
-            ScheduleNumericChange(PendingNumericEdit.ScheduleStart);
+            if (ModeOf(OnSchedule) is not null)
+                ScheduleNumericChange(PendingNumericEdit.ScheduleStart);
         };
         ScheduleStartMinute.ValueChanged += (_, _) =>
         {
-            UpdateScheduleStatus();
-            ScheduleNumericChange(PendingNumericEdit.ScheduleStart);
+            if (ModeOf(OnSchedule) is not null)
+                ScheduleNumericChange(PendingNumericEdit.ScheduleStart);
         };
         ScheduleStartHour.Leave += (_, _) => FlushPendingNumericChanges();
         ScheduleStartMinute.Leave += (_, _) => FlushPendingNumericChanges();
         ScheduleEndHour.ValueChanged += (_, _) =>
         {
-            UpdateScheduleStatus();
-            ScheduleNumericChange(PendingNumericEdit.ScheduleEnd);
+            if (ModeOf(OnSchedule) is not null)
+                ScheduleNumericChange(PendingNumericEdit.ScheduleEnd);
         };
         ScheduleEndMinute.ValueChanged += (_, _) =>
         {
-            UpdateScheduleStatus();
-            ScheduleNumericChange(PendingNumericEdit.ScheduleEnd);
+            if (ModeOf(OnSchedule) is not null)
+                ScheduleNumericChange(PendingNumericEdit.ScheduleEnd);
         };
         ScheduleEndHour.Leave += (_, _) => FlushPendingNumericChanges();
         ScheduleEndMinute.Leave += (_, _) => FlushPendingNumericChanges();
@@ -630,7 +636,7 @@ internal sealed class SettingsPage : ScrollablePage
             ForeColor = Theme.TempHot,
             Margin = new Padding(12, 2, 3, 2),
             Visible = false,
-            AccessibleRole = AccessibleRole.Alert,
+            AccessibleRole = AccessibleRole.StaticText,
             AccessibleName = "Aviso de validação do horário agendado",
         };
         _wrapLabels.Add(ScheduleStatus);
@@ -1015,6 +1021,7 @@ internal sealed class SettingsPage : ScrollablePage
                 ScheduleEndMinute.Value = end.Minute;
             }
             SyncScheduleDayChecks(rules.ScheduleDays);
+            _scheduleLastDayBlocked = false;
             SyncModeBox(ProgramMode, includeNone: true, allModes, ProgramMode.SelectedItem as string ?? "Frio");
             Programs.Items.Clear();
             foreach (var p in rules.Programs ?? []) Programs.Items.Add(FormatProgramRule(p));
@@ -1281,8 +1288,17 @@ internal sealed class SettingsPage : ScrollablePage
         _pendingNumericEdits |= field;
         if ((field & (PendingNumericEdit.AutoBrightnessBattery | PendingNumericEdit.AutoBrightnessAc)) != 0)
             UpdateBrightnessStatusPreview();
+        if ((field & (PendingNumericEdit.ScheduleStart | PendingNumericEdit.ScheduleEnd)) != 0)
+            UpdateScheduleStatus();
         _numericDebounceTimer.Stop();
         _numericDebounceTimer.Start();
+    }
+
+    private void ClearPendingNumericEdits(PendingNumericEdit fields)
+    {
+        _pendingNumericEdits &= ~fields;
+        if (_pendingNumericEdits == PendingNumericEdit.None && !_disposed)
+            _numericDebounceTimer.Stop();
     }
 
     private int EffectiveBrightnessBattery() =>
@@ -1499,11 +1515,11 @@ internal sealed class SettingsPage : ScrollablePage
         double? gpuAlertCelsius = (dirty & PendingNumericEdit.GpuAlertCelsius) != 0 && GpuAlertEnabled.Checked ? (double)GpuAlertCelsius.Value : null;
         int? ramAlertPercent = (dirty & PendingNumericEdit.RamAlertPercent) != 0 && RamAlertEnabled.Checked ? (int)RamAlertPercent.Value : null;
         int? lowBatteryAlertPercent = (dirty & PendingNumericEdit.LowBatteryAlertPercent) != 0 && LowBatteryAlertEnabled.Checked ? (int)LowBatteryAlertPercent.Value : null;
-        int? idleMinutes = (dirty & PendingNumericEdit.IdleMinutes) != 0 ? (int)IdleMinutes.Value : null;
-        string? scheduleStart = (dirty & PendingNumericEdit.ScheduleStart) != 0
+        int? idleMinutes = (dirty & PendingNumericEdit.IdleMinutes) != 0 && ModeOf(OnIdle) is not null ? (int)IdleMinutes.Value : null;
+        string? scheduleStart = (dirty & PendingNumericEdit.ScheduleStart) != 0 && ModeOf(OnSchedule) is not null
             ? AutoMode.FormatScheduleTime((int)ScheduleStartHour.Value, (int)ScheduleStartMinute.Value)
             : null;
-        string? scheduleEnd = (dirty & PendingNumericEdit.ScheduleEnd) != 0
+        string? scheduleEnd = (dirty & PendingNumericEdit.ScheduleEnd) != 0 && ModeOf(OnSchedule) is not null
             ? AutoMode.FormatScheduleTime((int)ScheduleEndHour.Value, (int)ScheduleEndMinute.Value)
             : null;
 
@@ -1610,6 +1626,54 @@ internal sealed class SettingsPage : ScrollablePage
         SyncAutomationControlStates();
         List<DayOfWeek>? persisted = selected.Count == AutoMode.WeekDaysOrder.Length ? null : selected;
         ChangeRules(r => r with { ScheduleDays = persisted });
+    }
+
+    private string? FormatScheduleWarning()
+    {
+        if (!AutoOn.Checked || ModeOf(OnSchedule) is null)
+        {
+            _scheduleLastDayBlocked = false;
+            return null;
+        }
+
+        bool equalTimes = (int)ScheduleStartHour.Value == (int)ScheduleEndHour.Value
+            && (int)ScheduleStartMinute.Value == (int)ScheduleEndMinute.Value;
+        bool hasCheckedDay = false;
+        foreach (var dayCheck in ScheduleDayChecks.Values)
+        {
+            if (dayCheck.Checked)
+            {
+                hasCheckedDay = true;
+                break;
+            }
+        }
+
+        if (!hasCheckedDay && equalTimes)
+            return "Selecione pelo menos um dia e defina horários de início e fim diferentes: a regra agendada não será ativada.";
+        if (!hasCheckedDay)
+            return "Nenhum dia selecionado: a regra agendada não será ativada.";
+        if (equalTimes)
+            return "Horário de início e fim iguais: a regra agendada não será ativada.";
+        if (_scheduleLastDayBlocked)
+            return "Pelo menos um dia da semana deve permanecer marcado.";
+        return null;
+    }
+
+    internal void UpdateScheduleStatus()
+    {
+        string? warning = FormatScheduleWarning();
+        if (string.IsNullOrEmpty(warning))
+        {
+            ScheduleStatus.Text = "";
+            ScheduleStatus.AccessibleRole = AccessibleRole.StaticText;
+            ScheduleStatus.Visible = false;
+            return;
+        }
+
+        ScheduleStatus.ForeColor = Theme.TempHot;
+        ScheduleStatus.AccessibleRole = AccessibleRole.Alert;
+        ScheduleStatus.Text = warning;
+        ScheduleStatus.Visible = true;
     }
 
     /// <summary>Caixa de modos; com <paramref name="none"/>, o primeiro item é "(nenhum)" (sem regra).</summary>
@@ -1720,7 +1784,6 @@ internal sealed class SettingsPage : ScrollablePage
         bool autoEnabled = AutoOn.Checked;
         bool idleEnabled = autoEnabled && ModeOf(OnIdle) is not null;
         bool scheduleEnabled = autoEnabled && ModeOf(OnSchedule) is not null;
-
         OnBattery.Enabled = autoEnabled;
         OnAc.Enabled = autoEnabled;
         OnFullscreen.Enabled = autoEnabled;
@@ -1733,15 +1796,12 @@ internal sealed class SettingsPage : ScrollablePage
         ScheduleStartMinute.Enabled = scheduleEnabled;
         ScheduleEndHour.Enabled = scheduleEnabled;
         ScheduleEndMinute.Enabled = scheduleEnabled;
-
         int checkedDays = 0;
         foreach (var dayCheck in ScheduleDayChecks.Values)
             if (dayCheck.Checked) checkedDays++;
         foreach (var dayCheck in ScheduleDayChecks.Values)
-            dayCheck.Enabled = scheduleEnabled && !(dayCheck.Checked && checkedDays == 1);
-
+            dayCheck.Enabled = scheduleEnabled && !(dayCheck.Checked && checkedDays <= 1);
         UpdateScheduleStatus();
-
         Programs.Enabled = autoEnabled;
         ProgramName.Enabled = autoEnabled;
         ProgramMode.Enabled = autoEnabled;
@@ -1753,43 +1813,6 @@ internal sealed class SettingsPage : ScrollablePage
         bool brightnessEnabled = AutoBrightness.Checked && brightnessSupported;
         AutoBrightnessBattery.Enabled = brightnessEnabled;
         AutoBrightnessAc.Enabled = brightnessEnabled;
-    }
-
-    internal void UpdateScheduleStatus()
-    {
-        bool scheduleActive = AutoOn.Checked && ModeOf(OnSchedule) is not null;
-        if (!scheduleActive)
-        {
-            _scheduleLastDayBlocked = false;
-            ScheduleStatus.Visible = false;
-            ScheduleStatus.Text = "";
-            return;
-        }
-
-        int checkedDays = 0;
-        foreach (var dayCheck in ScheduleDayChecks.Values)
-            if (dayCheck.Checked) checkedDays++;
-
-        if (ScheduleStartHour.Value == ScheduleEndHour.Value && ScheduleStartMinute.Value == ScheduleEndMinute.Value)
-        {
-            ScheduleStatus.Text = "Horário de início e fim iguais: a regra agendada não será ativada.";
-            ScheduleStatus.Visible = true;
-        }
-        else if (checkedDays == 0)
-        {
-            ScheduleStatus.Text = "Nenhum dia da semana selecionado: a regra agendada não será ativada.";
-            ScheduleStatus.Visible = true;
-        }
-        else if (_scheduleLastDayBlocked)
-        {
-            ScheduleStatus.Text = "Pelo menos um dia da semana deve permanecer marcado.";
-            ScheduleStatus.Visible = true;
-        }
-        else
-        {
-            ScheduleStatus.Visible = false;
-            ScheduleStatus.Text = "";
-        }
     }
 
     internal void LoadSelectedProgramForEdit()

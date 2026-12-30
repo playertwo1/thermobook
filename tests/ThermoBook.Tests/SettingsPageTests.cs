@@ -1515,21 +1515,21 @@ public class SettingsPageTests
         Assert.False(pagina.ScheduleEndHour.Enabled);
         Assert.False(pagina.ScheduleEndMinute.Enabled);
         Assert.All(pagina.ScheduleDayChecks.Values, cb => Assert.False(cb.Enabled));
-
-        pagina.OnIdle.SelectedItem = "Economia";
-        Assert.True(pagina.IdleMinutes.Enabled);
-
-        pagina.OnSchedule.SelectedItem = "Frio";
-        Assert.True(pagina.ScheduleStartHour.Enabled);
-        Assert.True(pagina.ScheduleStartMinute.Enabled);
-        Assert.True(pagina.ScheduleEndHour.Enabled);
-        Assert.True(pagina.ScheduleEndMinute.Enabled);
-        Assert.All(pagina.ScheduleDayChecks.Values, cb => Assert.True(cb.Enabled));
         Assert.True(pagina.Programs.Enabled);
         Assert.True(pagina.ProgramName.Enabled);
         Assert.True(pagina.ProgramMode.Enabled);
         Assert.True(pagina.ProgramKeepAwake.Enabled);
         Assert.False(pagina.ProgramKeepScreenOn.Enabled);
+
+        pagina.OnIdle.SelectedItem = "Economia";
+        Assert.True(pagina.IdleMinutes.Enabled);
+
+        pagina.OnSchedule.SelectedItem = "Economia";
+        Assert.True(pagina.ScheduleStartHour.Enabled);
+        Assert.True(pagina.ScheduleStartMinute.Enabled);
+        Assert.True(pagina.ScheduleEndHour.Enabled);
+        Assert.True(pagina.ScheduleEndMinute.Enabled);
+        Assert.All(pagina.ScheduleDayChecks.Values, cb => Assert.True(cb.Enabled));
 
         pagina.ProgramKeepAwake.Checked = true;
         Assert.True(pagina.ProgramKeepScreenOn.Enabled);
@@ -1543,6 +1543,15 @@ public class SettingsPageTests
         Assert.False(pagina.OnAc.Enabled);
         Assert.False(pagina.OnFullscreen.Enabled);
         Assert.False(pagina.OnExternalDisplay.Enabled);
+        Assert.False(pagina.OnSessionLock.Enabled);
+        Assert.False(pagina.OnIdle.Enabled);
+        Assert.False(pagina.IdleMinutes.Enabled);
+        Assert.False(pagina.OnSchedule.Enabled);
+        Assert.False(pagina.ScheduleStartHour.Enabled);
+        Assert.False(pagina.ScheduleStartMinute.Enabled);
+        Assert.False(pagina.ScheduleEndHour.Enabled);
+        Assert.False(pagina.ScheduleEndMinute.Enabled);
+        Assert.All(pagina.ScheduleDayChecks.Values, cb => Assert.False(cb.Enabled));
         Assert.False(pagina.Programs.Enabled);
         Assert.False(pagina.ProgramName.Enabled);
         Assert.False(pagina.ProgramMode.Enabled);
@@ -1875,5 +1884,171 @@ public class SettingsPageTests
         // Edição numérica de volta para um preset (100%) volta a destacar 100%.
         pagina.PillOpacity.Value = 100;
         AssertPresetHighlight(100);
+    }
+
+    [Fact]
+    public void OnIdle_e_OnSchedule_descartam_edicoes_numericas_pendentes_ao_voltar_para_nenhum()
+    {
+        var atual = new Settings(Auto: new AutoRules(Enabled: true, OnIdle: "Economia", IdleMinutes: 10, OnSchedule: "Economia", ScheduleStart: "22:00", ScheduleEnd: "07:00"));
+        using var pagina = new SettingsPage(
+            edit =>
+            {
+                atual = edit(atual);
+                return null;
+            },
+            _ => { });
+        pagina.Show(atual, startup: false);
+
+        pagina.IdleMinutes.Value = 30;
+        Assert.True(pagina.HasPendingNumericChanges);
+        pagina.OnIdle.SelectedIndex = 0;
+        Assert.False(pagina.IdleMinutes.Enabled);
+        Assert.False(pagina.HasPendingNumericChanges);
+        pagina.FlushNumericDebounceForTest();
+        Assert.Null(atual.Auto?.OnIdle);
+        Assert.Equal(10, atual.Auto?.IdleMinutes);
+
+        pagina.ScheduleStartHour.Value = 21;
+        pagina.ScheduleEndHour.Value = 6;
+        Assert.True(pagina.HasPendingNumericChanges);
+        pagina.OnSchedule.SelectedIndex = 0;
+        Assert.False(pagina.ScheduleStartHour.Enabled);
+        Assert.False(pagina.ScheduleStartMinute.Enabled);
+        Assert.False(pagina.ScheduleEndHour.Enabled);
+        Assert.False(pagina.ScheduleEndMinute.Enabled);
+        Assert.All(pagina.ScheduleDayChecks.Values, cb => Assert.False(cb.Enabled));
+        Assert.False(pagina.HasPendingNumericChanges);
+        pagina.FlushNumericDebounceForTest();
+        Assert.Null(atual.Auto?.OnSchedule);
+        Assert.Equal("22:00", atual.Auto?.ScheduleStart);
+        Assert.Equal("07:00", atual.Auto?.ScheduleEnd);
+    }
+
+    [Fact]
+    public void ScheduleDayChecks_impede_desmarcar_ultimo_dia_ativo()
+    {
+        var atual = new Settings(Auto: new AutoRules(
+            Enabled: true,
+            OnSchedule: "Economia",
+            ScheduleStart: "22:00",
+            ScheduleEnd: "07:00",
+            ScheduleDays: [DayOfWeek.Monday]));
+        int mudancas = 0;
+        using var pagina = new SettingsPage(
+            edit =>
+            {
+                atual = edit(atual);
+                mudancas++;
+                return null;
+            },
+            _ => { });
+        pagina.Show(atual, startup: false);
+
+        Assert.True(pagina.ScheduleDayChecks[DayOfWeek.Monday].Checked);
+        Assert.False(pagina.ScheduleDayChecks[DayOfWeek.Monday].Enabled);
+        foreach (var day in AutoMode.WeekDaysOrder.Where(d => d != DayOfWeek.Monday))
+        {
+            Assert.False(pagina.ScheduleDayChecks[day].Checked);
+            Assert.True(pagina.ScheduleDayChecks[day].Enabled);
+        }
+
+        // Tentar desmarcar o último dia ativo reverte e não persiste lista vazia.
+        int antes = mudancas;
+        pagina.ScheduleDayChecks[DayOfWeek.Monday].Checked = false;
+        Assert.True(pagina.ScheduleDayChecks[DayOfWeek.Monday].Checked);
+        Assert.False(pagina.ScheduleDayChecks[DayOfWeek.Monday].Enabled);
+        Assert.Equal(antes, mudancas);
+        Assert.Equal([DayOfWeek.Monday], atual.Auto?.ScheduleDays);
+
+        // Marcar um segundo dia reabilita todos os dias; desmarcar novamente trava o último.
+        pagina.ScheduleDayChecks[DayOfWeek.Tuesday].Checked = true;
+        Assert.All(pagina.ScheduleDayChecks.Values, cb => Assert.True(cb.Enabled));
+        Assert.Equal([DayOfWeek.Monday, DayOfWeek.Tuesday], atual.Auto?.ScheduleDays);
+
+        pagina.ScheduleDayChecks[DayOfWeek.Tuesday].Checked = false;
+        Assert.False(pagina.ScheduleDayChecks[DayOfWeek.Monday].Enabled);
+        Assert.True(pagina.ScheduleDayChecks[DayOfWeek.Tuesday].Enabled);
+        Assert.Equal([DayOfWeek.Monday], atual.Auto?.ScheduleDays);
+    }
+
+    [Fact]
+    public void ScheduleStatus_exibe_alerta_inline_para_horarios_iguais_e_oculta_quando_valido_ou_inativo()
+    {
+        var atual = new Settings(Auto: new AutoRules(
+            Enabled: true,
+            OnSchedule: "Economia",
+            ScheduleStart: "22:00",
+            ScheduleEnd: "07:00"));
+        using var pagina = new SettingsPage(
+            edit =>
+            {
+                atual = edit(atual);
+                return null;
+            },
+            _ => { });
+        pagina.Show(atual, startup: false);
+
+        Assert.False(pagina.ScheduleStatus.Visible);
+
+        // Igualar início e fim mostra alerta imediatamente durante a edição (sem esperar debounce).
+        pagina.ScheduleEndHour.Value = 22;
+        Assert.True(pagina.ScheduleStatus.Visible);
+        Assert.Equal(Theme.TempHot, pagina.ScheduleStatus.ForeColor);
+        Assert.Equal(AccessibleRole.Alert, pagina.ScheduleStatus.AccessibleRole);
+        Assert.Contains("Horário de início e fim iguais", pagina.ScheduleStatus.Text);
+
+        // Desativar OnSchedule ou AutoOn oculta o alerta.
+        pagina.OnSchedule.SelectedIndex = 0;
+        Assert.False(pagina.ScheduleStatus.Visible);
+
+        pagina.OnSchedule.SelectedItem = "Economia";
+        Assert.True(pagina.ScheduleStatus.Visible);
+
+        pagina.AutoOn.Checked = false;
+        Assert.False(pagina.ScheduleStatus.Visible);
+
+        pagina.AutoOn.Checked = true;
+        Assert.True(pagina.ScheduleStatus.Visible);
+
+        // Diferenciar os horários oculta o alerta imediatamente.
+        pagina.ScheduleEndMinute.Value = 30;
+        Assert.False(pagina.ScheduleStatus.Visible);
+    }
+
+    [Fact]
+    public void ScheduleDays_vazio_legado_mantem_dias_habilitados_e_exibe_alerta_ate_marcar_um_dia()
+    {
+        var atual = new Settings(Auto: new AutoRules(
+            Enabled: true,
+            OnSchedule: "Economia",
+            ScheduleStart: "22:00",
+            ScheduleEnd: "07:00",
+            ScheduleDays: []));
+        using var pagina = new SettingsPage(
+            edit =>
+            {
+                atual = edit(atual);
+                return null;
+            },
+            _ => { });
+        pagina.Show(atual, startup: false);
+
+        Assert.All(pagina.ScheduleDayChecks.Values, cb =>
+        {
+            Assert.False(cb.Checked);
+            Assert.True(cb.Enabled);
+        });
+        Assert.True(pagina.ScheduleStatus.Visible);
+        Assert.Equal(Theme.TempHot, pagina.ScheduleStatus.ForeColor);
+        Assert.Equal(AccessibleRole.Alert, pagina.ScheduleStatus.AccessibleRole);
+        Assert.Contains("Nenhum dia selecionado", pagina.ScheduleStatus.Text);
+
+        // Ao marcar o primeiro dia, o alerta some e esse único dia passa a ficar protegido.
+        pagina.ScheduleDayChecks[DayOfWeek.Monday].Checked = true;
+        Assert.False(pagina.ScheduleStatus.Visible);
+        Assert.False(pagina.ScheduleDayChecks[DayOfWeek.Monday].Enabled);
+        foreach (var day in AutoMode.WeekDaysOrder.Where(d => d != DayOfWeek.Monday))
+            Assert.True(pagina.ScheduleDayChecks[day].Enabled);
+        Assert.Equal([DayOfWeek.Monday], atual.Auto?.ScheduleDays);
     }
 }
