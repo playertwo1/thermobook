@@ -274,4 +274,24 @@ public class PillMorphWindowTests
         panel.Hide();
         Assert.False(panel.Backdrop.Visible);
     }
+
+    [Fact]
+    public void Criar_pilula_detalhes_ou_fundo_nao_desativa_a_janela_em_uso_e_eles_ficam_no_topo()
+    {
+        using var other = new Form();
+        int lost = 0;
+        other.Show();
+        other.Activate();
+        other.Deactivate += (_, _) => lost++;
+
+        using var pill = new PillForm();
+        using var flyout = new FlyoutForm();
+        using var backdrop = new ShapeBackdrop();
+        foreach (var form in new Form[] { pill, flyout, backdrop })
+        {
+            form.Show();
+            Assert.NotEqual(0, PillTests.GetWindowLongW(form.Handle, -20 /* GWL_EXSTYLE */) & 0x8 /* WS_EX_TOPMOST */);
+        }
+        Assert.Equal(0, lost);
+    }
 }

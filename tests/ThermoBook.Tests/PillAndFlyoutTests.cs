@@ -65,7 +65,7 @@ public class PillTests
         Assert.Equal(0, ex & 0x20 /* WS_EX_TRANSPARENT */);
         Assert.NotEqual(0, ex & 0x80000 /* WS_EX_LAYERED: transparência por pixel, sempre ligada */);
         Assert.False(form.ShowInTaskbar);
-        Assert.True(form.TopMost);
+        Assert.NotEqual(0, ex & 0x8 /* WS_EX_TOPMOST */);
     }
 
     [Fact]

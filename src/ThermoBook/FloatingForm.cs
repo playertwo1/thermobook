@@ -16,7 +16,7 @@ internal abstract partial class FloatingForm : Form
 {
     private const int MorphFrameMs = 15;
     private const uint ULW_ALPHA = 0x2;
-    private const int WS_EX_TRANSPARENT = 0x20, WS_EX_TOOLWINDOW = 0x80, WS_EX_LAYERED = 0x80000, WS_EX_NOACTIVATE = 0x08000000;
+    private const int WS_EX_TRANSPARENT = 0x20, WS_EX_TOOLWINDOW = 0x80, WS_EX_LAYERED = 0x80000, WS_EX_NOACTIVATE = 0x08000000, WS_EX_TOPMOST = 0x8;
     private const int GWL_EXSTYLE = -20;
     private const uint LWA_ALPHA = 0x2;
     private const uint SWP_NOSIZE = 0x1, SWP_NOMOVE = 0x2, SWP_NOZORDER = 0x4, SWP_NOACTIVATE = 0x10, SWP_FRAMECHANGED = 0x20;
@@ -28,7 +28,7 @@ internal abstract partial class FloatingForm : Form
     {
         FormBorderStyle = FormBorderStyle.None;
         ShowInTaskbar = false;
-        TopMost = true;
+        if (CanActivate) TopMost = true; // nas outras vem de CreateParams: TopMost ativaria a janela ao criá-la, roubando o foco
         StartPosition = FormStartPosition.Manual;
         BackColor = Color.Black;
         DoubleBuffered = true;
@@ -99,7 +99,7 @@ internal abstract partial class FloatingForm : Form
         get
         {
             var cp = base.CreateParams;
-            cp.ExStyle |= WS_EX_TOOLWINDOW | (CanActivate ? 0 : WS_EX_NOACTIVATE);
+            cp.ExStyle |= WS_EX_TOOLWINDOW | (CanActivate ? 0 : WS_EX_NOACTIVATE | WS_EX_TOPMOST);
             if (_clickThrough)
                 cp.ExStyle |= WS_EX_TRANSPARENT;
             if (NeedsLayered)
