@@ -2,6 +2,15 @@
 
 Mudanças que afetam quem usa o ThermoBook. O histórico anterior à 0.11.0 está nas [Releases](https://github.com/playertwo1/thermobook/releases).
 
+## [0.12.2] - 2026-12-30
+
+### Correções
+- **Instalador:** com o ThermoBook aberto, o instalador agora consegue fechá-lo. Antes o app ficava preso, sem a pílula, e a instalação silenciosa era cancelada. Para sair da 0.12.1 ou anterior rodando o instalador, feche o app antes: o defeito está na versão instalada.
+- **Desligar o Windows:** o app passa a encerrar pelo mesmo caminho do "Sair", que grava o histórico e desfaz os modos automáticos de segundo plano e tampa fechada.
+
+### Validação
+- Testes automatizados verdes no Windows (CI). Num notebook, o app fechou em 0,1 s quando o Windows pediu, do mesmo jeito que o instalador faz. Um desligamento real do Windows ainda não foi conferido.
+
 ## [0.12.1] - 2026-12-30
 
 ### Correções

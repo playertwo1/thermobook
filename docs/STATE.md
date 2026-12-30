@@ -3,7 +3,7 @@
 > Atualize este arquivo no mesmo commit de cada subfase concluída. Mantenha curto: o histórico fica no git e no [STATE arquivado da v0.2](archive/STATE-v0.2.md).
 
 **Atualizado em:** 2026-12-30
-**Versão publicada:** v0.12.1 (antes: v0.12.0, v0.10.0, v0.9.0, v0.8.0, v0.7.1 e anteriores nas [Releases](https://github.com/playertwo1/thermobook/releases); a v0.11.0 não teve tag e saiu dentro da v0.12.0)
+**Versão publicada:** v0.12.1; v0.12.2 preparada, aguardando a tag (antes: v0.12.0, v0.10.0, v0.9.0, v0.8.0, v0.7.1 e anteriores nas [Releases](https://github.com/playertwo1/thermobook/releases); a v0.11.0 não teve tag e saiu dentro da v0.12.0)
 **Pendente da v0.2:** verificação no notebook pelo dono ([checklist](VERIFICACAO.md)) e tag `v0.2.0` com aprovação. As fases 0–12 estão em [archive/ROADMAP-v0.2.md](archive/ROADMAP-v0.2.md).
 **Próxima subfase:** [18.2 Release](ROADMAP.md#182-release): `v0.3.0-beta.2` publicada; falta o dono passar o [checklist da v0.3](VERIFICACAO-v0.3.md) (seções 1–4 no notebook; a 15 numa máquina com NVIDIA) e aprovar a `v0.3.0` final.
 
