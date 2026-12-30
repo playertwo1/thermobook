@@ -2,7 +2,9 @@
 
 Mudanças que afetam quem usa o ThermoBook. O histórico anterior à 0.11.0 está nas [Releases](https://github.com/playertwo1/thermobook/releases).
 
-## [Não publicado]
+## [0.12.0] - 2026-12-30
+
+Inclui também as mudanças da 0.11.0, que não teve instalador próprio.
 
 ### Novidades
 - **Pílula redesenhada:** presa ao topo, à base ou às laterais, ela sai da borda da tela em curva. Cada métrica ganhou anel de uso e ícone, e a temperatura alta aparece num selo vermelho.
@@ -11,6 +13,9 @@ Mudanças que afetam quem usa o ThermoBook. O histórico anterior à 0.11.0 est�
 ### Melhorias
 - **Arraste:** a pílula assume a forma da borda enquanto você arrasta, antes de soltar.
 - **Painel rápido:** botões maiores com ícones e a temperatura atual no cabeçalho.
+
+### Validação
+- Testes automatizados verdes no Windows (CI). Aparência das curvas, fluidez das animações, escala de 200%, troca de monitor e uso de CPU em um PC real ainda não foram conferidos.
 
 ## [0.11.0] - 2026-12-30
 
