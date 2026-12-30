@@ -97,9 +97,10 @@ internal sealed partial class SensorService : IDisposable
     private readonly NvidiaSensor _nvidia;
     private readonly BatterySensor _battery;
     private readonly NetworkSensor _network;
-    private readonly AppLogger _logger;
     private readonly TimeSpan _batteryBackgroundCooldown;
     private readonly Func<DateTime> _utcNow;
+    private readonly AppLogger _logger;
+    private readonly SensorErrorLogThrottle _errorThrottle;
     private readonly object _batteryCacheGate = new();
     private BatteryTelemetry? _cachedBattery;
     private DateTime _lastBatteryReadUtc = DateTime.MinValue;
@@ -130,7 +131,8 @@ internal sealed partial class SensorService : IDisposable
         TimeSpan? batteryBackgroundCooldown = null,
         Func<DateTime>? utcNow = null,
         NetworkSensor? network = null,
-        AppLogger? logger = null)
+        AppLogger? logger = null,
+        TimeSpan? errorLogRepeatInterval = null)
     {
         _demand = (int)initialDemand;
         _paused = initialPaused ? 1 : 0;
@@ -138,9 +140,10 @@ internal sealed partial class SensorService : IDisposable
         _nvidia = nvidia ?? new NvidiaSensor();
         _battery = battery ?? new BatterySensor();
         _network = network ?? new NetworkSensor();
-        _logger = logger ?? AppLogger.Default;
         _batteryBackgroundCooldown = batteryBackgroundCooldown ?? DefaultBatteryBackgroundCooldown;
         _utcNow = utcNow ?? (() => DateTime.UtcNow);
+        _logger = logger ?? AppLogger.Shared;
+        _errorThrottle = new SensorErrorLogThrottle(_logger, errorLogRepeatInterval);
         _joinTimeoutMs = joinTimeoutMs;
         if (onSnapshot is not null) SnapshotUpdated += onSnapshot;
         _thread = new Thread(Loop) { IsBackground = true, Name = "ThermoBook sensores", Priority = ThreadPriority.BelowNormal };
@@ -303,8 +306,9 @@ internal sealed partial class SensorService : IDisposable
                     NetworkTelemetry? network = snapshot.Network ?? (demand.HasFlag(SensorDemand.Network) ? _network.Read() : null);
                     published = snapshot with { GpuTemp = gpuTemp, Battery = battery, Network = network };
                     _latest = published;
-                    _lastError = _wmi.ActiveError(demand);
-                    _logger.LogStateTransition("Sensores", _lastError);
+                    string? activeError = _wmi.ActiveError(demand);
+                    _lastError = activeError;
+                    _errorThrottle.Report(activeError, _utcNow());
                 }
                 catch (OperationCanceledException) when (token.IsCancellationRequested)
                 {
@@ -313,8 +317,9 @@ internal sealed partial class SensorService : IDisposable
                 catch (Exception ex)
                 {
                     _wmi.ResetAll();
-                    _lastError = FormatLoopError(ex);
-                    _logger.LogStateTransition("Sensores", _lastError);
+                    string formatted = FormatLoopError(ex);
+                    _lastError = formatted;
+                    _errorThrottle.Report(formatted, _utcNow(), ex);
                 }
                 if (token.IsCancellationRequested) break;
                 if (published is not null)
@@ -326,6 +331,7 @@ internal sealed partial class SensorService : IDisposable
                     catch (Exception ex)
                     {
                         Debug.WriteLine(ex);
+                        _logger.Error("SensorService", "Falha ao notificar atualização de sensores.", ex);
                     }
                 }
                 if (token.IsCancellationRequested) break;

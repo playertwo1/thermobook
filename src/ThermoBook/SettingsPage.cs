@@ -5,6 +5,9 @@ namespace ThermoBook;
 /// <summary>Resultado de uma operação de exportação de backup de configurações.</summary>
 internal sealed record SettingsBackupResult(bool Success, string Message);
 
+/// <summary>Resultado de uma ação da seção Diagnóstico e logs.</summary>
+internal sealed record DiagnosticsActionResult(bool Success, string Message);
+
 /// <summary>Resultado de uma operação de importação de backup de configurações, incluindo eventuais avisos por slot de atalho.</summary>
 internal sealed record SettingsImportResult(
     bool Success,
@@ -26,10 +29,10 @@ internal sealed class SettingsPage : ScrollablePage
     private readonly Func<string?> _pickExportPath;
     private readonly Func<string?> _pickImportPath;
     private readonly Func<string>? _buildDiagnosticsReport;
-    private readonly Func<string>? _getDiagnosticsSummary;
-    private readonly Action? _openLogsFolder;
-    private readonly Action<string> _copyToClipboard;
+    private readonly Func<string, DiagnosticsActionResult>? _exportDiagnostics;
+    private readonly Func<DiagnosticsActionResult>? _openLogsFolder;
     private readonly Func<string?> _pickDiagnosticsExportPath;
+    private readonly Action<string> _copyToClipboard;
     private readonly ToolTip _tip = new();
     private Settings _shown = new();
     private bool _syncing;
@@ -137,6 +140,11 @@ internal sealed class SettingsPage : ScrollablePage
     /// <param name="importSettings">Importa configurações portáveis do caminho escolhido.</param>
     /// <param name="pickExportPath">Seletor de arquivo para exportação (padrão: <see cref="SaveFileDialog"/>).</param>
     /// <param name="pickImportPath">Seletor de arquivo para importação (padrão: <see cref="OpenFileDialog"/>).</param>
+    /// <param name="buildDiagnosticsReport">Gera o texto completo de diagnóstico (sensores, tabela de energia e logs recentes).</param>
+    /// <param name="exportDiagnostics">Salva o relatório de diagnóstico em um arquivo UTF-8 escolhido pelo usuário.</param>
+    /// <param name="openLogsFolder">Abre a pasta de logs (<c>%AppData%\ThermoBook</c>) no Explorer.</param>
+    /// <param name="pickDiagnosticsExportPath">Seletor de arquivo para exportação do relatório (padrão: <see cref="SaveFileDialog"/>).</param>
+    /// <param name="copyToClipboard">Copia o texto para a área de transferência (padrão: <see cref="Clipboard.SetText(string)"/>).</param>
     public SettingsPage(
         Func<Func<Settings, Settings>, string?> change,
         Action<bool> setStartup,
@@ -149,10 +157,10 @@ internal sealed class SettingsPage : ScrollablePage
         Func<string?>? pickExportPath = null,
         Func<string?>? pickImportPath = null,
         Func<string>? buildDiagnosticsReport = null,
-        Func<string>? getDiagnosticsSummary = null,
-        Action? openLogsFolder = null,
-        Action<string>? copyToClipboard = null,
-        Func<string?>? pickDiagnosticsExportPath = null)
+        Func<string, DiagnosticsActionResult>? exportDiagnostics = null,
+        Func<DiagnosticsActionResult>? openLogsFolder = null,
+        Func<string?>? pickDiagnosticsExportPath = null,
+        Action<string>? copyToClipboard = null)
     {
         _change = change;
         _applyHotkey = applyHotkey;
@@ -162,10 +170,10 @@ internal sealed class SettingsPage : ScrollablePage
         _pickExportPath = pickExportPath ?? ShowExportFileDialog;
         _pickImportPath = pickImportPath ?? ShowImportFileDialog;
         _buildDiagnosticsReport = buildDiagnosticsReport;
-        _getDiagnosticsSummary = getDiagnosticsSummary;
+        _exportDiagnostics = exportDiagnostics;
         _openLogsFolder = openLogsFolder;
-        _copyToClipboard = copyToClipboard ?? Clipboard.SetText;
         _pickDiagnosticsExportPath = pickDiagnosticsExportPath ?? ShowDiagnosticsExportFileDialog;
+        _copyToClipboard = copyToClipboard ?? Clipboard.SetText;
         _numericDebounceTimer = new System.Windows.Forms.Timer { Interval = NumericDebounceMs };
         _numericDebounceTimer.Tick += OnNumericDebounceTick;
         SuspendLayout();
@@ -869,15 +877,25 @@ internal sealed class SettingsPage : ScrollablePage
         var diagnosticsHeader = Theme.Header("Diagnóstico e logs", _fonts);
         _sectionHeaders[SettingsSection.Diagnostics] = diagnosticsHeader;
         _list.Controls.Add(diagnosticsHeader);
-        DiagnosticsSummary = AddNote("Resumo do plano de energia e logs locais disponível abaixo.");
+        DiagnosticsSummary = new Label
+        {
+            Text = "Verificando alinhamento do plano de energia...",
+            AutoSize = true,
+            MaximumSize = new Size(640, 0),
+            ForeColor = Theme.Muted,
+            Margin = new Padding(12, 4, 3, 2),
+            AccessibleName = "Resumo de alinhamento do plano de energia",
+        };
+        _wrapLabels.Add(DiagnosticsSummary);
+        _list.Controls.Add(DiagnosticsSummary);
         CopyDiagnostics = Theme.Button("Copiar diagnóstico");
-        CopyDiagnostics.AccessibleName = "Copiar relatório de diagnóstico";
+        CopyDiagnostics.AccessibleName = "Copiar diagnóstico";
         CopyDiagnostics.Click += (_, _) => CopyDiagnosticsClick();
         ExportDiagnostics = Theme.Button("Exportar relatório...");
-        ExportDiagnostics.AccessibleName = "Exportar relatório de diagnóstico em arquivo de texto";
+        ExportDiagnostics.AccessibleName = "Exportar relatório";
         ExportDiagnostics.Click += (_, _) => ExportDiagnosticsClick();
         OpenLogsFolder = Theme.Button("Abrir pasta de logs");
-        OpenLogsFolder.AccessibleName = "Abrir pasta de logs do ThermoBook";
+        OpenLogsFolder.AccessibleName = "Abrir pasta de logs";
         OpenLogsFolder.Click += (_, _) => OpenLogsFolderClick();
         AddWrapRow(CopyDiagnostics, ExportDiagnostics, OpenLogsFolder);
         DiagnosticsStatus = new Label
@@ -891,16 +909,13 @@ internal sealed class SettingsPage : ScrollablePage
         };
         _wrapLabels.Add(DiagnosticsStatus);
         _list.Controls.Add(DiagnosticsStatus);
-        AddNote("Registra erros e transições de sensores em %AppData%\\ThermoBook\\log.txt (até 2.000 linhas). O relatório inclui leitura dos sensores, alinhamento do plano de energia e as últimas linhas do log.");
+        AddNote("Inclui leituras atuais dos sensores, tabela de energia e as últimas linhas de %AppData%\\ThermoBook\\log.txt (até 2.000 linhas).");
 
         _list.SizeChanged += (_, _) => UpdateWrap();
         VisibleChanged += (_, _) =>
         {
             if (Visible)
-            {
-                RefreshDiagnosticsSummary();
                 UpdateWrap();
-            }
             else
             {
                 FlushPendingNumericChanges();
@@ -913,7 +928,6 @@ internal sealed class SettingsPage : ScrollablePage
         Controls.Add(_jumpBar);
         UpdateJumpBarHighlights();
         SyncAutomationControlStates();
-        RefreshDiagnosticsSummary();
         ResumeLayout();
         UpdateWrap();
     }
@@ -2226,97 +2240,6 @@ internal sealed class SettingsPage : ScrollablePage
         }
     }
 
-    /// <summary>Atualiza o resumo exibido na seção Diagnóstico e logs.</summary>
-    public void RefreshDiagnosticsSummary()
-    {
-        if (_getDiagnosticsSummary is null) return;
-        try
-        {
-            string summary = _getDiagnosticsSummary();
-            if (!string.IsNullOrWhiteSpace(summary))
-                DiagnosticsSummary.Text = summary;
-        }
-        catch (Exception ex)
-        {
-            DiagnosticsSummary.Text = $"Não foi possível ler o resumo de diagnóstico: {ex.Message}";
-        }
-    }
-
-    internal void CopyDiagnosticsClick()
-    {
-        if (_buildDiagnosticsReport is null) return;
-        try
-        {
-            string report = _buildDiagnosticsReport();
-            _copyToClipboard(report);
-            SetDiagnosticsStatus("Relatório de diagnóstico copiado para a área de transferência.", isError: false);
-        }
-        catch (Exception ex)
-        {
-            SetDiagnosticsStatus($"Não foi possível copiar o diagnóstico: {ex.Message}", isError: true);
-        }
-    }
-
-    internal void ExportDiagnosticsClick()
-    {
-        if (_buildDiagnosticsReport is null) return;
-        string? path = _pickDiagnosticsExportPath();
-        if (string.IsNullOrWhiteSpace(path)) return;
-        try
-        {
-            string report = _buildDiagnosticsReport();
-            var dir = Path.GetDirectoryName(path);
-            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-            File.WriteAllText(path, report, new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
-            SetDiagnosticsStatus($"Relatório salvo em {Path.GetFileName(path)}.", isError: false);
-        }
-        catch (Exception ex)
-        {
-            SetDiagnosticsStatus($"Não foi possível exportar o relatório: {ex.Message}", isError: true);
-        }
-    }
-
-    internal void OpenLogsFolderClick()
-    {
-        try
-        {
-            if (_openLogsFolder is not null)
-                _openLogsFolder();
-            else
-            {
-                string dir = Path.GetDirectoryName(AppLogger.DefaultPath)!;
-                Directory.CreateDirectory(dir);
-                System.Diagnostics.Process.Start("explorer.exe", dir);
-            }
-            SetDiagnosticsStatus("Pasta de logs aberta no Explorador de Arquivos.", isError: false);
-        }
-        catch (Exception ex)
-        {
-            SetDiagnosticsStatus($"Não foi possível abrir a pasta de logs: {ex.Message}", isError: true);
-        }
-    }
-
-    private void SetDiagnosticsStatus(string text, bool isError)
-    {
-        DiagnosticsStatus.Text = text;
-        DiagnosticsStatus.ForeColor = isError ? Theme.TempHot : Theme.TempOk;
-        DiagnosticsStatus.Visible = !string.IsNullOrWhiteSpace(text);
-    }
-
-    private string? ShowDiagnosticsExportFileDialog()
-    {
-        using var dialog = new SaveFileDialog
-        {
-            Title = "Exportar relatório de diagnóstico do ThermoBook",
-            Filter = "Arquivo de texto (*.txt)|*.txt|Todos os arquivos (*.*)|*.*",
-            DefaultExt = "txt",
-            AddExtension = true,
-            OverwritePrompt = true,
-            FileName = $"thermobook-diagnostico-{DateTime.Now:yyyyMMdd-HHmm}.txt",
-        };
-        return dialog.ShowDialog(FindForm()) == DialogResult.OK ? dialog.FileName : null;
-    }
-
     private void SetBackupStatus(string text, bool isError, bool isWarning)
     {
         BackupStatus.Text = text;
@@ -2338,6 +2261,75 @@ internal sealed class SettingsPage : ScrollablePage
             AddExtension = true,
             OverwritePrompt = true,
             FileName = $"thermobook-backup-{DateTime.Now:yyyyMMdd}.json",
+        };
+        return dialog.ShowDialog(FindForm()) == DialogResult.OK ? dialog.FileName : null;
+    }
+
+    /// <summary>Atualiza a linha compacta de alinhamento do plano de energia na seção Diagnóstico e logs.</summary>
+    public void ShowDiagnosticsSummary(PowerAlignmentSummary summary)
+    {
+        DiagnosticsSummary.Text = summary.Text;
+        DiagnosticsSummary.ForeColor = !summary.HasComparison
+            ? Theme.Muted
+            : summary.IsAligned
+                ? Theme.TempOk
+                : Theme.TempWarm;
+    }
+
+    internal void CopyDiagnosticsClick()
+    {
+        if (_buildDiagnosticsReport is null) return;
+        try
+        {
+            string report = _buildDiagnosticsReport();
+            if (string.IsNullOrWhiteSpace(report))
+            {
+                SetDiagnosticsStatus("Não foi possível gerar o diagnóstico agora.", isError: true);
+                return;
+            }
+            _copyToClipboard(report);
+            SetDiagnosticsStatus("Diagnóstico copiado para a área de transferência.", isError: false);
+        }
+        catch (Exception ex)
+        {
+            SetDiagnosticsStatus($"Não consegui copiar o diagnóstico: {ex.Message}", isError: true);
+        }
+    }
+
+    internal void ExportDiagnosticsClick()
+    {
+        if (_exportDiagnostics is null) return;
+        string? path = _pickDiagnosticsExportPath();
+        if (string.IsNullOrWhiteSpace(path)) return;
+
+        var result = _exportDiagnostics(path);
+        SetDiagnosticsStatus(result.Message, isError: !result.Success);
+    }
+
+    internal void OpenLogsFolderClick()
+    {
+        if (_openLogsFolder is null) return;
+        var result = _openLogsFolder();
+        SetDiagnosticsStatus(result.Message, isError: !result.Success);
+    }
+
+    private void SetDiagnosticsStatus(string text, bool isError)
+    {
+        DiagnosticsStatus.Text = text;
+        DiagnosticsStatus.ForeColor = isError ? Theme.TempHot : Theme.TempOk;
+        DiagnosticsStatus.Visible = !string.IsNullOrWhiteSpace(text);
+    }
+
+    private string? ShowDiagnosticsExportFileDialog()
+    {
+        using var dialog = new SaveFileDialog
+        {
+            Title = "Exportar relatório de diagnóstico do ThermoBook",
+            Filter = "Relatório de texto (*.txt)|*.txt|Todos os arquivos (*.*)|*.*",
+            DefaultExt = "txt",
+            AddExtension = true,
+            OverwritePrompt = true,
+            FileName = $"thermobook-diagnostico-{DateTime.Now:yyyyMMdd-HHmm}.txt",
         };
         return dialog.ShowDialog(FindForm()) == DialogResult.OK ? dialog.FileName : null;
     }

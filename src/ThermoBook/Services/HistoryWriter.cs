@@ -988,6 +988,7 @@ internal sealed partial class HistoryWriter : IDisposable
     private readonly AutoResetEvent _signal = new(false);
     private readonly CancellationTokenSource _cts = new();
     private readonly int _disposeTimeoutMs;
+    private readonly AppLogger _logger;
 
     private DateTime? _minute;
     private double _tempMax = double.NaN;
@@ -1030,13 +1031,15 @@ internal sealed partial class HistoryWriter : IDisposable
         TimeProvider? timeProvider = null,
         Action<DateTime, IReadOnlyList<string>>? writeDay = null,
         Action<DateTime>? pruneDay = null,
-        int disposeTimeoutMs = BackgroundTimers.ShutdownDrainTimeoutMs)
+        int disposeTimeoutMs = BackgroundTimers.ShutdownDrainTimeoutMs,
+        AppLogger? logger = null)
     {
         _dir = dir;
         _timeProvider = timeProvider ?? TimeProvider.System;
         _writeDay = writeDay ?? WriteDayToDisk;
         _pruneDay = pruneDay ?? ExecutePrune;
         _disposeTimeoutMs = Math.Max(0, disposeTimeoutMs);
+        _logger = logger ?? AppLogger.Shared;
     }
 
     public static string DefaultDir => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "ThermoBook", "historico");
@@ -1277,7 +1280,7 @@ internal sealed partial class HistoryWriter : IDisposable
                         catch (Exception ex) when (!IsFatal(ex))
                         {
                             Debug.WriteLine(ex);
-                            AppLogger.Default.Warn("Histórico", $"Falha ao limpar arquivos antigos: {ex.Message}");
+                            _logger.Error("HistoryWriter", "Falha ao limpar arquivos antigos do histórico.", ex);
                         }
                         finally
                         {
@@ -1331,7 +1334,7 @@ internal sealed partial class HistoryWriter : IDisposable
                 catch (Exception ex) when (!IsFatal(ex))
                 {
                     Debug.WriteLine(ex);
-                    AppLogger.Default.Error("Histórico", "Erro inesperado no loop de gravação do histórico.", ex);
+                    _logger.Error("HistoryWriter", "Falha inesperada no worker do histórico.", ex);
                     HistoryWriteStatus? statusToNotify = null;
                     lock (_gate)
                     {
@@ -1434,7 +1437,7 @@ internal sealed partial class HistoryWriter : IDisposable
             catch (Exception ex) when (!IsFatal(ex))
             {
                 Debug.WriteLine(ex);
-                AppLogger.Default.LogRateLimited("Historico", $"Falha ao gravar CSV de {day.Key:yyyy-MM-dd}: {ex.Message}");
+                _logger.Error("HistoryWriter", "Falha ao gravar lote do histórico.", ex);
                 failed.AddRange(rows);
                 lastError = string.IsNullOrWhiteSpace(ex.Message) ? ex.GetType().Name : ex.Message;
             }
@@ -1467,10 +1470,10 @@ internal sealed partial class HistoryWriter : IDisposable
                 var m = FileName().Match(Path.GetFileName(path));
                 if (!m.Success || !DateTime.TryParseExact(m.Groups[1].Value, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var day)) continue;
                 if (today.Date - day > TimeSpan.FromDays(KeepDays))
-                    try { File.Delete(path); } catch (Exception ex) when (!IsFatal(ex)) { Debug.WriteLine(ex); AppLogger.Default.Warn("Histórico", $"Não foi possível apagar {Path.GetFileName(path)}: {ex.Message}"); }
+                    try { File.Delete(path); } catch (Exception ex) when (!IsFatal(ex)) { Debug.WriteLine(ex); }
             }
         }
-        catch (Exception ex) when (!IsFatal(ex)) { Debug.WriteLine(ex); AppLogger.Default.Warn("Histórico", $"Erro ao enumerar pasta de histórico: {ex.Message}"); }
+        catch (Exception ex) when (!IsFatal(ex)) { Debug.WriteLine(ex); }
     }
 
     private static bool IsFatal(Exception ex) =>

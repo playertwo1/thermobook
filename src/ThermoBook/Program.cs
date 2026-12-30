@@ -41,9 +41,23 @@ static partial class Program
         var current = PowerService.Current(settings.CustomProfiles, settings.Profile);
         // Plano personalizado: compara com o modo salvo, que é o que o app reaplicaria.
         var mode = current ?? PowerService.ModeByName(settings.Profile, settings.CustomProfiles);
-        var rows = mode is null ? null : PowerDiagnostics.Rows(mode, PowerService.Read);
-        Console.WriteLine(DiagnosticReportBuilder.BuildCliReport(
-            s, gpuTemp, turbo, limit, current, mode, rows, PowerService.GetOverlay(), Application.ProductVersion));
+        List<DiagRow>? rows = mode is null ? null : PowerDiagnostics.Rows(mode, PowerService.Read);
+        Guid? overlay = mode is null ? null : PowerService.GetOverlay();
+
+        var data = new DiagnosticData(
+            AppVersion: Application.ProductVersion,
+            Snapshot: s,
+            GpuTemp: gpuTemp,
+            SensorError: null,
+            Turbo: turbo,
+            Limit: limit,
+            CurrentMode: current,
+            ComparedMode: mode,
+            PowerRows: rows,
+            Overlay: overlay);
+
+        Console.WriteLine();
+        Console.WriteLine(DiagnosticReport.Build(data, includeLogs: false));
         return 0;
     }
 
