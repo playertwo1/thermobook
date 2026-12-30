@@ -28,7 +28,7 @@ internal sealed class SettingsPage : ScrollablePage
     private readonly Func<string, SettingsImportResult>? _importSettings;
     private readonly Func<string?> _pickExportPath;
     private readonly Func<string?> _pickImportPath;
-    private readonly Func<IReadOnlyList<string>>? _listNetworkAdapters;
+    private IReadOnlyList<string> _networkAdapters = [];
     private readonly Func<string>? _buildDiagnosticsReport;
     private readonly Func<string, DiagnosticsActionResult>? _exportDiagnostics;
     private readonly Func<DiagnosticsActionResult>? _openLogsFolder;
@@ -156,7 +156,6 @@ internal sealed class SettingsPage : ScrollablePage
         Func<string, SettingsImportResult>? importSettings = null,
         Func<string?>? pickExportPath = null,
         Func<string?>? pickImportPath = null,
-        Func<IReadOnlyList<string>>? listNetworkAdapters = null,
         Func<string>? buildDiagnosticsReport = null,
         Func<string, DiagnosticsActionResult>? exportDiagnostics = null,
         Func<DiagnosticsActionResult>? openLogsFolder = null,
@@ -170,7 +169,6 @@ internal sealed class SettingsPage : ScrollablePage
         _importSettings = importSettings;
         _pickExportPath = pickExportPath ?? ShowExportFileDialog;
         _pickImportPath = pickImportPath ?? ShowImportFileDialog;
-        _listNetworkAdapters = listNetworkAdapters;
         _buildDiagnosticsReport = buildDiagnosticsReport;
         _exportDiagnostics = exportDiagnostics;
         _openLogsFolder = openLogsFolder;
@@ -317,7 +315,7 @@ internal sealed class SettingsPage : ScrollablePage
         NetworkAdapter = Theme.Combo(NetworkAdapterMaxWidth, NetworkFormatter.AutomaticAdapterLabel);
         NetworkAdapter.SelectedIndex = 0;
         NetworkAdapter.AccessibleName = "Adaptador de rede monitorado";
-        NetworkAdapter.DropDown += (_, _) => RefreshNetworkAdapters(_shown.NetworkAdapter);
+        NetworkAdapter.DropDownClosed += (_, _) => BeginInvoke(() => RefreshNetworkAdapters(_shown.NetworkAdapter)); // depois de a escolha ser salva
         NetworkAdapter.SelectedIndexChanged += (_, _) =>
         {
             if (_syncing) return;
@@ -1529,18 +1527,18 @@ internal sealed class SettingsPage : ScrollablePage
             check.Enabled = !(check.Checked && checkedCount <= 1);
     }
 
-    internal void RefreshNetworkAdapters(string? selectedAdapter)
+    /// <summary>Recebe os adaptadores lidos pela thread de sensores e atualiza a lista mantendo a escolha salva.</summary>
+    internal void UpdateNetworkAdapters(IReadOnlyList<string> adapters)
     {
+        _networkAdapters = adapters;
+        RefreshNetworkAdapters(_shown.NetworkAdapter);
+    }
+
+    private void RefreshNetworkAdapters(string? selectedAdapter)
+    {
+        if (NetworkAdapter.DroppedDown) return; // não troca os itens debaixo do cursor; DropDownClosed atualiza
         string? normalized = SettingsStore.NormalizeNetworkAdapter(selectedAdapter);
-        IReadOnlyList<string> discovered;
-        try
-        {
-            discovered = _listNetworkAdapters?.Invoke() ?? [];
-        }
-        catch
-        {
-            discovered = [];
-        }
+        var discovered = _networkAdapters;
 
         var options = new List<string>(discovered.Count + 2) { NetworkFormatter.AutomaticAdapterLabel };
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { NetworkFormatter.AutomaticAdapterLabel };

@@ -205,7 +205,7 @@ internal sealed class PillForm : FloatingForm
         var (prev, prevTemp, prevSmall) = (_font, _tempFont, _smallFont);
         _font = Theme.UiSemiboldFont(12.5f * _scale, GraphicsUnit.Pixel);
         _tempFont = Theme.UiFont(15 * _scale, FontStyle.Bold, GraphicsUnit.Pixel);
-        _smallFont = Theme.UiFont(8.5f * _scale, FontStyle.Bold, GraphicsUnit.Pixel);
+        _smallFont = Theme.UiFont(9.5f * _scale, FontStyle.Bold, GraphicsUnit.Pixel);
         Font = _font; // atribui a nova antes de descartar a anterior
         prev?.Dispose();
         prevTemp?.Dispose();
@@ -599,8 +599,20 @@ internal sealed class PillForm : FloatingForm
         var topRect = new Rectangle(bounds.X, bounds.Y, bounds.Width, half);
         var bottomRect = new Rectangle(bounds.X, bounds.Y + half, bounds.Width, bounds.Height - half);
         var font = _smallFont ?? Font;
-        g.DrawString(st.NetDown, font, BrushFor(NetworkColor), topRect, _fmt);
-        g.DrawString(st.NetUp, font, BrushFor(Fg), bottomRect, _fmt);
+        DrawRate(g, st.NetDown, down: true, font, NetworkColor, topRect);
+        DrawRate(g, st.NetUp, down: false, font, Fg, bottomRect);
+    }
+
+    /// <summary>Seta desenhada e taxa ao lado: o caractere de seta some num texto deste tamanho em 100% de escala.</summary>
+    private void DrawRate(Graphics g, string text, bool down, Font font, Color color, Rectangle rect)
+    {
+        string rate = text.TrimStart('↓', '↑');
+        float arrow = 6 * _scale, gap = 2 * _scale;
+        float width = g.MeasureString(rate, font, PointF.Empty, _fmt).Width;
+        float x = rect.X + (rect.Width - arrow - gap - width) / 2f, y = rect.Y + rect.Height / 2f, half = arrow / 3f;
+        float tip = down ? y + half : y - half, back = down ? y - half : y + half;
+        g.FillPolygon(BrushFor(color), [new PointF(x, back), new PointF(x + arrow, back), new PointF(x + arrow / 2f, tip)]);
+        g.DrawString(rate, font, BrushFor(color), new RectangleF(x + arrow + gap, rect.Y, width + 1, rect.Height), _fmt);
     }
 
     private void DrawModeDot(Graphics g, Rectangle dot)

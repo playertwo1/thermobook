@@ -211,7 +211,6 @@ internal sealed class TrayApp : ApplicationContext
             onHotkeyCaptureChanged: OnHotkeyCaptureChanged,
             exportSettings: ExportSettingsToFile,
             importSettings: ImportSettingsFromFile,
-            listNetworkAdapters: _sensors.GetNetworkAdapters,
             buildDiagnosticsReport: BuildDiagnosticsReportText,
             exportDiagnostics: ExportDiagnosticsToFile,
             openLogsFolder: OpenLogsFolder);
@@ -476,6 +475,7 @@ internal sealed class TrayApp : ApplicationContext
         RefreshPowerState(syncControls: true);
         RefreshDisplayState();
         _sensors.SnapshotUpdated += OnSensorSnapshot;
+        _sensors.NetworkAdaptersListed += OnNetworkAdaptersListed;
         UpdatePillVisibility();
         _processTimerActive = BackgroundTimers.ShouldPollProcesses(_settings);
         var (procDue, procPeriod) = BackgroundTimers.Schedule(_processTimerActive, 0, BackgroundTimers.ProcessPollPeriodMs);
@@ -2733,10 +2733,16 @@ internal sealed class TrayApp : ApplicationContext
         _settingsVisible = visible;
         if (!visible) return;
         UpdateClamshellViews();
-        _settingsPage.RefreshNetworkAdapters(_settings.NetworkAdapter);
+        _sensors.RequestNetworkAdapters();
         RefreshBrightnessStatusAsync();
         RefreshDiagnosticsSummary();
     }
+
+    /// <summary>Chega pela thread de sensores; a lista das Configurações só muda na thread da interface.</summary>
+    private void OnNetworkAdaptersListed(IReadOnlyList<string> adapters) => PostToUi(() =>
+    {
+        if (!IsExiting && !_panel.IsDisposed) _settingsPage.UpdateNetworkAdapters(adapters);
+    });
 
     /// <summary>Evento do Windows disparado fora da thread da interface ao conectar/desconectar monitores ou mudar resolução/taxa.</summary>
     private void OnDisplaySettingsChanged(object? sender, EventArgs e)
@@ -3900,6 +3906,7 @@ internal sealed class TrayApp : ApplicationContext
         _timer.Stop();
         _timer.Dispose();
         _sensors.SnapshotUpdated -= OnSensorSnapshot;
+        _sensors.NetworkAdaptersListed -= OnNetworkAdaptersListed;
         _sensors.Dispose(); // encerra a thread de sensores antes de dar Flush no histórico
         var drainSw = Stopwatch.StartNew();
         bool timersDrained = BackgroundTimers.DrainAll(

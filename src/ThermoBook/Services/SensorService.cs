@@ -91,6 +91,7 @@ internal sealed partial class SensorService : IDisposable
     private readonly int _joinTimeoutMs;
     private int _demand;
     private int _paused;
+    private int _networkAdaptersRequested;
     private volatile Snapshot? _latest;
     private volatile string? _lastError;
     private readonly NvidiaSensor _nvidia;
@@ -115,6 +116,9 @@ internal sealed partial class SensorService : IDisposable
 
     /// <summary>Disparado na thread de sensores logo após <see cref="Latest"/> receber uma nova leitura.</summary>
     public event Action<Snapshot>? SnapshotUpdated;
+
+    /// <summary>Disparado na thread de sensores com os adaptadores de rede pedidos por <see cref="RequestNetworkAdapters"/>.</summary>
+    public event Action<IReadOnlyList<string>>? NetworkAdaptersListed;
 
     public SensorService() : this((Func<SensorDemand, CancellationToken, Snapshot>?)null, null, DefaultJoinTimeoutMs, SensorDemand.None) { }
 
@@ -246,8 +250,25 @@ internal sealed partial class SensorService : IDisposable
             Wake();
     }
 
-    /// <summary>Retorna os adaptadores físicos de rede disponíveis para seleção nas Configurações.</summary>
-    public IReadOnlyList<string> GetNetworkAdapters() => _network.ListAdapters();
+    /// <summary>Pede a lista de adaptadores físicos para as Configurações. A leitura (~10 ms) roda na thread de sensores.</summary>
+    public void RequestNetworkAdapters()
+    {
+        Interlocked.Exchange(ref _networkAdaptersRequested, 1);
+        Wake();
+    }
+
+    private void PublishNetworkAdaptersIfRequested()
+    {
+        if (Interlocked.Exchange(ref _networkAdaptersRequested, 0) == 0) return;
+        try
+        {
+            NetworkAdaptersListed?.Invoke(_network.ListAdapters());
+        }
+        catch (Exception ex)
+        {
+            _logger.Error("SensorService", "Falha ao listar adaptadores de rede.", ex);
+        }
+    }
 
     private BatteryTelemetry ReadBatteryWithCooldown(SensorDemand demand)
     {
@@ -301,6 +322,7 @@ internal sealed partial class SensorService : IDisposable
                 }
 
                 sw.Restart();
+                PublishNetworkAdaptersIfRequested();
                 Snapshot? published = null;
                 try
                 {

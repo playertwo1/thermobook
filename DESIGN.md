@@ -16,6 +16,7 @@ colors:
   gpu: "#B482FF"
   ram: "#3CC8C8"
   disk: "#F0C83C"
+  network: "#F078C8"
 typography:
   family: "Segoe UI Variable, Segoe UI"
   pill-value: { size: "13px", weight: 700 }
@@ -58,6 +59,7 @@ Fundo preto puro (AMOLED), estrutura em carvão, uma cor por métrica. As cores 
 | `temp-warm` `#FFA53C` | 75 a 89 °C |
 | `temp-hot` `#FF5555` | 90 °C ou mais (mesmo limite do alerta padrão) |
 | `cpu` / `gpu` / `ram` | Medidor de cada métrica (mesmas cores do painel da v0.1) |
+| `network` `#F078C8` | Rede: longe do verde e do vermelho da temperatura |
 | `accent` `#409CFF` | Modo selecionado, foco do teclado |
 
 Regra: vermelho e laranja só aparecem para temperatura e alertas. Uso alto de CPU não fica vermelho.
@@ -92,6 +94,7 @@ Pílula, detalhes e painel rápido são a **mesma forma preta** em três tamanho
 - Cada métrica: anel de uso (22 px na horizontal, 24 px na vertical) na cor da métrica, com um ícone de traço dentro, e o número ao lado ou embaixo.
 - Indicador de modo: ponto de 8 px na cor do modo (Economia verde, Frio azul, Eficiência ciano, Equilibrado branco, Alto e Máximo roxo, Personalizado cinza; nunca vermelho ou laranja); quando o **modo segundo plano** está ligado, ganha um anel ao redor (lembrete de que a tampa não suspende).
 
+- **Rede** (opcional, desligada por padrão): sem anel, porque não há um máximo; duas linhas com seta desenhada, download em `network` e upload em `foreground`.
 - Valores indisponíveis mostram `–`, nunca `0`.
 
 ### Detalhes (passar o mouse)
@@ -117,6 +120,7 @@ O mesmo menu da bandeja (um só `ContextMenuStrip` para os dois): status, Abrir 
 O painel da v0.1 (cartões + gráficos) ganha abas: **Monitor**, **Modos**, **Ferramentas**, **Configurações**. Mesmo fundo preto da pílula (`#000000`); cartões e botões em `raised`.
 
 - Abas no jeito do OpenUsage: faixa de botões de segmento no topo, sem fundo; a aba ativa ganha fundo `raised` e negrito. Ctrl+Tab / Ctrl+Shift+Tab trocam de aba. Embaixo, o rodapé com a hora da última leitura em `muted`.
+- **Monitor**: cartões de temperatura, CPU, GPU, RAM, disco e bateria em 3×2 e, embaixo, **Rede** em uma linha baixa e larga, com os valores à esquerda e o gráfico à direita. O eixo da rede se ajusta ao pico. Em gráfico baixo os rótulos do eixo somem antes de se sobrepor.
 - **Modos**: os 6 modos, um por linha, com a descrição ao lado; o atual em `accent`. Embaixo, "Avançado" (turbo e limite à mão, vira "Personalizado") e o botão da ventoinha Samsung quando o app existe.
 - **Ferramentas**: limpeza (Lixeira desmarcada, pede confirmação) e otimização do Windows (Aplicar ajustes, Desfazer ajustes, status do Defender no fim).
 - **Configurações**: pílula, atalho para desligar a tela, alerta (°C, segundos, trocar para Frio) e iniciar com o Windows. Salva na hora.

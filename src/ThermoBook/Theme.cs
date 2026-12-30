@@ -116,7 +116,7 @@ internal static partial class Theme
     public static readonly Color TempOk = Color.FromArgb(0x5A, 0xD2, 0x78), TempWarm = Color.FromArgb(0xFF, 0xA5, 0x3C),
         TempHot = Color.FromArgb(0xFF, 0x55, 0x55), Cpu = Color.FromArgb(0x40, 0x9C, 0xFF),
         Gpu = Color.FromArgb(0xB4, 0x82, 0xFF), Ram = Color.FromArgb(0x3C, 0xC8, 0xC8), Disk = Color.FromArgb(0xF0, 0xC8, 0x3C),
-        Network = Color.FromArgb(0x4C, 0xD9, 0x95);
+        Network = Color.FromArgb(0xF0, 0x78, 0xC8);
 
     internal const string DarkComboTheme = "DarkMode_CFD";
     internal const string DarkExplorerTheme = "DarkMode_Explorer";

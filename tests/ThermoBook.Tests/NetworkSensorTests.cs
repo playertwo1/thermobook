@@ -395,7 +395,7 @@ public class NetworkSensorTests
     }
 
     [Fact]
-    public void FlyoutText_Lines_exibe_rede_ativa_ou_indisponivel()
+    public void Detalhes_exibem_rede_ativa_ou_indisponivel_e_omitem_antes_da_primeira_leitura()
     {
         var activeSnap = SnapWithNetwork(new NetworkTelemetry(true, 12.4 * 1024 * 1024, 1.2 * 1024 * 1024, "Wi-Fi"));
         var active = FlyoutText.Lines(activeSnap, null, false);
@@ -403,11 +403,53 @@ public class NetworkSensorTests
         var activeModel = DetailModel.From(activeSnap, null, false, "");
         Assert.Contains(activeModel.Infos, i => i is { Label: "Rede", Value: "↓ 12,4 MB/s · ↑ 1,2 MB/s · Wi-Fi" });
 
-        var unavailableSnap = SnapWithNetwork(null);
+        var unread = SnapWithNetwork(null);
+        Assert.DoesNotContain(FlyoutText.Lines(unread, null, false), l => l.Text.StartsWith("Rede", StringComparison.Ordinal));
+        Assert.DoesNotContain(DetailModel.From(unread, null, false, "").Infos, i => i.Label == "Rede");
+
+        var unavailableSnap = SnapWithNetwork(NetworkTelemetry.Unavailable);
         var unavailable = FlyoutText.Lines(unavailableSnap, null, false);
         Assert.Contains(unavailable, l => l.Text == "Rede: indisponível");
         var unavailableModel = DetailModel.From(unavailableSnap, null, false, "");
         Assert.Contains(unavailableModel.Infos, i => i is { Label: "Rede", Value: "indisponível" });
+    }
+
+    [Fact]
+    public void Lista_de_adaptadores_e_lida_na_thread_de_sensores_e_so_quando_pedida()
+    {
+        var api = new FakeNetworkApi { Samples = [PhysicalAdapter(1, "Wi-Fi", 0, 0), PhysicalAdapter(2, "Ethernet", 0, 0, operStatus: 2)] };
+        using var published = new ManualResetEventSlim(false);
+        using var listed = new ManualResetEventSlim(false);
+        IReadOnlyList<string>? names = null;
+        string? thread = null;
+        using var service = new SensorService(
+            readSnapshot: (_, _) => SnapWithNetwork(null),
+            onSnapshot: _ => published.Set(),
+            battery: new BatterySensor(new StubBatteryApi()),
+            network: new NetworkSensor(api, () => 1_000));
+        service.NetworkAdaptersListed += list =>
+        {
+            names = list;
+            thread = Thread.CurrentThread.Name;
+            listed.Set();
+        };
+        Assert.True(published.Wait(TimeSpan.FromSeconds(5)));
+        Assert.Equal(0, api.ReadCount);
+
+        service.RequestNetworkAdapters();
+
+        Assert.True(listed.Wait(TimeSpan.FromSeconds(5)));
+        Assert.Equal(["Ethernet", "Wi-Fi"], names);
+        Assert.Equal("ThermoBook sensores", thread);
+        Assert.Equal(1, api.ReadCount);
+    }
+
+    [Fact]
+    public void Cor_da_rede_nao_repete_nem_lembra_as_cores_de_temperatura()
+    {
+        Color[] others = [Theme.TempOk, Theme.TempWarm, Theme.TempHot, Theme.Cpu, Theme.Gpu, Theme.Ram, Theme.Disk];
+        Assert.All(others, c => Assert.True(
+            Math.Abs(c.R - Theme.Network.R) + Math.Abs(c.G - Theme.Network.G) + Math.Abs(c.B - Theme.Network.B) >= 120, $"{c}"));
     }
 
     private sealed class StubBatteryApi : IBatteryApi

@@ -98,7 +98,8 @@ internal sealed class MainForm : Form
     private readonly Func<string, bool> _confirm;
     private readonly Card _temp = new("Temperatura", Theme.TempOk, 30, 100), _cpu = new("Processador", Theme.Cpu), _gpu = new("GPU", Theme.Gpu),
         _ram = new("Memória RAM", Theme.Ram), _disk = new("Disco (SSD)", Theme.Disk), _bat = new("Bateria", Theme.Fg),
-        _net = new("Rede", Theme.Network, autoScaleRate: true);
+        _net = new("Rede", Theme.Network, autoScaleRate: true, wide: true);
+    private const int NetworkRowHeight = 122;
     private MetricThresholds _thresholds = MetricThresholds.Default;
     private readonly Dictionary<PowerMode, Button> _profileButtons = [];
     private readonly Dictionary<PowerMode, Button> _customProfileButtons = [];
@@ -513,7 +514,8 @@ internal sealed class MainForm : Form
 
         var grid = new TableLayoutPanel { Padding = new Padding(6), ColumnCount = 3, RowCount = 3 };
         for (int i = 0; i < 3; i++) grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 33.33f));
-        for (int i = 0; i < 3; i++) grid.RowStyles.Add(new RowStyle(SizeType.Percent, 33.33f));
+        for (int i = 0; i < 2; i++) grid.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
+        grid.RowStyles.Add(new RowStyle(SizeType.Absolute, NetworkRowHeight)); // baixa e larga: a altura fica para os outros cartões
         grid.Controls.Add(_temp, 0, 0);
         grid.Controls.Add(_cpu, 1, 0);
         grid.Controls.Add(_gpu, 2, 0);
@@ -1271,7 +1273,7 @@ internal sealed class MainForm : Form
             && double.IsFinite(net.DownloadBytesPerSec)
             && double.IsFinite(net.UploadBytesPerSec);
         _net.Record(hasNet ? s.Network!.DownloadBytesPerSec + s.Network!.UploadBytesPerSec : double.NaN);
-        _net.SetLiveEmptyMessage(hasNet ? null : "Rede indisponível");
+        _net.SetLiveEmptyMessage(hasNet ? null : NetworkEmptyText(s));
 
         if (!IsMonitorVisible)
         {
@@ -1281,6 +1283,8 @@ internal sealed class MainForm : Form
 
         RenderSnapshot(s, battery);
     }
+
+    private static string NetworkEmptyText(Snapshot s) => s.Network is null ? "Aguardando leitura" : "Rede indisponível";
 
     private BatteryTelemetry ResolveBattery(Snapshot s)
     {
@@ -1580,7 +1584,7 @@ internal sealed class MainForm : Form
         }
         else
         {
-            _net.Render("--", "Rede indisponível", Theme.Muted, liveEmptyMessage: "Rede indisponível");
+            _net.Render("--", NetworkEmptyText(s), Theme.Muted, liveEmptyMessage: NetworkEmptyText(s));
         }
 
         if (DayMode && DayState != DayViewState.Loading && DateTime.Now - _dayLoaded > TimeSpan.FromMinutes(1))
@@ -2845,7 +2849,7 @@ internal sealed class MainForm : Form
             if (_isTemperature) _graph.InvalidateGraph();
         }
 
-        public Card(string title, Color color, double min = 0, double max = 100, bool autoScaleRate = false)
+        public Card(string title, Color color, double min = 0, double max = 100, bool autoScaleRate = false, bool wide = false)
         {
             (_title, _color, _min, _max, _autoScaleRate) = (title, color, min, max, autoScaleRate);
             _isTemperature = title == "Temperatura";
@@ -2925,7 +2929,13 @@ internal sealed class MainForm : Form
             _graph.MouseLeave += OnGraphMouseLeave;
             _graph.KeyDown += OnGraphKeyDown;
             _graph.LostFocus += OnGraphLostFocus;
-            Controls.AddRange([_graph, _detail, _value, _header]);
+            if (wide) // valores à esquerda, gráfico à direita
+            {
+                var values = new Panel { Dock = DockStyle.Left, Width = 290, BackColor = CardBg };
+                values.Controls.AddRange([_detail, _value]);
+                Controls.AddRange([_graph, values, _header]);
+            }
+            else Controls.AddRange([_graph, _detail, _value, _header]);
         }
 
         public void AttachToolTip(ToolTip tip) => tip.SetToolTip(_titleLabel, _title);
@@ -3284,6 +3294,14 @@ internal sealed class MainForm : Form
             return ComputeGraphLayout(w, h, leftGutter, bottomGutter, topPad, rightPad);
         }
 
+        /// <summary>Gráfico baixo: some primeiro o rótulo do meio, depois o de baixo, em vez de um cair sobre o outro.</summary>
+        internal static bool FitsAxisLabel(int index, float plotHeight, float textHeight) => index switch
+        {
+            0 => true,
+            1 => plotHeight >= 2.6f * textHeight,
+            _ => plotHeight >= 1.6f * textHeight,
+        };
+
         private void DrawYAxisAndGrid(Graphics g, GraphLayout layout)
         {
             var plot = layout.PlotRect;
@@ -3297,6 +3315,7 @@ internal sealed class MainForm : Form
             float labelGap = Math.Max(3f, LogicalToDeviceUnits(3));
             for (int i = 0; i < LabelRatios.Length; i++)
             {
+                if (!FitsAxisLabel(i, plot.Height, _dayFont.Height)) continue;
                 float ratio = LabelRatios[i];
                 double val = max - ratio * (max - _min);
                 string text = _autoScaleRate ? NetworkFormatter.FormatAxisRate(val) : $"{val:0}{_unit}";

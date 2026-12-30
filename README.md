@@ -39,7 +39,7 @@ Ele substitui uma pasta de scripts `.bat`/`.ps1` (modos de energia, tampa fechad
 
 | | |
 |---|---|
-| **Pílula** | Temperatura com cor por limiar (verde < 75 °C, laranja até 89 °C, vermelho a partir de 90 °C), anéis de CPU, GPU, RAM e disco, bateria opcional e um ponto com o modo atual. Prende em qualquer borda ou fica solta; some com app em tela cheia; não rouba o foco nem aparece no Alt+Tab. Dá para escolher os indicadores, travar a posição, ajustar a opacidade e deixar os cliques passarem. |
+| **Pílula** | Temperatura com cor por limiar (verde < 75 °C, laranja até 89 °C, vermelho a partir de 90 °C), anéis de CPU, GPU, RAM e disco, bateria e rede opcionais e um ponto com o modo atual. Prende em qualquer borda ou fica solta; some com app em tela cheia; não rouba o foco nem aparece no Alt+Tab. Dá para escolher os indicadores, travar a posição, ajustar a opacidade e deixar os cliques passarem. |
 | **6 modos de energia** | Economia, Frio, Eficiência, Equilibrado, Alto e Máximo. Gravam turbo, limites de CPU, EPP, núcleos e disco ocioso no plano ativo. Você também pode salvar **perfis personalizados** de turbo e limite. |
 | **Modo segundo plano** | Tampa fechada e inatividade não suspendem o PC, por um tempo definido ou até você desligar. Guarda os valores originais de cada plano e devolve exatamente esses ao desligar. |
 | **Tela** | Desliga pelo painel rápido ou pelo atalho global. Opcionais: taxa de atualização e brilho diferentes na bateria e na tomada, e **tampa fechada automática** com monitor externo na tomada. |
@@ -48,6 +48,7 @@ Ele substitui uma pasta de scripts `.bat`/`.ps1` (modos de energia, tampa fechad
 | **Modo automático** | Troca de modo por bateria ou tomada, programa aberto (ex.: `ffmpeg` → Frio), tela cheia, monitor externo, sessão bloqueada, inatividade ou horário. Só age quando a condição muda; o calor continua mandando. |
 | **Limpeza agendada** | Semanal ou mensal, pelo Agendador de Tarefas, só na tomada. Pede UAC uma vez ao agendar; o app do dia a dia segue sem administrador. |
 | **Histórico** | Uma linha por minuto em CSV (`%AppData%\ThermoBook\historico`, 30 dias, abre no Excel) e gráfico de 24 h na aba Monitor. |
+| **Rede** | Download e upload em tempo real nos detalhes e na aba Monitor, com adaptador automático ou fixo. Só lê enquanto alguma tela mostra. |
 | **GPU NVIDIA** | Temperatura da placa nos detalhes, no painel e no CSV, lida pela NVML do driver (sem driver nenhum a mais). A pílula segue na CPU. |
 | **Atualização** | Avisa de versão nova na Release, confere o SHA-256 e instala em silêncio com um clique. Dá para desligar; não envia dado seu. |
 | **Diagnóstico e backup** | Relatório e log locais para copiar ou exportar, e exportação e importação das configurações. Nada é enviado. |
@@ -106,7 +107,7 @@ Há outros opcionais, vazios por padrão, para a pílula, o segundo plano e cada
 </table>
 
 <p align="center">
-  <img src="docs/img/painel-monitor.png" alt="Painel completo, aba Monitor: botões Ao vivo e 24 h e cartões de temperatura, processador, GPU, memória RAM, disco e bateria, cada um com gráfico, mínimo e máximo">
+  <img src="docs/img/painel-monitor.png" alt="Painel completo, aba Monitor: botões Ao vivo e 24 h e cartões de temperatura, processador, GPU, memória RAM, disco, bateria e rede, cada um com gráfico, mínimo e máximo">
   <br><sub>Painel completo, aba Monitor</sub>
 </p>
 

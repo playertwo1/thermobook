@@ -119,9 +119,9 @@ internal sealed class NetworkSensor
     /// <summary>Coleta uma leitura de velocidade de rede em bytes/s. Nunca lança exceções nativas.</summary>
     public NetworkTelemetry Read()
     {
+        var interfaces = ReadInterfacesSafe(); // fora do lock: a interface não espera a API ao trocar de adaptador
         lock (_gate)
         {
-            var interfaces = ReadInterfacesSafe();
             if (interfaces.Count == 0)
             {
                 _baselines.Clear();

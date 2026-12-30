@@ -2,6 +2,15 @@
 
 Mudanças que afetam quem usa o ThermoBook. O histórico anterior à 0.11.0 está nas [Releases](https://github.com/playertwo1/thermobook/releases).
 
+## [Não lançado]
+
+### Novidades
+- **Rede:** velocidade de download e upload nos detalhes da pílula e num cartão novo da aba Monitor. Na pílula ela é opcional (Configurações → Pílula → Rede).
+- **Adaptador:** o padrão soma os adaptadores físicos ativos e ignora VPNs. Dá para fixar um só em Configurações → Rede; se ele for desconectado, o app mostra "indisponível" em vez de trocar por outro.
+
+### Validação
+- Num notebook, a velocidade medida num download de cerca de 38 MB/s bateu com os contadores do Windows.
+
 ## [0.12.2] - 2026-12-30
 
 ### Correções
