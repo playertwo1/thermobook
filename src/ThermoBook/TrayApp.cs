@@ -18,19 +18,6 @@ internal enum TrayBalloonKind
     BackgroundExpired,
 }
 
-/// <summary>Ação lógica disparada ao clicar em um balão da bandeja.</summary>
-internal enum TrayBalloonAction
-{
-    None,
-    ApplyCold,
-    ApplyEconomy,
-    OpenMonitor,
-    OpenPanel,
-    InstallUpdate,
-    ExtendBackground,
-    EnableBackground,
-}
-
 /// <summary>Estados visuais da seção de atualizações na aba Configurações.</summary>
 internal enum UpdateUiKind
 {
@@ -106,10 +93,10 @@ internal sealed class TrayApp : ApplicationContext
     {
         public string? ShownTip;
         public string? LastError;
-        public string? LastRuntimeError;
         public double? LastTemp;
         public double? LastBatteryPercent;
         public bool LastClamshell;
+        public bool LastUnreadRuntimeError;
         public long LastUpdateMs;
         public bool HasUpdated;
     }
@@ -165,7 +152,6 @@ internal sealed class TrayApp : ApplicationContext
     private readonly UiTickScheduler _tickScheduler = new(Environment.TickCount64);
     private bool _menuOpen;
     private TrayBalloonKind _activeBalloon = TrayBalloonKind.None;
-    private RuntimeErrorState? _activeRuntimeError;
     private string? _lastNetworkAdaptersKey;
     private readonly AutoMode _auto = new();
     private readonly KeepAwakeLock _keepAwakeLock = new();
@@ -193,6 +179,7 @@ internal sealed class TrayApp : ApplicationContext
     private Snapshot? _lastPillSnapshot;
     private PillMetric[] _pillMetrics;
     private string? _lastSensorError;
+    private RuntimeErrorState _runtimeError = RuntimeErrorState.Hidden;
     private volatile string _modeName = "";
     private DateTime _pruned;
     private volatile IReadOnlySet<string> _running = AutoMode.EmptyProcessSet; // nomes normalizados dos processos abertos, lidos a cada 5 s fora da thread da interface
@@ -263,7 +250,8 @@ internal sealed class TrayApp : ApplicationContext
             resetAutoBrightness: () => _auto.ResetBrightness());
         _panel.MonitorVisibilityChanged += SyncSensorPolling;
         _panel.SettingsVisibilityChanged += OnSettingsVisibilityChanged;
-        _panel.RuntimeErrorDismissed += ClearActiveRuntimeError;
+        _panel.RuntimeErrorDismissed += OnRuntimeErrorCleared;
+        _panel.RuntimeErrorRetried += OnRuntimeErrorCleared;
         _history.WriteStatusChanged += OnHistoryWriteStatusChanged;
         _ = _panel.Handle; // cria a janela (escondida) para o BeginInvoke do sinal de outra instância
         _openPanelWait = ThreadPool.RegisterWaitForSingleObject(openPanelSignal,
@@ -426,7 +414,7 @@ internal sealed class TrayApp : ApplicationContext
         {
             if (IsExiting || _panel.IsDisposed) return;
             _menuOpen = true;
-            if (SyncMenuStatus(_sensors.Latest, _sensors.LastError, ref _shownStatus, out string statusText, _activeRuntimeError?.Headline))
+            if (SyncMenuStatus(_sensors.Latest, _sensors.LastError, ref _shownStatus, out string statusText, _runtimeError.IsUnread))
                 _status.Text = statusText;
             if (!ExpireBackgroundIfDue())
                 CheckBackgroundPreExpiry();
@@ -479,11 +467,7 @@ internal sealed class TrayApp : ApplicationContext
             [HotkeyAction.ModeMaximo] = () => ApplyDirectPowerMode("Máximo"),
         });
         if (RegisterInitialHotkeys(_settings, _hotkeyWindow.Register, out _hotkeyStates) is { } hotkeyError)
-            ReportRuntimeError(new RuntimeErrorState(
-                "Não consegui registrar um ou mais atalhos globais.",
-                "Abra Configurações para ajustar ou trocar os atalhos em conflito.",
-                hotkeyError,
-                ShowOpenSettings: true), "Atalhos");
+            ShowError(CreateHotkeyRegistrationError(hotkeyError, RetryInitialHotkeys));
         SyncSettingsViews();
         RefreshPowerState(syncControls: true);
         RefreshDisplayState();
@@ -588,11 +572,36 @@ internal sealed class TrayApp : ApplicationContext
             _sensors.SetDemand(ComputeSensorDemand(monitorVisible: true, _pill.Visible, _flyout.IsActive));
         RefreshPowerState(syncControls: true);
         RefreshDisplayState();
+        MarkRuntimeErrorRead();
         _panel.Show();
         if (_panel.WindowState == FormWindowState.Minimized) _panel.WindowState = FormWindowState.Normal;
         _panel.RefreshMonitor();
         _panel.Activate();
         SyncSensorPolling();
+    }
+
+    private void RetryInitialHotkeys()
+    {
+        if (IsExiting || _panel.IsDisposed) return;
+        if (RegisterInitialHotkeys(_settings, _hotkeyWindow.Register, out _hotkeyStates) is { } hotkeyError)
+            ShowError(CreateHotkeyRegistrationError(hotkeyError, RetryInitialHotkeys));
+        SyncSettingsViews();
+    }
+
+    private void MarkRuntimeErrorRead()
+    {
+        if (!_runtimeError.IsUnread) return;
+        _runtimeError = _runtimeError.MarkRead();
+        if (!_panel.IsDisposed)
+            _panel.SetRuntimeError(_runtimeError);
+        UpdateIcon(force: true);
+    }
+
+    private void OnRuntimeErrorCleared()
+    {
+        if (!_runtimeError.Visible) return;
+        _runtimeError = RuntimeErrorState.Hidden;
+        UpdateIcon(force: true);
     }
 
     /// <summary>Outro programa trocou o plano de energia: o modo salvo é gravado no plano novo.</summary>
@@ -752,11 +761,12 @@ internal sealed class TrayApp : ApplicationContext
         }
         catch (Exception ex)
         {
-            ReportRuntimeError(new RuntimeErrorState(
-                "Não consegui ligar o modo segundo plano.",
-                "Verifique o plano de energia do Windows e tente novamente.",
-                ex.Message,
-                RetryAction: () => ApplyBackground(duration, isAutoLease)), "SegundoPlano");
+            ShowError(new RuntimeErrorState(
+                Summary: "Não foi possível ativar o modo segundo plano.",
+                Guidance: "Verifique as permissões do plano de energia do Windows ou tente novamente.",
+                TechnicalDetails: FormatExceptionDetails("ApplyBackground", ex),
+                RetryAction: () => SetBackground(enable: true, duration),
+                TargetTab: PanelTab.Settings));
             return false;
         }
         finally
@@ -777,11 +787,12 @@ internal sealed class TrayApp : ApplicationContext
         }
         catch (Exception ex)
         {
-            ReportRuntimeError(new RuntimeErrorState(
-                "Não consegui ligar o modo segundo plano.",
-                "Verifique o plano de energia do Windows e tente novamente.",
-                ex.Message,
-                RetryAction: () => SetBackgroundUntil(untilUtc)), "SegundoPlano");
+            ShowError(new RuntimeErrorState(
+                Summary: "Não foi possível ativar o modo segundo plano com prazo.",
+                Guidance: "Verifique as permissões do plano de energia do Windows ou tente novamente.",
+                TechnicalDetails: FormatExceptionDetails("SetBackgroundUntil", ex),
+                RetryAction: () => SetBackgroundUntil(untilUtc),
+                TargetTab: PanelTab.Settings));
         }
         finally
         {
@@ -803,11 +814,12 @@ internal sealed class TrayApp : ApplicationContext
         }
         catch (Exception ex)
         {
-            ReportRuntimeError(new RuntimeErrorState(
-                "Não consegui reaplicar o modo segundo plano.",
-                "Verifique o plano de energia do Windows e tente novamente.",
-                ex.Message,
-                RetryAction: ReapplyBackground), "SegundoPlano");
+            ShowError(new RuntimeErrorState(
+                Summary: "Não foi possível reaplicar o modo segundo plano no plano de energia atual.",
+                Guidance: "Tente reaplicar agora ou verifique as opções em Configurações.",
+                TechnicalDetails: FormatExceptionDetails("ReapplyBackground", ex),
+                RetryAction: ReapplyBackground,
+                TargetTab: PanelTab.Settings));
         }
         finally
         {
@@ -825,11 +837,12 @@ internal sealed class TrayApp : ApplicationContext
         }
         catch (Exception ex)
         {
-            ReportRuntimeError(new RuntimeErrorState(
-                "Não consegui mudar o modo segundo plano.",
-                "Verifique o plano de energia do Windows e tente novamente.",
-                ex.Message,
-                RetryAction: () => DisableBackground()), "SegundoPlano");
+            ShowError(new RuntimeErrorState(
+                Summary: "Não foi possível desativar o modo segundo plano.",
+                Guidance: "Não foi possível restaurar o plano de energia do Windows. Tente novamente.",
+                TechnicalDetails: FormatExceptionDetails("DisableBackground", ex),
+                RetryAction: () => SetBackground(enable: false),
+                TargetTab: PanelTab.Settings));
             return false;
         }
         finally
@@ -852,11 +865,12 @@ internal sealed class TrayApp : ApplicationContext
         }
         catch (Exception ex)
         {
-            ReportRuntimeError(new RuntimeErrorState(
-                "Não consegui estender o modo segundo plano.",
-                "Verifique o plano de energia do Windows e tente novamente.",
-                ex.Message,
-                RetryAction: () => ExtendBackground(extra)), "SegundoPlano");
+            ShowError(new RuntimeErrorState(
+                Summary: "Não foi possível estender o tempo do modo segundo plano.",
+                Guidance: "Verifique as permissões do plano de energia do Windows ou tente novamente.",
+                TechnicalDetails: FormatExceptionDetails("ExtendBackground", ex),
+                RetryAction: () => ExtendBackground(extra),
+                TargetTab: PanelTab.Settings));
         }
         finally
         {
@@ -1174,11 +1188,12 @@ internal sealed class TrayApp : ApplicationContext
         try { PowerService.Apply(saved); }
         catch (Exception ex)
         {
-            ReportRuntimeError(new RuntimeErrorState(
-                $"Não consegui reaplicar o perfil {saved.Name}.",
-                "Tente aplicar o perfil novamente ou confira o plano de energia.",
-                ex.Message,
-                RetryAction: () => ApplyMode(saved)), "Energia");
+            ShowError(new RuntimeErrorState(
+                Summary: $"Não foi possível reaplicar o modo {saved.Name}.",
+                Guidance: "O plano de energia do Windows recusou a alteração. Tente novamente ou abra as Configurações.",
+                TechnicalDetails: FormatExceptionDetails($"ReapplySavedProfile({saved.Name})", ex),
+                RetryAction: ReapplySavedProfile,
+                TargetTab: PanelTab.Settings));
         }
     }
 
@@ -1301,10 +1316,12 @@ internal sealed class TrayApp : ApplicationContext
         }
         catch (Exception ex)
         {
-            ReportRuntimeError(new RuntimeErrorState(
-                $"Não consegui aplicar o modo {label}.",
-                "Tente novamente ou confira o plano de energia do Windows.",
-                ex.Message), "Energia");
+            ShowError(new RuntimeErrorState(
+                Summary: $"Não foi possível aplicar o modo {label}.",
+                Guidance: "O plano de energia do Windows recusou a alteração. Tente novamente ou verifique as permissões.",
+                TechnicalDetails: FormatExceptionDetails($"ApplyMode({label})", ex),
+                RetryAction: () => Apply(label, apply, saveAs),
+                TargetTab: PanelTab.Settings));
             ok = false;
         }
         RefreshPowerState(syncControls: true);
@@ -1618,11 +1635,12 @@ internal sealed class TrayApp : ApplicationContext
         try { _startup.Set(on, Environment.ProcessPath!); }
         catch (Exception ex)
         {
-            ReportRuntimeError(new RuntimeErrorState(
-                "Não consegui mudar a inicialização com o Windows.",
-                "Tente novamente ou verifique permissões do registro do usuário.",
-                ex.Message,
-                RetryAction: () => SetStartup(on)), "Inicializacao");
+            ShowError(new RuntimeErrorState(
+                Summary: on ? "Não foi possível ativar a inicialização com o Windows." : "Não foi possível desativar a inicialização com o Windows.",
+                Guidance: "Verifique as permissões do registro do usuário ou tente novamente em Configurações.",
+                TechnicalDetails: FormatExceptionDetails($"SetStartup({on})", ex),
+                RetryAction: () => SetStartup(on),
+                TargetTab: PanelTab.Settings));
         }
         SyncSettingsViews();
     }
@@ -1839,13 +1857,25 @@ internal sealed class TrayApp : ApplicationContext
     private void PersistSettings(Settings settings) =>
         PersistSettingsCore(settings, _store.Save, CommitSettings);
 
-    private bool TrySaveSettings(Settings settings) =>
-        TryPersistSettings(settings, _store.Save, CommitSettings,
-            message => ReportRuntimeError(new RuntimeErrorState(
-                "Não consegui salvar as configurações.",
-                "Verifique espaço em disco e permissões na pasta AppData.",
-                message,
-                RetryAction: () => TrySaveSettings(settings)), "Configuracoes"));
+    private const string SaveErrorSummary = "Não foi possível salvar as configurações.";
+
+    private bool TrySaveSettings(Settings settings)
+    {
+        bool saved = TryPersistSettings(settings, _store.Save, CommitSettings,
+            message => ShowError(new RuntimeErrorState(
+                Summary: SaveErrorSummary,
+                Guidance: "Verifique se a pasta de dados do ThermoBook está acessível e tente novamente.",
+                TechnicalDetails: FormatTechnicalDetails("SaveSettings", message),
+                RetryAction: () => TrySaveSettings(settings),
+                TargetTab: PanelTab.Settings)));
+        // Uma gravação bem-sucedida torna o aviso antigo obsoleto: "Tentar novamente" regravaria um estado velho por cima.
+        if (saved && !_panel.IsDisposed && _runtimeError.Summary == SaveErrorSummary)
+        {
+            _panel.SetRuntimeError(RuntimeErrorState.Hidden);
+            OnRuntimeErrorCleared();
+        }
+        return saved;
+    }
 
     /// <summary>Executa a leitura do plano de energia e encaminha sucesso ou erro aos callbacks.</summary>
     internal static bool RefreshPowerStateCore(
@@ -2255,11 +2285,12 @@ internal sealed class TrayApp : ApplicationContext
             {
                 _updateState = UpdateUiState.InstallFailed(info, error);
                 ShowUpdate();
-                ReportRuntimeError(new RuntimeErrorState(
-                    "Não consegui instalar a atualização.",
-                    "Tente novamente em Configurações ou baixe o instalador no GitHub.",
-                    error,
-                    RetryAction: StartInstallUpdate), "Atualizacao");
+                ShowError(new RuntimeErrorState(
+                    Summary: "Não foi possível concluir a atualização do ThermoBook.",
+                    Guidance: "Verifique sua conexão com a internet e tente instalar novamente.",
+                    TechnicalDetails: FormatTechnicalDetails("InstallUpdate", error),
+                    RetryAction: StartInstallUpdate,
+                    TargetTab: PanelTab.Settings));
             }));
     }
 
@@ -2638,10 +2669,12 @@ internal sealed class TrayApp : ApplicationContext
         queryPrimary: () => _displayCache.GetOrQueryPrimary(DisplayService.QueryPrimary, forceRefresh: true),
         setRefreshRate: DisplayService.SetRefreshRate,
         updateViews: ApplyDisplayViews,
-        onError: msg => ReportRuntimeError(new RuntimeErrorState(
-            "Não consegui alterar a taxa de atualização da tela.",
-            "Verifique se o monitor suporta a taxa escolhida e tente novamente.",
-            msg), "Tela"),
+        onError: error => ShowError(new RuntimeErrorState(
+            Summary: "Não foi possível sincronizar a taxa de atualização da tela.",
+            Guidance: "Verifique se o monitor atual suporta essa frequência ou ajuste a opção em Configurações.",
+            TechnicalDetails: FormatTechnicalDetails("SyncDisplayState", error),
+            RetryAction: SyncDisplayState,
+            TargetTab: PanelTab.Settings)),
         onTopologyObserved: _displayCache.ObserveTopology,
         syncBrightness: RunAutoBrightness);
 
@@ -2735,10 +2768,18 @@ internal sealed class TrayApp : ApplicationContext
 
         var result = DisplayService.SetRefreshRate(targetHz);
         if (!result.Succeeded && result.Error is not null)
-            ReportRuntimeError(new RuntimeErrorState(
-                "Não consegui alterar a taxa de atualização da tela.",
-                "Verifique se o monitor suporta a taxa escolhida e tente novamente.",
-                result.Error), "Tela");
+        {
+            ShowError(new RuntimeErrorState(
+                Summary: $"Não foi possível alterar a taxa de atualização da tela para {targetHz} Hz.",
+                Guidance: "Verifique se o monitor atual suporta essa frequência ou ajuste a opção em Configurações.",
+                TechnicalDetails: FormatTechnicalDetails($"SetRefreshRate({targetHz}Hz)", result.Error),
+                RetryAction: () =>
+                {
+                    _auto.ResetRefreshRate();
+                    RunAutoRefreshRate();
+                },
+                TargetTab: PanelTab.Settings));
+        }
         if (result.Changed)
             info = _displayCache.GetOrQueryPrimary(DisplayService.QueryPrimary, forceRefresh: true);
         UpdateDisplayViews(info);
@@ -2894,10 +2935,12 @@ internal sealed class TrayApp : ApplicationContext
             DisplayService.QueryPrimary,
             DisplayService.SetRefreshRate,
             UpdateDisplayViews,
-            msg => ReportRuntimeError(new RuntimeErrorState(
-                "Não consegui alterar a taxa de atualização da tela.",
-                "Verifique se o monitor suporta a taxa escolhida e tente novamente.",
-                msg), "Tela"));
+            onError: error => ShowError(new RuntimeErrorState(
+                Summary: "Não foi possível alternar a taxa de atualização da tela.",
+                Guidance: "Verifique se o monitor atual suporta a outra frequência ou tente novamente.",
+                TechnicalDetails: FormatTechnicalDetails("ToggleRefreshRate", error),
+                RetryAction: ToggleRefreshRate,
+                TargetTab: PanelTab.Settings)));
     }
 
     /// <summary>Núcleo testável da alternância de taxa via IPC: usa o cache, força atualização única quando muda e sincroniza views.</summary>
@@ -3046,11 +3089,14 @@ internal sealed class TrayApp : ApplicationContext
                     Debug.WriteLine(ex);
                     AppLogger.Default.LogRateLimited("TampaFechada", $"Falha ao ajustar modo tampa fechada: {ex.Message}");
                     if (reportError)
-                        ReportRuntimeError(new RuntimeErrorState(
-                            "Não consegui ajustar o modo tampa fechada automático.",
-                            "Verifique o plano de energia e tente novamente.",
-                            ex.Message,
-                            RetryAction: () => EvaluateClamshell(notifyOsd: false, reapply: true, reportError: true)), "TampaFechada");
+                    {
+                        ShowError(new RuntimeErrorState(
+                            Summary: "Não foi possível ajustar o modo tampa fechada automático.",
+                            Guidance: "O plano de energia do Windows recusou a alteração. Tente novamente ou verifique as Configurações.",
+                            TechnicalDetails: FormatExceptionDetails("EvaluateClamshell", ex),
+                            RetryAction: () => EvaluateClamshell(notifyOsd: false, reapply: true, reportError: true),
+                            TargetTab: PanelTab.Settings));
+                    }
                 }
             },
             updateClamshellViews: (ac, external) => UpdateClamshellViews(ac, external));
@@ -3328,6 +3374,40 @@ internal sealed class TrayApp : ApplicationContext
         return (TrayBalloonKind.None, text);
     }
 
+    /// <summary>Define o texto e o tipo acionável do balão de GPU quente.</summary>
+    internal static (TrayBalloonKind Kind, string Text) PrepareGpuOverheatBalloon(double celsius, int alertSeconds, bool turboOn)
+    {
+        string text = $"GPU NVIDIA em {celsius:0} °C há mais de {alertSeconds} s.";
+        string actionHint = turboOn
+            ? " Clique aqui para aplicar o modo Frio."
+            : " Clique aqui para abrir o Monitor.";
+        return (TrayBalloonKind.GpuOverheatAlert, text + actionHint);
+    }
+
+    /// <summary>Define o texto e o tipo acionável do balão de memória RAM alta.</summary>
+    internal static (TrayBalloonKind Kind, string Text) PrepareHighRamBalloon(double percent, int alertSeconds) =>
+        (
+            TrayBalloonKind.HighRamAlert,
+            $"Uso de RAM em {percent:0}% há mais de {alertSeconds} s. Clique aqui para abrir o Monitor.");
+
+    /// <summary>Define o texto e o tipo acionável do balão de bateria baixa.</summary>
+    internal static (TrayBalloonKind Kind, string Text) PrepareLowBatteryBalloon(double percent, int alertSeconds) =>
+        (
+            TrayBalloonKind.LowBatteryAlert,
+            $"Bateria em {percent:0}% (fora da tomada) há mais de {alertSeconds} s. Clique aqui para aplicar o modo Economia.");
+
+    /// <summary>Define o texto e o tipo acionável do balão de erro em tempo de execução.</summary>
+    internal static (TrayBalloonKind Kind, string Title, string Text) PrepareRuntimeErrorBalloon(RuntimeErrorState error)
+    {
+        string summary = string.IsNullOrWhiteSpace(error.Summary)
+            ? "Ocorreu um erro ao executar uma ação."
+            : error.Summary.Trim();
+        return (
+            TrayBalloonKind.RuntimeError,
+            "ThermoBook: atenção necessária",
+            $"{summary} Clique aqui para abrir o painel e ver opções de recuperação.");
+    }
+
     /// <summary>Define o texto e o tipo acionável do balão de pré-expiração do modo segundo plano (5 min antes).</summary>
     internal static (TrayBalloonKind Kind, string Title, string Text) PrepareBackgroundPreExpiryBalloon(
         DateTime untilUtc, DateTime nowUtc, TimeZoneInfo? timeZone = null)
@@ -3361,40 +3441,48 @@ internal sealed class TrayApp : ApplicationContext
     internal static void ClearBalloon(ref TrayBalloonKind activeBalloon) =>
         activeBalloon = TrayBalloonKind.None;
 
-    /// <summary>Define o texto e o tipo acionável do balão de temperatura alta da GPU NVIDIA.</summary>
-    internal static (TrayBalloonKind Kind, string Text) PrepareGpuOverheatBalloon(double celsius, int alertSeconds, bool turboOn)
+    /// <summary>Roteia o clique de um balão da bandeja para a ação correspondente, consumindo o tipo ativo.</summary>
+    internal static TrayBalloonKind RouteBalloonClick(
+        ref TrayBalloonKind activeBalloon,
+        bool turboOn,
+        Action applyCold,
+        Action applyEconomy,
+        Action<PanelTab?> showPanel,
+        Action installUpdate,
+        Action extendBackground,
+        Action enableBackground)
     {
-        string text = $"GPU NVIDIA em {celsius:0} °C há mais de {alertSeconds} s.";
-        if (turboOn)
-            return (TrayBalloonKind.GpuOverheatAlert, text + " Clique aqui para trocar para o perfil Frio.");
-        return (TrayBalloonKind.None, text);
+        var kind = ConsumeBalloonClick(ref activeBalloon);
+        switch (kind)
+        {
+            case TrayBalloonKind.OverheatAlert:
+                applyCold();
+                break;
+            case TrayBalloonKind.GpuOverheatAlert:
+                if (turboOn) applyCold();
+                else showPanel(PanelTab.Monitor);
+                break;
+            case TrayBalloonKind.HighRamAlert:
+                showPanel(PanelTab.Monitor);
+                break;
+            case TrayBalloonKind.LowBatteryAlert:
+                applyEconomy();
+                break;
+            case TrayBalloonKind.RuntimeError:
+                showPanel(null);
+                break;
+            case TrayBalloonKind.UpdateAvailable:
+                installUpdate();
+                break;
+            case TrayBalloonKind.BackgroundPreExpiry:
+                extendBackground();
+                break;
+            case TrayBalloonKind.BackgroundExpired:
+                enableBackground();
+                break;
+        }
+        return kind;
     }
-
-    /// <summary>Define o texto e o tipo acionável do balão de uso elevado de memória RAM.</summary>
-    internal static (TrayBalloonKind Kind, string Text) PrepareHighRamBalloon(double percent, int alertSeconds) =>
-        (TrayBalloonKind.HighRamAlert, $"Uso de RAM em {percent:0}% há mais de {alertSeconds} s. Clique aqui para abrir o Monitor.");
-
-    /// <summary>Define o texto e o tipo acionável do balão de bateria baixa fora da tomada.</summary>
-    internal static (TrayBalloonKind Kind, string Text) PrepareLowBatteryBalloon(double percent, int alertSeconds, bool alreadyEconomy)
-    {
-        string text = $"Bateria em {percent:0}% (fora da tomada) há mais de {alertSeconds} s.";
-        if (!alreadyEconomy)
-            return (TrayBalloonKind.LowBatteryAlert, text + " Clique aqui para trocar para o perfil Economia.");
-        return (TrayBalloonKind.None, text);
-    }
-
-    /// <summary>Resolve a ação de clique associada a cada tipo de balão da bandeja.</summary>
-    internal static TrayBalloonAction ResolveBalloonClickAction(TrayBalloonKind kind) => kind switch
-    {
-        TrayBalloonKind.OverheatAlert or TrayBalloonKind.GpuOverheatAlert => TrayBalloonAction.ApplyCold,
-        TrayBalloonKind.HighRamAlert => TrayBalloonAction.OpenMonitor,
-        TrayBalloonKind.LowBatteryAlert => TrayBalloonAction.ApplyEconomy,
-        TrayBalloonKind.RuntimeError => TrayBalloonAction.OpenPanel,
-        TrayBalloonKind.UpdateAvailable => TrayBalloonAction.InstallUpdate,
-        TrayBalloonKind.BackgroundPreExpiry => TrayBalloonAction.ExtendBackground,
-        TrayBalloonKind.BackgroundExpired => TrayBalloonAction.EnableBackground,
-        _ => TrayBalloonAction.None,
-    };
 
     private void ShowBalloon(TrayBalloonKind kind, int timeout, string title, string text, ToolTipIcon icon)
     {
@@ -3404,30 +3492,21 @@ internal sealed class TrayApp : ApplicationContext
 
     private void OnBalloonTipClicked()
     {
-        switch (ResolveBalloonClickAction(ConsumeBalloonClick(ref _activeBalloon)))
-        {
-            case TrayBalloonAction.ApplyCold:
-                ApplyMode(Cold);
-                break;
-            case TrayBalloonAction.ApplyEconomy:
-                ApplyMode(Economy);
-                break;
-            case TrayBalloonAction.OpenMonitor:
-                ShowPanel(PanelTab.Monitor);
-                break;
-            case TrayBalloonAction.OpenPanel:
-                ShowPanel();
-                break;
-            case TrayBalloonAction.InstallUpdate:
-                StartInstallUpdate();
-                break;
-            case TrayBalloonAction.ExtendBackground:
-                ExtendBackground(BackgroundTimers.BalloonExtensionDuration);
-                break;
-            case TrayBalloonAction.EnableBackground:
-                SetBackground(enable: true, BackgroundTimers.BalloonExtensionDuration);
-                break;
-        }
+        RouteBalloonClick(
+            ref _activeBalloon,
+            turboOn: _turbo is > 0,
+            applyCold: () =>
+            {
+                if (ApplyMode(Cold)) ShowModeToast(Cold, isAuto: false);
+            },
+            applyEconomy: () =>
+            {
+                if (ApplyMode(Economy)) ShowModeToast(Economy, isAuto: false);
+            },
+            showPanel: ShowPanel,
+            installUpdate: StartInstallUpdate,
+            extendBackground: () => ExtendBackground(BackgroundTimers.BalloonExtensionDuration),
+            enableBackground: () => SetBackground(enable: true, BackgroundTimers.BalloonExtensionDuration));
     }
 
     private void OnBalloonTipClosed() => ClearBalloon(ref _activeBalloon);
@@ -3491,8 +3570,7 @@ internal sealed class TrayApp : ApplicationContext
 
     private void OnLowBattery(double percent)
     {
-        bool alreadyEconomy = string.Equals(_modeName, Economy.Name, StringComparison.OrdinalIgnoreCase);
-        var (kind, text) = PrepareLowBatteryBalloon(percent, _settings.AlertSeconds, alreadyEconomy);
+        var (kind, text) = PrepareLowBatteryBalloon(percent, _settings.AlertSeconds);
         ShowBalloon(kind, 10_000, "ThermoBook: bateria baixa", text, ToolTipIcon.Warning);
     }
 
@@ -3517,16 +3595,15 @@ internal sealed class TrayApp : ApplicationContext
         }
 
         var (statusChanged, summary, tipChanged, tip) = PrepareTrayText(
-            s, _profileLabel, error, force, Environment.TickCount64, ref _shownStatus, ref _trayTipState, clamshell,
-            includeStatus: _menuOpen, runtimeError: _activeRuntimeError?.Headline);
+            s, _profileLabel, error, force, Environment.TickCount64, ref _shownStatus, ref _trayTipState, clamshell, includeStatus: _menuOpen, hasUnreadRuntimeError: _runtimeError.IsUnread);
         if (statusChanged) _status.Text = summary;
         if (tipChanged) _tray.Text = tip;
     }
 
     /// <summary>Atualiza o resumo do item de status do menu da bandeja (ex.: ao abrir o menu após diferimento).</summary>
-    internal static bool SyncMenuStatus(Snapshot? s, string? sensorError, ref string? shownStatus, out string statusText, string? runtimeError = null)
+    internal static bool SyncMenuStatus(Snapshot? s, string? sensorError, ref string? shownStatus, out string statusText, bool hasUnreadRuntimeError = false)
     {
-        statusText = FormatTrayMenuStatus(s, sensorError, runtimeError);
+        statusText = FormatTrayMenuStatus(s, sensorError, hasUnreadRuntimeError);
         if (string.Equals(shownStatus, statusText, StringComparison.Ordinal))
             return false;
         shownStatus = statusText;
@@ -3536,9 +3613,9 @@ internal sealed class TrayApp : ApplicationContext
     /// <summary>Formata o status e o tooltip da bandeja (limitado a 127 caracteres) cobrindo sensores ausentes/erros WMI e indica o que mudou em relação ao que já está exibido.</summary>
     internal static (bool StatusChanged, string Summary, bool TipChanged, string Tip) PrepareTrayText(
         Snapshot? s, string profileLabel, string? sensorError,
-        ref string? shownStatus, ref string? shownTip, bool clamshell = false, string? runtimeError = null)
+        ref string? shownStatus, ref string? shownTip, bool clamshell = false, bool hasUnreadRuntimeError = false)
     {
-        var (summary, tip) = FormatTrayStatus(s, profileLabel, sensorError, clamshell, runtimeError);
+        var (summary, tip) = FormatTrayStatus(s, profileLabel, sensorError, clamshell, hasUnreadRuntimeError);
 
         bool statusChanged = !string.Equals(shownStatus, summary, StringComparison.Ordinal);
         if (statusChanged) shownStatus = summary;
@@ -3551,21 +3628,20 @@ internal sealed class TrayApp : ApplicationContext
 
     /// <summary>
     /// Formata o status e o tooltip da bandeja aplicando intervalo mínimo de <see cref="TrayTooltipMinIntervalMs"/>
-    /// para atualizações não forçadas de <c>NotifyIcon.Text</c>, salvo mudança de erro, temperatura, bateria ou tampa fechada.
+    /// para atualizações não forçadas de <c>NotifyIcon.Text</c>, salvo mudança de erro, temperatura, bateria, tampa fechada ou erro pendente.
     /// Quando <paramref name="includeStatus"/> é false (menu fechado), adia a formatação do resumo do menu.
     /// </summary>
     internal static (bool StatusChanged, string Summary, bool TipChanged, string Tip) PrepareTrayText(
         Snapshot? s, string profileLabel, string? sensorError,
         bool force, long nowMs,
-        ref string? shownStatus, ref TrayTooltipThrottleState tipState, bool clamshell = false, bool includeStatus = true, string? runtimeError = null)
+        ref string? shownStatus, ref TrayTooltipThrottleState tipState, bool clamshell = false, bool includeStatus = true, bool hasUnreadRuntimeError = false)
     {
         bool statusChanged = false;
         string summary = shownStatus ?? "";
         if (includeStatus)
-            statusChanged = SyncMenuStatus(s, sensorError, ref shownStatus, out summary, runtimeError);
+            statusChanged = SyncMenuStatus(s, sensorError, ref shownStatus, out summary, hasUnreadRuntimeError);
 
         string? normalizedError = string.IsNullOrWhiteSpace(sensorError) ? null : sensorError.Trim();
-        string? normalizedRuntimeError = string.IsNullOrWhiteSpace(runtimeError) ? null : runtimeError.Trim();
         double? temp = s?.TempMax is { } t ? Math.Round(t) : null;
         double? batteryPct = s?.Battery is { HasBattery: true } b && double.IsFinite(b.Percent)
             ? Math.Round(b.Percent)
@@ -3574,65 +3650,60 @@ internal sealed class TrayApp : ApplicationContext
         bool urgent = force
             || !tipState.HasUpdated
             || !string.Equals(normalizedError, tipState.LastError, StringComparison.Ordinal)
-            || !string.Equals(normalizedRuntimeError, tipState.LastRuntimeError, StringComparison.Ordinal)
             || temp != tipState.LastTemp
             || batteryPct != tipState.LastBatteryPercent
             || clamshell != tipState.LastClamshell
+            || hasUnreadRuntimeError != tipState.LastUnreadRuntimeError
             || nowMs - tipState.LastUpdateMs >= TrayTooltipMinIntervalMs;
 
         if (!urgent)
             return (statusChanged, summary, TipChanged: false, tipState.ShownTip ?? "");
 
-        string tip = FormatTrayTooltip(s, profileLabel, sensorError, clamshell, runtimeError);
+        string tip = FormatTrayTooltip(s, profileLabel, sensorError, clamshell, hasUnreadRuntimeError);
         if (string.Equals(tipState.ShownTip, tip, StringComparison.Ordinal))
             return (statusChanged, summary, TipChanged: false, tip);
 
         tipState.ShownTip = tip;
         tipState.LastError = normalizedError;
-        tipState.LastRuntimeError = normalizedRuntimeError;
         tipState.LastTemp = temp;
         tipState.LastBatteryPercent = batteryPct;
         tipState.LastClamshell = clamshell;
+        tipState.LastUnreadRuntimeError = hasUnreadRuntimeError;
         tipState.LastUpdateMs = nowMs;
         tipState.HasUpdated = true;
         return (statusChanged, summary, TipChanged: true, tip);
     }
 
     /// <summary>Formata apenas a linha de resumo exibida no topo do menu de contexto da bandeja.</summary>
-    internal static string FormatTrayMenuStatus(Snapshot? s, string? sensorError, string? runtimeError = null)
+    internal static string FormatTrayMenuStatus(Snapshot? s, string? sensorError, bool hasUnreadRuntimeError = false)
     {
         bool hasError = !string.IsNullOrWhiteSpace(sensorError);
-        bool hasRuntimeError = !string.IsNullOrWhiteSpace(runtimeError);
+        string runtimeSuffix = hasUnreadRuntimeError ? " · Erro pendente" : "";
         if (s is null)
-        {
-            if (hasError) return "Erro ao ler sensores (WMI)";
-            return hasRuntimeError ? "Aviso pendente no painel" : "Lendo sensores...";
-        }
+            return (hasError ? "Erro ao ler sensores (WMI)" : "Lendo sensores...") + runtimeSuffix;
 
         string tempText = s.TempMax is { } t ? $"{Math.Round(t):0} °C" : "--";
         string ramText = s.RamPercent is { } r ? $"{r:0}%" : "--";
         string summary = $"{tempText} · CPU {s.CpuUse:0}% · GPU {s.Gpu:0}% · RAM {ramText}";
-        if (hasError) return $"{summary} · Erro WMI";
-        return hasRuntimeError ? $"{summary} · Aviso no painel" : summary;
+        if (hasError) summary += " · Erro WMI";
+        return summary + runtimeSuffix;
     }
 
     /// <summary>Formata apenas o tooltip da bandeja (máx. 127 caracteres).</summary>
-    internal static string FormatTrayTooltip(Snapshot? s, string profileLabel, string? sensorError, bool clamshell = false, string? runtimeError = null)
+    internal static string FormatTrayTooltip(Snapshot? s, string profileLabel, string? sensorError, bool clamshell = false, bool hasUnreadRuntimeError = false)
     {
         bool hasError = !string.IsNullOrWhiteSpace(sensorError);
-        bool hasRuntimeError = !string.IsNullOrWhiteSpace(runtimeError);
         string clamshellSuffix = clamshell ? " · Tampa fechada" : "";
-        string runtimeLine = hasRuntimeError ? $"\nAviso: {runtimeError!.Trim()}" : "";
+        string runtimeLine = hasUnreadRuntimeError ? "\nAviso: erro pendente (abra o painel)" : "";
         string tip;
 
         if (s is null)
         {
-            if (hasError)
-                tip = $"ThermoBook - Erro nos sensores\n{sensorError!.Trim()}{runtimeLine}\nPerfil: {profileLabel}{clamshellSuffix}";
-            else if (hasRuntimeError)
-                tip = $"ThermoBook{runtimeLine}\nPerfil: {profileLabel}{clamshellSuffix}";
-            else
-                tip = clamshell ? "ThermoBook\nTampa fechada ativa" : "ThermoBook";
+            tip = hasError
+                ? $"ThermoBook - Erro nos sensores\n{sensorError!.Trim()}{runtimeLine}\nPerfil: {profileLabel}{clamshellSuffix}"
+                : hasUnreadRuntimeError
+                    ? $"ThermoBook{runtimeLine}\nPerfil: {profileLabel}{clamshellSuffix}"
+                    : (clamshell ? "ThermoBook\nTampa fechada ativa" : "ThermoBook");
         }
         else
         {
@@ -3646,29 +3717,36 @@ internal sealed class TrayApp : ApplicationContext
         return tip.Length > 127 ? tip[..127] : tip;
     }
 
-    /// <summary>Monta o resumo do menu e o tooltip da bandeja (máx. 127 caracteres), cobrindo sensores ausentes e erros WMI.</summary>
-    internal static (string StatusText, string TooltipText) FormatTrayStatus(Snapshot? s, string profileLabel, string? sensorError, bool clamshell = false, string? runtimeError = null) =>
-        (FormatTrayMenuStatus(s, sensorError, runtimeError), FormatTrayTooltip(s, profileLabel, sensorError, clamshell, runtimeError));
+    /// <summary>Monta o resumo do menu e o tooltip da bandeja (máx. 127 caracteres), cobrindo sensores ausentes, erros WMI e erros pendentes.</summary>
+    internal static (string StatusText, string TooltipText) FormatTrayStatus(Snapshot? s, string profileLabel, string? sensorError, bool clamshell = false, bool hasUnreadRuntimeError = false) =>
+        (FormatTrayMenuStatus(s, sensorError, hasUnreadRuntimeError), FormatTrayTooltip(s, profileLabel, sensorError, clamshell, hasUnreadRuntimeError));
 
-    private void ReportRuntimeError(RuntimeErrorState error, string category)
+    private static RuntimeErrorState CreateHotkeyRegistrationError(string technicalDetails, Action retry) =>
+        new(
+            Summary: "Não foi possível registrar todos os atalhos globais.",
+            Guidance: "Outro aplicativo pode estar usando a mesma combinação. Ajuste os atalhos em Configurações ou tente novamente.",
+            TechnicalDetails: FormatTechnicalDetails("RegisterInitialHotkeys", technicalDetails),
+            RetryAction: retry,
+            TargetTab: PanelTab.Settings);
+
+    internal static string FormatExceptionDetails(string operation, Exception ex) =>
+        $"Operação: {operation}\r\nTipo: {ex.GetType().FullName}\r\nMensagem: {ex.Message}";
+
+    internal static string FormatTechnicalDetails(string operation, string? details) =>
+        string.IsNullOrWhiteSpace(details)
+            ? $"Operação: {operation}"
+            : $"Operação: {operation}\r\nDetalhes: {details.Trim()}";
+
+    private void ShowError(RuntimeErrorState error)
     {
-        AppLogger.Default.Error(category, $"{error.Headline} {error.Details}".Trim());
+        AppLogger.Default.Error("Aplicativo", $"{error.Summary} {error.TechnicalDetails}".Trim());
         if (IsExiting || _panel.IsDisposed) return;
-        _activeRuntimeError = error;
-        _panel.ShowRuntimeError(error);
-        ShowBalloon(TrayBalloonKind.RuntimeError, 7000, "ThermoBook",
-            $"{error.Headline} Clique para abrir o painel e ver os detalhes.", ToolTipIcon.Error);
+        bool panelVisible = _panel.Visible && _panel.WindowState != FormWindowState.Minimized;
+        _runtimeError = error with { IsUnread = !panelVisible };
+        _panel.SetRuntimeError(_runtimeError);
         UpdateIcon(force: true);
-    }
-
-    private void ClearActiveRuntimeError()
-    {
-        _activeRuntimeError = null;
-        if (!IsExiting && !_panel.IsDisposed)
-        {
-            _panel.ClearRuntimeError();
-            UpdateIcon(force: true);
-        }
+        var (kind, title, text) = PrepareRuntimeErrorBalloon(_runtimeError);
+        ShowBalloon(kind, 5000, title, text, ToolTipIcon.Error);
     }
 
     private string BuildDiagnosticsReport()
@@ -3778,6 +3856,8 @@ internal sealed class TrayApp : ApplicationContext
         _tray.Dispose();
         _backgroundMenuItems.Dispose();
         _panel.SettingsVisibilityChanged -= OnSettingsVisibilityChanged;
+        _panel.RuntimeErrorDismissed -= OnRuntimeErrorCleared;
+        _panel.RuntimeErrorRetried -= OnRuntimeErrorCleared;
         _panel.Dispose();
         _quick.VisibleChanged -= OnQuickVisibilityChanged;
         _quick.Dispose();

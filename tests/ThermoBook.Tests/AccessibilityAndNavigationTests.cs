@@ -35,7 +35,7 @@ public class AccessibilityAndNavigationTests
         Assert.All(inputs, c => Assert.False(string.IsNullOrWhiteSpace(c.AccessibleName)));
         Assert.Equal("Atalho para desligar a tela", page.Hotkey.AccessibleName);
         Assert.Equal("Temperatura limite do alerta de CPU em graus Celsius", page.AlertCelsius.AccessibleName);
-        Assert.Equal("Duração do alerta em segundos", page.AlertSeconds.AccessibleName);
+        Assert.Equal("Confirmar alertas após quantos segundos seguidos (CPU, GPU, RAM e bateria)", page.AlertSeconds.AccessibleName);
         Assert.Equal("Temperatura limite do alerta de GPU em graus Celsius", page.GpuAlertCelsius.AccessibleName);
         Assert.Equal("Limite de alerta de uso de RAM em porcentagem", page.RamAlertPercent.AccessibleName);
         Assert.Equal("Limite de alerta de bateria baixa em porcentagem", page.LowBatteryAlertPercent.AccessibleName);
