@@ -4,7 +4,7 @@ namespace ThermoBook;
 
 /// <summary>
 /// Painel rápido (DESIGN.md): 6 modos, segundo plano, desligar tela e atalho para o painel completo.
-/// Ao contrário da pílula e do flyout, pode receber foco (Tab, setas, Enter, Esc) e fecha ao perder a ativação.
+/// Cresce da pílula, na mesma borda, e a cobre. Ao contrário da pílula e dos detalhes, pode receber foco (Tab, setas, Enter, Esc) e fecha ao perder a ativação.
 /// </summary>
 internal sealed class QuickPanel : FloatingForm
 {
@@ -23,13 +23,15 @@ internal sealed class QuickPanel : FloatingForm
     private readonly Button _refreshRate;
     private readonly Button _full;
     private readonly Label _modeCaption;
+    private readonly Label _temperature;
     private readonly Label _clamshellBadge;
     private readonly ToolTip _tip = new();
     private readonly ContextMenuStrip? _backgroundMenu;
     private readonly BackgroundMenuItems? _backgroundMenuItems;
     private readonly BackgroundUiSync _backgroundUiSync;
     private readonly Font _baseFont;
-    private Font _smallFont, _captionFont;
+    private Font _smallFont, _captionFont, _headerFont;
+    private DockEdges _edge;
     private PowerMode? _currentMode;
     private bool _auto;
     private AutoModeState _autoState;
@@ -37,12 +39,13 @@ internal sealed class QuickPanel : FloatingForm
     private bool _backgroundMenuOpen;
     private HotkeyHintSet _shortcuts = HotkeyHintSet.Empty;
 
-    private const int LogicalMinWidth = 280;
-    private const int LogicalMaxWidth = 360;
+    private const int LogicalMinWidth = 328;
+    private const int LogicalMaxWidth = 380;
     private const int ModeButtonLogicalMinWidth = 84;
     private const int ModeButtonLogicalMaxWidth = 108;
-    private const int ModeButtonLogicalHeight = 36;
-    private const int ModeButtonLogicalMargin = 2;
+    private const int ModeButtonLogicalHeight = 48;
+    private const int ModeButtonLogicalMargin = 4;
+    private const int PanelLogicalPadding = 12;
     private const int ModeButtonLogicalPadding = 4;
     private const string ScreenTip = "Desliga o monitor sem suspender o PC. Mexer o mouse religa.";
     private const string BackgroundStaticTip = "Tampa fechada e inatividade não suspendem o PC.";
@@ -51,8 +54,14 @@ internal sealed class QuickPanel : FloatingForm
     private int EffectiveDpi => Math.Max(96, _scaledDpi ?? DeviceDpi);
 
     protected override bool CanActivate => true;
-    protected override int RegionRadius => (int)Math.Round(14 * DeviceDpi / 96f);
-    protected override Color? BorderColor => Theme.Border;
+    protected override float ShapeRadius => PillShape.OpenRadiusLogical * EffectiveDpi / 96f;
+    protected override float ShapeEar => Theme.Scale(PillShape.EarLogical, EffectiveDpi);
+    protected override DockEdges AttachedEdge => _edge;
+    protected override RectangleF BodyBounds => _edge == DockEdges.None
+        ? new RectangleF(0, 0, Width, Height)
+        : PillShape.Body(Size, _edge is DockEdges.Top or DockEdges.Bottom, ShapeEar);
+    protected override Color? BorderColor => _edge == DockEdges.None ? Theme.Border : null;
+    internal Label TemperatureLabel => _temperature;
     internal ContextMenuStrip? BackgroundMenu => _backgroundMenu;
     internal Button BackgroundButton => _background;
     internal int BackgroundToolTipUpdateCount => _backgroundUiSync.ToolTipUpdateCount;
@@ -83,13 +92,13 @@ internal sealed class QuickPanel : FloatingForm
         AutoScaleMode = AutoScaleMode.Dpi;
         AutoSize = true;
         AutoSizeMode = AutoSizeMode.GrowAndShrink;
-        Padding = new Padding(10); // mantém o TableLayoutPanel longe da borda de 1 px e dos cantos de 14 px
         MinimumSize = new Size(LogicalMinWidth, 0);
         MaximumSize = new Size(LogicalMaxWidth, 0);
 
         _baseFont = Theme.UiFont(9.75f);
         _smallFont = new Font(_baseFont.FontFamily, 9f, FontStyle.Regular, GraphicsUnit.Point);
         _captionFont = new Font(_baseFont.FontFamily, 8.25f, FontStyle.Regular, GraphicsUnit.Point);
+        _headerFont = Theme.UiSemiboldFont(9.75f);
         Font = _baseFont;
         BackColor = Bg;
         ForeColor = Fg;
@@ -109,9 +118,26 @@ internal sealed class QuickPanel : FloatingForm
         for (int c = 0; c < 3; c++) layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 33.3333f));
         for (int r = 0; r < 8; r++) layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
-        _modeCaption = Caption("Modo de energia", new Padding(2, 0, 2, 4));
-        layout.Controls.Add(_modeCaption, 0, 0);
-        layout.SetColumnSpan(_modeCaption, 3);
+        // Cabeçalho: "Modo de energia" à esquerda (quebra linha se o texto for longo) e a temperatura à direita.
+        var header = new TableLayoutPanel
+        {
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            Dock = DockStyle.Fill,
+            BackColor = Bg,
+            ColumnCount = 2,
+            RowCount = 1,
+            Margin = Padding.Empty,
+            Padding = Padding.Empty,
+        };
+        header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        _modeCaption = Caption("Modo de energia", new Padding(4, 2, 4, 6), _headerFont);
+        _temperature = Caption("", new Padding(4, 2, 4, 6), _headerFont);
+        header.Controls.Add(_modeCaption, 0, 0);
+        header.Controls.Add(_temperature, 1, 0);
+        layout.Controls.Add(header, 0, 0);
+        layout.SetColumnSpan(header, 3);
 
         _modeGridPanel = new TableLayoutPanel
         {
@@ -128,7 +154,7 @@ internal sealed class QuickPanel : FloatingForm
         layout.SetColumnSpan(_modeGridPanel, 3);
 
         const string resumeAutoTip = "Reaplica imediatamente o modo de energia definido pelas regras do modo automático.";
-        _resumeAuto = MakeButton("Retomar automático", new Size(0, 30), new Padding(2, 4, 2, 0), 0, _smallFont);
+        _resumeAuto = MakeButton("Retomar automático", new Size(0, 34), new Padding(4, 4, 4, 0), 0, _smallFont);
         _resumeAuto.Visible = false;
         _resumeAuto.AccessibleName = "Retomar modo automático";
         _resumeAuto.AccessibleDescription = resumeAutoTip;
@@ -137,14 +163,10 @@ internal sealed class QuickPanel : FloatingForm
         layout.Controls.Add(_resumeAuto, 0, 2);
         layout.SetColumnSpan(_resumeAuto, 3);
 
-        var actionsCaption = Caption("Ações", new Padding(2, 8, 2, 4));
-        layout.Controls.Add(actionsCaption, 0, 3);
-        layout.SetColumnSpan(actionsCaption, 3);
-
-        var actionMinSize = new Size(84, 52);
-        var actionMargin = new Padding(2);
+        var actionMinSize = new Size(84, 70);
+        var actionMargin = new Padding(4, 8, 4, 4);
         const string backgroundTip = "Tampa fechada e inatividade não suspendem o PC.";
-        _background = MakeButton("Segundo plano", actionMinSize, actionMargin, 0, _smallFont);
+        _background = MakeButton("Segundo plano", actionMinSize, actionMargin, 0, _smallFont, icon: PanelIcon.Lid);
         if (enableBackground is not null && disableBackground is not null)
         {
             _backgroundMenu = new ContextMenuStrip();
@@ -183,13 +205,13 @@ internal sealed class QuickPanel : FloatingForm
             _tip.SetToolTip(_background, backgroundTip);
         }
 
-        _screen = MakeButton("Desligar tela", actionMinSize, actionMargin, 0, _smallFont);
+        _screen = MakeButton("Desligar tela", actionMinSize, actionMargin, 0, _smallFont, icon: PanelIcon.Power);
         _screen.AccessibleDescription = ScreenTip;
         _tip.SetToolTip(_screen, ScreenTip);
         _screen.Click += (_, _) => { Hide(); turnOffDisplay(); };
 
         const string toolsTip = "Limpeza e otimização (abre o painel completo na aba Ferramentas)";
-        _tools = MakeButton("Ferramentas", actionMinSize, actionMargin, 0, _smallFont);
+        _tools = MakeButton("Ferramentas", actionMinSize, actionMargin, 0, _smallFont, icon: PanelIcon.Sliders);
         _tools.AccessibleDescription = toolsTip;
         _tip.SetToolTip(_tools, toolsTip);
         _tools.Click += (_, _) => { Hide(); openTools(); };
@@ -199,7 +221,7 @@ internal sealed class QuickPanel : FloatingForm
         layout.Controls.Add(_tools, 2, 4);
 
         const string refreshUnavailableTip = "Não foi possível ler a taxa de atualização do monitor.";
-        _refreshRate = MakeButton("Tela: -- Hz", new Size(0, 34), new Padding(2, 4, 2, 0), 0, _smallFont);
+        _refreshRate = MakeButton("Tela: -- Hz", new Size(0, 36), new Padding(4), 0, _smallFont);
         _refreshRate.Enabled = false;
         _refreshRate.AccessibleDescription = refreshUnavailableTip;
         _tip.SetToolTip(_refreshRate, refreshUnavailableTip);
@@ -217,7 +239,7 @@ internal sealed class QuickPanel : FloatingForm
             BackColor = Theme.Border,
             ForeColor = Theme.Accent,
             Padding = new Padding(8, 3, 8, 3),
-            Margin = new Padding(2, 4, 2, 0),
+            Margin = new Padding(4),
             Text = "Tampa fechada automática ativa",
             TextAlign = ContentAlignment.MiddleCenter,
             Visible = false,
@@ -228,15 +250,15 @@ internal sealed class QuickPanel : FloatingForm
         layout.Controls.Add(_clamshellBadge, 0, 6);
         layout.SetColumnSpan(_clamshellBadge, 3);
 
-        _full = MakeButton("Abrir painel completo", new Size(0, 36), new Padding(2, 6, 2, 0), 0);
+        _full = MakeButton("Abrir painel completo", new Size(0, 44), new Padding(4), 0);
         _full.Click += (_, _) => { Hide(); openFull(); };
         layout.Controls.Add(_full, 0, 7);
         layout.SetColumnSpan(_full, 3);
 
         Controls.Add(layout);
 
-        SetCustomProfiles(null);
         ResumeLayout(true);
+        SetCustomProfiles(null); // só depois do ajuste automático de DPI: as medidas já saem escaladas, e antes dele seriam escaladas duas vezes
     }
 
     /// <summary>Formata o tooltip de um botão de modo com nome completo, descrição e atalho global quando houver.</summary>
@@ -365,6 +387,7 @@ internal sealed class QuickPanel : FloatingForm
         {
             _smallFont = Rescale(_smallFont, k);
             _captionFont = Rescale(_captionFont, k);
+            _headerFont = Rescale(_headerFont, k);
             ApplyPanelWidthBounds(newDpi);
 
             var (modeMinSize, modeMaxSize, modeMargin, modePadding) = ComputeModeButtonMetrics(newDpi);
@@ -385,8 +408,47 @@ internal sealed class QuickPanel : FloatingForm
 
     private void ApplyPanelWidthBounds(int dpi)
     {
-        MinimumSize = new Size(Theme.Scale(LogicalMinWidth, dpi), 0);
-        MaximumSize = new Size(Theme.Scale(LogicalMaxWidth, dpi), 0);
+        // Presa a uma borda, a janela ganha a sobra das duas curvas ao longo dela; o conteúdo continua com a mesma largura.
+        int ear = Theme.Scale(PillShape.EarLogical, dpi), pad = Theme.Scale(PanelLogicalPadding, dpi);
+        int earX = _edge is DockEdges.Top or DockEdges.Bottom ? ear : 0, earY = _edge is DockEdges.Left or DockEdges.Right ? ear : 0;
+        Padding = new Padding(pad + earX, pad + earY, pad + earX, pad + earY);
+        MaximumSize = new Size(Theme.Scale(LogicalMaxWidth, dpi) + 2 * earX, short.MaxValue); // altura livre: 0 seria tratado como limite em WM_GETMINMAXINFO
+        MinimumSize = new Size(Theme.Scale(LogicalMinWidth, dpi) + 2 * earX, 0);
+    }
+
+    /// <summary>Borda da tela em que o painel vai abrir (a mesma da pílula), ou nenhuma quando ele fica solto.</summary>
+    public void SetEdge(DockEdges edge)
+    {
+        if (_edge == edge) return;
+        _edge = edge;
+        ApplyPanelWidthBounds(EffectiveDpi);
+        PerformLayout();
+        RefreshShape();
+        Invalidate();
+    }
+
+    /// <summary>Segura a forma no tamanho de <paramref name="origin"/> antes de mostrar, para a janela não piscar inteira.</summary>
+    public void PrepareOpen(Rectangle origin)
+    {
+        if (Motion.Enabled) HoldBody(origin);
+    }
+
+    /// <summary>Cresce de <paramref name="origin"/> (a pílula ou os detalhes) até o tamanho final.</summary>
+    public void OpenFrom(Rectangle origin) => StartMorph(origin, null, Motion.OpenMs);
+
+    /// <summary>Temperatura no canto do cabeçalho, na mesma cor da pílula.</summary>
+    public void SetTemperature(double? celsius, MetricThresholds thresholds)
+    {
+        bool known = celsius is { } c && double.IsFinite(c);
+        _temperature.Text = known ? $"{celsius:0}°" : "";
+        _temperature.ForeColor = known ? TrayIconRenderer.TempColor(celsius!.Value, thresholds.CpuAlertCelsius) : Muted;
+        _temperature.AccessibleName = known ? $"Temperatura: {celsius:0} graus" : "Temperatura: indisponível";
+    }
+
+    protected override void OnVisibleChanged(EventArgs e)
+    {
+        if (!Visible) StopMorph();
+        base.OnVisibleChanged(e);
     }
 
     private (Size MinSize, Size MaxSize, Padding Margin, Padding Padding) ComputeModeButtonMetrics(int dpi)
@@ -403,19 +465,27 @@ internal sealed class QuickPanel : FloatingForm
     private Font Rescale(Font old, float k)
     {
         var font = new Font(old.FontFamily, old.Size * k, old.Style, old.Unit);
-        foreach (Control c in Controls[0].Controls)
-            if (ReferenceEquals(c.Font, old)) c.Font = font;
+        Replace(Controls[0]);
         old.Dispose();
         return font;
+
+        void Replace(Control parent)
+        {
+            foreach (Control c in parent.Controls)
+            {
+                if (ReferenceEquals(c.Font, old)) c.Font = font;
+                Replace(c);
+            }
+        }
     }
 
-    private Label Caption(string text, Padding margin) =>
-        new() { Text = text, AutoSize = true, ForeColor = Muted, Font = _captionFont, BackColor = Bg, Margin = margin };
+    private static Label Caption(string text, Padding margin, Font font) =>
+        new() { Text = text, AutoSize = true, ForeColor = Fg, Font = font, BackColor = Bg, Margin = margin };
 
-    private Button MakeButton(string text, Size minSize, Padding margin, int tabIndex, Font? font = null,
-        Size? maxSize = null, Padding? padding = null, bool autoEllipsis = false)
+    private PanelButton MakeButton(string text, Size minSize, Padding margin, int tabIndex, Font? font = null,
+        Size? maxSize = null, Padding? padding = null, bool autoEllipsis = false, PanelIcon icon = PanelIcon.None)
     {
-        var b = Theme.Button(text);
+        var b = Theme.Style(new PanelButton { Icon = icon }, text);
         b.Dock = DockStyle.Fill;
         b.AutoSizeMode = AutoSizeMode.GrowAndShrink;
         b.MinimumSize = minSize;
@@ -722,6 +792,7 @@ internal sealed class QuickPanel : FloatingForm
         _tip.Dispose();
         _smallFont.Dispose();
         _captionFont.Dispose();
+        _headerFont.Dispose();
         _baseFont.Dispose();
     }
 }

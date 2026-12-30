@@ -14,7 +14,7 @@ internal static class FlyoutText
         return celsius >= limit ? "quente demais" : celsius >= limit - TrayIconRenderer.WarmOffsetCelsius ? "quente" : "normal";
     }
 
-    private static string Pct(double v) => double.IsFinite(v) ? $"{v:0}%" : "–";
+    internal static string Pct(double v) => double.IsFinite(v) ? $"{v:0}%" : "–";
 
     private static string Rate(double bytesPerSec) =>
         bytesPerSec >= 1024 * 1024 ? $"{bytesPerSec / 1048576:0.#} MB/s" : $"{bytesPerSec / 1024:0} KB/s";
@@ -78,28 +78,32 @@ internal static class FlyoutText
     }
 }
 
-/// <summary>Posição do flyout: ao lado da pílula, do lado oposto à borda, sempre dentro da área de trabalho.</summary>
+/// <summary>Posição dos detalhes e do painel rápido: por cima da pílula, crescendo da mesma borda, sempre dentro da área de trabalho.</summary>
 internal static class FlyoutPlacement
 {
-    public static Point Place(Rectangle pill, Orientation orientation, Size flyout, Rectangle area, int gap)
+    /// <summary>
+    /// Presa a uma borda, a janela encosta na mesma borda e fica centrada na pílula ao longo dela; solta, cresce do centro da pílula.
+    /// Se couber na área e não for menor que a pílula, sempre a cobre por inteiro.
+    /// </summary>
+    public static Point Cover(Rectangle pill, DockEdges edge, Size window, Rectangle area)
     {
-        int x, y;
-        if (orientation == Orientation.Vertical)
+        int x = edge switch
         {
-            bool onLeft = pill.X + pill.Width / 2 < area.Left + area.Width / 2;
-            x = onLeft ? pill.Right + gap : pill.Left - gap - flyout.Width;
-            y = pill.Top + (pill.Height - flyout.Height) / 2;
-        }
-        else
+            DockEdges.Left => area.Left,
+            DockEdges.Right => area.Right - window.Width,
+            _ => pill.Left + (pill.Width - window.Width) / 2,
+        };
+        int y = edge switch
         {
-            bool onTop = pill.Y + pill.Height / 2 < area.Top + area.Height / 2;
-            y = onTop ? pill.Bottom + gap : pill.Top - gap - flyout.Height;
-            x = pill.Left + (pill.Width - flyout.Width) / 2;
-        }
+            DockEdges.Top => area.Top,
+            DockEdges.Bottom => area.Bottom - window.Height,
+            _ => pill.Top + (pill.Height - window.Height) / 2,
+        };
         return new Point(
-            Math.Clamp(x, area.Left, Math.Max(area.Left, area.Right - flyout.Width)),
-            Math.Clamp(y, area.Top, Math.Max(area.Top, area.Bottom - flyout.Height)));
+            Math.Clamp(x, area.Left, Math.Max(area.Left, area.Right - window.Width)),
+            Math.Clamp(y, area.Top, Math.Max(area.Top, area.Bottom - window.Height)));
     }
+
     /// <summary>Centraliza uma janela flutuante dentro da área útil do monitor (usado quando a pílula está oculta).</summary>
     public static Point PlaceCentered(Size panel, Rectangle area) =>
         new(
@@ -115,22 +119,41 @@ internal static class FlyoutPlacement
     }
 }
 
-/// <summary>Janela do flyout. Não rouba foco (herda de <see cref="FloatingForm"/>).</summary>
+/// <summary>
+/// Janela dos detalhes: cresce da pílula e encolhe de volta para ela. Não rouba foco (herda de <see cref="FloatingForm"/>).
+/// Com <see cref="DetailModel"/> desenha o cartão completo; sem ele (sensores com erro) mostra só as linhas de texto.
+/// </summary>
 internal sealed class FlyoutForm : FloatingForm
 {
-    internal const int MaxWidthLogical = 380;
+    internal const int MaxWidthLogical = 380, DetailWidthLogical = 348;
     private const double MaxAreaWidthFraction = 0.45;
-    private const TextFormatFlags MeasureFlags = TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix;
-    private const TextFormatFlags DrawFlags = MeasureFlags | TextFormatFlags.EndEllipsis;
+    private const int PadX = 18, PadY = 16, HeaderHeight = 42, RowHeight = 18, RowGap = 10, InfoHeight = 21, SectionGap = 14, LabelWidth = 76;
 
-    private static readonly Color Fg = Theme.Fg;
     private List<FlyoutLine> _lines = [];
+    private DetailModel? _model;
     private float _scale = 1f;
     private int _maxWidth;
-    private Font? _font;
+    private Size _minBody;
+    private DockEdges _edge;
+    private Font? _font, _smallFont, _strongFont, _tempFont;
+    private Action<Graphics>? _restPainter;
+    private bool _closing;
 
-    protected override int RegionRadius => (int)Math.Round(14 * _scale);
-    protected override Color? BorderColor => Theme.Border;
+    protected override bool UsesAlphaSurface => true;
+    protected override float ShapeRadius => IsMorphing
+        ? _scale * (PillShape.RestRadiusLogical + (PillShape.OpenRadiusLogical - PillShape.RestRadiusLogical) * (_closing ? 1 - Motion.Ease(MorphTime) : Motion.Ease(MorphTime)))
+        : PillShape.OpenRadiusLogical * _scale;
+    protected override float ShapeEar => PillShape.EarLogical * _scale;
+    protected override DockEdges AttachedEdge => _edge;
+    protected override Color? BorderColor => _edge == DockEdges.None ? Theme.Border : null;
+    protected override RectangleF BodyBounds => _edge == DockEdges.None
+        ? new RectangleF(0, 0, ClientSize.Width, ClientSize.Height)
+        : PillShape.Body(ClientSize, _edge is DockEdges.Top or DockEdges.Bottom, EarPx);
+
+    private int EarPx => (int)Math.Round(PillShape.EarLogical * _scale);
+
+    /// <summary>Encolhendo de volta para a pílula: para o resto do app já está fechado.</summary>
+    internal bool IsClosing => _closing;
 
     /// <summary>Largura máxima do flyout: 380 px lógicos escalados por DPI ou 45% da área útil do monitor, o que for menor.</summary>
     internal static int ComputeMaxWidth(float scale, int? workAreaWidth = null)
@@ -141,59 +164,230 @@ internal sealed class FlyoutForm : FloatingForm
         return Math.Max(1, Math.Min(byDpi, byArea));
     }
 
-    public void SetLines(List<FlyoutLine> lines, float scale, int? maxWidth = null)
+    public void SetLines(List<FlyoutLine> lines, float scale, int? maxWidth = null) =>
+        SetContent(null, lines, scale, maxWidth, DockEdges.None, Size.Empty);
+
+    /// <summary>Troca o conteúdo e ajusta a janela. <paramref name="minBody"/> é o corpo da pílula, que precisa ficar coberto.</summary>
+    public void SetContent(DetailModel? model, List<FlyoutLine> lines, float scale, int? maxWidth, DockEdges edge, Size minBody)
     {
         int cap = maxWidth is > 0 ? maxWidth.Value : ComputeMaxWidth(scale);
-        if (_lines.SequenceEqual(lines) && _scale == scale && _maxWidth == cap) return;
-        // A fonte só muda com a escala (DPI). Atribui a nova antes de descartar a anterior
-        // (e antes do primeiro SetLines, Font é a DefaultFont compartilhada).
-        if (_font is null || _scale != scale)
+        if (model is null && _model is null && _lines.SequenceEqual(lines) && _scale == scale && _maxWidth == cap && _edge == edge && _minBody == minBody) return;
+        if (_font is null || _scale != scale) ApplyFonts(scale);
+        (_model, _lines, _scale, _maxWidth, _edge, _minBody) = (model, lines, scale, cap, edge, minBody);
+        var body = ContentSize();
+        body = new Size(Math.Max(body.Width, minBody.Width), Math.Max(body.Height, minBody.Height));
+        int ears = 2 * EarPx;
+        ClientSize = edge switch
         {
-            var f = Theme.UiFont(13 * scale, FontStyle.Regular, GraphicsUnit.Pixel);
-            var prev = _font;
-            _font = f;
-            Font = f;
-            prev?.Dispose();
-        }
-        _lines = lines;
-        _scale = scale;
-        _maxWidth = cap;
-        int pad = (int)Math.Round(12 * scale), lineH = Font.Height + (int)Math.Round(4 * scale);
-        int textW = lines.Count == 0 ? 0 : lines.Max(l => TextRenderer.MeasureText(l.Text, Font, Size.Empty, MeasureFlags).Width);
-        int width = Math.Min(textW + 2 * pad, cap);
-        int height = lines.Count == 0 ? 2 * pad : lines.Count * lineH + 2 * pad - (int)Math.Round(4 * scale);
-        ClientSize = new Size(width, height);
+            DockEdges.None => body,
+            DockEdges.Top or DockEdges.Bottom => new Size(body.Width + ears, body.Height),
+            _ => new Size(body.Width, body.Height + ears),
+        };
         Invalidate();
     }
 
-    protected override void OnPaint(PaintEventArgs e)
+    // As fontes só mudam com a escala (DPI). Atribui as novas antes de descartar as anteriores.
+    private void ApplyFonts(float scale)
     {
-        base.OnPaint(e);
-        int pad = (int)Math.Round(12 * _scale), lineH = Font.Height + (int)Math.Round(4 * _scale);
-        int textWidth = Math.Max(0, ClientSize.Width - 2 * pad);
+        Font?[] old = [_font, _smallFont, _strongFont, _tempFont];
+        _font = Theme.UiFont(13 * scale, FontStyle.Regular, GraphicsUnit.Pixel);
+        _smallFont = Theme.UiFont(12 * scale, FontStyle.Regular, GraphicsUnit.Pixel);
+        _strongFont = Theme.UiSemiboldFont(13 * scale, GraphicsUnit.Pixel);
+        _tempFont = Theme.UiSemiboldFont(36 * scale, GraphicsUnit.Pixel);
+        Font = _font;
+        foreach (var font in old) font?.Dispose();
+    }
+
+    private int S(float logical) => (int)Math.Round(logical * _scale);
+
+    private Size ContentSize()
+    {
+        if (_model is { } m)
+        {
+            int height = 2 * PadY + HeaderHeight
+                + SectionGap + m.Rows.Count * RowHeight + (m.Rows.Count - 1) * RowGap
+                + (m.Infos.Count > 0 ? 2 * SectionGap - 2 + m.Infos.Count * InfoHeight : 0);
+            return new Size(Math.Min(S(DetailWidthLogical), _maxWidth), S(height));
+        }
+        int pad = S(PadY), lineH = Font.Height + S(4);
+        int textW = _lines.Count == 0 ? 0 : _lines.Max(l => TextRenderer.MeasureText(l.Text, Font, Size.Empty, TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix).Width);
+        return new Size(Math.Min(textW + 2 * pad + S(4), _maxWidth), _lines.Count == 0 ? 2 * pad : _lines.Count * lineH + 2 * pad - S(4));
+    }
+
+    /// <summary>Abre crescendo de <paramref name="fromScreen"/>, com o conteúdo da pílula esmaecendo para os detalhes.</summary>
+    public void OpenFrom(Rectangle fromScreen, Action<Graphics> restPainter)
+    {
+        _closing = false;
+        _restPainter = restPainter;
+        HoldBody(fromScreen);
+        Show();
+        StartMorph(fromScreen, null, Motion.OpenMs);
+    }
+
+    /// <summary>Encolhe do corpo atual até <paramref name="toScreen"/> e só então some e chama <paramref name="done"/>.</summary>
+    public void CloseTo(Rectangle toScreen, Action done)
+    {
+        _closing = true;
+        StartMorph(ScreenBody, toScreen, Motion.CloseMs, () => { HideNow(); done(); });
+    }
+
+    /// <summary>Usa esta janela como a forma vazia que encolhe de <paramref name="fromScreen"/> até a pílula, quando o painel rápido fecha.</summary>
+    public void CollapseFrom(Rectangle fromScreen, Rectangle pillWindow, Rectangle toScreen, DockEdges edge, float scale, Action<Graphics> restPainter, Action done)
+    {
+        if (_font is null || _scale != scale) ApplyFonts(scale);
+        (_model, _lines, _scale, _edge, _restPainter, _closing) = (null, [], scale, edge, restPainter, true);
+        var window = Rectangle.Union(fromScreen, pillWindow);
+        if (edge is DockEdges.Top or DockEdges.Bottom) window.Inflate(EarPx, 0);
+        else if (edge != DockEdges.None) window.Inflate(0, EarPx);
+        Bounds = window;
+        HoldBody(fromScreen);
+        Show();
+        StartMorph(fromScreen, toScreen, Motion.CloseMs, () => { HideNow(); done(); });
+    }
+
+    /// <summary>Some na hora, sem animação.</summary>
+    public void HideNow()
+    {
+        StopMorph();
+        _closing = false;
+        Hide();
+    }
+
+    protected override void PaintContent(Graphics g)
+    {
+        double t = MorphTime;
+        float details = !IsMorphing ? 1 : _closing ? 1 - Motion.Ramp(t, 0, 0.15) : Motion.Ramp(t, 0.12, 0.5);
+        float rest = !IsMorphing ? 0 : _closing ? Motion.Ramp(t, 0.15, 0.5) : 1 - Motion.Ramp(t, 0, 0.12);
+        if (details > 0)
+        {
+            if (_model is { } m) PaintModel(g, m);
+            else PaintLines(g);
+            FadeContent(g, details);
+        }
+        else if (rest > 0 && _restPainter is { } paint)
+        {
+            var state = g.Save();
+            paint(g);
+            g.Restore(state);
+            FadeContent(g, rest);
+        }
+    }
+
+    private void PaintLines(Graphics g)
+    {
         for (int i = 0; i < _lines.Count; i++)
         {
             var color = _lines[i].TextColor is { } explicitColor ? explicitColor
                 : _lines[i].Temp is { } t ? TrayIconRenderer.TempColor(t)
                 : _lines[i].IsWarning ? Theme.TempWarm
-                : Fg;
-            var rect = new Rectangle(pad, pad + i * lineH, textWidth, lineH);
-            TextRenderer.DrawText(e.Graphics, _lines[i].Text, Font, rect, color, DrawFlags);
+                : Theme.Fg;
+            DrawText(g, _lines[i].Text, Font, color, LineBounds(i));
         }
     }
 
+    private void PaintModel(Graphics g, DetailModel m)
+    {
+        var body = Rectangle.Round(BodyBounds);
+        int x = body.X + S(PadX), right = body.Right - S(PadX), y = body.Y + S(PadY);
+        var small = _smallFont ?? Font;
+        var strong = _strongFont ?? Font;
+
+        // Cabeçalho: temperatura grande, estado e zonas, modo atual à direita.
+        int tempW = Measure(g, m.Temp, _tempFont ?? Font);
+        DrawText(g, m.Temp, _tempFont ?? Font, m.TempColor, new Rectangle(x, y, tempW, S(HeaderHeight)));
+        int chipW = Math.Min(Measure(g, m.Mode, strong) + S(36), S(140)), chipH = S(28);
+        var chip = new Rectangle(right - chipW, y + (S(HeaderHeight) - chipH) / 2, chipW, chipH);
+        using (var raised = new SolidBrush(Theme.Raised))
+        using (var path = CreateRoundedPath(chip, chipH / 2f, chipH / 2f, chipH / 2f, chipH / 2f))
+            g.FillPath(raised, path);
+        using (var dot = new SolidBrush(m.ModeColor))
+            g.FillEllipse(dot, chip.X + S(11), chip.Y + (chipH - S(8)) / 2f, S(8), S(8));
+        DrawText(g, m.Mode, strong, Theme.Fg, Rectangle.FromLTRB(chip.X + S(25), chip.Y, chip.Right - S(8), chip.Bottom));
+        int stateX = x + tempW + S(10);
+        var stateBox = Rectangle.FromLTRB(stateX, y, Math.Max(stateX, chip.X - S(8)), y + S(HeaderHeight));
+        if (m.Zones.Length == 0) DrawText(g, m.Heat, strong, Theme.Fg, stateBox);
+        else
+        {
+            DrawText(g, m.Heat, strong, Theme.Fg, stateBox with { Height = stateBox.Height / 2 });
+            DrawText(g, m.Zones, small, Theme.Muted, stateBox with { Y = y + stateBox.Height / 2, Height = stateBox.Height / 2 });
+        }
+        y += S(HeaderHeight + SectionGap);
+
+        // Indicadores: ícone, nome, barra, porcentagem e complemento.
+        int extraW = S(106), pctW = S(38), nameW = S(50), icon = S(15);
+        foreach (var row in m.Rows)
+        {
+            int h = S(RowHeight);
+            MetricIcons.Draw(g, row.Metric, new RectangleF(x, y + (h - icon) / 2f, icon, icon), row.Percent is null ? Theme.Muted : row.Color);
+            DrawText(g, row.Name, Font, Theme.Fg, new Rectangle(x + S(22), y, nameW, h));
+            var extra = new Rectangle(right - extraW, y, extraW, h);
+            var pct = new Rectangle(extra.X - pctW, y, pctW, h);
+            DrawText(g, row.Percent is { } p ? $"{p}%" : "–", strong, row.Percent is null ? Theme.Muted : row.Warning ? row.Color : Theme.Fg, pct, StringAlignment.Far);
+            DrawText(g, row.Extra, small, Theme.Muted, extra, StringAlignment.Far);
+            int barX = x + S(22) + nameW;
+            DrawBar(g, new RectangleF(barX, y + (h - S(4)) / 2f, Math.Max(0, pct.X - S(4) - barX), S(4)), row.Percent, row.Color);
+            y += h + S(RowGap);
+        }
+        y += S(SectionGap - RowGap - 1);
+
+        if (m.Infos.Count == 0) return;
+        using (var line = new Pen(Theme.Border, Math.Max(1f, _scale)))
+            g.DrawLine(line, x, y, right, y);
+        y += S(SectionGap - 1);
+        foreach (var info in m.Infos)
+        {
+            DrawText(g, info.Label, small, Theme.Muted, new Rectangle(x, y, S(LabelWidth), S(InfoHeight)));
+            DrawText(g, info.Value, small, info.Color ?? Theme.Fg, Rectangle.FromLTRB(x + S(LabelWidth), y, right, y + S(InfoHeight)));
+            y += S(InfoHeight);
+        }
+    }
+
+    private static void DrawBar(Graphics g, RectangleF box, int? percent, Color color)
+    {
+        if (box.Width <= 0) return;
+        float r = box.Height / 2;
+        using (var track = new SolidBrush(Theme.Border))
+        using (var path = CreateRoundedPath(box, r, r, r, r))
+            g.FillPath(track, path);
+        if (percent is not > 0) return;
+        box.Width = Math.Max(box.Height, box.Width * Math.Min(percent.Value, 100) / 100f);
+        using var fill = new SolidBrush(color);
+        using var bar = CreateRoundedPath(box, r, r, r, r);
+        g.FillPath(fill, bar);
+    }
+
+    private static int Measure(Graphics g, string text, Font font) =>
+        (int)Math.Ceiling(g.MeasureString(text, font, int.MaxValue, StringFormat.GenericTypographic).Width) + 2;
+
+    private static void DrawText(Graphics g, string text, Font font, Color color, Rectangle box, StringAlignment align = StringAlignment.Near)
+    {
+        if (text.Length == 0 || box.Width <= 0) return;
+        using var format = new StringFormat(StringFormat.GenericTypographic)
+        {
+            Alignment = align,
+            LineAlignment = StringAlignment.Center,
+            Trimming = StringTrimming.EllipsisCharacter,
+            FormatFlags = StringFormatFlags.NoWrap, // sem LineLimit: uma linha um pouco mais alta que a caixa sumiria
+        };
+        using var brush = new SolidBrush(color);
+        g.DrawString(text, font, brush, box, format);
+    }
+
+    /// <summary>Área de uma linha para o leitor de tela; no cartão completo todas apontam para o cartão.</summary>
     internal Rectangle LineBounds(int index)
     {
-        int pad = (int)Math.Round(12 * _scale), lineH = Font.Height + (int)Math.Round(4 * _scale);
-        return new Rectangle(pad, pad + index * lineH, Math.Max(0, ClientSize.Width - 2 * pad), lineH);
+        var body = Rectangle.Round(BodyBounds);
+        if (_model is not null) return body;
+        int pad = S(PadY), lineH = Font.Height + S(4);
+        return new Rectangle(body.X + pad, body.Y + pad + index * lineH, Math.Max(0, body.Width - 2 * pad), lineH);
     }
 
     protected override void Dispose(bool disposing)
     {
         base.Dispose(disposing);
         if (!disposing) return;
-        _font?.Dispose();
-        _font = null;
+        foreach (var font in new[] { _font, _smallFont, _strongFont, _tempFont }) font?.Dispose();
+        _font = _smallFont = _strongFont = _tempFont = null;
     }
 
     protected override AccessibleObject CreateAccessibilityInstance() => new FlyoutAccessible(this);
@@ -222,10 +416,10 @@ internal sealed class FlyoutForm : FloatingForm
     }
 }
 
-/// <summary>Liga o flyout à pílula: abre 300 ms depois de o mouse entrar, fecha 150 ms depois de sair.</summary>
+/// <summary>Liga os detalhes à pílula: abrem 300 ms depois de o mouse entrar e fecham 150 ms depois de sair dos dois. Clique e arraste nos detalhes valem para a pílula.</summary>
 internal sealed class PillFlyout : IDisposable
 {
-    private const int GapLogical = 8;
+    private Point? _downAt;
     private readonly PillForm _pill;
     private readonly FlyoutForm _form = new();
     private readonly System.Windows.Forms.Timer _show = new() { Interval = 300 }, _hide = new() { Interval = 150 };
@@ -261,20 +455,25 @@ internal sealed class PillFlyout : IDisposable
         _pill.MouseLeave += OnPillMouseLeave;
         _pill.MouseDown += OnPillMouseDown;
         _pill.VisibleChanged += OnPillVisibleChanged;
+        _form.MouseEnter += OnFormMouseEnter;
+        _form.MouseLeave += OnPillMouseLeave;
+        _form.MouseDown += OnFormMouseDown;
+        _form.MouseMove += OnFormMouseMove;
+        _form.MouseUp += OnFormMouseUp;
         _show.Tick += OnShowTick;
         _hide.Tick += OnHideTick;
     }
 
-    public bool IsVisible => !_disposed && _form.Visible;
+    public bool IsVisible => !_disposed && _form.Visible && !_form.IsClosing;
 
     /// <summary>Indica se o flyout está visível ou em aquecimento de hover na pílula (pede leitura de NVML).</summary>
-    public bool IsActive => !_disposed && (_form.Visible || _show.Enabled);
+    public bool IsActive => !_disposed && (IsVisible || _show.Enabled);
 
     private void OnPillMouseEnter(object? sender, EventArgs e)
     {
         if (_disposed || _pill.ClickThrough) return;
         _hide.Stop();
-        if (!_form.Visible) _show.Start();
+        if (!IsVisible) _show.Start();
         NotifyActivityChanged();
     }
 
@@ -282,9 +481,37 @@ internal sealed class PillFlyout : IDisposable
     {
         if (_disposed) return;
         _show.Stop();
-        if (_form.Visible) _hide.Start();
+        if (IsVisible) _hide.Start();
         else _sampler.Stop();
         NotifyActivityChanged();
+    }
+
+    private void OnFormMouseEnter(object? sender, EventArgs e)
+    {
+        if (_disposed) return;
+        _hide.Stop();
+    }
+
+    private void OnFormMouseDown(object? sender, MouseEventArgs e)
+    {
+        if (!_disposed && e.Button == MouseButtons.Left) _downAt = Control.MousePosition;
+    }
+
+    private void OnFormMouseMove(object? sender, MouseEventArgs e)
+    {
+        if (_disposed || _downAt is not { } down || _pill.LockPosition) return;
+        var now = Control.MousePosition;
+        if (Math.Abs(now.X - down.X) <= 3 && Math.Abs(now.Y - down.Y) <= 3) return;
+        _downAt = null;
+        Hide();
+        _pill.ContinueDrag();
+    }
+
+    private void OnFormMouseUp(object? sender, MouseEventArgs e)
+    {
+        if (_disposed || e.Button != MouseButtons.Left || _downAt is null) return;
+        _downAt = null;
+        _pill.RaiseClicked();
     }
 
     private void OnPillMouseDown(object? sender, MouseEventArgs e)
@@ -311,7 +538,7 @@ internal sealed class PillFlyout : IDisposable
     {
         if (_disposed) return;
         _hide.Stop();
-        _form.Hide();
+        if (IsVisible) _form.CloseTo(_pill.ScreenBody, () => _pill.CoverByFlyout(false));
         _hasRendered = false;
         _sampler.Stop();
         NotifyActivityChanged();
@@ -331,14 +558,14 @@ internal sealed class PillFlyout : IDisposable
         if (_disposed) return;
         _latest = s;
         _sensorError = sensorError;
-        if (_form.Visible) Refresh();
+        if (IsVisible) Refresh();
     }
 
     public void UpdateError(string? sensorError)
     {
         if (_disposed) return;
         _sensorError = sensorError;
-        if (_form.Visible) Refresh();
+        if (IsVisible) Refresh();
     }
 
     /// <summary>Atualiza os limites de aviso e redesenha imediatamente se o flyout estiver visível.</summary>
@@ -346,13 +573,13 @@ internal sealed class PillFlyout : IDisposable
     {
         if (_disposed || _thresholds == thresholds) return;
         _thresholds = thresholds;
-        if (_form.Visible) Refresh(force: true);
+        if (IsVisible) Refresh(force: true);
     }
 
     /// <summary>Atualiza o flyout quando a contagem regressiva ou o estado do segundo plano mudam.</summary>
     public void RefreshCountdown()
     {
-        if (_disposed || !_form.Visible) return;
+        if (_disposed || !IsVisible) return;
         Refresh();
     }
 
@@ -417,16 +644,40 @@ internal sealed class PillFlyout : IDisposable
         List<FlyoutLine> lines = _latest is not null
             ? FlyoutText.Lines(_latest, mode, background, auto, topApps, _sensorError, backgroundUntilUtc, clamshell: clamshell, autoState: autoState, autoReason: autoReason, thresholds: _thresholds)
             : [new($"Sensores: erro na leitura ({_sensorError!.Trim()})", IsWarning: true)];
-        _form.SetLines(lines, scale, maxWidth);
-        _form.Location = FlyoutPlacement.Place(_pill.Bounds, _pill.PillOrientation, _form.Size, area, (int)Math.Round(GapLogical * scale));
+        var model = _latest is null ? null : DetailModel.From(_latest, mode, background, backgroundCountdown is null ? "ligado" : $"ligado ({backgroundCountdown} restantes)",
+            auto, topApps, _sensorError, clamshell, autoState, autoReason, _thresholds);
+        var edge = _pill.DockEdge;
+        _form.SetContent(model, lines, scale, maxWidth, edge, _pill.ScreenBody.Size);
+        _form.Location = FlyoutPlacement.Cover(_pill.Bounds, edge, _form.Size, area);
     }
 
     private void ShowNow()
     {
         if (_disposed) return;
         _sampler.Start();
+        var from = _form.Visible ? _form.ScreenBody : _pill.ScreenBody; // reaberto no meio do fechamento: segue de onde está
         Refresh(force: true);
-        _form.Show();
+        _form.ContextMenuStrip = _pill.ContextMenuStrip;
+        _form.OpenFrom(from, PaintPill);
+        _pill.CoverByFlyout(true);
+    }
+
+    /// <summary>Corpo dos detalhes na tela, se abertos: o painel rápido cresce daqui.</summary>
+    internal Rectangle? OpenBody => IsVisible ? _form.ScreenBody : null;
+
+    /// <summary>O painel rápido fechou: a forma encolhe de <paramref name="fromScreen"/> até a pílula.</summary>
+    internal void CollapseFrom(Rectangle fromScreen)
+    {
+        if (_disposed || !_pill.Visible || !Motion.Enabled) return;
+        _pill.CoverByFlyout(true);
+        _form.CollapseFrom(fromScreen, _pill.Bounds, _pill.ScreenBody, _pill.DockEdge, _pill.DeviceDpi / 96f, PaintPill, () => _pill.CoverByFlyout(false));
+    }
+
+    private void PaintPill(Graphics g)
+    {
+        if (_pill.IsDisposed) return;
+        g.TranslateTransform(_pill.Left - _form.Left, _pill.Top - _form.Top);
+        _pill.PaintItems(g);
     }
 
     internal void Hide()
@@ -434,7 +685,9 @@ internal sealed class PillFlyout : IDisposable
         if (_disposed) return;
         _show.Stop();
         _hide.Stop();
-        _form.Hide();
+        _downAt = null;
+        _form.HideNow();
+        _pill.CoverByFlyout(false);
         _hasRendered = false;
         _sampler.Stop();
         NotifyActivityChanged();
@@ -448,6 +701,11 @@ internal sealed class PillFlyout : IDisposable
         _pill.MouseLeave -= OnPillMouseLeave;
         _pill.MouseDown -= OnPillMouseDown;
         _pill.VisibleChanged -= OnPillVisibleChanged;
+        _form.MouseEnter -= OnFormMouseEnter;
+        _form.MouseLeave -= OnPillMouseLeave;
+        _form.MouseDown -= OnFormMouseDown;
+        _form.MouseMove -= OnFormMouseMove;
+        _form.MouseUp -= OnFormMouseUp;
         _show.Tick -= OnShowTick;
         _hide.Tick -= OnHideTick;
         _show.Dispose();

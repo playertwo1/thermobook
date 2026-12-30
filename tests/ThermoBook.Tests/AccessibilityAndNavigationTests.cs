@@ -948,7 +948,7 @@ public class WinFormsLifecycleTests
             pill.PillOrientation = Orientation.Horizontal;
             pill.PillOrientation = Orientation.Vertical;
             pill.Size = new Size(pill.Width + 10, pill.Height + 10);
-            Assert.NotNull(pill.Region);
+            Assert.Null(pill.Region); // a forma vem da transparência por pixel, não de recorte
             pill.Dispose();
             pill.Dispose(); // Dispose repetido deve ser seguro
         }
@@ -958,7 +958,7 @@ public class WinFormsLifecycleTests
             _ = flyout.Handle;
             flyout.ClientSize = new Size(160, 80);
             flyout.ClientSize = new Size(220, 120);
-            Assert.NotNull(flyout.Region);
+            Assert.Null(flyout.Region);
             flyout.Dispose();
             flyout.Dispose();
         }
@@ -986,7 +986,6 @@ public class WinFormsLifecycleTests
         {
             form.SetLines(lines, scale);
             Assert.NotNull(form.Font);
-            Assert.NotNull(form.Region);
             PaintControl(form);
         }
         form.Dispose();

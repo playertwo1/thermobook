@@ -160,19 +160,22 @@ internal static class PillMetrics
     }
 }
 
-/// <summary>Uma linha da pílula: retângulo total, onde vai o valor e (nas métricas) o medidor de 3 px.</summary>
+/// <summary>Uma linha da pílula: retângulo total, onde vai o valor e (nas métricas) o quadrado do anel de uso.</summary>
 internal readonly record struct PillItem(Rectangle Row, Rectangle Value, Rectangle? Meter);
 
 /// <summary>
-/// Layout da pílula (DESIGN.md): vertical com 40 px de largura e linhas de 32 px, ou horizontal com os mesmos
-/// itens lado a lado. Um só código para as duas orientações; tudo em pixels de 96 DPI vezes <c>scale</c>.
+/// Layout da pílula (DESIGN.md): vertical com 48 px de largura (anel em cima do número) ou horizontal com 34 px de altura
+/// (anel à esquerda do número). O tamanho já inclui a sobra das curvas que ligam a pílula à borda. Tudo em pixels de 96 DPI vezes <c>scale</c>.
 /// Itens padrão: 0 temperatura, 1 CPU, 2 GPU, 3 RAM, 4 disco, 5 modo (o ponto fica em <see cref="PillItem.Value"/>).
 /// </summary>
 internal static class PillLayout
 {
     public const int ItemCount = 6, Temp = 0, Cpu = 1, Gpu = 2, Ram = 3, Disk = 4, Mode = 5;
 
-    private const int Thickness = 40, MetricLong = 32, ModeLong = 22, HorizontalMetric = 36, HorizontalMode = 26, MeterPx = 3, DotPx = 7;
+    internal const int VerticalThickness = 48, HorizontalThickness = 34;
+    private const int EndPad = 10, DotPx = 8, ModeLong = 18;
+    private const int VerticalTemp = 26, VerticalMetric = 46, VerticalRing = 24, VerticalText = 15;
+    private const int HorizontalTemp = 42, HorizontalMetric = 57, HorizontalRing = 22, HorizontalText = 26;
 
     public static (Size Size, PillItem[] Items) Compute(Orientation orientation, float scale) =>
         Compute(orientation, scale, PillMetrics.Default);
@@ -182,33 +185,39 @@ internal static class PillLayout
         var active = metrics is { Count: > 0 } ? metrics : PillMetrics.Default;
         int S(int v) => (int)Math.Round(v * scale);
         bool vertical = orientation == Orientation.Vertical;
-        int thick = S(Thickness), meter = Math.Max(1, S(MeterPx)), pad = S(2);
+        int thick = S(vertical ? VerticalThickness : HorizontalThickness), ends = S(PillShape.EarLogical) + S(EndPad);
         var items = new PillItem[active.Count];
-        int pos = 0;
+        int pos = ends;
         for (int i = 0; i < active.Count; i++)
         {
             var metric = active[i];
-            bool isMode = metric == PillMetric.Mode;
-            int len = S(vertical ? (isMode ? ModeLong : MetricLong) : (isMode ? HorizontalMode : HorizontalMetric));
+            int len = S(metric switch
+            {
+                PillMetric.Mode => ModeLong,
+                PillMetric.Temp => vertical ? VerticalTemp : HorizontalTemp,
+                _ => vertical ? VerticalMetric : HorizontalMetric,
+            });
             var row = vertical ? new Rectangle(0, pos, thick, len) : new Rectangle(pos, 0, len, thick);
             pos += len;
-            if (isMode)
-            {
-                int d = S(DotPx);
-                items[i] = new PillItem(row, new Rectangle(row.X + (row.Width - d) / 2, row.Y + (row.Height - d) / 2, d, d), null);
-            }
+            if (metric == PillMetric.Mode)
+                items[i] = new PillItem(row, Center(row, S(DotPx), S(DotPx)), null);
             else if (metric == PillMetric.Temp)
-                items[i] = new PillItem(row, Rectangle.Inflate(row, -pad, -pad), null);
-            else if (vertical) // medidor embaixo do número
-                items[i] = new PillItem(row,
-                    new Rectangle(row.X + pad, row.Y + pad, row.Width - 2 * pad, row.Height - 3 * pad - meter),
-                    new Rectangle(row.X + S(6), row.Bottom - pad - meter, row.Width - S(12), meter));
-            else // medidor à esquerda do número
-                items[i] = new PillItem(row,
-                    new Rectangle(row.X + pad + meter + pad, row.Y + pad, row.Width - 3 * pad - meter, row.Height - 2 * pad),
-                    new Rectangle(row.X + pad, row.Y + S(6), meter, row.Height - S(12)));
+                items[i] = new PillItem(row, Center(row, S(38), S(22)), null);
+            else if (vertical)
+            {
+                var ring = new Rectangle(row.X + (row.Width - S(VerticalRing)) / 2, row.Y + S(2), S(VerticalRing), S(VerticalRing));
+                items[i] = new PillItem(row, new Rectangle(row.X + S(4), ring.Bottom + S(1), row.Width - S(8), S(VerticalText)), ring);
+            }
+            else
+            {
+                var ring = new Rectangle(row.X + S(3), row.Y + (row.Height - S(HorizontalRing)) / 2, S(HorizontalRing), S(HorizontalRing));
+                items[i] = new PillItem(row, new Rectangle(ring.Right + S(3), row.Y, S(HorizontalText), row.Height), ring);
+            }
         }
-        var size = vertical ? new Size(thick, pos) : new Size(pos, thick);
-        return (size, items);
+        pos += ends;
+        return (vertical ? new Size(thick, pos) : new Size(pos, thick), items);
     }
+
+    private static Rectangle Center(Rectangle row, int width, int height) =>
+        new(row.X + (row.Width - width) / 2, row.Y + (row.Height - height) / 2, width, height);
 }

@@ -188,6 +188,19 @@ Não é código: é verificação no notebook, feita pelo dono. Detalhes em [arc
 
 ---
 
+## Fase 19 — Redesign da pílula
+
+### 19.1 Forma única, detalhes e painel rápido
+- [x] Forma presa à borda com curvas côncavas, anéis com ícone e cápsula quando solta (protótipo aprovado pelo dono em 2026-12-30).
+- [x] Detalhes e painel rápido crescem da própria pílula; animações de até 260 ms, desligadas junto com as do Windows.
+- [x] Arraste que assume a forma da borda; posição salva por versão anterior continua encaixada.
+- [ ] Conferir no notebook: curvas lisas nas 4 bordas, fluidez das animações, 100/150/200% de escala, troca de monitor com DPI diferente e CPU em repouso abaixo de ~1%.
+- [ ] Refazer `docs/img/banner.png`, `pilula.png`, `flyout.png` e `painel-rapido.png` com prints do Windows real.
+
+**Pronto quando:** o dono usa a pílula nas 4 bordas do notebook sem estranhar a forma nem ver engasgo.
+
+---
+
 ## Fora do roadmap
 
 - Tema claro e inglês: o dono decidiu que não precisa (2026-11-18).
