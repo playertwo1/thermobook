@@ -7,7 +7,7 @@ internal static class MetricIcons
 {
     private const float Grid = 12f;
 
-    /// <summary>Desenha o ícone do indicador; temperatura e modo não têm ícone.</summary>
+    /// <summary>Desenha o ícone do indicador; o modo não tem ícone.</summary>
     public static void Draw(Graphics g, PillMetric metric, RectangleF box, Color color)
     {
         using var path = Path(metric);
@@ -56,6 +56,20 @@ internal static class MetricIcons
             case PillMetric.Battery:
                 Box(1, 3.5f, 8.5f, 5);
                 Line(11, 5, 11, 7);
+                return p;
+            case PillMetric.Temp: // termômetro
+                p.AddArc(4.5f, 1, 3, 3, 180, 180);
+                p.AddLine(7.5f, 2.5f, 7.5f, 6.8f);
+                p.AddArc(3.5f, 6.3f, 5, 5, -53, 286);
+                p.CloseFigure();
+                return p;
+            case PillMetric.Network: // seta para baixo e seta para cima
+                Line(4, 2, 4, 10);
+                p.StartFigure();
+                p.AddLines([new PointF(1.8f, 7.8f), new PointF(4, 10), new PointF(6.2f, 7.8f)]);
+                Line(8.5f, 10, 8.5f, 2);
+                p.StartFigure();
+                p.AddLines([new PointF(6.3f, 4.2f), new PointF(8.5f, 2), new PointF(10.7f, 4.2f)]);
                 return p;
             default:
                 p.Dispose();

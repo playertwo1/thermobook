@@ -8,6 +8,10 @@ Mudanças que afetam quem usa o ThermoBook. O histórico anterior à 0.11.0 est�
 - **Rede:** velocidade de download e upload nos detalhes da pílula e num cartão novo da aba Monitor. Na pílula ela é opcional (Configurações → Pílula → Rede).
 - **Adaptador:** o padrão soma os adaptadores físicos ativos e ignora VPNs. Dá para fixar um só em Configurações → Rede; se ele for desconectado, o app mostra "indisponível" em vez de trocar por outro.
 
+### Melhorias
+- **Painel completo:** visual novo nas quatro abas, no estilo da pílula: cartões arredondados por assunto, ícone em cada métrica, chaves liga/desliga e botões mais claros sobre os cartões.
+- **Janela pequena:** no tamanho mínimo, os rótulos dos limites de temperatura não ficam mais um sobre o outro, e o texto do disco termina com reticências em vez de ser cortado.
+
 ### Validação
 - Num notebook, a velocidade medida num download de cerca de 38 MB/s bateu com os contadores do Windows.
 

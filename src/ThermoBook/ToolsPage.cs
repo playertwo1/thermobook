@@ -311,7 +311,7 @@ internal sealed class ToolsPage : ScrollablePage
 
     private Panel Separator()
     {
-        var sep = new Panel { Height = 1, Width = 620, BackColor = Theme.Border, Margin = new Padding(0, 8, 0, 2) };
+        var sep = new Panel { Height = 1, Width = 620, BackColor = Theme.Bg, Margin = new Padding(0, 14, 0, 12) };
         _separators.Add(sep);
         return sep;
     }

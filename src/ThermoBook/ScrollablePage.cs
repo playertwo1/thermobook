@@ -26,15 +26,7 @@ internal abstract class ScrollablePage : UserControl, IDpiScalable
         BackColor = Theme.Bg;
         ForeColor = Theme.Fg;
 
-        _list = new FlowLayoutPanel
-        {
-            Dock = DockStyle.Fill,
-            FlowDirection = FlowDirection.TopDown,
-            WrapContents = false,
-            AutoScroll = true,
-            Padding = new Padding(12),
-        };
-        Theme.ApplyDarkExplorer(_list);
+        _list = new SectionList(() => HeaderFont) { Dock = DockStyle.Fill };
     }
 
     /// <summary>Calcula a largura máxima de quebra de um controle dentro do viewport sem ativar rolagem horizontal.</summary>

@@ -96,9 +96,9 @@ internal sealed class MainForm : Form
     private readonly Action<string>? _deleteCustomProfile;
     private readonly Func<string, CustomProfileAutoImpact>? _getCustomProfileAutoImpact;
     private readonly Func<string, bool> _confirm;
-    private readonly Card _temp = new("Temperatura", Theme.TempOk, 30, 100), _cpu = new("Processador", Theme.Cpu), _gpu = new("GPU", Theme.Gpu),
-        _ram = new("Memória RAM", Theme.Ram), _disk = new("Disco (SSD)", Theme.Disk), _bat = new("Bateria", Theme.Fg),
-        _net = new("Rede", Theme.Network, autoScaleRate: true, wide: true);
+    private readonly Card _temp = new("Temperatura", PillMetric.Temp, Theme.TempOk, 30, 100), _cpu = new("Processador", PillMetric.Cpu, Theme.Cpu), _gpu = new("GPU", PillMetric.Gpu, Theme.Gpu),
+        _ram = new("Memória RAM", PillMetric.Ram, Theme.Ram), _disk = new("Disco (SSD)", PillMetric.Disk, Theme.Disk), _bat = new("Bateria", PillMetric.Battery, Theme.Fg),
+        _net = new("Rede", PillMetric.Network, Theme.Network, autoScaleRate: true, wide: true);
     private const int NetworkRowHeight = 122;
     private MetricThresholds _thresholds = MetricThresholds.Default;
     private readonly Dictionary<PowerMode, Button> _profileButtons = [];
@@ -528,8 +528,13 @@ internal sealed class MainForm : Form
             card.AttachToolTip(_tip);
 
         // Aba Modos: os 6 modos com descrição e, embaixo, os controles avançados da v0.1.
-        var modes = new FlowLayoutPanel { FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoScroll = true, Padding = new Padding(12) };
-        Theme.ApplyDarkExplorer(modes);
+        var modes = new SectionList(() => _fonts.Get(Theme.FontRole.Header));
+        Label NextHeader(string text)
+        {
+            var header = Theme.Header(text, _fonts);
+            header.Margin = new Padding(0, 40, 0, 4); // abre o espaço entre dois cartões
+            return header;
+        }
         modes.Controls.Add(Theme.Header("Modo de energia", _fonts));
         var table = new TableLayoutPanel { AutoSize = true, ColumnCount = 2, Margin = new Padding(8, 0, 0, 0) };
         var modeDescriptions = new List<Label>();
@@ -546,7 +551,7 @@ internal sealed class MainForm : Form
             table.Controls.Add(desc);
         }
         modes.Controls.Add(table);
-        _customHeader = Theme.Header("Perfis personalizados", _fonts);
+        _customHeader = NextHeader("Perfis personalizados");
         _customHeader.Visible = false;
         modes.Controls.Add(_customHeader);
         _customTable = new TableLayoutPanel { AutoSize = true, ColumnCount = 4, Margin = new Padding(8, 0, 0, 0), Visible = false };
@@ -616,7 +621,7 @@ internal sealed class MainForm : Form
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
             WrapContents = true,
-            BackColor = Bg,
+            BackColor = CardBg,
             Margin = Padding.Empty,
             Padding = Padding.Empty,
         };
@@ -625,14 +630,14 @@ internal sealed class MainForm : Form
         {
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            BackColor = Bg,
+            BackColor = CardBg,
             Margin = new Padding(12, 8, 3, 0),
             Padding = Padding.Empty,
         };
         statusContainer.Controls.Add(_modesStatusFlow);
         modes.Controls.Add(statusContainer);
 
-        modes.Controls.Add(Theme.Header("Ações diárias", _fonts));
+        modes.Controls.Add(NextHeader("Ações diárias"));
         _backgroundMenu = new ContextMenuStrip();
         Theme.StyleMenu(_backgroundMenu);
         _backgroundMenuItems = new BackgroundMenuItems(
@@ -673,7 +678,7 @@ internal sealed class MainForm : Form
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
             WrapContents = true,
-            BackColor = Bg,
+            BackColor = CardBg,
             Margin = Padding.Empty,
             Padding = Padding.Empty,
         };
@@ -682,17 +687,17 @@ internal sealed class MainForm : Form
         {
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            BackColor = Bg,
+            BackColor = CardBg,
             Margin = new Padding(8, 0, 0, 0),
             Padding = Padding.Empty,
         };
         actionsContainer.Controls.Add(_modesActionsFlow);
         modes.Controls.Add(actionsContainer);
 
-        modes.Controls.Add(Theme.Header("Avançado", _fonts));
+        modes.Controls.Add(NextHeader("Avançado"));
         var advancedNote = Theme.Note("Turbo e limite da CPU à mão. \"Aplicar\" usa a combinação como \"Personalizado\" (não reaplicada ao abrir); salvar como perfil personalizado reaplica ao abrir o app.");
         modes.Controls.Add(advancedNote);
-        _turbo = new ComboBox
+        _turbo = new DarkCombo
         {
             DropDownStyle = ComboBoxStyle.DropDownList,
             BackColor = CardBg,
@@ -718,7 +723,7 @@ internal sealed class MainForm : Form
             AutoSize = false,
             Width = 200,
             Height = 34,
-            BackColor = Bg,
+            BackColor = CardBg,
             Margin = new Padding(4, 6, 0, 0),
             AccessibleName = "Limite da CPU em porcentagem",
         };
@@ -806,7 +811,7 @@ internal sealed class MainForm : Form
         SyncCustomProfileButtons();
         if (openFan is not null)
         {
-            modes.Controls.Add(Theme.Header("Ventoinha", _fonts));
+            modes.Controls.Add(NextHeader("Ventoinha"));
             var fan = Theme.Button("Abrir Configurações Samsung...");
             fan.Margin = new Padding(12, 3, 3, 3);
             fan.Click += (_, _) => openFan();
@@ -888,9 +893,11 @@ internal sealed class MainForm : Form
         _day.Click += (_, _) => SetDayMode(true);
         var openFolder = Theme.Button("Abrir pasta do histórico");
         openFolder.Click += (_, _) => OpenHistoryFolder();
-        _tip.SetToolTip(_day, "Temperatura, CPU, GPU e RAM das últimas 24 h, lidas dos arquivos do histórico (um ponto por minuto). Disco e bateria continuam ao vivo (1 min).");
+        _tip.SetToolTip(_day, "Temperatura, CPU, GPU e RAM das últimas 24 h, lidas dos arquivos do histórico (um ponto por minuto). Disco, bateria e rede continuam ao vivo (1 min).");
         var bar = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, Padding = new Padding(6, 4, 6, 0), BackColor = Bg };
-        bar.Controls.AddRange([_live, _day, openFolder]);
+        var range = new SegmentBar { Margin = new Padding(6, 0, 8, 0), AccessibleName = "Período dos gráficos" };
+        range.Controls.AddRange([_live, _day]);
+        bar.Controls.AddRange([range, openFolder]);
 
         _bannerText = new Label
         {
@@ -2781,17 +2788,18 @@ internal sealed class MainForm : Form
 
         protected override void OnPaint(PaintEventArgs e)
         {
-            base.OnPaint(e);
-            int stripeW = Math.Max(3, LogicalToDeviceUnits(3));
-            using var brush = new SolidBrush(_accentColor);
-            e.Graphics.FillRectangle(brush, 0, 0, stripeW, Height);
+            float k = DeviceDpi / 96f;
+            var box = RectangleF.Inflate(ClientRectangle, -12 * k, -2 * k);
+            PanelShape.Fill(e.Graphics, box, PanelShape.SegmentRadius * k, BackColor, Parent?.BackColor ?? Bg);
+            PanelShape.Outline(e.Graphics, box, PanelShape.SegmentRadius * k, _accentColor, Math.Max(1f, 1.25f * k));
         }
     }
 
     /// <summary>Cartão com título, valor grande, linha de detalhe e gráfico do último minuto.</summary>
     private sealed class Card : Panel
     {
-        private static readonly float[] GridRatios = [0f, 0.25f, 0.5f, 0.75f, 1f];
+        private static readonly float[] GridRatios = [0f, 0.5f, 1f];
+        private const int MinHeightForXLabels = 56;
         private static readonly float[] LabelRatios = [0f, 0.5f, 1f];
 
         private readonly string _title, _unit;
@@ -2849,7 +2857,7 @@ internal sealed class MainForm : Form
             if (_isTemperature) _graph.InvalidateGraph();
         }
 
-        public Card(string title, Color color, double min = 0, double max = 100, bool autoScaleRate = false, bool wide = false)
+        public Card(string title, PillMetric icon, Color color, double min = 0, double max = 100, bool autoScaleRate = false, bool wide = false)
         {
             (_title, _color, _min, _max, _autoScaleRate) = (title, color, min, max, autoScaleRate);
             _isTemperature = title == "Temperatura";
@@ -2863,9 +2871,12 @@ internal sealed class MainForm : Form
             AccessibleName = title;
             AccessibleDescription = "Aguardando leitura";
             _valueFont = Theme.UiSemiboldFont(22);
-            _titleFont = Theme.UiSemiboldFont(10);
+            _titleFont = Theme.UiSemiboldFont(10.5f);
             _dayFont = Theme.UiFont(8f);
-            _detail = new Label { Dock = DockStyle.Top, AutoSize = true, Padding = new Padding(0, 0, 0, 2), ForeColor = Dim, Text = "...", AutoEllipsis = true };
+            // Altura fixa: com AutoSize as reticências não aparecem e o texto era cortado na borda do cartão.
+            _detail = new Label { Dock = DockStyle.Top, AutoSize = false, Padding = new Padding(0, 0, 0, 2), ForeColor = Dim, Text = "...", AutoEllipsis = true };
+            _detail.FontChanged += (_, _) => _detail.Height = _detail.Font.Height + _detail.Padding.Vertical + 1;
+            _detail.Height = _detail.Font.Height + _detail.Padding.Vertical + 1;
             _value = new Label { Dock = DockStyle.Top, AutoSize = true, Padding = new Padding(0, 2, 0, 2), Font = _valueFont, ForeColor = color, Text = "--" };
             _titleLabel = new Label
             {
@@ -2873,10 +2884,10 @@ internal sealed class MainForm : Form
                 AutoSize = false,
                 AutoEllipsis = true,
                 Margin = Padding.Empty,
-                Padding = new Padding(0, 0, 0, 2),
+                Padding = new Padding(22, 0, 0, 2),
                 Font = _titleFont,
-                ForeColor = Dim,
-                Text = title.ToUpper(System.Globalization.CultureInfo.CurrentCulture),
+                ForeColor = Fg,
+                Text = title,
                 TextAlign = ContentAlignment.MiddleLeft,
                 Height = _titleFont.Height + 2,
             };
@@ -2924,6 +2935,12 @@ internal sealed class MainForm : Form
             _header.Controls.Add(_titleLabel, 0, 0);
             _header.Controls.Add(_statsLabel, 1, 0);
             _header.Controls.Add(_liveBadge, 2, 0);
+            _titleLabel.Paint += (_, e) =>
+            {
+                float size = 15 * _titleLabel.DeviceDpi / 96f;
+                e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                MetricIcons.Draw(e.Graphics, icon, new RectangleF(1, (_titleLabel.Height - _titleLabel.Padding.Bottom - size) / 2f, size, size), _color);
+            };
             _graph.Paint += DrawGraph;
             _graph.MouseMove += OnGraphMouseMove;
             _graph.MouseLeave += OnGraphMouseLeave;
@@ -2937,6 +2954,9 @@ internal sealed class MainForm : Form
             }
             else Controls.AddRange([_graph, _detail, _value, _header]);
         }
+
+        protected override void OnPaintBackground(PaintEventArgs e) =>
+            PanelShape.Fill(e.Graphics, ClientRectangle, PanelShape.CardRadius * DeviceDpi / 96f, BackColor, Parent?.BackColor ?? Bg);
 
         public void AttachToolTip(ToolTip tip) => tip.SetToolTip(_titleLabel, _title);
 
@@ -3074,6 +3094,7 @@ internal sealed class MainForm : Form
             {
                 colorChanged = c != _color;
                 _value.ForeColor = _color = c;
+                if (colorChanged) _titleLabel.Invalidate();
             }
             AccessibleName = $"{_title}: {value}";
             UpdateAccessibleDescription(detail);
@@ -3288,7 +3309,8 @@ internal sealed class MainForm : Form
             if (_autoScaleRate)
                 yLabelW = Math.Max(yLabelW, g.MeasureString(NetworkFormatter.FormatAxisRate(max * 0.5), _dayFont).Width);
             float leftGutter = yLabelW + Math.Max(4f, LogicalToDeviceUnits(4));
-            float bottomGutter = _dayFont.Height + Math.Max(3f, LogicalToDeviceUnits(3));
+            // Na janela mínima o gráfico vale mais que "-60 s" e "agora".
+            float bottomGutter = h < LogicalToDeviceUnits(MinHeightForXLabels) ? 0f : _dayFont.Height + Math.Max(3f, LogicalToDeviceUnits(3));
             float topPad = Math.Max(3f, LogicalToDeviceUnits(3));
             float rightPad = Math.Max(4f, LogicalToDeviceUnits(4));
             return ComputeGraphLayout(w, h, leftGutter, bottomGutter, topPad, rightPad);
@@ -3331,7 +3353,8 @@ internal sealed class MainForm : Form
         {
             if (!_isTemperature || plot.Width < 20f || plot.Height < 20f) return;
             float labelPad = Math.Max(2f, LogicalToDeviceUnits(2));
-            for (int i = 0; i < _tempThresholds.Length; i++)
+            float hotBottom = float.MinValue;
+            for (int i = _tempThresholds.Length - 1; i >= 0; i--)
             {
                 var (val, _, label) = _tempThresholds[i];
                 if (val <= _min || val >= _max) continue;
@@ -3340,7 +3363,10 @@ internal sealed class MainForm : Form
                 var brush = i == 0 ? _warmBrush : _hotBrush;
                 g.DrawLine(pen, plot.Left, y, plot.Right, y);
                 SizeF sz = g.MeasureString(label, _dayFont);
-                float textY = Math.Max(plot.Top, y - sz.Height);
+                // O limite quente fica acima da linha e o morno abaixo; sem altura para os dois, só o quente é escrito.
+                float textY = i == 0 ? y : Math.Max(plot.Top, y - sz.Height);
+                if (i == 0 && (textY < hotBottom || textY + sz.Height > plot.Bottom)) continue;
+                hotBottom = textY + sz.Height;
                 g.DrawString(label, _dayFont, brush, Math.Max(plot.Left, plot.Right - sz.Width - labelPad), textY);
             }
         }
@@ -3348,6 +3374,7 @@ internal sealed class MainForm : Form
         private void DrawXAxisLabels(Graphics g, GraphLayout layout, (string Label, float Ratio)[] labels)
         {
             var plot = layout.PlotRect;
+            if (_graph.Height < LogicalToDeviceUnits(MinHeightForXLabels)) return;
             float y = plot.Bottom + Math.Max(1f, LogicalToDeviceUnits(2));
             float minGap = Math.Max(6f, LogicalToDeviceUnits(6));
             var placed = LayoutXAxisLabels(labels, plot.Left, plot.Width, s => g.MeasureString(s, _dayFont).Width, minGap);

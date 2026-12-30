@@ -118,6 +118,9 @@ internal static partial class Theme
         Gpu = Color.FromArgb(0xB4, 0x82, 0xFF), Ram = Color.FromArgb(0x3C, 0xC8, 0xC8), Disk = Color.FromArgb(0xF0, 0xC8, 0x3C),
         Network = Color.FromArgb(0xF0, 0x78, 0xC8);
 
+    /// <summary>Fundo do botão sob o mouse quando ele está sobre um cartão.</summary>
+    internal static readonly Color ControlHover = Color.FromArgb(0x32, 0x32, 0x36);
+
     internal const string DarkComboTheme = "DarkMode_CFD";
     internal const string DarkExplorerTheme = "DarkMode_Explorer";
 
@@ -152,7 +155,12 @@ internal static partial class Theme
         b.UseVisualStyleBackColor = false;
         b.Height = 32;
         b.Margin = new Padding(4, 3, 4, 3);
-        if (width > 0) b.Width = width; else b.AutoSize = true;
+        if (width > 0) b.Width = width;
+        else
+        {
+            b.AutoSize = true;
+            b.Padding = new Padding(8, 0, 8, 0);
+        }
         b.FlatAppearance.BorderSize = 0;
         b.FlatAppearance.MouseOverBackColor = Border;
         b.GotFocus += (_, _) => { b.FlatAppearance.BorderSize = 2; b.FlatAppearance.BorderColor = FocusBorderColor(b); };
@@ -160,7 +168,7 @@ internal static partial class Theme
         return b;
     }
 
-    /// <summary>Botão chapado escuro que pinta o rótulo desabilitado em <see cref="Muted"/> sobre <see cref="Raised"/> para manter contraste &gt; 7:1.</summary>
+    /// <summary>Botão escuro de cantos arredondados que pinta o rótulo desabilitado em <see cref="Muted"/> sobre <see cref="Raised"/> para manter contraste &gt; 7:1.</summary>
     internal class DarkButton : Button
     {
         internal static readonly Color DisabledForeColor = Muted;
@@ -178,16 +186,34 @@ internal static partial class Theme
             base.OnVisibleChanged(e);
         }
 
+        private bool _hot, _pressed;
+
+        protected override void OnMouseEnter(EventArgs e) { _hot = true; base.OnMouseEnter(e); }
+        protected override void OnMouseLeave(EventArgs e) { _hot = _pressed = false; base.OnMouseLeave(e); }
+        protected override void OnMouseDown(MouseEventArgs mevent) { _pressed = true; base.OnMouseDown(mevent); }
+        protected override void OnMouseUp(MouseEventArgs mevent) { _pressed = false; base.OnMouseUp(mevent); }
+
+        /// <summary>Sobre um cartão (também <see cref="Raised"/>) o botão em repouso sobe um tom, para não sumir no fundo.</summary>
+        private Color Fill()
+        {
+            var back = Enabled ? BackColor : DisabledBackColor;
+            bool onCard = Parent is not (null or SegmentBar) && Parent.BackColor == Raised;
+            if (onCard && back == Raised) back = Border;
+            if (!Enabled || !_hot) return back;
+            var hover = FlatAppearance.MouseOverBackColor;
+            if (onCard && hover == Border) hover = ControlHover;
+            return _pressed ? back : hover;
+        }
+
         protected override void OnPaint(PaintEventArgs e)
         {
-            if (Enabled)
-            {
-                base.OnPaint(e);
-                return;
-            }
-
-            using (var bg = new SolidBrush(DisabledBackColor))
-                e.Graphics.FillRectangle(bg, ClientRectangle);
+            var g = e.Graphics;
+            float k = DeviceDpi / 96f;
+            Color fill = Fill();
+            PanelShape.Fill(g, ClientRectangle, PanelShape.ControlRadius * k, fill, Parent?.BackColor ?? fill);
+            // O anel só aparece para quem navega pelo teclado; com o mouse, a própria seleção já mostra onde se está.
+            if (Enabled && Focused && ShowFocusCues)
+                PanelShape.Outline(g, ClientRectangle, PanelShape.ControlRadius * k, FocusBorderColor(this), 2 * k);
 
             var bounds = new Rectangle(
                 Padding.Left,
@@ -203,7 +229,7 @@ internal static partial class Theme
             if (Text.Contains('\n'))
             {
                 flags |= TextFormatFlags.WordBreak;
-                var measured = TextRenderer.MeasureText(e.Graphics, Text, Font, bounds.Size, flags);
+                var measured = TextRenderer.MeasureText(g, Text, Font, bounds.Size, flags);
                 int y = bounds.Top + Math.Max(0, (bounds.Height - measured.Height) / 2);
                 bounds = new Rectangle(bounds.Left, y, bounds.Width, Math.Min(bounds.Height, measured.Height));
             }
@@ -212,7 +238,7 @@ internal static partial class Theme
                 flags |= TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter;
             }
 
-            TextRenderer.DrawText(e.Graphics, Text, Font, bounds, DisabledForeColor, DisabledBackColor, flags);
+            TextRenderer.DrawText(g, Text, Font, bounds, Enabled ? ForeColor : DisabledForeColor, fill, flags);
         }
     }
 
@@ -244,12 +270,12 @@ internal static partial class Theme
     public static Label Caption(string text) =>
         new() { Text = text, AutoSize = true, ForeColor = Fg, Margin = new Padding(4, 9, 4, 0) };
 
-    public static CheckBox Check(string text, bool @checked = false) =>
-        new() { Text = text, AutoSize = true, Checked = @checked, Margin = new Padding(12, 2, 3, 2) };
+    public static CheckBox Check(string text, bool @checked = false, bool isSwitch = false) =>
+        new ToggleCheck { IsSwitch = isSwitch, Text = text, AutoSize = true, Checked = @checked, Margin = new Padding(12, 2, 3, 2) };
 
     public static ComboBox Combo(int width, params string[] items)
     {
-        var box = new ComboBox
+        var box = new DarkCombo
         {
             DropDownStyle = ComboBoxStyle.DropDownList,
             Width = width,

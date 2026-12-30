@@ -119,8 +119,13 @@ O mesmo menu da bandeja (um só `ContextMenuStrip` para os dois): status, Abrir 
 
 O painel da v0.1 (cartões + gráficos) ganha abas: **Monitor**, **Modos**, **Ferramentas**, **Configurações**. Mesmo fundo preto da pílula (`#000000`); cartões e botões em `raised`.
 
+- **Forma** (`PanelShape`): cantos arredondados em três raios, 14 px no cartão, 10 px na faixa de segmentos e 8 px em botões e campos. Sem contorno em repouso; o foco do teclado desenha um anel.
+- **Cartão por seção** (`SectionList`): em Modos, Ferramentas e Configurações cada título abre um cartão `raised`, com espaço preto entre eles. Botões e listas sobre o cartão sobem para `border`, senão sumiriam no fundo.
+- **Escolha única** (Ao vivo / 24 h, seções das Configurações): faixa de segmentos com a opção ativa em `accent` (`SegmentBar`).
+- **Chave ou caixa** (`ToggleCheck`): chave liga/desliga para uma opção que vale na hora; caixa com visto para escolher itens de uma lista ou o que uma ação vai fazer. A posição do botão e o visto mostram o estado sem depender da cor.
+
 - Abas no jeito do OpenUsage: faixa de botões de segmento no topo, sem fundo; a aba ativa ganha fundo `raised` e negrito. Ctrl+Tab / Ctrl+Shift+Tab trocam de aba. Embaixo, o rodapé com a hora da última leitura em `muted`.
-- **Monitor**: cartões de temperatura, CPU, GPU, RAM, disco e bateria em 3×2 e, embaixo, **Rede** em uma linha baixa e larga, com os valores à esquerda e o gráfico à direita. O eixo da rede se ajusta ao pico. Em gráfico baixo os rótulos do eixo somem antes de se sobrepor.
+- **Monitor**: cartões de temperatura, CPU, GPU, RAM, disco e bateria em 3×2 e, embaixo, **Rede** em uma linha baixa e larga, com os valores à esquerda e o gráfico à direita. O eixo da rede se ajusta ao pico. Cada cartão leva o ícone de traço da métrica, na cor dela, e o nome em caixa normal. Em gráfico baixo os rótulos do eixo somem antes de se sobrepor.
 - **Modos**: os 6 modos, um por linha, com a descrição ao lado; o atual em `accent`. Embaixo, "Avançado" (turbo e limite à mão, vira "Personalizado") e o botão da ventoinha Samsung quando o app existe.
 - **Ferramentas**: limpeza (Lixeira desmarcada, pede confirmação) e otimização do Windows (Aplicar ajustes, Desfazer ajustes, status do Defender no fim).
 - **Configurações**: pílula, atalho para desligar a tela, alerta (°C, segundos, trocar para Frio) e iniciar com o Windows. Salva na hora.
