@@ -222,15 +222,15 @@ public class CustomProfileUiAndDeleteTests
         using var panel = new QuickPanel(_ => { }, () => { }, () => { }, () => { }, () => { });
         panel.SetCustomProfiles([new CustomPowerProfile(longName, 3, 80)]);
 
-        Assert.Equal(280, panel.MinimumSize.Width);
-        Assert.Equal(360, panel.MaximumSize.Width);
+        Assert.Equal(328, panel.MinimumSize.Width);
+        Assert.Equal(380, panel.MaximumSize.Width);
 
         var customEntry = panel.ModeButtons.Single(kv => kv.Key.Name == longName);
         var btn = customEntry.Value;
         Assert.True(btn.AutoEllipsis);
         Assert.Equal(84, btn.MinimumSize.Width);
         Assert.Equal(108, btn.MaximumSize.Width);
-        Assert.True(btn.MinimumSize.Height >= 36);
+        Assert.True(btn.MinimumSize.Height >= 48);
         Assert.Equal(btn.MinimumSize.Height, btn.MaximumSize.Height);
 
         string? tip = panel.GetToolTip(btn);
@@ -247,24 +247,24 @@ public class CustomProfileUiAndDeleteTests
 
         // 150% DPI
         panel.RescaleDpi(96, 144);
-        Assert.Equal(Theme.Scale(280, 144), panel.MinimumSize.Width);
-        Assert.Equal(Theme.Scale(360, 144), panel.MaximumSize.Width);
+        Assert.Equal(Theme.Scale(328, 144), panel.MinimumSize.Width);
+        Assert.Equal(Theme.Scale(380, 144), panel.MaximumSize.Width);
         Assert.Equal(Theme.Scale(84, 144), btn.MinimumSize.Width);
         Assert.Equal(Theme.Scale(108, 144), btn.MaximumSize.Width);
-        Assert.True(btn.MinimumSize.Height >= Theme.Scale(36, 144));
-        Assert.Equal(new Padding(Theme.Scale(2, 144)), btn.Margin);
+        Assert.True(btn.MinimumSize.Height >= Theme.Scale(48, 144));
+        Assert.Equal(new Padding(Theme.Scale(4, 144)), btn.Margin);
         Assert.Equal(new Padding(Theme.Scale(4, 144)), btn.Padding);
 
         // 200% DPI e reconstrução em 200%
         panel.RescaleDpi(144, 192);
         panel.SetCustomProfiles([new CustomPowerProfile(longName, 3, 80)]);
         var rebuiltBtn = panel.ModeButtons.Single(kv => kv.Key.Name == longName).Value;
-        Assert.Equal(Theme.Scale(280, 192), panel.MinimumSize.Width);
-        Assert.Equal(Theme.Scale(360, 192), panel.MaximumSize.Width);
+        Assert.Equal(Theme.Scale(328, 192), panel.MinimumSize.Width);
+        Assert.Equal(Theme.Scale(380, 192), panel.MaximumSize.Width);
         Assert.Equal(Theme.Scale(84, 192), rebuiltBtn.MinimumSize.Width);
         Assert.Equal(Theme.Scale(108, 192), rebuiltBtn.MaximumSize.Width);
-        Assert.True(rebuiltBtn.MinimumSize.Height >= Theme.Scale(36, 192));
-        Assert.Equal(new Padding(Theme.Scale(2, 192)), rebuiltBtn.Margin);
+        Assert.True(rebuiltBtn.MinimumSize.Height >= Theme.Scale(48, 192));
+        Assert.Equal(new Padding(Theme.Scale(4, 192)), rebuiltBtn.Margin);
         Assert.Equal(new Padding(Theme.Scale(4, 192)), rebuiltBtn.Padding);
         Assert.True(rebuiltBtn.AutoEllipsis);
     }

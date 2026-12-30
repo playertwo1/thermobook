@@ -1,5 +1,4 @@
 using System.Drawing.Drawing2D;
-using System.Drawing.Text;
 using Microsoft.Win32;
 using ThermoBook.Services;
 
@@ -40,7 +39,6 @@ internal sealed class PillForm : FloatingForm
     private MetricThresholds _thresholds = MetricThresholds.Default;
     private string? _monitor;
     private Dictionary<string, PillPosition>? _positions;
-    private Point _dragOffset;
     private bool _dragging;
     private bool _pressed;
     private bool _lockPosition;
@@ -71,6 +69,34 @@ internal sealed class PillForm : FloatingForm
         _pressed = false;
     }
 
+    protected override bool UsesAlphaSurface => true;
+    protected override bool SurfaceHidden => _flyoutCovering || _panelCovering;
+    protected override Color? BorderColor => AttachedEdge == DockEdges.None ? Theme.Border : null;
+    protected override float ShapeRadius => PillShape.RestRadiusLogical * _scale;
+    protected override float ShapeEar => PillShape.EarLogical * _scale * (_earsGrowing && IsMorphing ? Motion.Ease(MorphTime) : 1f);
+    protected override RectangleF BodyBounds =>
+        PillShape.Body(ClientSize, _orientation == Orientation.Horizontal, (float)Math.Round(PillShape.EarLogical * _scale));
+    protected override DockEdges AttachedEdge =>
+        PillDock.MainEdge(PillDock.Edges(Bounds, Screen.FromControl(this).WorkingArea), _orientation);
+
+    /// <summary>Borda em que a pílula está presa agora; os detalhes e o painel rápido crescem dela.</summary>
+    internal DockEdges DockEdge => AttachedEdge;
+
+    private bool _flyoutCovering, _panelCovering, _earsGrowing;
+
+    /// <summary>Os detalhes estão por cima: a pílula não aparece por baixo.</summary>
+    internal void CoverByFlyout(bool covered) => SetCover(ref _flyoutCovering, covered);
+
+    /// <summary>O painel rápido está por cima: a pílula não aparece por baixo.</summary>
+    internal void CoverByPanel(bool covered) => SetCover(ref _panelCovering, covered);
+
+    private void SetCover(ref bool flag, bool covered)
+    {
+        if (flag == covered || IsDisposed) return;
+        flag = covered;
+        Invalidate();
+    }
+
     /// <summary>Posição final escolhida pelo usuário (monitor + posição) para salvar no settings.json.</summary>
     public event Action<string, PillPosition>? PlacementChanged;
 
@@ -91,7 +117,10 @@ internal sealed class PillForm : FloatingForm
     private PillItem[] _items = [];
     internal IReadOnlyList<PillMetric> Metrics => _metrics;
     private float _scale = 1f;
-    private Font? _font;
+    private Font? _font, _tempFont;
+    private readonly double[] _ringFrom = new double[Enum.GetValues<PillMetric>().Length];
+    private readonly System.Windows.Forms.Timer _ringTimer = new() { Interval = 30 };
+    private long _ringStart;
     private readonly StringFormat _fmt = new(StringFormat.GenericTypographic)
     {
         Alignment = StringAlignment.Center,
@@ -109,8 +138,12 @@ internal sealed class PillForm : FloatingForm
         // Tamanhos em pixels de 96 DPI escalados pelo DPI do monitor (PerMonitorV2 no csproj).
         _scale = DeviceDpi / 96f;
         Relayout();
-        _font = Theme.UiFont(13 * _scale, FontStyle.Bold, GraphicsUnit.Pixel);
-        Font = _font;
+        ApplyFonts();
+        _ringTimer.Tick += (_, _) =>
+        {
+            if (RingTime >= 1) _ringTimer.Stop();
+            Invalidate();
+        };
         SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
     }
 
@@ -145,15 +178,21 @@ internal sealed class PillForm : FloatingForm
         if (nextScale != _scale)
         {
             _scale = nextScale;
-            var next = Theme.UiFont(13 * _scale, FontStyle.Bold, GraphicsUnit.Pixel);
-            var prev = _font;
-            _font = next;
-            Font = next; // atribui a nova antes de descartar a anterior
-            prev?.Dispose();
+            ApplyFonts();
         }
         Relayout();
-        SnapToEdge();
+        if (!_dragging) SnapToEdge(); // no arraste quem posiciona é o próximo movimento do mouse
         Invalidate();
+    }
+
+    private void ApplyFonts()
+    {
+        var (prev, prevTemp) = (_font, _tempFont);
+        _font = Theme.UiSemiboldFont(12.5f * _scale, GraphicsUnit.Pixel);
+        _tempFont = Theme.UiFont(15 * _scale, FontStyle.Bold, GraphicsUnit.Pixel);
+        Font = _font; // atribui a nova antes de descartar a anterior
+        prev?.Dispose();
+        prevTemp?.Dispose();
     }
 
     protected override void OnMouseDown(MouseEventArgs e)
@@ -171,7 +210,6 @@ internal sealed class PillForm : FloatingForm
         _dragging = true;
         _downAt = MousePosition;
         _moved = false;
-        _dragOffset = new Point(MousePosition.X - Left, MousePosition.Y - Top);
     }
 
     protected override void OnMouseMove(MouseEventArgs e)
@@ -179,7 +217,44 @@ internal sealed class PillForm : FloatingForm
         base.OnMouseMove(e);
         if (_lockPosition || !_dragging) return;
         if (Math.Abs(MousePosition.X - _downAt.X) > 3 || Math.Abs(MousePosition.Y - _downAt.Y) > 3) _moved = true;
-        if (_moved) Location = new Point(MousePosition.X - _dragOffset.X, MousePosition.Y - _dragOffset.Y);
+        if (_moved) DragTo(MousePosition);
+    }
+
+    /// <summary>Continua, na pílula, um arraste que começou nos detalhes abertos por cima dela.</summary>
+    internal void ContinueDrag()
+    {
+        if (_lockPosition || ClickThrough || IsDisposed) return;
+        _pressed = false;
+        _dragging = _moved = true;
+        Capture = true;
+        DragTo(MousePosition);
+    }
+
+    /// <summary>Clique vindo dos detalhes abertos por cima da pílula.</summary>
+    internal void RaiseClicked() => Clicked?.Invoke();
+
+    private void DragTo(Point cursor)
+    {
+        var (v, h) = Sizes();
+        var area = Screen.FromPoint(cursor).WorkingArea;
+        MoveAnimated(PillDock.Drag(cursor, v, h, area, (int)Math.Round(PillDock.DragThresholdLogical * _scale)), cursor);
+    }
+
+    /// <summary>Leva a pílula para a posição; ao trocar de borda, a forma nova se abre a partir de onde a antiga estava.</summary>
+    private void MoveAnimated(DockResult to, Point cursor)
+    {
+        var before = ScreenBody;
+        var edge = AttachedEdge;
+        var orientation = _orientation;
+        PillOrientation = to.Orientation;
+        Location = to.Location;
+        if (AttachedEdge == edge && _orientation == orientation) return;
+
+        var from = Rectangle.Intersect(before, new Rectangle(Location, Size));
+        if (from.Width <= 0 || from.Height <= 0) from = Rectangle.Intersect(new Rectangle(cursor.X - 8, cursor.Y - 8, 16, 16), new Rectangle(Location, Size));
+        if (from.Width <= 0 || from.Height <= 0) return;
+        _earsGrowing = true;
+        StartMorph(from, null, Motion.DockMs, () => _earsGrowing = false);
     }
 
     protected override void OnMouseUp(MouseEventArgs e)
@@ -194,7 +269,7 @@ internal sealed class PillForm : FloatingForm
         if (!_dragging) return;
         _dragging = false;
         if (!_moved) { Clicked?.Invoke(); return; }
-        SnapToEdge();
+        DragTo(MousePosition);
         var scr = Screen.FromControl(this);
         var key = PillDock.MonitorKey(scr.DeviceName, scr.Bounds);
         var pos = new PillPosition(Left, Top, _orientation == Orientation.Horizontal);
@@ -204,10 +279,6 @@ internal sealed class PillForm : FloatingForm
     }
 
     /// <summary>Encaixa na borda mais próxima (a até 24 px lógicos) do monitor onde a pílula está.</summary>
-    protected override int RegionRadius => (int)Math.Round(10 * _scale); // menos redondo que a cápsula completa (pedido do dono)
-
-    protected override DockEdges DockedEdges => PillDock.Edges(Bounds, Screen.FromControl(this).WorkingArea);
-
     private void SnapToEdge(Size? previousSize = null)
     {
         var (v, h) = Sizes();
@@ -222,6 +293,7 @@ internal sealed class PillForm : FloatingForm
         if (disposing) SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
         base.Dispose(disposing);
         if (!disposing) return;
+        _ringTimer.Dispose();
         _fmt.Dispose();
         foreach (var b in _brushes.Values) b.Dispose();
         _brushes.Clear();
@@ -230,6 +302,8 @@ internal sealed class PillForm : FloatingForm
         _ringPenWidth = 0f;
         _font?.Dispose();
         _font = null;
+        _tempFont?.Dispose();
+        _tempFont = null;
     }
 
     [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
@@ -328,10 +402,38 @@ internal sealed class PillForm : FloatingForm
     {
         var next = PillState.From(s);
         var prev = _state;
+        AnimateRings(prev, next);
         _state = next;
         if (!HasVisibleChange(prev, next, _metrics, _thresholds)) return;
         PushInvalidationCount++;
         Invalidate();
+    }
+
+    private double RingTime => _ringTimer.Enabled
+        ? System.Diagnostics.Stopwatch.GetElapsedTime(_ringStart).TotalMilliseconds / Motion.RingMs
+        : 1;
+
+    /// <summary>Anima os anéis só quando algum valor visível dá um salto; oscilação pequena muda direto e não gasta quadros.</summary>
+    private void AnimateRings(PillState? prev, PillState next)
+    {
+        bool jump = false;
+        foreach (var metric in _metrics)
+        {
+            double shown = RingValue(metric, ValueFor(metric, prev) ?? 0);
+            _ringFrom[(int)metric] = shown;
+            if (metric is PillMetric.Temp or PillMetric.Mode) continue;
+            jump |= Math.Abs((ValueFor(metric, next) ?? 0) - shown) >= Motion.RingMinDelta;
+        }
+        _ringTimer.Stop();
+        if (!jump || !Visible || SurfaceHidden || !Motion.Enabled) return;
+        _ringStart = System.Diagnostics.Stopwatch.GetTimestamp();
+        _ringTimer.Start();
+    }
+
+    private double RingValue(PillMetric metric, double target)
+    {
+        double from = _ringFrom[(int)metric];
+        return from + (target - from) * Motion.Ease(RingTime);
     }
 
     private SolidBrush BrushFor(Color color)
@@ -357,11 +459,15 @@ internal sealed class PillForm : FloatingForm
         return _ringPen;
     }
 
-    protected override void OnPaint(PaintEventArgs e)
+    protected override void PaintContent(Graphics g)
     {
-        var g = e.Graphics;
-        g.SmoothingMode = SmoothingMode.AntiAlias;
-        g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+        PaintItems(g);
+        if (IsMorphing) FadeContent(g, Motion.Ramp(MorphTime, 0.05, 0.45));
+    }
+
+    /// <summary>Desenha os indicadores nas coordenadas da pílula; os detalhes reaproveitam para esmaecer de um para o outro.</summary>
+    internal void PaintItems(Graphics g)
+    {
         var st = _state ?? new PillState(null, null, null, null, null, null);
         int count = Math.Min(_metrics.Length, _items.Length);
         for (int i = 0; i < count; i++)
@@ -375,14 +481,29 @@ internal sealed class PillForm : FloatingForm
             }
             int? value = ValueFor(metric, st);
             Color color = ColorFor(metric, st, _thresholds);
-            string text = value is { } v
-                ? (metric == PillMetric.Temp ? $"{v}°" : v.ToString(System.Globalization.CultureInfo.InvariantCulture))
-                : "–";
+            if (metric == PillMetric.Temp)
+            {
+                DrawTemp(g, item.Value, value, color);
+                continue;
+            }
             bool isWarningColor = color == Theme.TempWarm || color == Theme.TempHot;
-            var brush = BrushFor(value is null ? Muted : (metric == PillMetric.Temp || isWarningColor) ? color : Fg);
-            g.DrawString(text, Font, brush, item.Value, _fmt);
-            if (item.Meter is { } m) DrawMeter(g, m, value, color);
+            string text = value is { } v ? v.ToString(System.Globalization.CultureInfo.InvariantCulture) : "–";
+            g.DrawString(text, Font, BrushFor(value is null ? Muted : isWarningColor ? color : Fg), item.Value, _fmt);
+            if (item.Meter is { } ring) DrawRing(g, metric, ring, value, color);
         }
+    }
+
+    /// <summary>Temperatura; quente demais vira um selo vermelho com número preto, que se nota de relance.</summary>
+    private void DrawTemp(Graphics g, Rectangle box, int? value, Color color)
+    {
+        bool hot = value is not null && color == Theme.TempHot;
+        if (hot)
+        {
+            using var chip = CreateRoundedPath(box, box.Height / 2f, box.Height / 2f, box.Height / 2f, box.Height / 2f);
+            g.FillPath(BrushFor(color), chip);
+        }
+        string text = value is { } v ? $"{v}°" : "–";
+        g.DrawString(text, _tempFont ?? Font, BrushFor(value is null ? Muted : hot ? Color.Black : color), box, _fmt);
     }
 
     private static int? ValueFor(PillMetric metric, PillState? st) => metric switch
@@ -417,16 +538,23 @@ internal sealed class PillForm : FloatingForm
         };
     }
 
-    private void DrawMeter(Graphics g, Rectangle m, int? percent, Color color)
+    private void DrawRing(Graphics g, PillMetric metric, Rectangle box, int? percent, Color color)
     {
-        g.FillRectangle(BrushFor(Track), m);
-        if (percent is not { } p) return;
-        double f = Math.Clamp(p, 0, 100) / 100.0;
-        bool lying = _orientation == Orientation.Vertical; // deitado na vertical; em pé na horizontal
-        var fill = lying
-            ? new Rectangle(m.X, m.Y, (int)Math.Round(m.Width * f), m.Height)
-            : new Rectangle(m.X, m.Bottom - (int)Math.Round(m.Height * f), m.Width, (int)Math.Round(m.Height * f));
-        g.FillRectangle(BrushFor(color), fill);
+        float width = 2.3f * _scale;
+        var ring = RectangleF.Inflate(box, -width / 2 - 0.5f, -width / 2 - 0.5f);
+        using (var track = new Pen(Track, width))
+            g.DrawEllipse(track, ring);
+        if (percent is { } p)
+        {
+            float sweep = (float)(Math.Clamp(RingValue(metric, p), 0, 100) * 3.6);
+            if (sweep > 0.5f)
+            {
+                using var fill = new Pen(color, width) { StartCap = LineCap.Round, EndCap = LineCap.Round };
+                g.DrawArc(fill, ring, -90, sweep);
+            }
+        }
+        float icon = box.Width * 0.45f;
+        MetricIcons.Draw(g, metric, new RectangleF(box.X + (box.Width - icon) / 2, box.Y + (box.Height - icon) / 2, icon, icon), percent is null ? Muted : color);
     }
 
     private void DrawModeDot(Graphics g, Rectangle dot)

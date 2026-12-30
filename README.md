@@ -68,7 +68,7 @@ Ele substitui uma pasta de scripts `.bat`/`.ps1` (modos de energia, tampa fechad
 |---|---|
 | Ver o detalhe (zonas de temperatura, GHz, turbo, RAM em GB, disco) | Passar o mouse na pílula |
 | Trocar modo, segundo plano, desligar a tela | Clicar na pílula (painel rápido, funciona só com teclado) |
-| Mover a pílula | Arrastar e soltar perto de uma borda ou canto |
+| Mover a pílula | Arrastar até uma borda (ela assume a forma antes de soltar) ou deixar solta no meio |
 | Menu completo | Botão direito na pílula ou no ícone da bandeja |
 | Gráficos, modos com descrição, ferramentas, configurações | **Abrir painel completo** |
 

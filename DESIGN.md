@@ -50,7 +50,7 @@ Fundo preto puro (AMOLED), estrutura em carvão, uma cor por métrica. As cores 
 | Token | Uso |
 |---|---|
 | `background` `#000000` | Pílula, painel rápido |
-| `raised` `#141414` | Botões, segmentos, flyout |
+| `raised` `#141414` | Botões, segmentos, etiqueta do modo |
 | `border` / `track` `#242424` | Divisórias, fundo dos medidores |
 | `foreground` `#F4F4F6` | Valores |
 | `muted` `#A9ABB5` | Rótulos e unidades |
@@ -64,45 +64,44 @@ Regra: vermelho e laranja só aparecem para temperatura e alertas. Uso alto de C
 
 ## Tipografia
 
-Segoe UI Variable. Na pílula: valor 13 px negrito com números tabulares (não "pula" quando muda de 9 para 10), unidade 8 px em `muted`. Nunca abaixo de 8 px lógicos.
+Segoe UI Variable. Na pílula: temperatura 15 px negrito e valores 12,5 px semibold, sempre centralizados na mesma caixa (nada "pula" quando muda de 9 para 10). Nunca abaixo de 8 px lógicos.
 
 ## Componentes
+
+### Forma única
+
+Pílula, detalhes e painel rápido são a **mesma forma preta** em três tamanhos (`PillShape`). Ela sai da borda da tela e cresce; nunca aparece uma segunda caixa ao lado.
+
+- **Presa a uma borda:** o lado da tela é reto, com uma curva côncava de 12 px em cada ponta ("orelhas"), e os cantos de dentro têm raio de 17 px (22 px quando aberta). Sem contorno.
+- **Solta:** cápsula completa, com contorno de 1 px em `border`.
+- Topo e base usam a pílula horizontal; as laterais, a vertical. No canto vale a borda da orientação atual.
+- Curvas lisas por transparência por pixel (`UpdateLayeredWindow`). O painel rápido tem botões de verdade, então usa `Region`. O arredondamento e o contorno claro do DWM do Windows 11 ficam desligados.
 
 ### Pílula (estado padrão)
 
 ```
- ╭────╮
- │ 54°│  temperatura (cor por limiar)
- │ ── │
- │ 12 │  CPU %   ▏medidor de 3 px na cor da métrica
- │  3 │  GPU %
- │ 61 │  RAM %
- │  8 │  Disco %
- │ ── │
- │  ● │  modo atual (ponto; anel quando segundo plano está ligado)
- ╰────╯
+ topo: ──╮ 54°  (◔) 12  (◔) 3  (◕) 61  (◔) 8  ● ╭──      lateral:  54°
+          ╰──────────────────────────────────────╯                 (◔)
+                                                                    12  …
 ```
 
-- Largura 40 px lógicos na vertical; cada linha de métrica 32 px; cantos com raio de 10 px (não é cápsula completa).
-- Vertical quando presa a uma borda lateral; **horizontal** (mesmos itens lado a lado) quando presa ao topo ou à base.
-- Cada métrica: número + um medidor fino de 3 px (horizontal em baixo do número na vertical, à esquerda na horizontal) com a porcentagem.
-- Sem sombra, sem transparência, sem borda (legível sobre qualquer papel de parede).
-- **Notch**, como o OpenUsage: encostada na tela, sem folga; os cantos do lado da borda ficam retos e os de dentro arredondados (no canto da tela, só o canto de dentro arredonda). Cantos por `Region` própria; o arredondamento e o contorno claro do DWM do Windows 11 ficam desligados.
-- Indicador de modo: ponto de 7 px na cor do modo (Economia verde, Frio azul, Eficiência ciano, Equilibrado branco, Alto e Máximo roxo, Personalizado cinza; nunca vermelho ou laranja); quando o **modo segundo plano** está ligado, ganha um anel ao redor (lembrete de que a tampa não suspende).
+- **Horizontal** com 34 px de altura; **vertical** com 48 px de largura.
+- Temperatura primeiro, na cor do limiar. **Quente demais** vira um selo vermelho com número preto.
+- Cada métrica: anel de uso (22 px na horizontal, 24 px na vertical) na cor da métrica, com um ícone de traço dentro, e o número ao lado ou embaixo.
+- Indicador de modo: ponto de 8 px na cor do modo (Economia verde, Frio azul, Eficiência ciano, Equilibrado branco, Alto e Máximo roxo, Personalizado cinza; nunca vermelho ou laranja); quando o **modo segundo plano** está ligado, ganha um anel ao redor (lembrete de que a tampa não suspende).
 
-![Pílula vertical presa à borda direita e horizontal presa ao topo](docs/img/pilula.png)
 - Valores indisponíveis mostram `–`, nunca `0`.
 
-### Flyout (passar o mouse)
+### Detalhes (passar o mouse)
 
-Abre ao lado da pílula, oposto à borda, após 300 ms. Mostra o detalhe que não cabe na pílula: temperatura por zona, GHz e se está em turbo, GPU 3D/vídeo, RAM em GB, disco, nome do modo e "Segundo plano: ligado/desligado". Some ao tirar o mouse (150 ms de tolerância).
+Após 300 ms a própria pílula cresce, na mesma borda, para um cartão de 348 px: temperatura em 36 px com o estado por extenso e as zonas, modo atual, uma linha por métrica (ícone, nome, barra, porcentagem e complemento: GHz e turbo, vídeo e temperatura da GPU NVIDIA, RAM em GB, bateria) e, embaixo, modo automático, apps que mais usam CPU/RAM/disco, segundo plano, tampa e erro de sensor. Encolhe de volta 150 ms depois de o mouse sair. Clicar ou arrastar os detalhes vale como clicar ou arrastar a pílula.
 
 ### Painel rápido (clique)
 
-Cartão de 280 px, raio 14 px nos 4 cantos (sem o contorno do DWM, como o flyout), fundo `background`, ancorado à pílula pelo mesmo cálculo do flyout.
+A mesma forma, de 328 a 380 px, fundo `background`. Cabeçalho "Modo de energia" com a temperatura à direita; botões com raio de 12 px e 8 px entre eles.
 
-1. **Modos**: grade 3×2 de 6 botões com o nome (Economia, Frio, Eficiência, Equilibrado, Alto, Máximo), sem ícone. Selecionado em `accent`. Passar o mouse mostra a descrição.
-2. **Ações**: três botões lado a lado — *Segundo plano* (alternância, escreve "ligado"/"desligado"), *Desligar tela*, *Ferramentas* (abre o painel completo na aba Ferramentas).
+1. **Modos**: grade 3×2 de 6 botões com o nome (Economia, Frio, Eficiência, Equilibrado, Alto, Máximo), sem ícone, 48 px de altura. Selecionado em `accent` com texto preto. Passar o mouse mostra a descrição.
+2. **Ações**: três botões de 70 px com ícone e texto, lado a lado — *Segundo plano* (alternância, escreve "ligado"/"desligado"), *Desligar tela*, *Ferramentas* (abre o painel completo na aba Ferramentas).
 3. Rodapé: "Abrir painel completo" (as configurações ficam na aba do painel completo; não há engrenagem).
 
 Fecha com Esc, clique fora ou novo clique na pílula.
@@ -122,10 +121,11 @@ O painel da v0.1 (cartões + gráficos) ganha abas: **Monitor**, **Modos**, **Fe
 
 ## Comportamento
 
-- **Arrastar** pela pílula inteira; ao soltar a até 24 px de uma borda, encaixa na borda (e no canto, se perto dos dois). Posição salva por monitor (identificado pelo nome do dispositivo + resolução).
+- **Arrastar** pela pílula inteira: com o cursor a até 56 px de uma borda ela já assume a forma presa; longe das bordas, fica solta na horizontal. Posição salva por monitor (identificado pelo nome do dispositivo + resolução).
 - **Nunca rouba o foco**: a pílula não ativa a janela ao ser clicada (`WS_EX_NOACTIVATE`), não aparece na barra de tarefas nem no Alt+Tab (`WS_EX_TOOLWINDOW`).
 - **Sempre visível**, exceto quando um app está em tela cheia (jogo, vídeo, apresentação): a pílula se esconde e volta sozinha.
 - **Atualização**: a cada segundo, sem piscar (double buffer, só redesenha se algum valor mudou).
+- **Animações** (`Motion`): abrir 260 ms, fechar e trocar de borda 200 ms, saída rápida e chegada suave; o conteúdo esmaece junto, sem caixa preta vazia. O anel anima 240 ms só em saltos de 5 pontos ou mais. Tudo muda direto quando os efeitos de animação do Windows estão desligados ou em Área de Trabalho Remota.
 - **DPI**: PerMonitorV2; tamanhos acima são lógicos e escalam por monitor.
 
 ## Acessibilidade
@@ -133,10 +133,10 @@ O painel da v0.1 (cartões + gráficos) ganha abas: **Monitor**, **Modos**, **Fe
 - Cada linha da pílula tem nome acessível ("Temperatura 54 graus", "CPU 12 por cento").
 - Painel rápido navegável por Tab/setas; Enter aplica; Esc fecha. Foco visível em `accent`.
 - Contraste do texto `foreground` sobre preto > 15:1; `muted` > 7:1.
-- Cor nunca é a única pista: o flyout escreve "quente"/"quente demais" ao lado do número.
+- Cor nunca é a única pista: os detalhes escrevem "quente"/"quente demais" ao lado do número.
 
 ## Não fazer
 
-- Gradientes, vidro/blur, sombras grandes, animações longas (máx. 120 ms de fade).
+- Gradientes, vidro/blur, sombras grandes, animações acima de 260 ms ou em repouso.
 - Ícones de marca de terceiros.
-- Mais de 5 linhas na pílula. Métrica nova vai para o flyout.
+- Mais de 5 linhas na pílula. Métrica nova vai para os detalhes.

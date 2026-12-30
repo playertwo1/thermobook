@@ -129,6 +129,7 @@ internal sealed class TrayApp : ApplicationContext
     private readonly PillForm _pill = new();
     private readonly PillFlyout _flyout;
     private readonly QuickPanel _quick;
+    private bool _quickOverPill, _positioningQuick;
     private readonly ModeToastForm _modeToast = new();
     private readonly ModeStore _modeState = new();
     private bool _fullscreenApp;
@@ -397,6 +398,7 @@ internal sealed class TrayApp : ApplicationContext
             resumeAutoMode: ResumeAutoMode);
         _quick.DpiChanged += (_, _) => { if (_quick.Visible) PositionQuickPanel(); };
         _quick.VisibleChanged += OnQuickVisibilityChanged;
+        _quick.SizeChanged += OnQuickSizeChanged;
         _pill.Clicked += ToggleQuickPanel;
         _pill.SetMetrics(_pillMetrics);
         _pill.LockPosition = _settings.PillLockPosition;
@@ -516,7 +518,23 @@ internal sealed class TrayApp : ApplicationContext
             || menuOpen
             || quickVisible);
 
-    private void OnQuickVisibilityChanged(object? sender, EventArgs e) => SyncSensorPolling();
+    private void OnQuickVisibilityChanged(object? sender, EventArgs e)
+    {
+        if (!_quick.Visible)
+        {
+            if (_quickOverPill) _flyout.CollapseFrom(_quick.ScreenBody); // antes de descobrir a pílula, para ela não piscar
+            _quickOverPill = false;
+            _pill.CoverByPanel(false);
+        }
+        SyncSensorPolling();
+    }
+
+    /// <summary>O painel rápido mudou de tamanho aberto (ex.: "Retomar automático" apareceu): continua preso à mesma borda.</summary>
+    private void OnQuickSizeChanged(object? sender, EventArgs e)
+    {
+        if (!_quick.Visible || _positioningQuick) return;
+        PositionQuickPanel();
+    }
 
     private SensorDemand ComputeSensorDemand(bool monitorVisible, bool pillVisible, bool flyoutActive)
     {
@@ -3344,27 +3362,46 @@ internal sealed class TrayApp : ApplicationContext
         ExpireBackgroundIfDue();
         _quick.RefreshBackgroundCountdown();
         RefreshDisplayState(includeClamshell: false);
+        _quick.SetTemperature(_sensors.Latest?.TempMax, MetricThresholds.From(_settings));
+        bool fromPill = _pill.Visible;
+        var origin = _flyout.OpenBody ?? _pill.ScreenBody;
         PositionQuickPanel();
+        if (fromPill) _quick.PrepareOpen(origin);
         _quick.Show();
         PositionQuickPanel();
+        if (fromPill)
+        {
+            _quickOverPill = true;
+            _quick.OpenFrom(origin);
+            _pill.CoverByPanel(true);
+        }
+        _flyout.Hide();
         _quick.Activate();
         _quick.FocusActiveMode();
     }
 
-    /// <summary>Posiciona o painel rápido ao lado da pílula ou centralizado no monitor ativo quando a pílula está oculta.</summary>
+    /// <summary>Posiciona o painel rápido por cima da pílula, na mesma borda, ou centralizado no monitor ativo quando a pílula está oculta.</summary>
     private void PositionQuickPanel()
     {
-        _quick.PerformLayout();
-        if (_pill.Visible)
+        _positioningQuick = true;
+        try
         {
-            float k = _pill.DeviceDpi / 96f;
-            var area = Screen.FromControl(_pill).WorkingArea;
-            var size = FlyoutPlacement.ScaleSizeForDpi(_quick.Size, _quick.DeviceDpi, _pill.DeviceDpi);
-            _quick.Location = FlyoutPlacement.Place(_pill.Bounds, _pill.PillOrientation, size, area, (int)Math.Round(8 * k));
-            return;
+            var edge = _pill.Visible ? _pill.DockEdge : DockEdges.None;
+            _quick.SetEdge(edge);
+            _quick.PerformLayout();
+            if (_pill.Visible)
+            {
+                var area = Screen.FromControl(_pill).WorkingArea;
+                var size = FlyoutPlacement.ScaleSizeForDpi(_quick.Size, _quick.DeviceDpi, _pill.DeviceDpi);
+                _quick.Location = FlyoutPlacement.Cover(_pill.Bounds, edge, size, area);
+            }
+            else
+            {
+                var activeArea = Screen.FromPoint(Cursor.Position).WorkingArea;
+                _quick.Location = FlyoutPlacement.PlaceCentered(_quick.Size, activeArea);
+            }
         }
-        var activeArea = Screen.FromPoint(Cursor.Position).WorkingArea;
-        _quick.Location = FlyoutPlacement.PlaceCentered(_quick.Size, activeArea);
+        finally { _positioningQuick = false; }
     }
 
     private void OnTick()
@@ -3401,6 +3438,7 @@ internal sealed class TrayApp : ApplicationContext
         if (dispatch.UpdateIcon) UpdateIcon(force: false, s);
         if (dispatch.PushPanel) _panel.Push(s);
         if (dispatch.PushPill) _pill.Push(s);
+        if (_quick.Visible) _quick.SetTemperature(s.TempMax, MetricThresholds.From(_settings));
         if (dispatch.UpdateFlyout) _flyout.Update(s, error);
         CheckMetricAlerts(s, DateTime.Now);
     }
@@ -3878,6 +3916,7 @@ internal sealed class TrayApp : ApplicationContext
         _panel.RuntimeErrorRetried -= OnRuntimeErrorCleared;
         _panel.Dispose();
         _quick.VisibleChanged -= OnQuickVisibilityChanged;
+        _quick.SizeChanged -= OnQuickSizeChanged;
         _quick.Dispose();
         _modeToast.Dispose();
         _flyout.ActivityChanged -= SyncSensorPolling;

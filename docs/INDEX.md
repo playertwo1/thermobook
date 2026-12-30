@@ -30,7 +30,8 @@ Mapa do repositório. Se criar ou mover um arquivo importante, atualize aqui.
 | `src/ThermoBook/MainForm.cs` | Painel completo em abas (12.1): Monitor (cartões e gráficos) e Modos; recebe Ferramentas e Configurações prontas. |
 | `src/ThermoBook/SettingsPage.cs` | Fase 12.1: aba Configurações (pílula, atalho, alerta, iniciar com o Windows). |
 | `src/ThermoBook/Theme.cs` | Cores do DESIGN.md e botão escuro das abas. |
-| `src/ThermoBook/QuickPanel.cs`, `PillForm.cs`, `PillLayout.cs`, `PillDock.cs`, `Flyout.cs`, `FloatingForm.cs` | Fases 9 e 10: pílula, flyout e painel rápido. |
+| `src/ThermoBook/QuickPanel.cs`, `PillForm.cs`, `PillLayout.cs`, `PillDock.cs`, `Flyout.cs`, `FloatingForm.cs` | Fases 9, 10 e 19: pílula, detalhes e painel rápido. |
+| `src/ThermoBook/PillShape.cs`, `Motion.cs`, `MetricIcons.cs`, `DetailModel.cs`, `PanelButton.cs` | Fase 19: forma presa à borda, animações, ícones, conteúdo dos detalhes e botão do painel rápido. |
 | `src/ThermoBook/ModeStore.cs` | Fase 10.3: único lugar do estado do modo e do segundo plano. |
 | `src/ThermoBook/Services/SensorService.cs` | Coleta WMI em thread de fundo → `Snapshot`. |
 | `src/ThermoBook/Services/PowerService.cs` | P/Invoke `powrprof.dll`: turbo e limite da CPU (vira genérico na fase 7). |
