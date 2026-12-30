@@ -75,7 +75,7 @@ Pílula, detalhes e painel rápido são a **mesma forma preta** em três tamanho
 - **Presa a uma borda:** o lado da tela é reto, com uma curva côncava de 12 px em cada ponta ("orelhas"), e os cantos de dentro têm raio de 17 px (22 px quando aberta). Sem contorno.
 - **Solta:** cápsula completa, com contorno de 1 px em `border`.
 - Topo e base usam a pílula horizontal; as laterais, a vertical. No canto vale a borda da orientação atual.
-- Curvas lisas por transparência por pixel (`UpdateLayeredWindow`). O painel rápido tem botões de verdade, então usa `Region`. O arredondamento e o contorno claro do DWM do Windows 11 ficam desligados.
+- Curvas lisas por transparência por pixel (`UpdateLayeredWindow`). O painel rápido tem botões de verdade e usa `Region`; as curvas dele vêm de uma janela só desenhada logo atrás (`ShapeBackdrop`), com o recorte 2 px para dentro. O arredondamento e o contorno claro do DWM do Windows 11 ficam desligados.
 
 ### Pílula (estado padrão)
 
