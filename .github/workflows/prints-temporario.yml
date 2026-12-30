@@ -1,0 +1,23 @@
+name: prints-temporario
+on:
+  push:
+    branches: [claude/determined-franklin-t4lsxi]
+permissions:
+  contents: read
+jobs:
+  prints:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    env:
+      PRINTS_DIR: ${{ github.workspace }}\prints
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: 10.0.x
+      - run: mkdir prints; dotnet test tests/ThermoBook.Tests -c Release --filter PrintsTemporarios --logger "console;verbosity=detailed"
+      - if: always()
+        shell: bash
+        run: for f in prints/*.png; do echo "ARQ $(basename $f)"; base64 -w 3000 "$f" | sed 's/^/B64 /'; done
