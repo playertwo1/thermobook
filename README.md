@@ -4,12 +4,14 @@
 
 <p align="center">
   <a href="https://github.com/playertwo1/thermobook/releases"><img alt="Última versão" src="https://img.shields.io/github/v/release/playertwo1/thermobook?include_prereleases&label=vers%C3%A3o"></a>
+  <a href="https://github.com/playertwo1/thermobook/actions/workflows/build.yml"><img alt="Build da main" src="https://github.com/playertwo1/thermobook/actions/workflows/build.yml/badge.svg?branch=main"></a>
   <img alt="Windows x64" src="https://img.shields.io/badge/Windows-x64-0078D4">
 </p>
 
 <p align="center">
   <a href="#instalar">Instalar</a> ·
   <a href="#como-usar">Como usar</a> ·
+  <a href="#linha-de-comando">Linha de comando</a> ·
   <a href="#como-funciona">Como funciona</a> ·
   <a href="#compilar">Compilar</a> ·
   <a href="docs/ROADMAP.md">Roadmap</a>
@@ -19,13 +21,14 @@
 
 Ele substitui uma pasta de scripts `.bat`/`.ps1` (modos de energia, tampa fechada sem suspender, desligar a tela, limpeza, otimização) por um app só, **sem rodar como administrador** e **sem driver de kernel**.
 
-> **Estado:** a versão atual está em [Releases](https://github.com/playertwo1/thermobook/releases) e as mudanças no [CHANGELOG](CHANGELOG.md) (pílula com temperatura, apps que mais usam CPU/RAM/disco no flyout, CPU, GPU, RAM e disco, 6 modos, segundo plano, ferramentas, modo automático, limpeza agendada, histórico, GPU NVIDIA, atualização automática, modo tampa fechada automático, perfis de energia personalizados, avisos com ação, diagnóstico com logs locais e CLI).
+> **Versão atual:** em [Releases](https://github.com/playertwo1/thermobook/releases), com as mudanças de cada uma no [CHANGELOG](CHANGELOG.md).
 
 ## Sumário
 
 - [O que faz](#o-que-faz)
 - [Instalar](#instalar)
 - [Como usar](#como-usar)
+- [Linha de comando](#linha-de-comando)
 - [Como funciona](#como-funciona)
 - [Limites conhecidos](#limites-conhecidos)
 - [Compilar](#compilar)
@@ -36,17 +39,18 @@ Ele substitui uma pasta de scripts `.bat`/`.ps1` (modos de energia, tampa fechad
 
 | | |
 |---|---|
-| **Pílula** | Temperatura com cor por limiar (verde < 75 °C, laranja até 89 °C, vermelho a partir de 90 °C), CPU, GPU, RAM e disco com medidor, e um ponto com o modo atual. Encaixa em qualquer borda ou canto como um notch; some com app em tela cheia; não rouba o foco nem aparece no Alt+Tab. |
-| **6 modos de energia** | Economia, Frio, Eficiência, Equilibrado, Alto e Máximo. Gravam turbo, limites de CPU, EPP, núcleos e disco ocioso no plano ativo. |
-| **Modo segundo plano** | Tampa fechada e inatividade não suspendem o PC. Guarda os valores originais de cada plano e devolve exatamente esses ao desligar. |
-| **Desligar a tela** | Botão no painel rápido e atalho global `Ctrl+Alt+Shift+D` (configurável). |
+| **Pílula** | Temperatura com cor por limiar (verde < 75 °C, laranja até 89 °C, vermelho a partir de 90 °C), anéis de CPU, GPU, RAM e disco, bateria opcional e um ponto com o modo atual. Prende em qualquer borda ou fica solta; some com app em tela cheia; não rouba o foco nem aparece no Alt+Tab. Dá para escolher os indicadores, travar a posição, ajustar a opacidade e deixar os cliques passarem. |
+| **6 modos de energia** | Economia, Frio, Eficiência, Equilibrado, Alto e Máximo. Gravam turbo, limites de CPU, EPP, núcleos e disco ocioso no plano ativo. Você também pode salvar **perfis personalizados** de turbo e limite. |
+| **Modo segundo plano** | Tampa fechada e inatividade não suspendem o PC, por um tempo definido ou até você desligar. Guarda os valores originais de cada plano e devolve exatamente esses ao desligar. |
+| **Tela** | Desliga pelo painel rápido ou pelo atalho global. Opcionais: taxa de atualização e brilho diferentes na bateria e na tomada, e **tampa fechada automática** com monitor externo na tomada. |
 | **Ferramentas** | Limpeza de temporários, cache do Windows Update e DNS; otimização do Windows em itens marcáveis (privacidade, desempenho, TRIM, apps pré-instalados) com **Desfazer**. Só o que é de máquina pede UAC, na hora do clique. |
-| **Alerta** | Aviso quando a temperatura passa do limite por um tempo, com opção de trocar sozinho para o modo Frio. |
-| **Modo automático** | Regras em Configurações: um modo na bateria, outro na tomada e um modo por programa aberto (ex.: `ffmpeg` → Frio). Troca só quando a condição muda; o calor continua mandando. |
+| **Alertas** | Avisa quando a temperatura da CPU passa do limite por um tempo, com opção de trocar sozinho para o modo Frio. Opcionais: GPU NVIDIA, RAM e bateria baixa. |
+| **Modo automático** | Troca de modo por bateria ou tomada, programa aberto (ex.: `ffmpeg` → Frio), tela cheia, monitor externo, sessão bloqueada, inatividade ou horário. Só age quando a condição muda; o calor continua mandando. |
 | **Limpeza agendada** | Semanal ou mensal, pelo Agendador de Tarefas, só na tomada. Pede UAC uma vez ao agendar; o app do dia a dia segue sem administrador. |
 | **Histórico** | Uma linha por minuto em CSV (`%AppData%\ThermoBook\historico`, 30 dias, abre no Excel) e gráfico de 24 h na aba Monitor. |
-| **GPU NVIDIA** | Temperatura da placa no flyout, no painel e no CSV, lida pela NVML do driver (sem driver nenhum a mais). A pílula segue na CPU. |
+| **GPU NVIDIA** | Temperatura da placa nos detalhes, no painel e no CSV, lida pela NVML do driver (sem driver nenhum a mais). A pílula segue na CPU. |
 | **Atualização** | Avisa de versão nova na Release, confere o SHA-256 e instala em silêncio com um clique. Dá para desligar; não envia dado seu. |
+| **Diagnóstico e backup** | Relatório e log locais para copiar ou exportar, e exportação e importação das configurações. Nada é enviado. |
 
 <p align="center">
   <img src="docs/img/pilula.png" width="600" alt="Pílula vertical presa à borda direita e horizontal presa ao topo, saindo da borda em curva, com 54°, anéis de CPU 12, GPU 3, RAM 61 e disco 8 e o ponto azul do modo Frio com anel de segundo plano">
@@ -58,19 +62,37 @@ Ele substitui uma pasta de scripts `.bat`/`.ps1` (modos de energia, tampa fechad
 2. Rode o instalador. Ele instala **só para o seu usuário**, sem pedir administrador, e já traz o .NET embutido.
 3. O Windows SmartScreen pode avisar "Editor desconhecido" (o instalador não é assinado): **Mais informações → Executar assim mesmo**.
 
-**Requisitos:** Windows 10 versão 2004 ou mais novo, x64. Feito e testado no Windows 11; os cantos da pílula e o modo escuro da janela pedem o Windows 11.
+Para conferir o arquivo antes de rodar, compare o resultado com o `SHA256SUMS.txt` da mesma Release (PowerShell, na pasta do download):
 
-**Desinstalar** (Configurações → Apps) devolve o PC como estava: desliga o modo segundo plano, desfaz os ajustes da otimização (os de máquina pedem UAC), volta o processador ao modo Eficiência e remove o "Iniciar com o Windows" e as configurações.
+```powershell
+Get-FileHash .\ThermoBook-Setup-*.exe -Algorithm SHA256
+```
+
+**Atualizar:** rode o instalador novo por cima ou use o aviso de atualização do app; as configurações são mantidas. A partir da 0.12.2 o instalador fecha e reabre o app sozinho. **Se você está na 0.12.1 ou anterior, saia do app antes** (botão direito na pílula → Sair).
+
+**Requisitos:** Windows 10 versão 2004 ou mais novo, x64. Feito e testado no Windows 11.
+
+**Desinstalar** (Configurações → Apps) desliga o modo segundo plano, desfaz os ajustes da otimização (os de máquina pedem UAC), volta o processador ao modo Eficiência e remove o "Iniciar com o Windows". No fim, pergunta se você quer apagar também as configurações e o histórico; o padrão é manter.
 
 ## Como usar
 
 | Ação | Onde |
 |---|---|
-| Ver o detalhe (zonas de temperatura, GHz, turbo, RAM em GB, disco) | Passar o mouse na pílula |
+| Ver os detalhes (zonas de temperatura, GHz, turbo, RAM em GB, apps que mais usam CPU, RAM e disco) | Passar o mouse na pílula |
 | Trocar modo, segundo plano, desligar a tela | Clicar na pílula (painel rápido, funciona só com teclado) |
 | Mover a pílula | Arrastar até uma borda (ela assume a forma antes de soltar) ou deixar solta no meio |
 | Menu completo | Botão direito na pílula ou no ícone da bandeja |
-| Gráficos, modos com descrição, ferramentas, configurações | **Abrir painel completo** |
+| Gráficos, modos com descrição, ferramentas, configurações | **Abrir painel completo**, no painel rápido |
+
+Atalhos globais, que você pode trocar em Configurações → Atalhos:
+
+| Atalho | Ação |
+|---|---|
+| `Ctrl+Alt+Shift+P` | Abrir o painel rápido |
+| `Ctrl+Alt+Shift+M` | Passar para o próximo modo |
+| `Ctrl+Alt+Shift+D` | Desligar a tela |
+
+Há outros opcionais, vazios por padrão, para a pílula, o segundo plano e cada modo.
 
 <table>
   <tr>
@@ -84,16 +106,24 @@ Ele substitui uma pasta de scripts `.bat`/`.ps1` (modos de energia, tampa fechad
 </table>
 
 <p align="center">
-  <img src="docs/img/painel-monitor.png" alt="Painel completo, aba Monitor: cartões de temperatura, processador, GPU Intel Arc, memória RAM, disco e bateria, cada um com gráfico">
+  <img src="docs/img/painel-monitor.png" alt="Painel completo, aba Monitor: botões Ao vivo e 24 h e cartões de temperatura, processador, GPU, memória RAM, disco e bateria, cada um com gráfico, mínimo e máximo">
   <br><sub>Painel completo, aba Monitor</sub>
 </p>
 
 <details>
-<summary>Abas Modos e Configurações</summary>
+<summary>Abas Modos, Ferramentas e Configurações</summary>
 
-<img src="docs/img/painel-modos.png" alt="Aba Modos: os 6 modos com descrição, Frio selecionado, linha Ativo agora e controles avançados de Turbo Boost e limite da CPU">
+**Modos**
 
-<img src="docs/img/painel-configuracoes.png" alt="Aba Configurações: mostrar a pílula, atalho para desligar a tela, alerta de temperatura e iniciar com o Windows">
+<img src="docs/img/painel-modos.png" alt="Aba Modos: os 6 modos com descrição, Frio selecionado, ações diárias e controles avançados de turbo, limite da CPU e nome do perfil personalizado">
+
+**Ferramentas**
+
+<img src="docs/img/painel-ferramentas.png" alt="Aba Ferramentas: limpeza com a opção da Lixeira desmarcada, limpeza automática e itens de otimização do Windows">
+
+**Configurações**
+
+<img src="docs/img/painel-configuracoes.png" alt="Aba Configurações: seções Pílula, Atalhos, Alertas, Automático e Sistema, com indicadores, trava, cliques e opacidade da pílula">
 
 </details>
 
@@ -112,14 +142,31 @@ As imagens são o desenho real das janelas do app, geradas com dados de exemplo.
 
 Valores completos (CPU mínima, EPP, núcleos, disco) no [ROADMAP 7.2](docs/archive/ROADMAP-v0.2.md#72-catálogo-de-modos). Se o modo for trocado por fora (Configurações do Windows), o app mostra **Personalizado**; se o plano de energia mudar, ele reaplica o modo salvo.
 
-### Linha de comando
+## Linha de comando
 
-```
-ThermoBook.exe --diagnostico   # sensores e tabela do modo atual (valor no plano x esperado)
-ThermoBook.exe --bandeja       # abre só na bandeja, sem o painel
+O instalador traz a `thermobook-cli`, que controla o ThermoBook **já aberto**, sem administrador. Marque "Adicionar thermobook-cli ao PATH" na instalação ou chame pela pasta do app:
+
+```powershell
+& "$env:LOCALAPPDATA\Programs\ThermoBook\thermobook-cli.exe" status
 ```
 
-Em PowerShell, use `& .\ThermoBook.exe --diagnostico | Out-String` para ver a saída no terminal.
+| Comando | O que faz |
+|---|---|
+| `status` | Modo atual, segundo plano e taxa da tela |
+| `mode list` · `mode get` · `mode set Frio` | Lista, mostra e troca o modo |
+| `background on --minutes 90` · `background on --indefinite` | Liga o segundo plano por um tempo ou sem prazo (`--keep-screen-on` mantém a tela ligada) |
+| `background extend --minutes 30` · `background status` · `background off` | Estende, consulta e desliga |
+| `refresh get` · `refresh toggle` · `refresh set 120` | Lê, alterna e define a taxa da tela em Hz |
+| `display off` | Desliga a tela |
+
+Todos aceitam `--json`, para scripts. Códigos de saída: `0` sucesso, `2` argumento inválido, `3` app fechado, `4` comando falhou, `5` tempo esgotado.
+
+O próprio app aceita dois argumentos:
+
+```powershell
+& .\ThermoBook.exe --diagnostico | Out-String   # sensores e valores do plano x esperados
+.\ThermoBook.exe --bandeja                      # abre só na bandeja, sem o painel
+```
 
 ## Como funciona
 
@@ -128,13 +175,14 @@ flowchart LR
     subgraph app["ThermoBook.exe (usuário comum)"]
         S["SensorService<br/>thread de fundo, WMI"] -->|Snapshot a cada 1 s| T["TrayApp<br/>estado único (ModeStore)"]
         T --> P["Pílula"]
-        T --> F["Flyout"]
+        T --> F["Detalhes"]
         T --> Q["Painel rápido"]
         T --> M["Painel completo"]
         T --> I["Ícone da bandeja"]
         T -->|modos, segundo plano| PW["PowerService<br/>powrprof.dll"]
         T -->|ajustes da conta| R["Registro HKCU"]
     end
+    C["thermobook-cli.exe"] -->|comandos locais| T
     T -->|"--tarefa (UAC)"| E["ThermoBook.exe elevado<br/>lista fechada de tarefas"]
     E -->|relatório JSON| T
     E --> X["Limpeza, TRIM,<br/>Delivery Optimization"]
@@ -172,6 +220,7 @@ Instalador (precisa do Inno Setup 6: `winget install JRSoftware.InnoSetup`):
 
 ```
 dotnet publish src/ThermoBook -c Release -r win-x64 --self-contained -p:PublishSingleFile=true -p:Version=0.12.2 -o publish
+dotnet publish src/ThermoBook.Cli -c Release -r win-x64 --self-contained -p:PublishSingleFile=true -p:Version=0.12.2 -o publish
 ISCC installer\ThermoBook.iss /DMyAppVersion=0.12.2
 ```
 
@@ -181,7 +230,8 @@ O instalador sai em `installer\Output\`. Para publicar, atualize o `CHANGELOG.md
 
 | Caminho | O quê |
 |---|---|
-| [`src/ThermoBook/`](src/ThermoBook) | App WinForms: bandeja (`TrayApp`), pílula (`PillForm`, `PillLayout`, `PillDock`), flyout, painel rápido e painel completo |
+| [`src/ThermoBook/`](src/ThermoBook) | App WinForms: bandeja (`TrayApp`), pílula (`PillForm`, `PillLayout`, `PillDock`), detalhes (`Flyout`), painel rápido e painel completo |
+| [`src/ThermoBook.Cli/`](src/ThermoBook.Cli) | `thermobook-cli`, a linha de comando |
 | [`src/ThermoBook/Services/`](src/ThermoBook/Services) | Sensores, energia, segundo plano, atalho, limpeza, otimização, tarefas elevadas, desinstalação |
 | [`tests/ThermoBook.Tests/`](tests/ThermoBook.Tests) | Testes xUnit (lógica de encaixe, modos, snapshot do segundo plano, parser das tarefas, registro com chave falsa) |
 | [`installer/`](installer) | Script do Inno Setup |
