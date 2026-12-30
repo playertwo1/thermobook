@@ -195,7 +195,7 @@ Não é código: é verificação no notebook, feita pelo dono. Detalhes em [arc
 - [x] Detalhes e painel rápido crescem da própria pílula; animações de até 260 ms, desligadas junto com as do Windows.
 - [x] Arraste que assume a forma da borda; posição salva por versão anterior continua encaixada.
 - [ ] Conferir no notebook: curvas lisas nas 4 bordas, fluidez das animações, 100/150/200% de escala, troca de monitor com DPI diferente e CPU em repouso abaixo de ~1%.
-- [ ] Refazer `docs/img/banner.png`, `pilula.png`, `flyout.png` e `painel-rapido.png` com prints do Windows real.
+- [x] Refazer `docs/img/banner.png`, `pilula.png`, `flyout.png` e `painel-rapido.png` com prints do Windows (tirados no CI, com dados de exemplo).
 
 **Pronto quando:** o dono usa a pílula nas 4 bordas do notebook sem estranhar a forma nem ver engasgo.
 

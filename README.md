@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/img/banner.png" alt="ThermoBook: ícone de termômetro, nome do app e a pílula horizontal com 54°, CPU 12, GPU 3 e RAM 61">
+  <img src="docs/img/banner.png" alt="ThermoBook: ícone de termômetro, nome do app e a pílula horizontal com 54°, CPU 12, GPU 3, RAM 61 e disco 8">
 </p>
 
 <p align="center">
@@ -49,7 +49,7 @@ Ele substitui uma pasta de scripts `.bat`/`.ps1` (modos de energia, tampa fechad
 | **Atualização** | Avisa de versão nova na Release, confere o SHA-256 e instala em silêncio com um clique. Dá para desligar; não envia dado seu. |
 
 <p align="center">
-  <img src="docs/img/pilula.png" width="600" alt="Pílula vertical presa à borda direita e horizontal presa ao topo, com 54°, 12, 3 e 61 e o ponto azul do modo Frio com anel de segundo plano">
+  <img src="docs/img/pilula.png" width="600" alt="Pílula vertical presa à borda direita e horizontal presa ao topo, saindo da borda em curva, com 54°, anéis de CPU 12, GPU 3, RAM 61 e disco 8 e o ponto azul do modo Frio com anel de segundo plano">
 </p>
 
 ## Instalar
@@ -74,11 +74,11 @@ Ele substitui uma pasta de scripts `.bat`/`.ps1` (modos de energia, tampa fechad
 
 <table>
   <tr>
-    <td><img src="docs/img/flyout.png" alt="Flyout ao lado da pílula com temperatura por zona, CPU a 2,10 GHz, GPU, RAM 9,1 GB de 14,9 GB, disco, modo Frio e segundo plano ligado"></td>
-    <td><img src="docs/img/painel-rapido.png" alt="Painel rápido com os 6 modos (Frio selecionado), botões Segundo plano ligado, Desligar tela e Ferramentas, e Abrir painel completo"></td>
+    <td><img src="docs/img/flyout.png" alt="Detalhes que crescem da pílula: 54°, temperatura por zona, modo Frio, barras de CPU (2,10 GHz), GPU, RAM (9,1 de 14,9 GB) e disco e segundo plano ligado"></td>
+    <td><img src="docs/img/painel-rapido.png" alt="Painel rápido com os 6 modos (Frio selecionado), botões Segundo plano ligado, Desligar tela e Ferramentas, Tela: 120 Hz e Abrir painel completo"></td>
   </tr>
   <tr>
-    <td align="center">Passar o mouse: flyout</td>
+    <td align="center">Passar o mouse: detalhes</td>
     <td align="center">Clicar: painel rápido</td>
   </tr>
 </table>
