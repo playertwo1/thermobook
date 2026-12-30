@@ -171,8 +171,8 @@ dotnet run --project src/ThermoBook
 Instalador (precisa do Inno Setup 6: `winget install JRSoftware.InnoSetup`):
 
 ```
-dotnet publish src/ThermoBook -c Release -r win-x64 --self-contained -p:PublishSingleFile=true -p:Version=0.12.0 -o publish
-ISCC installer\ThermoBook.iss /DMyAppVersion=0.12.0
+dotnet publish src/ThermoBook -c Release -r win-x64 --self-contained -p:PublishSingleFile=true -p:Version=0.12.1 -o publish
+ISCC installer\ThermoBook.iss /DMyAppVersion=0.12.1
 ```
 
 O instalador sai em `installer\Output\`. Para publicar, atualize o `CHANGELOG.md` e envie uma tag `vX.Y.Z`: o `.github/workflows/release.yml` gera o instalador, o `SHA256SUMS.txt` e a release.

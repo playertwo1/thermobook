@@ -2,11 +2,14 @@
 
 Mudanças que afetam quem usa o ThermoBook. O histórico anterior à 0.11.0 está nas [Releases](https://github.com/playertwo1/thermobook/releases).
 
-## [Não publicado]
+## [0.12.1] - 2026-12-30
 
 ### Correções
 - **Painel rápido:** os cantos de fora agora têm curvas lisas, como a pílula e os detalhes.
 - **Foco:** a pílula, os detalhes e o aviso de modo não tiram mais o foco do app em uso na primeira vez que aparecem.
+
+### Validação
+- Testes automatizados verdes no Windows (CI), com prints do painel e medição da abertura. Uso em um PC real ainda não foi conferido.
 
 ## [0.12.0] - 2026-12-30
 
