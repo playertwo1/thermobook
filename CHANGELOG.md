@@ -6,6 +6,7 @@ Mudanças que afetam quem usa o ThermoBook. O histórico anterior à 0.11.0 est�
 
 ### Correções
 - **Painel rápido:** os cantos de fora agora têm curvas lisas, como a pílula e os detalhes.
+- **Foco:** a pílula, os detalhes e o aviso de modo não tiram mais o foco do app em uso na primeira vez que aparecem.
 
 ## [0.12.0] - 2026-12-30
 
