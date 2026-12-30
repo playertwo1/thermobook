@@ -189,10 +189,18 @@ internal sealed class AppLogger
     private static string SanitizeInline(string? text)
     {
         if (string.IsNullOrWhiteSpace(text)) return string.Empty;
-        return text.Replace("\r\n", " | ", StringComparison.Ordinal)
+        return RedactUserProfile(text)
+            .Replace("\r\n", " | ", StringComparison.Ordinal)
             .Replace('\r', ' ')
             .Replace('\n', ' ')
             .Trim();
+    }
+
+    /// <summary>Troca a pasta do usuário (que leva o nome da conta do Windows) por %USERPROFILE%: o log vai em relatórios compartilháveis.</summary>
+    private static string RedactUserProfile(string text)
+    {
+        string profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        return profile.Length > 3 ? text.Replace(profile, "%USERPROFILE%", StringComparison.OrdinalIgnoreCase) : text;
     }
 
     private static string FirstLine(string? text)

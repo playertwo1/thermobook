@@ -12,6 +12,18 @@ public class AppLoggerTests
         Path.Combine(Path.GetTempPath(), "thermobook-log-tests", Guid.NewGuid().ToString("N"));
 
     [Fact]
+    public void FormatEntry_nao_grava_o_nome_da_conta_presente_em_caminhos()
+    {
+        string profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        var ex = new IOException($"Acesso negado a '{Path.Combine(profile, "AppData", "x.csv")}'.");
+
+        string linha = AppLogger.FormatEntry(DateTime.UnixEpoch, "ERRO", "Teste", $"Falha em {profile}", ex);
+
+        Assert.DoesNotContain(profile, linha, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("%USERPROFILE%", linha, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void Write_persiste_em_utf8_entre_instancias_e_ReadTail_retorna_ultimas_linhas()
     {
         string dir = TempDir();
