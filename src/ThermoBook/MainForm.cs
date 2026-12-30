@@ -27,6 +27,31 @@ internal sealed record MonitorBannerState(
     public bool Visible => Kind != MonitorBannerKind.None;
 }
 
+/// <summary>Estado imutável de um erro em tempo de execução exibido no banner persistente do painel.</summary>
+internal sealed record RuntimeErrorState(
+    string Summary,
+    string Guidance,
+    string TechnicalDetails = "",
+    Action? RetryAction = null,
+    PanelTab? TargetTab = null,
+    bool IsUnread = true)
+{
+    public static readonly RuntimeErrorState Hidden = new("", "", "", null, null, IsUnread: false);
+    public bool Visible => !string.IsNullOrWhiteSpace(Summary);
+    public bool HasGuidance => !string.IsNullOrWhiteSpace(Guidance);
+    public bool HasRetry => RetryAction is not null;
+    public bool HasTargetTab => TargetTab is not null;
+    public bool HasDetails => !string.IsNullOrWhiteSpace(TechnicalDetails);
+
+    public RuntimeErrorState MarkRead() => Visible && IsUnread ? this with { IsUnread = false } : this;
+    public RuntimeErrorState Dismiss() => Visible ? Hidden : this;
+
+    public string FormatClipboardDetails() =>
+        HasDetails
+            ? $"{Summary}\r\n{Guidance}\r\n\r\nDetalhes técnicos:\r\n{TechnicalDetails}"
+            : $"{Summary}\r\n{Guidance}";
+}
+
 /// <summary>
 /// Painel completo em abas (12.1), no jeito do OpenUsage: faixa de botões de segmento no topo, uma página por vez e rodapé com o status.
 /// Monitor e Modos são montados aqui; Ferramentas e Configurações chegam prontas do TrayApp.
@@ -121,6 +146,13 @@ internal sealed class MainForm : Form
     private readonly Label _bannerText;
     private readonly Button _bannerRetryButton, _bannerFolderButton, _bannerSettingsButton;
     private MonitorBannerState _bannerState = MonitorBannerState.Hidden;
+    private readonly BannerPanel _runtimeErrorBanner;
+    private readonly Label _runtimeErrorSummary, _runtimeErrorGuidance, _runtimeErrorDetails;
+    private readonly Button _runtimeErrorRetryButton, _runtimeErrorSettingsButton, _runtimeErrorToggleDetailsButton, _runtimeErrorCopyButton, _runtimeErrorDismissButton;
+    private readonly System.Windows.Forms.Timer _copyFeedbackTimer;
+    private RuntimeErrorState _runtimeErrorState = RuntimeErrorState.Hidden;
+    private bool _runtimeErrorDetailsExpanded;
+    private readonly Action _updateRuntimeErrorWrap;
     private long _dayLoadId;
     private DateTime _dayLoaded;
     private string? _dayReadError;
@@ -246,6 +278,19 @@ internal sealed class MainForm : Form
     internal bool BannerRetryVisible => _bannerRetryButton.Visible;
     internal bool BannerFolderVisible => _bannerFolderButton.Visible;
     internal bool BannerSettingsVisible => _bannerSettingsButton.Visible;
+    internal event Action? RuntimeErrorDismissed;
+    internal event Action? RuntimeErrorRetried;
+    internal RuntimeErrorState RuntimeError => _runtimeErrorState;
+    internal bool RuntimeErrorBannerVisible => _runtimeErrorBanner.Visible;
+    internal string RuntimeErrorSummaryText => _runtimeErrorSummary.Text;
+    internal string RuntimeErrorGuidanceText => _runtimeErrorGuidance.Text;
+    internal string RuntimeErrorDetailsText => _runtimeErrorDetails.Text;
+    internal bool RuntimeErrorDetailsVisible => _runtimeErrorDetails.Visible;
+    internal Button RuntimeErrorRetryButton => _runtimeErrorRetryButton;
+    internal Button RuntimeErrorSettingsButton => _runtimeErrorSettingsButton;
+    internal Button RuntimeErrorToggleDetailsButton => _runtimeErrorToggleDetailsButton;
+    internal Button RuntimeErrorCopyButton => _runtimeErrorCopyButton;
+    internal Button RuntimeErrorDismissButton => _runtimeErrorDismissButton;
     internal string? TempChartMessage => _temp.DayOverlayText;
     internal string? CpuChartMessage => _cpu.DayOverlayText;
     internal string? GpuChartMessage => _gpu.DayOverlayText;
@@ -900,6 +945,131 @@ internal sealed class MainForm : Form
         UpdateBannerWrap();
         SetDayMode(false);
 
+        _copyFeedbackTimer = new System.Windows.Forms.Timer { Interval = 1500 };
+
+        _runtimeErrorSummary = new Label
+        {
+            AutoSize = true,
+            ForeColor = Fg,
+            Font = _bold,
+            Margin = new Padding(0, 2, 0, 2),
+            AccessibleRole = AccessibleRole.Alert,
+        };
+        _runtimeErrorGuidance = new Label
+        {
+            AutoSize = true,
+            ForeColor = Dim,
+            Margin = new Padding(0, 0, 0, 4),
+            Visible = false,
+        };
+        _runtimeErrorDetails = new Label
+        {
+            AutoSize = true,
+            ForeColor = Dim,
+            Margin = new Padding(0, 4, 0, 2),
+            Visible = false,
+        };
+        var runtimeErrorTextPanel = new FlowLayoutPanel
+        {
+            FlowDirection = FlowDirection.TopDown,
+            WrapContents = false,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            BackColor = CardBg,
+            Margin = new Padding(0, 0, 12, 0),
+            Padding = new Padding(0),
+        };
+        runtimeErrorTextPanel.Controls.AddRange([_runtimeErrorSummary, _runtimeErrorGuidance, _runtimeErrorDetails]);
+
+        _runtimeErrorRetryButton = Theme.Button("Tentar novamente");
+        _runtimeErrorRetryButton.BackColor = Theme.Accent;
+        _runtimeErrorRetryButton.ForeColor = Fg;
+        _runtimeErrorRetryButton.FlatAppearance.MouseOverBackColor = ControlPaint.Light(Theme.Accent, 0.12f);
+        _runtimeErrorRetryButton.Visible = false;
+        _runtimeErrorRetryButton.Click += (_, _) => TriggerRuntimeErrorRetry();
+
+        _runtimeErrorSettingsButton = Theme.Button("Abrir Configurações");
+        _runtimeErrorSettingsButton.Visible = false;
+        _runtimeErrorSettingsButton.Click += (_, _) =>
+        {
+            if (_runtimeErrorState.TargetTab is { } tab)
+                ShowTab(tab);
+        };
+
+        _runtimeErrorToggleDetailsButton = Theme.Button("Ver detalhes");
+        _runtimeErrorToggleDetailsButton.Visible = false;
+        _runtimeErrorToggleDetailsButton.Click += (_, _) => ToggleRuntimeErrorDetails();
+
+        _runtimeErrorCopyButton = Theme.Button("Copiar detalhes");
+        _runtimeErrorCopyButton.Visible = false;
+        _runtimeErrorCopyButton.Click += (_, _) => CopyRuntimeErrorDetails();
+        _copyFeedbackTimer.Tick += (_, _) =>
+        {
+            _copyFeedbackTimer.Stop();
+            _runtimeErrorCopyButton.Text = "Copiar detalhes";
+        };
+
+        _runtimeErrorDismissButton = Theme.Button("Dispensar");
+        _runtimeErrorDismissButton.ForeColor = Dim;
+        _runtimeErrorDismissButton.Visible = true;
+        _runtimeErrorDismissButton.Click += (_, _) => DismissRuntimeError();
+
+        var runtimeErrorActions = new FlowLayoutPanel
+        {
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            WrapContents = true,
+            BackColor = CardBg,
+            Margin = new Padding(0, 2, 0, 0),
+            Padding = new Padding(0),
+        };
+        runtimeErrorActions.Controls.AddRange([
+            _runtimeErrorRetryButton,
+            _runtimeErrorSettingsButton,
+            _runtimeErrorToggleDetailsButton,
+            _runtimeErrorCopyButton,
+            _runtimeErrorDismissButton,
+        ]);
+
+        var runtimeErrorLayout = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            FlowDirection = FlowDirection.TopDown,
+            WrapContents = false,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            BackColor = CardBg,
+            Margin = new Padding(0),
+            Padding = new Padding(0),
+        };
+        runtimeErrorLayout.Controls.AddRange([runtimeErrorTextPanel, runtimeErrorActions]);
+
+        _runtimeErrorBanner = new BannerPanel
+        {
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            BackColor = CardBg,
+            Padding = new Padding(14, 8, 12, 8),
+            Visible = false,
+            AccessibleName = "Aviso de erro do aplicativo",
+        };
+        _runtimeErrorBanner.SetAccentColor(Theme.TempHot);
+        _runtimeErrorBanner.Controls.Add(runtimeErrorLayout);
+
+        void UpdateRuntimeErrorWrap()
+        {
+            int viewportW = ClientSize.Width > 0 ? ClientSize.Width : 740;
+            int maxTextW = Math.Max(220, viewportW - _runtimeErrorBanner.Padding.Horizontal - 32);
+            _runtimeErrorSummary.MaximumSize = new Size(maxTextW, 0);
+            _runtimeErrorGuidance.MaximumSize = new Size(maxTextW, 0);
+            _runtimeErrorDetails.MaximumSize = new Size(maxTextW, 0);
+            runtimeErrorActions.MaximumSize = new Size(maxTextW, 0);
+        }
+        _updateRuntimeErrorWrap = UpdateRuntimeErrorWrap;
+        SizeChanged += (_, _) => _updateRuntimeErrorWrap();
+        _updateRuntimeErrorWrap();
+
         _pages = [monitor, modes, tools, settings];
         var host = new Panel { Dock = DockStyle.Fill, BackColor = Bg };
         foreach (var page in _pages)
@@ -910,7 +1080,7 @@ internal sealed class MainForm : Form
         }
 
         // Fill primeiro: o docking processa do último para o primeiro.
-        Controls.AddRange([host, nav, _status]);
+        Controls.AddRange([host, _runtimeErrorBanner, nav, _status]);
         UpdateLimitLabelSize(96);
         ShowTab(PanelTab.Monitor);
         ResumeLayout(true);
@@ -1020,6 +1190,7 @@ internal sealed class MainForm : Form
         for (int i = 0; i < _tabButtons.Length; i++)
             if (i == (int)Tab || ReferenceEquals(_tabButtons[i].Font, prevBold))
                 _tabButtons[i].Font = nextBold;
+        _runtimeErrorSummary.Font = nextBold;
         prevBold.Dispose();
 
         foreach (var card in new[] { _temp, _cpu, _gpu, _ram, _disk, _bat, _net })
@@ -1032,6 +1203,7 @@ internal sealed class MainForm : Form
         UpdateLimitLabelSize(newDpi);
         RescaleCustomProfileRows(newDpi);
         _updateModesWrap(true);
+        _updateRuntimeErrorWrap();
     }
 
     private void UpdateLimitLabelSize(int dpi)
@@ -1049,6 +1221,7 @@ internal sealed class MainForm : Form
         if (!disposing) return;
         _backgroundMenuItems.Dispose();
         _backgroundMenu.Dispose();
+        _copyFeedbackTimer.Dispose();
         _tip.Dispose();
         _fonts.Dispose();
         _bold.Dispose();
@@ -1130,6 +1303,92 @@ internal sealed class MainForm : Form
         if (_sensorError == normalized) return;
         _sensorError = normalized;
         UpdateStatusBar();
+    }
+
+    /// <summary>Atualiza o banner persistente de erro em tempo de execução no topo do painel.</summary>
+    public void SetRuntimeError(RuntimeErrorState? state)
+    {
+        var next = state ?? RuntimeErrorState.Hidden;
+        bool sameError = string.Equals(_runtimeErrorState.Summary, next.Summary, StringComparison.Ordinal)
+            && string.Equals(_runtimeErrorState.TechnicalDetails, next.TechnicalDetails, StringComparison.Ordinal);
+        _runtimeErrorState = next;
+        if (!sameError || !next.Visible)
+            _runtimeErrorDetailsExpanded = false;
+
+        _copyFeedbackTimer.Stop();
+        _runtimeErrorCopyButton.Text = "Copiar detalhes";
+
+        _runtimeErrorBanner.SuspendLayout();
+        _runtimeErrorBanner.Visible = next.Visible;
+        _runtimeErrorSummary.Text = next.Summary;
+        _runtimeErrorGuidance.Text = next.Guidance;
+        _runtimeErrorGuidance.Visible = next.Visible && next.HasGuidance;
+        _runtimeErrorDetails.Text = next.TechnicalDetails;
+        _runtimeErrorDetails.Visible = next.Visible && next.HasDetails && _runtimeErrorDetailsExpanded;
+        _runtimeErrorRetryButton.Visible = next.Visible && next.HasRetry;
+        _runtimeErrorSettingsButton.Visible = next.Visible && next.HasTargetTab;
+        if (next.TargetTab is { } targetTab)
+            _runtimeErrorSettingsButton.Text = FormatTargetTabButtonText(targetTab);
+        _runtimeErrorToggleDetailsButton.Visible = next.Visible && next.HasDetails;
+        _runtimeErrorToggleDetailsButton.Text = _runtimeErrorDetailsExpanded ? "Ocultar detalhes" : "Ver detalhes";
+        _runtimeErrorCopyButton.Visible = next.Visible && next.HasDetails;
+        _runtimeErrorBanner.ResumeLayout(true);
+        _updateRuntimeErrorWrap();
+        _runtimeErrorBanner.Invalidate();
+    }
+
+    internal static string FormatTargetTabButtonText(PanelTab tab) => tab switch
+    {
+        PanelTab.Monitor => "Abrir Monitor",
+        PanelTab.Modes => "Abrir Modos",
+        PanelTab.Tools => "Abrir Ferramentas",
+        _ => "Abrir Configurações",
+    };
+
+    internal void ToggleRuntimeErrorDetails()
+    {
+        if (!_runtimeErrorState.Visible || !_runtimeErrorState.HasDetails) return;
+        _runtimeErrorDetailsExpanded = !_runtimeErrorDetailsExpanded;
+        _runtimeErrorDetails.Visible = _runtimeErrorDetailsExpanded;
+        _runtimeErrorToggleDetailsButton.Text = _runtimeErrorDetailsExpanded ? "Ocultar detalhes" : "Ver detalhes";
+        _updateRuntimeErrorWrap();
+    }
+
+    internal bool CopyRuntimeErrorDetails(Action<string>? copyToClipboard = null)
+    {
+        if (!_runtimeErrorState.Visible || !_runtimeErrorState.HasDetails) return false;
+        string payload = _runtimeErrorState.FormatClipboardDetails();
+        try
+        {
+            if (copyToClipboard is not null)
+                copyToClipboard(payload);
+            else
+                Clipboard.SetText(payload);
+            _runtimeErrorCopyButton.Text = "Copiado";
+            _copyFeedbackTimer.Stop();
+            _copyFeedbackTimer.Start();
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    internal void TriggerRuntimeErrorRetry()
+    {
+        var retry = _runtimeErrorState.RetryAction;
+        if (retry is null) return;
+        SetRuntimeError(RuntimeErrorState.Hidden);
+        RuntimeErrorRetried?.Invoke();
+        retry();
+    }
+
+    internal void DismissRuntimeError()
+    {
+        if (!_runtimeErrorState.Visible) return;
+        SetRuntimeError(_runtimeErrorState.Dismiss());
+        RuntimeErrorDismissed?.Invoke();
     }
 
     /// <summary>Informa se a gravação de histórico em CSV está ligada nas Configurações.</summary>

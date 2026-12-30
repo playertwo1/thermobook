@@ -91,12 +91,12 @@ internal sealed class SettingsPage : ScrollablePage
     internal readonly Dictionary<SettingsSection, Button> SectionJumpButtons = [];
     internal readonly Button OptionalHotkeysToggle;
     internal readonly CheckBox ProgramKeepAwake, ProgramKeepScreenOn;
-    internal readonly Label PillClickThroughNote, UpdateStatus, RefreshRateStatus, BrightnessStatus, ClamshellStatus, BackupStatus;
+    internal readonly Label PillClickThroughNote, AlertDurationNote, UpdateStatus, RefreshRateStatus, BrightnessStatus, ClamshellStatus, BackupStatus;
     internal readonly UpdateProgressBar UpdateProgress;
     internal readonly Button CheckNow, UpdateNow, ExportSettings, ImportSettings;
     internal readonly ComboBox OnBattery, OnAc, OnFullscreen, OnExternalDisplay, OnSessionLock, OnIdle, OnSchedule, ProgramName, ProgramMode, NetworkAdapter;
     internal readonly ListBox Programs;
-    internal readonly Label ProgramsEmptyState, ProgramStatus;
+    internal readonly Label ProgramsEmptyState, ProgramStatus, ScheduleStatus;
     internal readonly Button ProgramAdd, ProgramCancel, ProgramEdit, ProgramRemove, ProgramMoveUp, ProgramMoveDown;
     internal readonly NumericUpDown PillOpacity, AlertCelsius, AlertSeconds, GpuAlertCelsius, RamAlertPercent, LowBatteryAlertPercent, AutoBrightnessBattery, AutoBrightnessAc;
     internal readonly NumericUpDown IdleMinutes, ScheduleStartHour, ScheduleStartMinute, ScheduleEndHour, ScheduleEndMinute;
@@ -435,17 +435,27 @@ internal sealed class SettingsPage : ScrollablePage
         var alertsHeader = Theme.Header("Alertas e limites", _fonts);
         _sectionHeaders[SettingsSection.Alerts] = alertsHeader;
         _list.Controls.Add(alertsHeader);
+        AlertSeconds = Theme.Number(SettingsStore.MinAlertSeconds, SettingsStore.MaxAlertSeconds);
+        AlertSeconds.AccessibleName = "Confirmar alertas após quantos segundos seguidos (CPU, GPU, RAM e bateria)";
+        AlertSeconds.ValueChanged += (_, _) => ScheduleNumericChange(PendingNumericEdit.AlertSeconds);
+        AlertSeconds.Leave += (_, _) => FlushPendingNumericChanges();
+        AddWrapRow(Theme.Caption("Confirmar alertas após"), AlertSeconds, Theme.Caption("segundos seguidos"));
+        AlertDurationNote = AddNote("Vale para os alertas de CPU, GPU NVIDIA, RAM e bateria.");
         AlertCelsius = Theme.Number((int)SettingsStore.MinAlertCelsius, (int)SettingsStore.MaxAlertCelsius);
         AlertCelsius.AccessibleName = "Temperatura limite do alerta de CPU em graus Celsius";
-        AlertSeconds = Theme.Number(SettingsStore.MinAlertSeconds, SettingsStore.MaxAlertSeconds);
-        AlertSeconds.AccessibleName = "Duração do alerta em segundos";
         AlertCelsius.ValueChanged += (_, _) => ScheduleNumericChange(PendingNumericEdit.AlertCelsius);
-        AlertSeconds.ValueChanged += (_, _) => ScheduleNumericChange(PendingNumericEdit.AlertSeconds);
         AlertCelsius.Leave += (_, _) => FlushPendingNumericChanges();
-        AlertSeconds.Leave += (_, _) => FlushPendingNumericChanges();
-        AddWrapRow(Theme.Caption("Avisar CPU acima de"), AlertCelsius, Theme.Caption("°C por"), AlertSeconds, Theme.Caption("segundos seguidos"));
+        AddWrapRow(Theme.Caption("Avisar CPU acima de"), AlertCelsius, Theme.Caption("°C"));
         AutoCool = AddCheck("No aviso de CPU, trocar sozinho para o modo Frio");
         AutoCool.CheckedChanged += (_, _) => Change(s => s with { AutoCool = AutoCool.Checked });
+
+        Label CreateAlertHint(string text) => new()
+        {
+            Text = text,
+            AutoSize = true,
+            ForeColor = Theme.Muted,
+            Margin = new Padding(8, 6, 3, 2),
+        };
 
         GpuAlertEnabled = Theme.Check("Avisar GPU NVIDIA acima de");
         GpuAlertEnabled.Margin = new Padding(12, 4, 4, 2);
@@ -465,7 +475,7 @@ internal sealed class SettingsPage : ScrollablePage
             _pendingNumericEdits &= ~PendingNumericEdit.GpuAlertCelsius;
             Change(s => s with { GpuAlertCelsius = GpuAlertEnabled.Checked ? (double)GpuAlertCelsius.Value : null });
         };
-        AddWrapRow(GpuAlertEnabled, GpuAlertCelsius, Theme.Caption("°C"));
+        AddWrapRow(GpuAlertEnabled, GpuAlertCelsius, Theme.Caption("°C"), CreateAlertHint("Clique no aviso para aplicar Frio"));
 
         RamAlertEnabled = Theme.Check("Avisar RAM acima de");
         RamAlertEnabled.Margin = new Padding(12, 4, 4, 2);
@@ -485,7 +495,7 @@ internal sealed class SettingsPage : ScrollablePage
             _pendingNumericEdits &= ~PendingNumericEdit.RamAlertPercent;
             Change(s => s with { RamAlertPercent = RamAlertEnabled.Checked ? (int)RamAlertPercent.Value : null });
         };
-        AddWrapRow(RamAlertEnabled, RamAlertPercent, Theme.Caption("%"));
+        AddWrapRow(RamAlertEnabled, RamAlertPercent, Theme.Caption("%"), CreateAlertHint("Clique no aviso para abrir o Monitor"));
 
         LowBatteryAlertEnabled = Theme.Check("Avisar bateria abaixo de");
         LowBatteryAlertEnabled.Margin = new Padding(12, 4, 4, 2);
@@ -505,7 +515,7 @@ internal sealed class SettingsPage : ScrollablePage
             _pendingNumericEdits &= ~PendingNumericEdit.LowBatteryAlertPercent;
             Change(s => s with { LowBatteryAlertPercent = LowBatteryAlertEnabled.Checked ? (int)LowBatteryAlertPercent.Value : null });
         };
-        AddWrapRow(LowBatteryAlertEnabled, LowBatteryAlertPercent, Theme.Caption("% (fora da tomada)"));
+        AddWrapRow(LowBatteryAlertEnabled, LowBatteryAlertPercent, Theme.Caption("% (fora da tomada)"), CreateAlertHint("Clique no aviso para aplicar Economia"));
         AddNote("Os limites configurados também destacam os valores na bandeja, pílula, detalhes e cartões do Monitor.");
         AddSeparator();
 
@@ -549,16 +559,54 @@ internal sealed class SettingsPage : ScrollablePage
         OnFullscreen.SelectedIndexChanged += (_, _) => ChangeRules(r => r with { OnFullscreen = ModeOf(OnFullscreen) });
         OnExternalDisplay.SelectedIndexChanged += (_, _) => ChangeRules(r => r with { OnExternalDisplay = ModeOf(OnExternalDisplay) });
         OnSessionLock.SelectedIndexChanged += (_, _) => ChangeRules(r => r with { OnSessionLock = ModeOf(OnSessionLock) });
-        OnIdle.SelectedIndexChanged += (_, _) => ChangeRules(r => r with { OnIdle = ModeOf(OnIdle) });
-        IdleMinutes.ValueChanged += (_, _) => ScheduleNumericChange(PendingNumericEdit.IdleMinutes);
+        OnIdle.SelectedIndexChanged += (_, _) =>
+        {
+            if (!_syncing)
+            {
+                if (ModeOf(OnIdle) is null)
+                    ClearPendingNumericEdits(PendingNumericEdit.IdleMinutes);
+                SyncAutomationControlStates();
+            }
+            ChangeRules(r => r with { OnIdle = ModeOf(OnIdle) });
+        };
+        IdleMinutes.ValueChanged += (_, _) =>
+        {
+            if (ModeOf(OnIdle) is not null)
+                ScheduleNumericChange(PendingNumericEdit.IdleMinutes);
+        };
         IdleMinutes.Leave += (_, _) => FlushPendingNumericChanges();
-        OnSchedule.SelectedIndexChanged += (_, _) => ChangeRules(r => r with { OnSchedule = ModeOf(OnSchedule) });
-        ScheduleStartHour.ValueChanged += (_, _) => ScheduleNumericChange(PendingNumericEdit.ScheduleStart);
-        ScheduleStartMinute.ValueChanged += (_, _) => ScheduleNumericChange(PendingNumericEdit.ScheduleStart);
+        OnSchedule.SelectedIndexChanged += (_, _) =>
+        {
+            if (!_syncing)
+            {
+                if (ModeOf(OnSchedule) is null)
+                    ClearPendingNumericEdits(PendingNumericEdit.ScheduleStart | PendingNumericEdit.ScheduleEnd);
+                SyncAutomationControlStates();
+            }
+            ChangeRules(r => r with { OnSchedule = ModeOf(OnSchedule) });
+        };
+        ScheduleStartHour.ValueChanged += (_, _) =>
+        {
+            if (ModeOf(OnSchedule) is not null)
+                ScheduleNumericChange(PendingNumericEdit.ScheduleStart);
+        };
+        ScheduleStartMinute.ValueChanged += (_, _) =>
+        {
+            if (ModeOf(OnSchedule) is not null)
+                ScheduleNumericChange(PendingNumericEdit.ScheduleStart);
+        };
         ScheduleStartHour.Leave += (_, _) => FlushPendingNumericChanges();
         ScheduleStartMinute.Leave += (_, _) => FlushPendingNumericChanges();
-        ScheduleEndHour.ValueChanged += (_, _) => ScheduleNumericChange(PendingNumericEdit.ScheduleEnd);
-        ScheduleEndMinute.ValueChanged += (_, _) => ScheduleNumericChange(PendingNumericEdit.ScheduleEnd);
+        ScheduleEndHour.ValueChanged += (_, _) =>
+        {
+            if (ModeOf(OnSchedule) is not null)
+                ScheduleNumericChange(PendingNumericEdit.ScheduleEnd);
+        };
+        ScheduleEndMinute.ValueChanged += (_, _) =>
+        {
+            if (ModeOf(OnSchedule) is not null)
+                ScheduleNumericChange(PendingNumericEdit.ScheduleEnd);
+        };
         ScheduleEndHour.Leave += (_, _) => FlushPendingNumericChanges();
         ScheduleEndMinute.Leave += (_, _) => FlushPendingNumericChanges();
         AddWrapRow(Theme.Caption("Na bateria:"), OnBattery, Theme.Caption("Na tomada:"), OnAc);
@@ -576,11 +624,22 @@ internal sealed class SettingsPage : ScrollablePage
             var dayCheck = Theme.Check(shortLabel, @checked: true);
             dayCheck.Margin = new Padding(4, 6, 6, 2);
             dayCheck.AccessibleName = accessibleLabel;
-            dayCheck.CheckedChanged += (_, _) => OnScheduleDaysChanged();
+            dayCheck.CheckedChanged += (_, _) => OnScheduleDaysChanged(dayCheck);
             ScheduleDayChecks[day] = dayCheck;
             scheduleDayControls[i + 1] = dayCheck;
         }
         AddWrapRow(scheduleDayControls);
+        ScheduleStatus = new Label
+        {
+            AutoSize = true,
+            MaximumSize = new Size(640, 0),
+            ForeColor = Theme.TempHot,
+            Margin = new Padding(12, 2, 3, 2),
+            Visible = false,
+            AccessibleRole = AccessibleRole.StaticText,
+        };
+        _wrapLabels.Add(ScheduleStatus);
+        _list.Controls.Add(ScheduleStatus);
         AddSubHeader("Regras por programa");
         Programs = new ListBox { Width = ProgramsMaxWidth, Height = ProgramsLogicalHeight, HorizontalScrollbar = true, BackColor = Theme.Raised, ForeColor = Theme.Fg, BorderStyle = BorderStyle.FixedSingle, Margin = new Padding(12, 6, 3, 3), AccessibleName = "Regras por programa" };
         Theme.ApplyDarkExplorer(Programs);
@@ -1181,8 +1240,17 @@ internal sealed class SettingsPage : ScrollablePage
         _pendingNumericEdits |= field;
         if ((field & (PendingNumericEdit.AutoBrightnessBattery | PendingNumericEdit.AutoBrightnessAc)) != 0)
             UpdateBrightnessStatusPreview();
+        if ((field & (PendingNumericEdit.ScheduleStart | PendingNumericEdit.ScheduleEnd)) != 0)
+            UpdateScheduleStatus();
         _numericDebounceTimer.Stop();
         _numericDebounceTimer.Start();
+    }
+
+    private void ClearPendingNumericEdits(PendingNumericEdit fields)
+    {
+        _pendingNumericEdits &= ~fields;
+        if (_pendingNumericEdits == PendingNumericEdit.None && !_disposed)
+            _numericDebounceTimer.Stop();
     }
 
     private int EffectiveBrightnessBattery() =>
@@ -1333,11 +1401,11 @@ internal sealed class SettingsPage : ScrollablePage
         double? gpuAlertCelsius = (dirty & PendingNumericEdit.GpuAlertCelsius) != 0 && GpuAlertEnabled.Checked ? (double)GpuAlertCelsius.Value : null;
         int? ramAlertPercent = (dirty & PendingNumericEdit.RamAlertPercent) != 0 && RamAlertEnabled.Checked ? (int)RamAlertPercent.Value : null;
         int? lowBatteryAlertPercent = (dirty & PendingNumericEdit.LowBatteryAlertPercent) != 0 && LowBatteryAlertEnabled.Checked ? (int)LowBatteryAlertPercent.Value : null;
-        int? idleMinutes = (dirty & PendingNumericEdit.IdleMinutes) != 0 ? (int)IdleMinutes.Value : null;
-        string? scheduleStart = (dirty & PendingNumericEdit.ScheduleStart) != 0
+        int? idleMinutes = (dirty & PendingNumericEdit.IdleMinutes) != 0 && ModeOf(OnIdle) is not null ? (int)IdleMinutes.Value : null;
+        string? scheduleStart = (dirty & PendingNumericEdit.ScheduleStart) != 0 && ModeOf(OnSchedule) is not null
             ? AutoMode.FormatScheduleTime((int)ScheduleStartHour.Value, (int)ScheduleStartMinute.Value)
             : null;
-        string? scheduleEnd = (dirty & PendingNumericEdit.ScheduleEnd) != 0
+        string? scheduleEnd = (dirty & PendingNumericEdit.ScheduleEnd) != 0 && ModeOf(OnSchedule) is not null
             ? AutoMode.FormatScheduleTime((int)ScheduleEndHour.Value, (int)ScheduleEndMinute.Value)
             : null;
 
@@ -1499,7 +1567,7 @@ internal sealed class SettingsPage : ScrollablePage
             ScheduleDayChecks[day].Checked = days is null || days.Contains(day);
     }
 
-    private void OnScheduleDaysChanged()
+    private void OnScheduleDaysChanged(CheckBox changed)
     {
         if (_syncing) return;
         var selected = new List<DayOfWeek>(AutoMode.WeekDaysOrder.Length);
@@ -1508,8 +1576,60 @@ internal sealed class SettingsPage : ScrollablePage
             if (ScheduleDayChecks[day].Checked)
                 selected.Add(day);
         }
+        if (selected.Count == 0)
+        {
+            _syncing = true;
+            try { changed.Checked = true; }
+            finally { _syncing = false; }
+            SyncAutomationControlStates();
+            return;
+        }
+        SyncAutomationControlStates();
         List<DayOfWeek>? persisted = selected.Count == AutoMode.WeekDaysOrder.Length ? null : selected;
         ChangeRules(r => r with { ScheduleDays = persisted });
+    }
+
+    private string? FormatScheduleWarning()
+    {
+        if (!AutoOn.Checked || ModeOf(OnSchedule) is null)
+            return null;
+
+        bool equalTimes = (int)ScheduleStartHour.Value == (int)ScheduleEndHour.Value
+            && (int)ScheduleStartMinute.Value == (int)ScheduleEndMinute.Value;
+        bool hasCheckedDay = false;
+        foreach (var dayCheck in ScheduleDayChecks.Values)
+        {
+            if (dayCheck.Checked)
+            {
+                hasCheckedDay = true;
+                break;
+            }
+        }
+
+        if (!hasCheckedDay && equalTimes)
+            return "Selecione pelo menos um dia e defina horários de início e fim diferentes: a regra agendada não será ativada.";
+        if (!hasCheckedDay)
+            return "Nenhum dia selecionado: a regra agendada não será ativada.";
+        if (equalTimes)
+            return "Horário de início e fim iguais: a regra agendada não será ativada.";
+        return null;
+    }
+
+    private void UpdateScheduleStatus()
+    {
+        string? warning = FormatScheduleWarning();
+        if (string.IsNullOrEmpty(warning))
+        {
+            ScheduleStatus.Text = "";
+            ScheduleStatus.AccessibleRole = AccessibleRole.StaticText;
+            ScheduleStatus.Visible = false;
+            return;
+        }
+
+        ScheduleStatus.ForeColor = Theme.TempHot;
+        ScheduleStatus.AccessibleRole = AccessibleRole.Alert;
+        ScheduleStatus.Text = warning;
+        ScheduleStatus.Visible = true;
     }
 
     /// <summary>Caixa de modos; com <paramref name="none"/>, o primeiro item é "(nenhum)" (sem regra).</summary>
@@ -1618,20 +1738,26 @@ internal sealed class SettingsPage : ScrollablePage
     internal void SyncAutomationControlStates()
     {
         bool autoEnabled = AutoOn.Checked;
+        bool idleEnabled = autoEnabled && ModeOf(OnIdle) is not null;
+        bool scheduleEnabled = autoEnabled && ModeOf(OnSchedule) is not null;
         OnBattery.Enabled = autoEnabled;
         OnAc.Enabled = autoEnabled;
         OnFullscreen.Enabled = autoEnabled;
         OnExternalDisplay.Enabled = autoEnabled;
         OnSessionLock.Enabled = autoEnabled;
         OnIdle.Enabled = autoEnabled;
-        IdleMinutes.Enabled = autoEnabled;
+        IdleMinutes.Enabled = idleEnabled;
         OnSchedule.Enabled = autoEnabled;
-        ScheduleStartHour.Enabled = autoEnabled;
-        ScheduleStartMinute.Enabled = autoEnabled;
-        ScheduleEndHour.Enabled = autoEnabled;
-        ScheduleEndMinute.Enabled = autoEnabled;
+        ScheduleStartHour.Enabled = scheduleEnabled;
+        ScheduleStartMinute.Enabled = scheduleEnabled;
+        ScheduleEndHour.Enabled = scheduleEnabled;
+        ScheduleEndMinute.Enabled = scheduleEnabled;
+        int checkedDays = 0;
         foreach (var dayCheck in ScheduleDayChecks.Values)
-            dayCheck.Enabled = autoEnabled;
+            if (dayCheck.Checked) checkedDays++;
+        foreach (var dayCheck in ScheduleDayChecks.Values)
+            dayCheck.Enabled = scheduleEnabled && !(dayCheck.Checked && checkedDays <= 1);
+        UpdateScheduleStatus();
         Programs.Enabled = autoEnabled;
         ProgramName.Enabled = autoEnabled;
         ProgramMode.Enabled = autoEnabled;
