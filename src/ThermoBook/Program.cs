@@ -39,26 +39,25 @@ static partial class Program
         uint turbo = PowerService.GetTurbo(), limit = PowerService.GetLimit();
         var settings = new SettingsStore(SettingsStore.DefaultPath).Load();
         var current = PowerService.Current(settings.CustomProfiles, settings.Profile);
-        Console.WriteLine($"""
-
-            ThermoBook {Application.ProductVersion} - diagnostico
-            Temperaturas: {(s.TempMax is { } tMax ? $"{string.Join(" / ", s.Temps)} C (max {tMax:N0} C)" : "indisponivel")}
-            CPU: {s.CpuUse:N0}% | {s.CpuGHz:N2} GHz | {s.CpuPerf:N0}% da base{(s.InTurbo ? " (turbo)" : "")}
-            GPU: {s.Gpu:N0}% | 3D {s.Gpu3D:N0}% | video {s.GpuVideo:N0}% | mem {s.GpuMem / 1e9:N2} GB | temperatura {(gpuTemp is { } g ? $"{g:N0} C" : "indisponivel (sem NVIDIA)")}
-            RAM: {(s.RamPercent is { } ramPct ? $"{MainForm.Bytes(s.RamUsed)} / {MainForm.Bytes(s.RamTotal)} ({ramPct:N0}%)" : "indisponivel")}
-            Disco: {s.DiskActive:N0}% | ler {s.DiskRead / 1e6:N1} MB/s | gravar {s.DiskWrite / 1e6:N1} MB/s | C: livre {s.CFree / 1e9:N0} GB
-            Bateria: {(s.Battery is { HasBattery: true } bat ? $"{(double.IsFinite(bat.Percent) ? $"{bat.Percent:N0}%" : "--")} | {MainForm.BatteryText(bat)}" : "sem bateria")}
-            Energia: turbo {turbo} ({PowerService.TurboNames.GetValueOrDefault(turbo, "?")}), limite {limit}% -> modo {current?.Name ?? "Personalizado"}
-            """);
         // Plano personalizado: compara com o modo salvo, que é o que o app reaplicaria.
         var mode = current ?? PowerService.ModeByName(settings.Profile, settings.CustomProfiles);
+        List<DiagRow>? rows = mode is null ? null : PowerDiagnostics.Rows(mode, PowerService.Read);
+        Guid? overlay = mode is null ? null : PowerService.GetOverlay();
+
+        var data = new DiagnosticData(
+            AppVersion: Application.ProductVersion,
+            Snapshot: s,
+            GpuTemp: gpuTemp,
+            SensorError: null,
+            Turbo: turbo,
+            Limit: limit,
+            CurrentMode: current,
+            ComparedMode: mode,
+            PowerRows: rows,
+            Overlay: overlay);
+
         Console.WriteLine();
-        if (mode is null) Console.WriteLine("Sem modo para comparar (plano personalizado e nenhum modo salvo).");
-        else
-        {
-            var rows = PowerDiagnostics.Rows(mode, PowerService.Read);
-            Console.WriteLine(PowerDiagnostics.Format(mode, rows, PowerService.GetOverlay()));
-        }
+        Console.WriteLine(DiagnosticReport.Build(data, includeLogs: false));
         return 0;
     }
 
