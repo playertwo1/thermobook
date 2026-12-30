@@ -1846,14 +1846,25 @@ internal sealed class TrayApp : ApplicationContext
     private void PersistSettings(Settings settings) =>
         PersistSettingsCore(settings, _store.Save, CommitSettings);
 
-    private bool TrySaveSettings(Settings settings) =>
-        TryPersistSettings(settings, _store.Save, CommitSettings,
+    private const string SaveErrorSummary = "Não foi possível salvar as configurações.";
+
+    private bool TrySaveSettings(Settings settings)
+    {
+        bool saved = TryPersistSettings(settings, _store.Save, CommitSettings,
             message => ShowError(new RuntimeErrorState(
-                Summary: "Não foi possível salvar as configurações.",
+                Summary: SaveErrorSummary,
                 Guidance: "Verifique se a pasta de dados do ThermoBook está acessível e tente novamente.",
                 TechnicalDetails: FormatTechnicalDetails("SaveSettings", message),
                 RetryAction: () => TrySaveSettings(settings),
                 TargetTab: PanelTab.Settings)));
+        // Uma gravação bem-sucedida torna o aviso antigo obsoleto: "Tentar novamente" regravaria um estado velho por cima.
+        if (saved && !_panel.IsDisposed && _runtimeError.Summary == SaveErrorSummary)
+        {
+            _panel.SetRuntimeError(RuntimeErrorState.Hidden);
+            OnRuntimeErrorCleared();
+        }
+        return saved;
+    }
 
     /// <summary>Executa a leitura do plano de energia e encaminha sucesso ou erro aos callbacks.</summary>
     internal static bool RefreshPowerStateCore(
