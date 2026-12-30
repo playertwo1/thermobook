@@ -72,7 +72,7 @@ internal sealed class SettingsPage : ScrollablePage
     internal readonly Dictionary<PillMetric, CheckBox> PillMetricChecks = [];
     internal readonly Dictionary<int, Button> PillOpacityPresetButtons = [];
     internal readonly CheckBox ProgramKeepAwake, ProgramKeepScreenOn;
-    internal readonly Label PillClickThroughNote, UpdateStatus, RefreshRateStatus, BrightnessStatus, ClamshellStatus, BackupStatus;
+    internal readonly Label PillClickThroughNote, AlertDurationNote, UpdateStatus, RefreshRateStatus, BrightnessStatus, ClamshellStatus, BackupStatus;
     internal readonly UpdateProgressBar UpdateProgress;
     internal readonly Button CheckNow, UpdateNow, ExportSettings, ImportSettings;
     internal readonly ComboBox OnBattery, OnAc, OnFullscreen, OnExternalDisplay, OnSessionLock, OnIdle, OnSchedule, ProgramName, ProgramMode;
@@ -320,17 +320,28 @@ internal sealed class SettingsPage : ScrollablePage
         AddSeparator();
 
         _list.Controls.Add(Theme.Header("Alertas e limites", _fonts));
+        AlertSeconds = Theme.Number(SettingsStore.MinAlertSeconds, SettingsStore.MaxAlertSeconds);
+        AlertSeconds.AccessibleName = "Confirmar alertas após quantos segundos seguidos (CPU, GPU, RAM e bateria)";
+        AlertSeconds.ValueChanged += (_, _) => ScheduleNumericChange(PendingNumericEdit.AlertSeconds);
+        AlertSeconds.Leave += (_, _) => FlushPendingNumericChanges();
+        AddWrapRow(Theme.Caption("Confirmar alertas após"), AlertSeconds, Theme.Caption("segundos seguidos"));
+        AlertDurationNote = AddNote("Vale para os alertas de CPU, GPU NVIDIA, RAM e bateria.");
+
         AlertCelsius = Theme.Number((int)SettingsStore.MinAlertCelsius, (int)SettingsStore.MaxAlertCelsius);
         AlertCelsius.AccessibleName = "Temperatura limite do alerta de CPU em graus Celsius";
-        AlertSeconds = Theme.Number(SettingsStore.MinAlertSeconds, SettingsStore.MaxAlertSeconds);
-        AlertSeconds.AccessibleName = "Duração do alerta em segundos";
         AlertCelsius.ValueChanged += (_, _) => ScheduleNumericChange(PendingNumericEdit.AlertCelsius);
-        AlertSeconds.ValueChanged += (_, _) => ScheduleNumericChange(PendingNumericEdit.AlertSeconds);
         AlertCelsius.Leave += (_, _) => FlushPendingNumericChanges();
-        AlertSeconds.Leave += (_, _) => FlushPendingNumericChanges();
-        AddWrapRow(Theme.Caption("Avisar CPU acima de"), AlertCelsius, Theme.Caption("°C por"), AlertSeconds, Theme.Caption("segundos seguidos"));
+        AddWrapRow(Theme.Caption("Avisar CPU acima de"), AlertCelsius, Theme.Caption("°C"));
         AutoCool = AddCheck("No aviso de CPU, trocar sozinho para o modo Frio");
         AutoCool.CheckedChanged += (_, _) => Change(s => s with { AutoCool = AutoCool.Checked });
+
+        Label CreateAlertHint(string text) => new()
+        {
+            Text = text,
+            AutoSize = true,
+            ForeColor = Theme.Muted,
+            Margin = new Padding(8, 6, 3, 2),
+        };
 
         GpuAlertEnabled = Theme.Check("Avisar GPU NVIDIA acima de");
         GpuAlertEnabled.Margin = new Padding(12, 4, 4, 2);
@@ -350,7 +361,7 @@ internal sealed class SettingsPage : ScrollablePage
             _pendingNumericEdits &= ~PendingNumericEdit.GpuAlertCelsius;
             Change(s => s with { GpuAlertCelsius = GpuAlertEnabled.Checked ? (double)GpuAlertCelsius.Value : null });
         };
-        AddWrapRow(GpuAlertEnabled, GpuAlertCelsius, Theme.Caption("°C"));
+        AddWrapRow(GpuAlertEnabled, GpuAlertCelsius, Theme.Caption("°C"), CreateAlertHint("Clique no aviso para aplicar Frio"));
 
         RamAlertEnabled = Theme.Check("Avisar RAM acima de");
         RamAlertEnabled.Margin = new Padding(12, 4, 4, 2);
@@ -370,7 +381,7 @@ internal sealed class SettingsPage : ScrollablePage
             _pendingNumericEdits &= ~PendingNumericEdit.RamAlertPercent;
             Change(s => s with { RamAlertPercent = RamAlertEnabled.Checked ? (int)RamAlertPercent.Value : null });
         };
-        AddWrapRow(RamAlertEnabled, RamAlertPercent, Theme.Caption("%"));
+        AddWrapRow(RamAlertEnabled, RamAlertPercent, Theme.Caption("%"), CreateAlertHint("Clique no aviso para abrir o Monitor"));
 
         LowBatteryAlertEnabled = Theme.Check("Avisar bateria abaixo de");
         LowBatteryAlertEnabled.Margin = new Padding(12, 4, 4, 2);
@@ -390,7 +401,7 @@ internal sealed class SettingsPage : ScrollablePage
             _pendingNumericEdits &= ~PendingNumericEdit.LowBatteryAlertPercent;
             Change(s => s with { LowBatteryAlertPercent = LowBatteryAlertEnabled.Checked ? (int)LowBatteryAlertPercent.Value : null });
         };
-        AddWrapRow(LowBatteryAlertEnabled, LowBatteryAlertPercent, Theme.Caption("% (fora da tomada)"));
+        AddWrapRow(LowBatteryAlertEnabled, LowBatteryAlertPercent, Theme.Caption("% (fora da tomada)"), CreateAlertHint("Clique no aviso para aplicar Economia"));
         AddNote("Os limites configurados também destacam os valores na bandeja, pílula, detalhes e cartões do Monitor.");
         AddSeparator();
 
