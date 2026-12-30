@@ -14,6 +14,7 @@ internal sealed class IpcCommandServer : IDisposable
     private readonly Func<IpcRequest, CancellationToken, Task<IpcResponse>> _handleRequest;
     private readonly int _readTimeoutMs;
     private readonly int _maxRequestBytes;
+    private readonly AppLogger _logger;
     private readonly CancellationTokenSource _cts = new();
     private readonly Lock _sync = new();
     private readonly Dictionary<NamedPipeServerStream, Task> _activeClients = [];
@@ -25,7 +26,8 @@ internal sealed class IpcCommandServer : IDisposable
         Func<IpcRequest, CancellationToken, Task<IpcResponse>> handleRequest,
         string pipeName = IpcProtocol.DefaultPipeName,
         int readTimeoutMs = IpcProtocol.DefaultCommandTimeoutMs,
-        int maxRequestBytes = IpcProtocol.MaxRequestBytes)
+        int maxRequestBytes = IpcProtocol.MaxRequestBytes,
+        AppLogger? logger = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(readTimeoutMs);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxRequestBytes);
@@ -34,6 +36,7 @@ internal sealed class IpcCommandServer : IDisposable
         _pipeName = pipeName;
         _readTimeoutMs = readTimeoutMs;
         _maxRequestBytes = maxRequestBytes;
+        _logger = logger ?? AppLogger.Shared;
         NamedPipeServerStream? initialServer = null;
         try
         {
@@ -43,6 +46,7 @@ internal sealed class IpcCommandServer : IDisposable
         catch (Exception ex)
         {
             Debug.WriteLine(ex);
+            _logger.Error("IpcCommandServer", "Falha ao criar o servidor de named pipe IPC.", ex);
         }
 
         _listenTask = Task.Run(() => ListenLoopAsync(initialServer, _cts.Token));
@@ -118,6 +122,7 @@ internal sealed class IpcCommandServer : IDisposable
                 if (ct.IsCancellationRequested)
                     break;
                 Debug.WriteLine(ex);
+                _logger.Error("IpcCommandServer", "Falha no loop de escuta IPC.", ex);
                 try { await Task.Delay(250, ct).ConfigureAwait(false); }
                 catch (OperationCanceledException) { break; }
             }
@@ -246,6 +251,7 @@ internal sealed class IpcCommandServer : IDisposable
                 catch (Exception ex)
                 {
                     Debug.WriteLine(ex);
+                    _logger.Error("IpcCommandServer", "Falha ao processar comando IPC.", ex);
                     response = new IpcResponse(false, IpcExitCodes.CommandFailed, $"Erro ao processar comando: {ex.Message}");
                 }
 
@@ -262,6 +268,7 @@ internal sealed class IpcCommandServer : IDisposable
                 catch (Exception ex)
                 {
                     Debug.WriteLine(ex);
+                    _logger.Error("IpcCommandServer", "Falha ao enviar resposta IPC.", ex);
                 }
             }
         }
