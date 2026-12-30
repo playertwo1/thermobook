@@ -125,12 +125,12 @@ public partial class MainFormTests
         Assert.Equal(initialStatus, form.StatusText);
         Assert.Equal(beforeInvalidations, form.TotalGraphInvalidations);
 
-        // Ao mostrar o painel: renderiza imediatamente a última leitura e invalida os 6 gráficos.
+        // Ao mostrar o painel: renderiza imediatamente a última leitura e invalida os 7 gráficos.
         form.Show();
         Assert.Equal("65%", form.CpuValueText);
         Assert.Equal("45 °C", form.TempValueText);
         Assert.NotEqual(initialStatus, form.StatusText);
-        Assert.Equal(beforeInvalidations + 6, form.TotalGraphInvalidations);
+        Assert.Equal(beforeInvalidations + 7, form.TotalGraphInvalidations);
     }
 
     [Fact]
@@ -152,7 +152,7 @@ public partial class MainFormTests
         form.ShowTab(PanelTab.Monitor);
         Assert.Equal("73 °C", form.TempValueText);
         Assert.Equal("42%", form.CpuValueText);
-        Assert.Equal(beforeInvalidations + 6, form.TotalGraphInvalidations);
+        Assert.Equal(beforeInvalidations + 7, form.TotalGraphInvalidations);
     }
 
     [Fact]

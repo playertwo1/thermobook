@@ -304,7 +304,7 @@ public class AccessibilityAndNavigationTests
         var s = new Snapshot(42, 3.1, 110, 15, 15, 0, 2e9, 16e9, 32e9, 20, 1e6, 2e6, 300e9, [73, 70]);
         form.Push(s);
 
-        Assert.Equal(before + 6, form.TotalGraphInvalidations);
+        Assert.Equal(before + 7, form.TotalGraphInvalidations);
         Assert.Equal("Temperatura: 73 °C", form.TempCard.AccessibleName);
         Assert.Contains("73°", form.TempCard.AccessibleDescription);
         Assert.Equal(AccessibleRole.Graphic, form.TempGraph.AccessibilityObject.Role);
@@ -338,32 +338,32 @@ public class AccessibilityAndNavigationTests
         string? dayTempAccessibleName = form.TempGraph.AccessibilityObject.Name;
         string? dayCpuAccessibleName = form.CpuGraph.AccessibilityObject.Name;
 
-        // Mesma faixa de cor da temperatura (< 75 °C): só Disco e Bateria (ao vivo) invalidam.
+        // Mesma faixa de cor da temperatura (< 75 °C): só Disco, Bateria e Rede (ao vivo) invalidam.
         int beforeSameColor = form.TotalGraphInvalidations;
         form.Push(new Snapshot(45, 3.1, 108, 18, 18, 0, 2e9, 17e9, 32e9, 25, 1e6, 2e6, 300e9, [70, 66]));
-        Assert.Equal(beforeSameColor + 2, form.TotalGraphInvalidations);
+        Assert.Equal(beforeSameColor + 3, form.TotalGraphInvalidations);
         Assert.Equal("70 °C", form.TempValueText);
         Assert.Equal(dayTempAccessibleName, form.TempGraph.AccessibilityObject.Name);
         Assert.Equal(dayCpuAccessibleName, form.CpuGraph.AccessibilityObject.Name);
 
-        // Cruzou 75 °C (TempOk -> TempWarm): Disco, Bateria e Temperatura invalidam, preservando resumo de 24 h.
+        // Cruzou 75 °C (TempOk -> TempWarm): Disco, Bateria, Rede e Temperatura invalidam, preservando resumo de 24 h.
         int beforeWarm = form.TotalGraphInvalidations;
         form.Push(new Snapshot(55, 3.4, 115, 30, 30, 0, 2e9, 18e9, 32e9, 30, 1e6, 2e6, 300e9, [78, 74]));
-        Assert.Equal(beforeWarm + 3, form.TotalGraphInvalidations);
+        Assert.Equal(beforeWarm + 4, form.TotalGraphInvalidations);
         Assert.Equal(Theme.TempWarm, form.TempCardMeta.Color);
         Assert.Equal(dayTempAccessibleName, form.TempGraph.AccessibilityObject.Name);
 
-        // Cruzou 90 °C (TempWarm -> TempHot): invalida Temperatura junto dos 2 cartões ao vivo.
+        // Cruzou 90 °C (TempWarm -> TempHot): invalida Temperatura junto dos 3 cartões ao vivo.
         int beforeHot = form.TotalGraphInvalidations;
         form.Push(new Snapshot(80, 3.6, 120, 50, 50, 0, 2e9, 20e9, 32e9, 35, 1e6, 2e6, 300e9, [92, 88]));
-        Assert.Equal(beforeHot + 3, form.TotalGraphInvalidations);
+        Assert.Equal(beforeHot + 4, form.TotalGraphInvalidations);
         Assert.Equal(Theme.TempHot, form.TempCardMeta.Color);
         Assert.Equal(dayTempAccessibleName, form.TempGraph.AccessibilityObject.Name);
 
-        // Permaneceu acima de 90 °C (TempHot -> TempHot): volta a invalidar apenas Disco e Bateria.
+        // Permaneceu acima de 90 °C (TempHot -> TempHot): volta a invalidar apenas Disco, Bateria e Rede.
         int beforeStillHot = form.TotalGraphInvalidations;
         form.Push(new Snapshot(82, 3.6, 120, 52, 52, 0, 2e9, 20e9, 32e9, 36, 1e6, 2e6, 300e9, [94, 90]));
-        Assert.Equal(beforeStillHot + 2, form.TotalGraphInvalidations);
+        Assert.Equal(beforeStillHot + 3, form.TotalGraphInvalidations);
         Assert.Equal(dayTempAccessibleName, form.TempGraph.AccessibilityObject.Name);
     }
 
@@ -546,7 +546,7 @@ public class AccessibilityAndNavigationTests
         using var form = new MainForm(_ => { }, (_, _) => { }, openFan: null, new Panel(), new Panel(), _ => []);
 
         var headers = form.AllCardHeaders;
-        Assert.Equal(6, headers.Length);
+        Assert.Equal(7, headers.Length);
         foreach (var (header, titleLabel, fullTitle) in headers)
         {
             Assert.Equal(1, header.RowCount);
@@ -867,7 +867,7 @@ public class ThemeTests
         Assert.Equal(initialSettingsHeaderSize * 1.5f, settings.HeaderFont.Size, precision: 2);
 
         var scaledCards = form.AllCardFonts;
-        Assert.Equal(6, scaledCards.Length);
+        Assert.Equal(7, scaledCards.Length);
         for (int i = 0; i < scaledCards.Length; i++)
         {
             Assert.Equal(initialCardSizes[i].Item1 * 1.5f, scaledCards[i].Value.Size, precision: 2);
@@ -875,7 +875,7 @@ public class ThemeTests
             Assert.Equal(initialCardSizes[i].Item3 * 1.5f, scaledCards[i].Day.Size, precision: 2);
         }
 
-        Assert.Equal(invalidationsBefore + 6, form.TotalGraphInvalidations);
+        Assert.Equal(invalidationsBefore + 7, form.TotalGraphInvalidations);
     }
 
     [Fact]
