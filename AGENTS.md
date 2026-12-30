@@ -54,7 +54,7 @@ ISCC installer\ThermoBook.iss
 - **Uma subfase do ROADMAP por vez.** Branch `feat/<fase>-<nome-curto>` (ex.: `feat/7.1-power-generico`), PR para `main`. Não junte fases num PR.
 - **Ao terminar uma subfase:** marque `[x]` no ROADMAP, atualize o STATE (o que foi feito, próximo passo, decisões novas) no mesmo PR.
 - **Pronto = critério da subfase verificado**, não "compila". Se o critério pede o notebook real (tampa, `powercfg /qh`, UAC), diga no PR que não foi verificado e o que falta; não marque `[x]`.
-- **Nunca suba a versão nem crie tag por conta própria.** Proponha o número e espere aprovação do dono.
+- **Versão, tag e release têm aprovação automática do dono.** Suba a versão (SemVer: funcionalidade = minor, correção = patch), crie a tag e publique sem pedir aprovação do número, desde que o bump entre por PR, o CI esteja verde na `main` e o `CHANGELOG.md` e o `README.md` estejam atualizados.
 - **Teste** toda lógica nova não trivial (encaixe da pílula, snapshot do segundo plano, migração de settings, parser de argumentos) em `tests/ThermoBook.Tests` (xUnit). Coloque testes novos em arquivos específicos por domínio sob `tests/ThermoBook.Tests/` (ex.: `BatterySensorTests.cs`, `ClamshellModeTests.cs`) em vez de crescer `CoreTests.cs`. Interface e P/Invoke se verificam rodando o app.
 - **Higiene do repositório (`.github/workflows/hygiene.yml`):** todo arquivo rastreado pelo Git deve ficar abaixo de **500 KB (512.000 bytes)** — exceto caminhos explicitamente listados em `.github/hygiene-allowlist.txt` — e arquivos binários com extensão `.exe`, `.zip`, `.dll` ou `.docx` não podem ser rastreados no Git (publique artefatos via GitHub Releases).
 - Interface, comentários, mensagens de commit e documentos em **português do Brasil**.
