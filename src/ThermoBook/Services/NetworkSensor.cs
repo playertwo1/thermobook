@@ -137,13 +137,22 @@ internal sealed class NetworkSensor
                     if (string.Equals(eligible[i].Name.Trim(), pinned, StringComparison.OrdinalIgnoreCase))
                         active.Add(eligible[i]);
                 }
-                if (active.Count == 0)
+                if (active.Count > 0)
+                {
+                    adapterLabel = active[0].Name.Trim();
+                    baselineKey = $"pinned:{adapterLabel.ToUpperInvariant()}";
+                }
+                else if (eligible.Count > 0)
+                {
+                    active = eligible;
+                    adapterLabel = adapterNames.Count == 1 ? adapterNames[0] : $"{adapterNames.Count} adaptadores";
+                    baselineKey = "auto:" + string.Join("|", adapterNames.Select(n => n.ToUpperInvariant()));
+                }
+                else
                 {
                     ResetBaselineUnlocked();
                     return NetworkTelemetry.Unavailable(adapterNames);
                 }
-                adapterLabel = active[0].Name.Trim();
-                baselineKey = $"pinned:{adapterLabel.ToUpperInvariant()}";
             }
             else
             {

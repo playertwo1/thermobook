@@ -120,7 +120,7 @@ public sealed class AppLoggerAndDiagnosticsTests
 
         string summaryOk = DiagnosticReportBuilder.SummarizePowerAlignment(mode, rows, Guid.Empty);
         Assert.Contains("Equilibrado", summaryOk);
-        Assert.Contains("alinhadas", summaryOk);
+        Assert.Contains("alinhado", summaryOk);
 
         string summaryNone = DiagnosticReportBuilder.SummarizePowerAlignment(null, null, Guid.Empty);
         Assert.Contains("personalizado", summaryNone);
@@ -153,7 +153,8 @@ public sealed class AppLoggerAndDiagnosticsTests
             page.ExportDiagnostics.PerformClick();
             Assert.True(File.Exists(exportPath));
             Assert.Equal("RELATORIO-TESTE-123", File.ReadAllText(exportPath));
-            Assert.Contains("exportado", page.DiagnosticsStatus.Text, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("Relatório salvo em", page.DiagnosticsStatus.Text, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains(Path.GetFileName(exportPath), page.DiagnosticsStatus.Text, StringComparison.OrdinalIgnoreCase);
 
             page.OpenLogsFolder.PerformClick();
             Assert.True(openedFolder);

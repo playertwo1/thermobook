@@ -78,6 +78,7 @@ public sealed class AlertRecoveryAndErrorBannerTests
             new Panel(),
             new Panel(),
             copyToClipboard: text => copied = text);
+        form.Show();
         form.RuntimeErrorDismissed += () => dismissed++;
 
         Assert.False(form.RuntimeErrorBannerVisible);

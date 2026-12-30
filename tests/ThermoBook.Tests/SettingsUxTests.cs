@@ -108,7 +108,7 @@ public sealed class SettingsUxTests
         page.ScheduleEndHour.Value = 22;
         page.ScheduleEndMinute.Value = 0;
         Assert.True(page.ScheduleStatus.Visible);
-        Assert.Contains("diferentes", page.ScheduleStatus.Text);
+        Assert.Contains("Horário de início e fim iguais", page.ScheduleStatus.Text);
     }
 
     [Fact]
