@@ -25,6 +25,7 @@ internal sealed class SettingsPage : ScrollablePage
     private readonly Func<string, SettingsImportResult>? _importSettings;
     private readonly Func<string?> _pickExportPath;
     private readonly Func<string?> _pickImportPath;
+    private readonly Func<IReadOnlyList<string>>? _listNetworkAdapters;
     private readonly ToolTip _tip = new();
     private Settings _shown = new();
     private bool _syncing;
@@ -67,6 +68,7 @@ internal sealed class SettingsPage : ScrollablePage
     internal const int HotkeyInputMaxWidth = 200;
     internal const int ProgramNameMaxWidth = 150;
     internal const int ModeBoxMaxWidth = 130;
+    internal const int NetworkAdapterMaxWidth = 220;
 
     internal readonly CheckBox Pill, PillLockPosition, PillClickThrough, ModeOsd, Startup, AutoCool, GpuAlertEnabled, RamAlertEnabled, LowBatteryAlertEnabled, AutoOn, AutoRefreshRate, AutoBrightness, AutoClamshell, History, CheckUpdates, UpdateBeta;
     internal readonly Dictionary<PillMetric, CheckBox> PillMetricChecks = [];
@@ -75,7 +77,7 @@ internal sealed class SettingsPage : ScrollablePage
     internal readonly Label PillClickThroughNote, UpdateStatus, RefreshRateStatus, BrightnessStatus, ClamshellStatus, BackupStatus;
     internal readonly UpdateProgressBar UpdateProgress;
     internal readonly Button CheckNow, UpdateNow, ExportSettings, ImportSettings;
-    internal readonly ComboBox OnBattery, OnAc, OnFullscreen, OnExternalDisplay, OnSessionLock, OnIdle, OnSchedule, ProgramName, ProgramMode;
+    internal readonly ComboBox OnBattery, OnAc, OnFullscreen, OnExternalDisplay, OnSessionLock, OnIdle, OnSchedule, ProgramName, ProgramMode, NetworkAdapter;
     internal readonly ListBox Programs;
     internal readonly Label ProgramsEmptyState, ProgramStatus;
     internal readonly Button ProgramAdd, ProgramCancel, ProgramEdit, ProgramRemove, ProgramMoveUp, ProgramMoveDown;
@@ -119,7 +121,8 @@ internal sealed class SettingsPage : ScrollablePage
         Func<string, SettingsBackupResult>? exportSettings = null,
         Func<string, SettingsImportResult>? importSettings = null,
         Func<string?>? pickExportPath = null,
-        Func<string?>? pickImportPath = null)
+        Func<string?>? pickImportPath = null,
+        Func<IReadOnlyList<string>>? listNetworkAdapters = null)
     {
         _change = change;
         _applyHotkey = applyHotkey;
@@ -128,6 +131,7 @@ internal sealed class SettingsPage : ScrollablePage
         _importSettings = importSettings;
         _pickExportPath = pickExportPath ?? ShowExportFileDialog;
         _pickImportPath = pickImportPath ?? ShowImportFileDialog;
+        _listNetworkAdapters = listNetworkAdapters;
         _numericDebounceTimer = new System.Windows.Forms.Timer { Interval = NumericDebounceMs };
         _numericDebounceTimer.Tick += OnNumericDebounceTick;
         SuspendLayout();
@@ -216,6 +220,21 @@ internal sealed class SettingsPage : ScrollablePage
         ModeOsd = AddCheck("Mostrar aviso na tela ao trocar de modo");
         ModeOsd.CheckedChanged += (_, _) => Change(s => s with { ShowModeOsd = ModeOsd.Checked });
         AddNote("Exibe brevemente o aviso na tela ao alternar de modo por atalho, no modo automático ou ao ativar/desativar o modo tampa fechada automático.");
+        AddSeparator();
+
+        _list.Controls.Add(Theme.Header("Rede", _fonts));
+        NetworkAdapter = Theme.Combo(NetworkAdapterMaxWidth, NetworkFormatter.AutomaticAdapterLabel);
+        NetworkAdapter.SelectedIndex = 0;
+        NetworkAdapter.AccessibleName = "Adaptador de rede monitorado";
+        NetworkAdapter.DropDown += (_, _) => RefreshNetworkAdapters(_shown.NetworkAdapter);
+        NetworkAdapter.SelectedIndexChanged += (_, _) =>
+        {
+            if (_syncing) return;
+            string? selected = NetworkAdapter.SelectedItem as string;
+            Change(s => s with { NetworkAdapter = SettingsStore.NormalizeNetworkAdapter(selected) });
+        };
+        AddWrapRow(Theme.Caption("Adaptador monitorado:"), NetworkAdapter);
+        AddNote("Automático soma todos os adaptadores físicos ativos (Wi-Fi, Ethernet), ignorando VPNs e interfaces virtuais.");
         AddSeparator();
 
         _list.Controls.Add(Theme.Header("Atalhos globais", _fonts));
@@ -711,6 +730,7 @@ internal sealed class SettingsPage : ScrollablePage
         ClampRowInputWidth(OnIdle, ModeBoxMaxWidth, viewportW, listPaddingH);
         ClampRowInputWidth(OnSchedule, ModeBoxMaxWidth, viewportW, listPaddingH);
         ClampRowInputWidth(ProgramMode, ModeBoxMaxWidth, viewportW, listPaddingH);
+        ClampRowInputWidth(NetworkAdapter, NetworkAdapterMaxWidth, viewportW, listPaddingH);
         foreach (var sep in _separators)
             sep.Width = ComputeWrapWidth(viewportW, listPaddingH, sep.Margin.Horizontal);
     }
@@ -747,6 +767,7 @@ internal sealed class SettingsPage : ScrollablePage
             if ((_pendingNumericEdits & PendingNumericEdit.PillOpacity) == 0)
                 PillOpacity.Value = Math.Clamp(SettingsStore.ClampPillOpacity(s.PillOpacityPercent), PillOpacity.Minimum, PillOpacity.Maximum);
             ModeOsd.Checked = s.ShowModeOsd;
+            RefreshNetworkAdapters(s.NetworkAdapter);
             AutoCool.Checked = s.AutoCool;
             History.Checked = s.History;
             CheckUpdates.Checked = s.CheckUpdates;
@@ -1208,6 +1229,83 @@ internal sealed class SettingsPage : ScrollablePage
             if (check.Checked) checkedCount++;
         foreach (var check in PillMetricChecks.Values)
             check.Enabled = !(check.Checked && checkedCount <= 1);
+    }
+
+    internal void RefreshNetworkAdapters(string? selectedAdapter)
+    {
+        string? normalized = SettingsStore.NormalizeNetworkAdapter(selectedAdapter);
+        IReadOnlyList<string> discovered;
+        try
+        {
+            discovered = _listNetworkAdapters?.Invoke() ?? [];
+        }
+        catch
+        {
+            discovered = [];
+        }
+
+        var options = new List<string>(discovered.Count + 2) { NetworkFormatter.AutomaticAdapterLabel };
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { NetworkFormatter.AutomaticAdapterLabel };
+        for (int i = 0; i < discovered.Count; i++)
+        {
+            string? name = SettingsStore.NormalizeNetworkAdapter(discovered[i]);
+            if (name is not null && seen.Add(name))
+                options.Add(name);
+        }
+        if (normalized is not null && seen.Add(normalized))
+            options.Add(normalized);
+
+        bool prevSync = _syncing;
+        _syncing = true;
+        try
+        {
+            bool listChanged = NetworkAdapter.Items.Count != options.Count;
+            if (!listChanged)
+            {
+                for (int i = 0; i < options.Count; i++)
+                {
+                    if (!string.Equals(NetworkAdapter.Items[i] as string, options[i], StringComparison.Ordinal))
+                    {
+                        listChanged = true;
+                        break;
+                    }
+                }
+            }
+
+            if (listChanged)
+            {
+                NetworkAdapter.BeginUpdate();
+                try
+                {
+                    NetworkAdapter.Items.Clear();
+                    foreach (var opt in options) NetworkAdapter.Items.Add(opt);
+                }
+                finally
+                {
+                    NetworkAdapter.EndUpdate();
+                }
+            }
+
+            int targetIndex = 0;
+            if (normalized is not null)
+            {
+                for (int i = 1; i < NetworkAdapter.Items.Count; i++)
+                {
+                    if (string.Equals(NetworkAdapter.Items[i] as string, normalized, StringComparison.OrdinalIgnoreCase))
+                    {
+                        targetIndex = i;
+                        break;
+                    }
+                }
+            }
+
+            if (NetworkAdapter.SelectedIndex != targetIndex && targetIndex < NetworkAdapter.Items.Count)
+                NetworkAdapter.SelectedIndex = targetIndex;
+        }
+        finally
+        {
+            _syncing = prevSync;
+        }
     }
 
     private void ChangeRules(Func<AutoRules, AutoRules> edit) => Change(s => s with { Auto = edit(s.Auto ?? AutoRules.Default) });

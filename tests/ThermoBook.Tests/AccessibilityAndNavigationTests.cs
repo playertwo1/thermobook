@@ -566,7 +566,7 @@ public class AccessibilityAndNavigationTests
         using var form = new MainForm(_ => { }, (_, _) => { }, openFan: null, new Panel(), new Panel(), _ => []);
         form.Show();
 
-        Assert.Equal(6, form.AllGraphs.Length);
+        Assert.Equal(7, form.AllGraphs.Length);
         Assert.All(form.AllGraphs, g => Assert.True(g.TabStop));
 
         // Modo ao vivo: navega pelas amostras com Home, Right, End, Left e limpa com Escape.

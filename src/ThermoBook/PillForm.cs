@@ -14,13 +14,23 @@ internal readonly record struct PillState(
     int? Disk,
     int? Battery = null,
     int? GpuTemp = null,
-    bool BatteryPlugged = false)
+    bool BatteryPlugged = false,
+    string? NetDown = null,
+    string? NetUp = null,
+    string? NetAccessible = null)
 {
     public static PillState From(Snapshot s) => new(
         Round(s.TempMax), Round(s.CpuUse), Round(s.Gpu), Round(s.RamPercent), Round(s.DiskActive),
         s.Battery is { HasBattery: true } b ? Round(b.Percent) : null,
         Round(s.GpuTemp),
-        s.Battery is { HasBattery: true, Plugged: true });
+        s.Battery is { HasBattery: true, Plugged: true },
+        s.Network is { IsAvailable: true } net && double.IsFinite(net.DownloadBytesPerSec)
+            ? $"↓{NetworkFormatter.FormatCompactPillRate(net.DownloadBytesPerSec)}"
+            : null,
+        s.Network is { IsAvailable: true } netUp && double.IsFinite(netUp.UploadBytesPerSec)
+            ? $"↑{NetworkFormatter.FormatCompactPillRate(netUp.UploadBytesPerSec)}"
+            : null,
+        NetworkFormatter.FormatAccessiblePillText(s.Network));
 
     private static int? Round(double? v) => v is { } d && double.IsFinite(d) ? (int)Math.Round(d) : null;
 }
@@ -34,7 +44,8 @@ internal sealed class PillForm : FloatingForm
     private static readonly Color Fg = Theme.Fg;
 
     private static readonly Color Muted = Theme.Muted, Track = Theme.Border,
-        CpuColor = Theme.Cpu, GpuColor = Theme.Gpu, RamColor = Theme.Ram, DiskColor = Theme.Disk, BatteryColor = Theme.TempOk;
+        CpuColor = Theme.Cpu, GpuColor = Theme.Gpu, RamColor = Theme.Ram, DiskColor = Theme.Disk, BatteryColor = Theme.TempOk,
+        NetworkColor = Theme.Network;
 
     private PillState? _state;
     private MetricThresholds _thresholds = MetricThresholds.Default;
@@ -92,6 +103,7 @@ internal sealed class PillForm : FloatingForm
     internal IReadOnlyList<PillMetric> Metrics => _metrics;
     private float _scale = 1f;
     private Font? _font;
+    private Font? _smallFont;
     private readonly StringFormat _fmt = new(StringFormat.GenericTypographic)
     {
         Alignment = StringAlignment.Center,
@@ -110,6 +122,7 @@ internal sealed class PillForm : FloatingForm
         _scale = DeviceDpi / 96f;
         Relayout();
         _font = Theme.UiFont(13 * _scale, FontStyle.Bold, GraphicsUnit.Pixel);
+        _smallFont = Theme.UiFont(8.5f * _scale, FontStyle.Bold, GraphicsUnit.Pixel);
         Font = _font;
         SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
     }
@@ -150,6 +163,10 @@ internal sealed class PillForm : FloatingForm
             _font = next;
             Font = next; // atribui a nova antes de descartar a anterior
             prev?.Dispose();
+            var nextSmall = Theme.UiFont(8.5f * _scale, FontStyle.Bold, GraphicsUnit.Pixel);
+            var prevSmall = _smallFont;
+            _smallFont = nextSmall;
+            prevSmall?.Dispose();
         }
         Relayout();
         SnapToEdge();
@@ -230,6 +247,8 @@ internal sealed class PillForm : FloatingForm
         _ringPenWidth = 0f;
         _font?.Dispose();
         _font = null;
+        _smallFont?.Dispose();
+        _smallFont = null;
     }
 
     [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
@@ -317,6 +336,11 @@ internal sealed class PillForm : FloatingForm
                     if (prev.Battery != next.Battery) return true;
                     if (thresholds.LowBatteryAlertPercent is not null && prev.BatteryPlugged != next.BatteryPlugged) return true;
                     break;
+                case PillMetric.Network:
+                    if (!string.Equals(prev.NetDown, next.NetDown, StringComparison.Ordinal)
+                        || !string.Equals(prev.NetUp, next.NetUp, StringComparison.Ordinal))
+                        return true;
+                    break;
             }
         }
 
@@ -373,6 +397,11 @@ internal sealed class PillForm : FloatingForm
                 DrawModeDot(g, item.Value);
                 continue;
             }
+            if (metric == PillMetric.Network)
+            {
+                DrawNetworkSlot(g, item.Value, st);
+                continue;
+            }
             int? value = ValueFor(metric, st);
             Color color = ColorFor(metric, st, _thresholds);
             string text = value is { } v
@@ -413,6 +442,7 @@ internal sealed class PillForm : FloatingForm
             PillMetric.Battery => st.Battery is { } b
                 ? TrayIconRenderer.BatteryWarningColor(b, st.BatteryPlugged, th.LowBatteryAlertPercent) ?? BatteryColor
                 : BatteryColor,
+            PillMetric.Network => NetworkColor,
             _ => Muted,
         };
     }
@@ -427,6 +457,22 @@ internal sealed class PillForm : FloatingForm
             ? new Rectangle(m.X, m.Y, (int)Math.Round(m.Width * f), m.Height)
             : new Rectangle(m.X, m.Bottom - (int)Math.Round(m.Height * f), m.Width, (int)Math.Round(m.Height * f));
         g.FillRectangle(BrushFor(color), fill);
+    }
+
+    private void DrawNetworkSlot(Graphics g, Rectangle bounds, PillState st)
+    {
+        if (st.NetDown is null || st.NetUp is null)
+        {
+            g.DrawString("–", Font, BrushFor(Muted), bounds, _fmt);
+            return;
+        }
+
+        int half = bounds.Height / 2;
+        var topRect = new Rectangle(bounds.X, bounds.Y, bounds.Width, half);
+        var bottomRect = new Rectangle(bounds.X, bounds.Y + half, bounds.Width, bounds.Height - half);
+        var font = _smallFont ?? Font;
+        g.DrawString(st.NetDown, font, BrushFor(NetworkColor), topRect, _fmt);
+        g.DrawString(st.NetUp, font, BrushFor(Fg), bottomRect, _fmt);
     }
 
     private void DrawModeDot(Graphics g, Rectangle dot)
@@ -481,6 +527,7 @@ internal sealed class PillForm : FloatingForm
         return metric switch
         {
             PillMetric.Temp => $"Temperatura: {(v is { } t ? $"{t} graus" : "indisponível")}",
+            PillMetric.Network => st?.NetAccessible ?? "Rede: indisponível",
             PillMetric.Mode => $"Modo de energia: {mode?.Name ?? "Personalizado"}{autoSuffix}{backgroundSuffix}{clamshellSuffix}",
             _ => $"{PillMetrics.AccessibleLabel(metric)}: {(v is { } p ? $"{p} por cento" : "indisponível")}",
         };

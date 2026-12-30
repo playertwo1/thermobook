@@ -202,7 +202,9 @@ internal sealed class TrayApp : ApplicationContext
             applyHotkey: (action, edit) => ChangeSettings(edit, action),
             onHotkeyCaptureChanged: OnHotkeyCaptureChanged,
             exportSettings: ExportSettingsToFile,
-            importSettings: ImportSettingsFromFile);
+            importSettings: ImportSettingsFromFile,
+            listNetworkAdapters: _sensors.GetNetworkAdapters);
+        _sensors.SetNetworkAdapter(_settings.NetworkAdapter);
         _updateState = InitialUpdateState(_settings, DateTime.Now, Application.ProductVersion);
         _panel = new MainForm(
             m => ApplyMode(m),
@@ -512,7 +514,8 @@ internal sealed class TrayApp : ApplicationContext
             pillShowsDisk: PillMetrics.Contains(metrics, PillMetric.Disk),
             pillShowsBattery: PillMetrics.Contains(metrics, PillMetric.Battery),
             gpuAlertEnabled: _settings.GpuAlertCelsius is not null,
-            batteryAlertEnabled: _settings.LowBatteryAlertPercent is not null);
+            batteryAlertEnabled: _settings.LowBatteryAlertPercent is not null,
+            pillShowsNetwork: PillMetrics.Contains(metrics, PillMetric.Network));
     }
 
     private SensorDemand CurrentSensorDemand =>
@@ -1324,6 +1327,8 @@ internal sealed class TrayApp : ApplicationContext
                 _pill.LockPosition = committed.PillLockPosition;
                 _pill.ClickThrough = committed.PillClickThrough;
                 _pill.OpacityPercent = SettingsStore.ClampPillOpacity(committed.PillOpacityPercent);
+                if (!string.Equals(committed.NetworkAdapter, previous.NetworkAdapter, StringComparison.OrdinalIgnoreCase))
+                    _sensors.SetNetworkAdapter(committed.NetworkAdapter);
                 if (committed.PillClickThrough)
                     _flyout.Hide();
                 SyncBackgroundTimers();
@@ -2488,6 +2493,7 @@ internal sealed class TrayApp : ApplicationContext
         _settingsVisible = visible;
         if (!visible) return;
         UpdateClamshellViews();
+        _settingsPage.RefreshNetworkAdapters(_settings.NetworkAdapter);
         RefreshBrightnessStatusAsync();
     }
 

@@ -20,7 +20,7 @@ public class PillMetricsTests
     public void Catalogo_padrao_mantem_os_seis_indicadores_originais_em_ordem_canonica()
     {
         Assert.Equal(
-            [PillMetric.Temp, PillMetric.Cpu, PillMetric.Gpu, PillMetric.Ram, PillMetric.Disk, PillMetric.Battery, PillMetric.Mode],
+            [PillMetric.Temp, PillMetric.Cpu, PillMetric.Gpu, PillMetric.Ram, PillMetric.Disk, PillMetric.Battery, PillMetric.Network, PillMetric.Mode],
             PillMetrics.All);
         Assert.Equal(
             [PillMetric.Temp, PillMetric.Cpu, PillMetric.Gpu, PillMetric.Ram, PillMetric.Disk, PillMetric.Mode],
@@ -254,9 +254,9 @@ public class PillMetricsTests
             SensorDemand.None,
             SensorService.ComputeDemand(monitorVisible: false, pillVisible: false, flyoutActive: false, pillShowsDisk: true, pillShowsBattery: true));
 
-        // Flyout ativo continua pedindo Disk e Battery mesmo se ocultos na pílula
+        // Flyout ativo continua pedindo Disk, Battery e Network mesmo se ocultos na pílula
         Assert.Equal(
-            SensorDemand.ActiveCadence | SensorDemand.Disk | SensorDemand.NvidiaTemp | SensorDemand.Battery,
+            SensorDemand.ActiveCadence | SensorDemand.Disk | SensorDemand.NvidiaTemp | SensorDemand.Battery | SensorDemand.Network,
             SensorService.ComputeDemand(monitorVisible: false, pillVisible: true, flyoutActive: true, pillShowsDisk: false, pillShowsBattery: false));
 
         // Monitor visível continua pedindo All mesmo se ocultos na pílula

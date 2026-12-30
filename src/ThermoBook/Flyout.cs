@@ -62,6 +62,7 @@ internal static class FlyoutText
         l.Add(new($"Disco: {Pct(s.DiskActive)}"));
         if (s.Battery is { HasBattery: true } bat)
             l.Add(new(BatteryFormatter.FormatFlyoutLine(bat), TextColor: TrayIconRenderer.BatteryWarningColor(bat.Percent, bat.Plugged, th.LowBatteryAlertPercent)));
+        l.Add(new(NetworkFormatter.FormatFlyoutLine(s.Network)));
         string autoSuffix = AutoMode.FormatSuffix(autoState, auto, autoReason, " · ", "Auto (pausado)");
         l.Add(new($"Modo: {mode?.Name ?? "Personalizado"}{autoSuffix}"));
         string bgText = !background ? "desligado"
