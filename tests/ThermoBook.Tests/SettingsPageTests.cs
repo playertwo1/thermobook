@@ -1090,7 +1090,7 @@ public class SettingsPageTests
         pagina.PerformLayout();
         pagina.ListPanel.PerformLayout();
 
-        Assert.Equal(31, pagina.WrapRows.Count); // 16 linhas de opções (indicadores da pílula, opacidade da pílula, alerta CPU, GPU, RAM, bateria, tomada/bateria, tela cheia, monitor externo, bloqueio, inatividade, horário, dias da semana, programa, manter acordado, brilho) + 13 linhas de captura de atalhos + 1 linha de botões de atualização + 1 linha de backup/restauração
+        Assert.Equal(32, pagina.WrapRows.Count); // 17 linhas de opções (indicadores da pílula, opacidade da pílula, duração dos alertas, alerta CPU, GPU, RAM, bateria, tomada/bateria, tela cheia, monitor externo, bloqueio, inatividade, horário, dias da semana, programa, manter acordado, brilho) + 13 linhas de captura de atalhos + 1 linha de botões de atualização + 1 linha de backup/restauração
         Assert.Equal(13, pagina.WrapChecks.Count);
         int viewportW = pagina.ListPanel.ClientSize.Width;
         foreach (var row in pagina.WrapRows)
@@ -1692,5 +1692,176 @@ public class SettingsPageTests
         Assert.Null(pagina.EditingProgramIndex);
         Assert.False(pagina.ProgramCancel.Visible);
         Assert.False(pagina.ProgramStatus.Visible);
+    }
+
+    [Fact]
+    public void Atalhos_opcionais_iniciam_recolhidos_alternam_expansao_e_contam_configurados()
+    {
+        List<Settings> salvas = [];
+        using var pagina = Pagina(salvas);
+        pagina.Size = new Size(820, 600);
+        pagina.ListPanel.Size = new Size(820, 600);
+        pagina.UpdateWrap(force: true);
+
+        Assert.False(pagina.OptionalHotkeysExpanded);
+        Assert.False(pagina.OptionalHotkeysPanel.Visible);
+        Assert.Contains("Mais atalhos opcionais (0/10 configurados)", pagina.OptionalHotkeysToggle.Text);
+        Assert.Same(pagina.ListPanel, pagina.HotkeyStatus.Parent);
+        Assert.Same(pagina.ListPanel, pagina.CycleModeHotkeyStatus.Parent);
+        Assert.Same(pagina.ListPanel, pagina.QuickPanelHotkeyStatus.Parent);
+        Assert.Same(pagina.OptionalHotkeysPanel, pagina.GetHotkeyStatus(TrayApp.HotkeyAction.CycleModeBackward).Parent);
+        Assert.Same(pagina.OptionalHotkeysPanel, pagina.GetHotkeyStatus(TrayApp.HotkeyAction.TogglePill).Parent);
+        Assert.Same(pagina.OptionalHotkeysPanel, pagina.GetHotkeyStatus(TrayApp.HotkeyAction.ModeMaximo).Parent);
+
+        pagina.OptionalHotkeysToggle.PerformClick();
+        Assert.True(pagina.OptionalHotkeysExpanded);
+        Assert.True(pagina.OptionalHotkeysPanel.Visible);
+        Assert.Contains("Ocultar atalhos opcionais (0/10 configurados)", pagina.OptionalHotkeysToggle.Text);
+        Assert.InRange(pagina.OptionalHotkeysPanel.MaximumSize.Width, 120, pagina.ListPanel.ClientSize.Width);
+
+        pagina.Show(new Settings(TogglePillHotkey: "Ctrl+Alt+T", ModeFrioHotkey: "Ctrl+Alt+2"), startup: false);
+        Assert.True(pagina.OptionalHotkeysExpanded);
+        Assert.Contains("Ocultar atalhos opcionais (2/10 configurados)", pagina.OptionalHotkeysToggle.Text);
+
+        pagina.OptionalHotkeysToggle.PerformClick();
+        Assert.False(pagina.OptionalHotkeysExpanded);
+        Assert.False(pagina.OptionalHotkeysPanel.Visible);
+        Assert.Contains("Mais atalhos opcionais (2/10 configurados)", pagina.OptionalHotkeysToggle.Text);
+    }
+
+    [Fact]
+    public void Erro_em_atalho_opcional_no_Show_ou_ImportSettingsClick_expande_grupo_automaticamente()
+    {
+        List<Settings> salvas = [];
+        using var paginaShow = Pagina(salvas);
+        Assert.False(paginaShow.OptionalHotkeysExpanded);
+
+        // Erro em atalho principal não expande o grupo opcional.
+        paginaShow.Show(
+            new Settings(),
+            startup: false,
+            new Dictionary<TrayApp.HotkeyAction, HotkeySlotState>
+            {
+                [TrayApp.HotkeyAction.DisplayOff] = HotkeySlotState.Conflict("Conflito no atalho principal."),
+            });
+        Assert.False(paginaShow.OptionalHotkeysExpanded);
+        Assert.False(paginaShow.OptionalHotkeysPanel.Visible);
+
+        // Erro em atalho opcional expande automaticamente e exibe o status inline.
+        paginaShow.Show(
+            new Settings(ModeFrioHotkey: "Ctrl+Alt+2"),
+            startup: false,
+            new Dictionary<TrayApp.HotkeyAction, HotkeySlotState>
+            {
+                [TrayApp.HotkeyAction.ModeFrio] = HotkeySlotState.Conflict("Ctrl+Alt+2 já está em uso."),
+            });
+        Assert.True(paginaShow.OptionalHotkeysExpanded);
+        Assert.True(paginaShow.OptionalHotkeysPanel.Visible);
+        var modeFrioStatus = paginaShow.GetHotkeyStatus(TrayApp.HotkeyAction.ModeFrio);
+        Assert.True(modeFrioStatus.Visible);
+        Assert.Equal("Ctrl+Alt+2 já está em uso.", modeFrioStatus.Text);
+        Assert.Equal(Theme.TempHot, modeFrioStatus.ForeColor);
+
+        // Erro em atalho opcional retornado por ImportSettingsClick também expande automaticamente.
+        using var paginaImport = new SettingsPage(
+            change: _ => null,
+            setStartup: _ => { },
+            importSettings: _ => new SettingsImportResult(
+                Success: true,
+                Message: "Configurações importadas com aviso nos atalhos.",
+                IsWarning: true,
+                HotkeyWarnings: new Dictionary<TrayApp.HotkeyAction, string>
+                {
+                    [TrayApp.HotkeyAction.ToggleBackground] = "Conflito em Ctrl+Alt+B.",
+                }),
+            pickImportPath: () => @"C:\temp\backup.json");
+        Assert.False(paginaImport.OptionalHotkeysExpanded);
+        Assert.False(paginaImport.OptionalHotkeysPanel.Visible);
+
+        paginaImport.ImportSettingsClick();
+        Assert.True(paginaImport.OptionalHotkeysExpanded);
+        Assert.True(paginaImport.OptionalHotkeysPanel.Visible);
+        var bgStatus = paginaImport.GetHotkeyStatus(TrayApp.HotkeyAction.ToggleBackground);
+        Assert.True(bgStatus.Visible);
+        Assert.Equal("Conflito em Ctrl+Alt+B.", bgStatus.Text);
+        Assert.Equal(Theme.TempHot, bgStatus.ForeColor);
+    }
+
+    [Fact]
+    public void Barra_de_salto_fixa_destaca_secao_ativa_e_rola_para_o_cabecalho_alvo()
+    {
+        List<Settings> salvas = [];
+        using var pagina = Pagina(salvas);
+        using var form = new MainForm(_ => { }, (_, _) => { }, openFan: null, new Panel(), pagina);
+        form.Size = new Size(820, 600);
+        form.Show();
+        form.ShowTab(PanelTab.Settings);
+
+        Assert.Equal(DockStyle.Top, pagina.SectionJumpBar.Dock);
+        Assert.Equal(5, pagina.SectionJumpButtons.Count);
+        Assert.Equal("Pílula", pagina.SectionJumpButtons[SettingsPage.SettingsSection.Pill].Text);
+        Assert.Equal("Atalhos", pagina.SectionJumpButtons[SettingsPage.SettingsSection.Hotkeys].Text);
+        Assert.Equal("Alertas", pagina.SectionJumpButtons[SettingsPage.SettingsSection.Alerts].Text);
+        Assert.Equal("Automático", pagina.SectionJumpButtons[SettingsPage.SettingsSection.AutoMode].Text);
+        Assert.Equal("Sistema", pagina.SectionJumpButtons[SettingsPage.SettingsSection.System].Text);
+
+        Assert.Equal(SettingsPage.SettingsSection.Pill, pagina.ActiveSection);
+        Assert.Equal(Theme.Accent, pagina.SectionJumpButtons[SettingsPage.SettingsSection.Pill].BackColor);
+        Assert.Equal(Color.Black, pagina.SectionJumpButtons[SettingsPage.SettingsSection.Pill].ForeColor);
+        Assert.Equal(Theme.Raised, pagina.SectionJumpButtons[SettingsPage.SettingsSection.Alerts].BackColor);
+
+        pagina.SectionJumpButtons[SettingsPage.SettingsSection.System].PerformClick();
+        Assert.Equal(SettingsPage.SettingsSection.System, pagina.ActiveSection);
+        Assert.Equal(Theme.Accent, pagina.SectionJumpButtons[SettingsPage.SettingsSection.System].BackColor);
+        Assert.Equal(Theme.Raised, pagina.SectionJumpButtons[SettingsPage.SettingsSection.Pill].BackColor);
+        Assert.True(pagina.ListPanel.AutoScrollPosition.Y < 0);
+
+        pagina.SectionJumpButtons[SettingsPage.SettingsSection.AutoMode].PerformClick();
+        Assert.Equal(SettingsPage.SettingsSection.AutoMode, pagina.ActiveSection);
+        Assert.Equal(Theme.Accent, pagina.SectionJumpButtons[SettingsPage.SettingsSection.AutoMode].BackColor);
+        Assert.Equal(Theme.Raised, pagina.SectionJumpButtons[SettingsPage.SettingsSection.System].BackColor);
+
+        pagina.SectionJumpButtons[SettingsPage.SettingsSection.Pill].PerformClick();
+        Assert.Equal(SettingsPage.SettingsSection.Pill, pagina.ActiveSection);
+        Assert.Equal(Theme.Accent, pagina.SectionJumpButtons[SettingsPage.SettingsSection.Pill].BackColor);
+        Assert.Equal(0, pagina.ListPanel.AutoScrollPosition.Y);
+    }
+
+    [Fact]
+    public void PillOpacityPresetButtons_destacam_preset_ativo_em_Show_clique_e_edicao_numerica()
+    {
+        List<Settings> salvas = [];
+        using var pagina = Pagina(salvas);
+
+        void AssertPresetHighlight(int? expectedPreset)
+        {
+            foreach (var (preset, button) in pagina.PillOpacityPresetButtons)
+            {
+                bool active = expectedPreset == preset;
+                Assert.Equal(active ? Theme.Accent : Theme.Raised, button.BackColor);
+                Assert.Equal(active ? Color.Black : Theme.Fg, button.ForeColor);
+                string expectedName = active
+                    ? $"Definir opacidade da pílula em {preset}%, selecionado"
+                    : $"Definir opacidade da pílula em {preset}%";
+                Assert.Equal(expectedName, button.AccessibleName);
+            }
+        }
+
+        // Show com 80% destaca 80%.
+        pagina.Show(new Settings(PillOpacityPercent: 80), startup: false);
+        AssertPresetHighlight(80);
+
+        // Clique em 60% destaca 60%.
+        pagina.PillOpacityPresetButtons[60].PerformClick();
+        Assert.Equal(60m, pagina.PillOpacity.Value);
+        AssertPresetHighlight(60);
+
+        // Edição numérica para valor fora dos presets (75%) limpa todos os destaques imediatamente.
+        pagina.PillOpacity.Value = 75;
+        AssertPresetHighlight(null);
+
+        // Edição numérica de volta para um preset (100%) volta a destacar 100%.
+        pagina.PillOpacity.Value = 100;
+        AssertPresetHighlight(100);
     }
 }
