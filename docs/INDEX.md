@@ -10,8 +10,9 @@ Mapa do repositório. Se criar ou mover um arquivo importante, atualize aqui.
 | [CLAUDE.md](../CLAUDE.md) / [GEMINI.md](../GEMINI.md) | Só apontam para o AGENTS.md. |
 | [PRODUCT.md](../PRODUCT.md) | O que o app é, para quem, o que entra e o que fica de fora. |
 | [DESIGN.md](../DESIGN.md) | Cores, tipografia, pílula, flyout, painel rápido, comportamento. |
-| [docs/ROADMAP.md](ROADMAP.md) | Fases 13–18 (próxima versão) e subfases com critério de pronto. |
-| [docs/archive/](archive/) | ROADMAP e STATE da v0.2 (fases 0–12), arquivados. Tabela de valores dos 6 modos no ROADMAP arquivado, 7.2. |
+| [docs/ROADMAP.md](ROADMAP.md) | Índice raiz das etapas do projeto (aponta para a etapa ativa e para os arquivos arquivados). |
+| [docs/roadmap/V1.md](roadmap/V1.md) | Índice da etapa v1.0 (fatias F1–F5, com um arquivo por fatia em `docs/roadmap/v1/`). |
+| [docs/archive/](archive/) | ROADMAP e STATE arquivados da v0.2 (fases 0–12) e da v0.12 (fases 13–19). Tabela de valores dos 6 modos em `ROADMAP-v0.2.md`, 7.2. |
 | [docs/STATE.md](STATE.md) | Onde estamos, decisões tomadas e em aberto, riscos. |
 | [docs/PLANO.md](PLANO.md) | Plano e decisões da v0.1 (histórico). |
 | [README.md](../README.md) | Apresentação e como gerar o instalador. |
