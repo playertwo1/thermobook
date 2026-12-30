@@ -250,6 +250,7 @@ internal sealed class TrayApp : ApplicationContext
             isSettingsVisibleBackground: () => _settingsVisible,
             isSettingsVisibleUi: () => !_panel.IsDisposed && _panel.IsSettingsVisible,
             resetAutoBrightness: () => _auto.ResetBrightness());
+        ExitWhenPanelCloses(_panel, ExitThread);
         _panel.MonitorVisibilityChanged += SyncSensorPolling;
         _panel.SettingsVisibilityChanged += OnSettingsVisibilityChanged;
         _panel.RuntimeErrorDismissed += OnRuntimeErrorCleared;
@@ -3874,6 +3875,10 @@ internal sealed class TrayApp : ApplicationContext
         var (kind, title, text) = PrepareRuntimeErrorBalloon(_runtimeError);
         ShowBalloon(kind, 5000, title, text, ToolTipIcon.Error);
     }
+
+    /// <summary>O painel só fecha de verdade quando o Windows encerra a sessão ou um instalador pede para liberar o .exe
+    /// (Restart Manager). Sem isto as janelas somem, mas o processo continua vivo na bandeja e segura o arquivo.</summary>
+    internal static void ExitWhenPanelCloses(Form panel, Action exit) => panel.FormClosed += (_, _) => exit();
 
     protected override void ExitThreadCore()
     {

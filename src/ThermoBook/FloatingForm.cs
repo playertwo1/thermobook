@@ -8,14 +8,15 @@ namespace ThermoBook;
 /// <summary>
 /// Base das janelas flutuantes (pílula, detalhes e painel rápido): sem borda, sempre no topo, fora da barra de tarefas e do Alt+Tab.
 /// A forma vem de <see cref="PillShape"/>. Janelas só desenhadas (<see cref="UsesAlphaSurface"/>) usam transparência por pixel
-/// (<c>UpdateLayeredWindow</c>), com curvas lisas; o painel rápido, que tem controles, recorta por <see cref="Region"/>.
+/// (<c>UpdateLayeredWindow</c>), com curvas lisas; o painel rápido, que tem controles, recorta por <see cref="Region"/>
+/// e deixa as curvas para um <see cref="ShapeBackdrop"/> atrás dele.
 /// O arredondamento do DWM no Windows 11 fica desligado: ele arredonda os 4 cantos e desenha um contorno claro.
 /// </summary>
 internal abstract partial class FloatingForm : Form
 {
     private const int MorphFrameMs = 15;
     private const uint ULW_ALPHA = 0x2;
-    private const int WS_EX_TRANSPARENT = 0x20, WS_EX_TOOLWINDOW = 0x80, WS_EX_LAYERED = 0x80000, WS_EX_NOACTIVATE = 0x08000000;
+    private const int WS_EX_TRANSPARENT = 0x20, WS_EX_TOOLWINDOW = 0x80, WS_EX_LAYERED = 0x80000, WS_EX_NOACTIVATE = 0x08000000, WS_EX_TOPMOST = 0x8;
     private const int GWL_EXSTYLE = -20;
     private const uint LWA_ALPHA = 0x2;
     private const uint SWP_NOSIZE = 0x1, SWP_NOMOVE = 0x2, SWP_NOZORDER = 0x4, SWP_NOACTIVATE = 0x10, SWP_FRAMECHANGED = 0x20;
@@ -27,7 +28,7 @@ internal abstract partial class FloatingForm : Form
     {
         FormBorderStyle = FormBorderStyle.None;
         ShowInTaskbar = false;
-        TopMost = true;
+        if (CanActivate) TopMost = true; // nas outras vem de CreateParams: TopMost ativaria a janela ao criá-la, roubando o foco
         StartPosition = FormStartPosition.Manual;
         BackColor = Color.Black;
         DoubleBuffered = true;
@@ -98,7 +99,7 @@ internal abstract partial class FloatingForm : Form
         get
         {
             var cp = base.CreateParams;
-            cp.ExStyle |= WS_EX_TOOLWINDOW | (CanActivate ? 0 : WS_EX_NOACTIVATE);
+            cp.ExStyle |= WS_EX_TOOLWINDOW | (CanActivate ? 0 : WS_EX_NOACTIVATE | WS_EX_TOPMOST);
             if (_clickThrough)
                 cp.ExStyle |= WS_EX_TRANSPARENT;
             if (NeedsLayered)
@@ -239,11 +240,14 @@ internal abstract partial class FloatingForm : Form
     private RectangleF ToClient(Rectangle screen) => new(screen.X - Left, screen.Y - Top, screen.Width, screen.Height);
 
     /// <summary>Reaplica a forma atual: redesenha a superfície ou refaz o recorte.</summary>
-    protected void RefreshShape()
+    protected virtual void RefreshShape()
     {
         if (UsesAlphaSurface) RenderSurface();
         else ApplyRegion();
     }
+
+    /// <summary>Recorte da janela sem transparência por pixel; por padrão, a própria forma.</summary>
+    protected virtual GraphicsPath CreateRegionPath() => CreateShapePath();
 
     private GraphicsPath CreateShapePath() => PillShape.Create(CurrentBody, AttachedEdge, ShapeRadius, ShapeEar);
 
@@ -278,7 +282,7 @@ internal abstract partial class FloatingForm : Form
         var key = (AttachedEdge, CurrentBody, ShapeRadius, ShapeEar);
         if (key == _shapeKey) return;
         _shapeKey = key;
-        using var path = CreateShapePath();
+        using var path = CreateRegionPath();
         var next = new Region(path);
         var prev = _region;
         _region = next;
@@ -444,6 +448,13 @@ internal abstract partial class FloatingForm : Form
         public int Size, Width, Height;
         public short Planes, BitCount;
         public int Compression, SizeImage, XPelsPerMeter, YPelsPerMeter, ClrUsed, ClrImportant;
+    }
+
+    /// <summary>Põe esta janela logo atrás de <paramref name="front"/>, no mesmo lugar, sem ativar.</summary>
+    protected void PlaceBehind(nint front, Rectangle bounds)
+    {
+        _ = SetWindowPos(Handle, front, bounds.X, bounds.Y, bounds.Width, bounds.Height, SWP_NOACTIVATE);
+        if (Bounds != bounds) Bounds = bounds; // ao mudar de monitor, o aviso de DPI pode ter redimensionado a janela
     }
 
     [LibraryImport("user32.dll")]
