@@ -988,6 +988,7 @@ internal sealed partial class HistoryWriter : IDisposable
     private readonly AutoResetEvent _signal = new(false);
     private readonly CancellationTokenSource _cts = new();
     private readonly int _disposeTimeoutMs;
+    private readonly AppLogger _logger;
 
     private DateTime? _minute;
     private double _tempMax = double.NaN;
@@ -1030,13 +1031,15 @@ internal sealed partial class HistoryWriter : IDisposable
         TimeProvider? timeProvider = null,
         Action<DateTime, IReadOnlyList<string>>? writeDay = null,
         Action<DateTime>? pruneDay = null,
-        int disposeTimeoutMs = BackgroundTimers.ShutdownDrainTimeoutMs)
+        int disposeTimeoutMs = BackgroundTimers.ShutdownDrainTimeoutMs,
+        AppLogger? logger = null)
     {
         _dir = dir;
         _timeProvider = timeProvider ?? TimeProvider.System;
         _writeDay = writeDay ?? WriteDayToDisk;
         _pruneDay = pruneDay ?? ExecutePrune;
         _disposeTimeoutMs = Math.Max(0, disposeTimeoutMs);
+        _logger = logger ?? AppLogger.Shared;
     }
 
     public static string DefaultDir => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "ThermoBook", "historico");
@@ -1277,6 +1280,7 @@ internal sealed partial class HistoryWriter : IDisposable
                         catch (Exception ex) when (!IsFatal(ex))
                         {
                             Debug.WriteLine(ex);
+                            _logger.Error("HistoryWriter", "Falha ao limpar arquivos antigos do histórico.", ex);
                         }
                         finally
                         {
@@ -1330,6 +1334,7 @@ internal sealed partial class HistoryWriter : IDisposable
                 catch (Exception ex) when (!IsFatal(ex))
                 {
                     Debug.WriteLine(ex);
+                    _logger.Error("HistoryWriter", "Falha inesperada no worker do histórico.", ex);
                     HistoryWriteStatus? statusToNotify = null;
                     lock (_gate)
                     {
@@ -1432,6 +1437,7 @@ internal sealed partial class HistoryWriter : IDisposable
             catch (Exception ex) when (!IsFatal(ex))
             {
                 Debug.WriteLine(ex);
+                _logger.Error("HistoryWriter", "Falha ao gravar lote do histórico.", ex);
                 failed.AddRange(rows);
                 lastError = string.IsNullOrWhiteSpace(ex.Message) ? ex.GetType().Name : ex.Message;
             }

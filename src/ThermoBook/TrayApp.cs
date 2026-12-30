@@ -187,6 +187,7 @@ internal sealed class TrayApp : ApplicationContext
 
     public TrayApp(SettingsStore store, WaitHandle openPanelSignal, bool showPanel)
     {
+        AppLogger.Shared.Info("TrayApp", $"ThermoBook {Application.ProductVersion} iniciado.");
         _store = store;
         _settings = store.Load();
         _pillMetrics = PillMetrics.Resolve(_settings.PillMetrics);
@@ -209,7 +210,10 @@ internal sealed class TrayApp : ApplicationContext
             onHotkeyCaptureChanged: OnHotkeyCaptureChanged,
             exportSettings: ExportSettingsToFile,
             importSettings: ImportSettingsFromFile,
-            listNetworkAdapters: _sensors.GetNetworkAdapters);
+            listNetworkAdapters: _sensors.GetNetworkAdapters,
+            buildDiagnosticsReport: BuildDiagnosticsReportText,
+            exportDiagnostics: ExportDiagnosticsToFile,
+            openLogsFolder: OpenLogsFolder);
         _sensors.SetNetworkAdapter(_settings.NetworkAdapter);
         _updateState = InitialUpdateState(_settings, DateTime.Now, Application.ProductVersion);
         _panel = new MainForm(
@@ -237,7 +241,11 @@ internal sealed class TrayApp : ApplicationContext
             isExiting: () => IsExiting,
             postToUi: PostToUi,
             canUpdateUi: () => !IsExiting && !_panel.IsDisposed,
-            onError: error => Debug.WriteLine(error),
+            onError: error =>
+            {
+                Debug.WriteLine(error);
+                AppLogger.Shared.Error("Brilho", error);
+            },
             isSettingsVisibleBackground: () => _settingsVisible,
             isSettingsVisibleUi: () => !_panel.IsDisposed && _panel.IsSettingsVisible,
             resetAutoBrightness: () => _auto.ResetBrightness());
@@ -1492,7 +1500,94 @@ internal sealed class TrayApp : ApplicationContext
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
+            AppLogger.Shared.Error("Backup", "Falha ao exportar configurações.", ex);
             return new SettingsBackupResult(false, $"Não consegui exportar as configurações: {ex.Message}");
+        }
+    }
+
+    private DiagnosticData CollectDiagnosticData(bool includeLogs)
+    {
+        uint turbo = PowerService.GetTurbo();
+        uint limit = PowerService.GetLimit();
+        var current = PowerService.Current(_settings.CustomProfiles, _settings.Profile);
+        var compared = current ?? PowerService.ModeByName(_settings.Profile, _settings.CustomProfiles);
+        List<DiagRow>? rows = compared is null ? null : PowerDiagnostics.Rows(compared, PowerService.Read);
+        Guid? overlay = compared is null ? null : PowerService.GetOverlay();
+        var snapshot = _sensors.Latest;
+        IReadOnlyList<string>? logs = includeLogs ? AppLogger.Shared.ReadTail() : null;
+
+        return new DiagnosticData(
+            AppVersion: Application.ProductVersion,
+            Snapshot: snapshot,
+            GpuTemp: snapshot?.GpuTemp,
+            SensorError: _sensors.LastError,
+            Turbo: turbo,
+            Limit: limit,
+            CurrentMode: current,
+            ComparedMode: compared,
+            PowerRows: rows,
+            Overlay: overlay,
+            RecentLogs: logs);
+    }
+
+    private string BuildDiagnosticsReportText()
+    {
+        var data = CollectDiagnosticData(includeLogs: true);
+        _settingsPage.ShowDiagnosticsSummary(DiagnosticReport.SummarizeAlignment(data.ComparedMode, data.PowerRows, data.Overlay));
+        return DiagnosticReport.Build(data, includeLogs: true);
+    }
+
+    private DiagnosticsActionResult ExportDiagnosticsToFile(string path)
+    {
+        try
+        {
+            string report = BuildDiagnosticsReportText();
+            DiagnosticReport.WriteToFile(path, report);
+            return new DiagnosticsActionResult(true, $"Relatório salvo em {Path.GetFileName(path)}.");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            AppLogger.Shared.Error("Diagnóstico", "Falha ao exportar relatório de diagnóstico.", ex);
+            return new DiagnosticsActionResult(false, $"Não consegui salvar o relatório: {ex.Message}");
+        }
+    }
+
+    private static DiagnosticsActionResult OpenLogsFolder()
+    {
+        try
+        {
+            Directory.CreateDirectory(AppLogger.DefaultDir);
+            Process.Start("explorer.exe", AppLogger.DefaultDir);
+            return new DiagnosticsActionResult(true, "Pasta de logs aberta no Explorador de Arquivos.");
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Shared.Error("Diagnóstico", "Falha ao abrir a pasta de logs.", ex);
+            return new DiagnosticsActionResult(false, $"Não consegui abrir a pasta de logs: {ex.Message}");
+        }
+    }
+
+    private void RefreshDiagnosticsSummary()
+    {
+        if (IsExiting || _panel.IsDisposed) return;
+        try
+        {
+            var current = PowerService.Current(_settings.CustomProfiles, _settings.Profile);
+            var compared = current ?? PowerService.ModeByName(_settings.Profile, _settings.CustomProfiles);
+            List<DiagRow>? rows = compared is null ? null : PowerDiagnostics.Rows(compared, PowerService.Read);
+            Guid? overlay = compared is null ? null : PowerService.GetOverlay();
+            _settingsPage.ShowDiagnosticsSummary(DiagnosticReport.SummarizeAlignment(compared, rows, overlay));
+        }
+        catch (Exception ex)
+        {
+            Debug.WriteLine(ex);
+            AppLogger.Shared.Error("Diagnóstico", "Falha ao ler alinhamento do plano de energia.", ex);
+            _settingsPage.ShowDiagnosticsSummary(new PowerAlignmentSummary(
+                HasComparison: false,
+                IsAligned: false,
+                DiffCount: 0,
+                ModeName: null,
+                Text: $"Não consegui verificar o plano de energia: {ex.Message}"));
         }
     }
 
@@ -1886,6 +1981,7 @@ internal sealed class TrayApp : ApplicationContext
         {
             onError(ex.Message);
             Debug.WriteLine(ex);
+            AppLogger.Shared.Error("Energia", "Falha ao ler o estado do plano de energia.", ex);
             return false;
         }
     }
@@ -1919,6 +2015,8 @@ internal sealed class TrayApp : ApplicationContext
                     _panel.ShowPower(power.Turbo, power.Limit, power.Mode, syncControls, auto, background, backgroundUntilUtc,
                         backgroundKeepScreenOn: keepScreenOn, backgroundAutoLease: autoLease, backgroundAutoProcess: autoProcess, clamshell: clamshell,
                         autoState: autoState, autoReason: autoReason, autoWantedMode: autoWantedMode);
+                if (_panel.IsSettingsVisible)
+                    RefreshDiagnosticsSummary();
             },
             error =>
             {
@@ -2164,7 +2262,11 @@ internal sealed class TrayApp : ApplicationContext
         }
         catch (ObjectDisposedException) when (isExiting()) { }
         catch (OperationCanceledException) when (isExiting() || token.IsCancellationRequested) { }
-        catch (Exception ex) { Debug.WriteLine(ex); } // nunca derruba o app
+        catch (Exception ex)
+        {
+            Debug.WriteLine(ex);
+            AppLogger.Shared.Error("Atualização", "Falha ao verificar atualizações.", ex);
+        } // nunca derruba o app
         finally
         {
             linked?.Dispose();
@@ -2376,7 +2478,11 @@ internal sealed class TrayApp : ApplicationContext
             if (_pruned != now.Date) { _pruned = now.Date; _history.SchedulePrune(now); }
             _history.Add(now, HistorySample.From(s, _modeName));
         }
-        catch (Exception ex) { Debug.WriteLine(ex); } // exceção na gravação não derruba o loop de sensores
+        catch (Exception ex)
+        {
+            Debug.WriteLine(ex);
+            AppLogger.Shared.Error("Histórico", "Falha ao registrar leitura no histórico.", ex);
+        } // exceção na gravação não derruba o loop de sensores
     }
 
     /// <summary>Executa apenas proteção térmica, alertas de métricas e modo automático quando o timer da interface está pausado em modo ocioso.</summary>
@@ -2396,7 +2502,11 @@ internal sealed class TrayApp : ApplicationContext
             if (!BackgroundTimers.ShouldPollProcesses(_settings, ActivityMode)) { _running = AutoMode.EmptyProcessSet; return; }
             _running = AutoMode.NormalizeSet(ProcessSnapshotReader.Shared.ReadProcessNames());
         }
-        catch (Exception ex) { Debug.WriteLine(ex); } // exceção no timer derrubaria o app
+        catch (Exception ex)
+        {
+            Debug.WriteLine(ex);
+            AppLogger.Shared.Error("AutoMode", "Falha ao listar processos em execução.", ex);
+        } // exceção no timer derrubaria o app
     }
 
     /// <summary>Aplica o modo que as regras pedem, só quando o pedido muda (troca manual vale até lá).</summary>
@@ -2606,6 +2716,7 @@ internal sealed class TrayApp : ApplicationContext
         UpdateClamshellViews();
         _settingsPage.RefreshNetworkAdapters(_settings.NetworkAdapter);
         RefreshBrightnessStatusAsync();
+        RefreshDiagnosticsSummary();
     }
 
     /// <summary>Evento do Windows disparado fora da thread da interface ao conectar/desconectar monitores ou mudar resolução/taxa.</summary>
@@ -2842,7 +2953,10 @@ internal sealed class TrayApp : ApplicationContext
             if (onError is not null)
                 onError(result.Error);
             else
+            {
                 Debug.WriteLine(result.Error);
+                AppLogger.Shared.Error("Brilho", result.Error);
+            }
         }
 
         bool shouldPostStatus = isSettingsVisibleBackground() && readStatusGeneration() == statusGeneration;
@@ -3020,6 +3134,11 @@ internal sealed class TrayApp : ApplicationContext
     private void OnPowerModeChanged(object? sender, PowerModeChangedEventArgs e)
     {
         if (IsExiting) return;
+        if (e.Mode == PowerModes.Suspend)
+            AppLogger.Shared.Info("Energia", "Sistema entrando em suspensão.");
+        else if (e.Mode == PowerModes.Resume)
+            AppLogger.Shared.Info("Energia", "Sistema retomado da suspensão.");
+
         if (e.Mode is PowerModes.StatusChange or PowerModes.Resume)
         {
             bool isResume = e.Mode == PowerModes.Resume;
@@ -3066,6 +3185,7 @@ internal sealed class TrayApp : ApplicationContext
                 catch (Exception ex)
                 {
                     Debug.WriteLine(ex);
+                    AppLogger.Shared.Error("TampaFechada", "Falha ao conciliar o modo tampa fechada automático.", ex);
                     if (reportError)
                     {
                         ShowError(new RuntimeErrorState(
@@ -3124,7 +3244,11 @@ internal sealed class TrayApp : ApplicationContext
             _settings = RestoreAutoLeaseOnExitCore(_settings, _backgroundLease.IsAutoLeaseActive, PowerService.WritePlan, PersistSettings, PowerService.Commit);
             _backgroundLease.NotifySessionStopped();
         }
-        catch (Exception ex) { Debug.WriteLine(ex); }
+        catch (Exception ex)
+        {
+            Debug.WriteLine(ex);
+            AppLogger.Shared.Error("SegundoPlano", "Falha ao restaurar modo segundo plano automático ao encerrar.", ex);
+        }
     }
 
     private void RestoreClamshellOnExit()
@@ -3135,7 +3259,11 @@ internal sealed class TrayApp : ApplicationContext
             var result = ClamshellMode.Deactivate(_settings, PowerService.WritePlanAc, PersistSettings, PowerService.Commit);
             _settings = result.Settings;
         }
-        catch (Exception ex) { Debug.WriteLine(ex); }
+        catch (Exception ex)
+        {
+            Debug.WriteLine(ex);
+            AppLogger.Shared.Error("TampaFechada", "Falha ao restaurar modo tampa fechada ao encerrar.", ex);
+        }
     }
 
     private void UpdateClamshellMenuText()
@@ -3717,6 +3845,7 @@ internal sealed class TrayApp : ApplicationContext
             return;
         }
 
+        AppLogger.Shared.Info("TrayApp", "ThermoBook encerrando.");
         _settingsPage.FlushPendingNumericChanges();
         _shutdown.Cancel();
         _ipcServer.Dispose();
