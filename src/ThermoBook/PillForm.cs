@@ -30,7 +30,11 @@ internal readonly record struct PillState(
         s.Network is { IsAvailable: true } netUp && double.IsFinite(netUp.UploadBytesPerSec)
             ? $"↑{NetworkFormatter.FormatCompactPillRate(netUp.UploadBytesPerSec)}"
             : null,
-        NetworkFormatter.FormatAccessiblePillText(s.Network));
+        s.Network is { IsAvailable: true } netAcc
+            && double.IsFinite(netAcc.DownloadBytesPerSec)
+            && double.IsFinite(netAcc.UploadBytesPerSec)
+            ? NetworkFormatter.FormatAccessiblePillText(netAcc)
+            : null);
 
     private static int? Round(double? v) => v is { } d && double.IsFinite(d) ? (int)Math.Round(d) : null;
 }
