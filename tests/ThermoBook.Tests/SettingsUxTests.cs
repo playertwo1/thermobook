@@ -22,13 +22,24 @@ public sealed class SettingsUxTests
         using var page = CreatePage(saved);
         page.Show(new Settings(), startup: false);
 
-        string[] expected = ["Pílula", "Atalhos", "Alertas", "Automático", "Sistema", "Diagnóstico"];
-        foreach (string key in expected)
-            Assert.True(page.SectionJumpButtons.ContainsKey(key), $"Botão de salto '{key}' ausente.");
+        var expected = new (SettingsPage.SettingsSection Section, string Label)[]
+        {
+            (SettingsPage.SettingsSection.Pill, "Pílula"),
+            (SettingsPage.SettingsSection.Hotkeys, "Atalhos"),
+            (SettingsPage.SettingsSection.Alerts, "Alertas"),
+            (SettingsPage.SettingsSection.AutoMode, "Automático"),
+            (SettingsPage.SettingsSection.System, "Sistema"),
+            (SettingsPage.SettingsSection.Diagnostics, "Diagnóstico"),
+        };
+        foreach (var (section, label) in expected)
+        {
+            Assert.True(page.SectionJumpButtons.TryGetValue(section, out var btn), $"Botão de salto '{label}' ausente.");
+            Assert.Equal(label, btn.Text);
+        }
 
-        page.JumpToSection("Diagnóstico");
-        Assert.Equal("Diagnóstico", page.ActiveJumpSection);
-        Assert.Equal(Theme.Accent, page.SectionJumpButtons["Diagnóstico"].BackColor);
+        page.JumpToSection(SettingsPage.SettingsSection.Diagnostics);
+        Assert.Equal(SettingsPage.SettingsSection.Diagnostics, page.ActiveSection);
+        Assert.Equal(Theme.Accent, page.SectionJumpButtons[SettingsPage.SettingsSection.Diagnostics].BackColor);
     }
 
     [Fact]
