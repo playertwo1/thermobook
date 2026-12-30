@@ -55,7 +55,7 @@ internal sealed class ModeToastForm : FloatingForm
     }
 
     protected override bool CanActivate => false;
-    protected override int RegionRadius => (int)Math.Round(14 * _scale);
+    protected override float ShapeRadius => 14 * _scale;
     protected override Color? BorderColor => Theme.Border;
 
     internal string ModeName => _modeName;

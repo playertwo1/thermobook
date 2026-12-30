@@ -397,11 +397,17 @@ public class NetworkSensorTests
     [Fact]
     public void FlyoutText_Lines_exibe_rede_ativa_ou_indisponivel()
     {
-        var active = FlyoutText.Lines(SnapWithNetwork(new NetworkTelemetry(true, 12.4 * 1024 * 1024, 1.2 * 1024 * 1024, "Wi-Fi")), null, false);
+        var activeSnap = SnapWithNetwork(new NetworkTelemetry(true, 12.4 * 1024 * 1024, 1.2 * 1024 * 1024, "Wi-Fi"));
+        var active = FlyoutText.Lines(activeSnap, null, false);
         Assert.Contains(active, l => l.Text == "Rede: ↓ 12,4 MB/s · ↑ 1,2 MB/s · Wi-Fi");
+        var activeModel = DetailModel.From(activeSnap, null, false, "");
+        Assert.Contains(activeModel.Infos, i => i is { Label: "Rede", Value: "↓ 12,4 MB/s · ↑ 1,2 MB/s · Wi-Fi" });
 
-        var unavailable = FlyoutText.Lines(SnapWithNetwork(null), null, false);
+        var unavailableSnap = SnapWithNetwork(null);
+        var unavailable = FlyoutText.Lines(unavailableSnap, null, false);
         Assert.Contains(unavailable, l => l.Text == "Rede: indisponível");
+        var unavailableModel = DetailModel.From(unavailableSnap, null, false, "");
+        Assert.Contains(unavailableModel.Infos, i => i is { Label: "Rede", Value: "indisponível" });
     }
 
     private sealed class StubBatteryApi : IBatteryApi

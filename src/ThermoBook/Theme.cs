@@ -140,18 +140,18 @@ internal static partial class Theme
     internal static Color FocusBorderColor(Button b) => b.BackColor == Accent ? Fg : Accent;
 
     /// <summary>Botão chapado em <see cref="Raised"/>, com anel de foco do teclado (mesmo estilo do painel rápido).</summary>
-    public static Button Button(string text, int width = 0)
+    public static Button Button(string text, int width = 0) => Style(new DarkButton(), text, width);
+
+    /// <summary>Aplica o estilo chapado a um botão já criado (o do painel rápido tem desenho próprio).</summary>
+    internal static T Style<T>(T b, string text, int width = 0) where T : DarkButton
     {
-        var b = new DarkButton
-        {
-            Text = text,
-            FlatStyle = FlatStyle.Flat,
-            BackColor = Raised,
-            ForeColor = Fg,
-            UseVisualStyleBackColor = false,
-            Height = 32,
-            Margin = new Padding(4, 3, 4, 3),
-        };
+        b.Text = text;
+        b.FlatStyle = FlatStyle.Flat;
+        b.BackColor = Raised;
+        b.ForeColor = Fg;
+        b.UseVisualStyleBackColor = false;
+        b.Height = 32;
+        b.Margin = new Padding(4, 3, 4, 3);
         if (width > 0) b.Width = width; else b.AutoSize = true;
         b.FlatAppearance.BorderSize = 0;
         b.FlatAppearance.MouseOverBackColor = Border;
@@ -161,7 +161,7 @@ internal static partial class Theme
     }
 
     /// <summary>Botão chapado escuro que pinta o rótulo desabilitado em <see cref="Muted"/> sobre <see cref="Raised"/> para manter contraste &gt; 7:1.</summary>
-    internal sealed class DarkButton : Button
+    internal class DarkButton : Button
     {
         internal static readonly Color DisabledForeColor = Muted;
         internal static readonly Color DisabledBackColor = Raised;
