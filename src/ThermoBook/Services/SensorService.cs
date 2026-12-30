@@ -21,8 +21,10 @@ internal enum SensorDemand
     NvidiaTemp = 1 << 3,
     /// <summary>Leitura contínua de telemetria detalhada de bateria via IOCTLs Win32.</summary>
     Battery = 1 << 4,
+    /// <summary>Leitura de taxa de transferência de rede via IP Helper API (GetIfTable2).</summary>
+    Network = 1 << 5,
     /// <summary>Todos os sensores e cadência ativa (ex.: aba Monitor visível ou diagnóstico).</summary>
-    All = ActiveCadence | Disk | GpuMemory | NvidiaTemp | Battery,
+    All = ActiveCadence | Disk | GpuMemory | NvidiaTemp | Battery | Network,
 }
 
 /// <summary>Uma leitura de todos os sensores.</summary>
@@ -31,7 +33,8 @@ internal sealed record Snapshot(
     double Gpu, double Gpu3D, double GpuVideo, double GpuMem,
     double RamUsed, double RamTotal,
     double DiskActive, double DiskRead, double DiskWrite, double CFree,
-    double[] Temps, double? GpuTemp = null, BatteryTelemetry? Battery = null)
+    double[] Temps, double? GpuTemp = null, BatteryTelemetry? Battery = null,
+    NetworkTelemetry? Network = null)
 {
     public double? TempMax => Temps.Length > 0 ? Temps.Max() : null;
     public double? RamPercent => RamTotal > 0 ? RamUsed / RamTotal * 100 : null;
@@ -93,6 +96,8 @@ internal sealed partial class SensorService : IDisposable
     private volatile string? _lastError;
     private readonly NvidiaSensor _nvidia;
     private readonly BatterySensor _battery;
+    private readonly NetworkSensor _network;
+    private readonly AppLogger _logger;
     private readonly TimeSpan _batteryBackgroundCooldown;
     private readonly Func<DateTime> _utcNow;
     private readonly object _batteryCacheGate = new();
@@ -123,13 +128,17 @@ internal sealed partial class SensorService : IDisposable
         bool initialPaused = false,
         BatterySensor? battery = null,
         TimeSpan? batteryBackgroundCooldown = null,
-        Func<DateTime>? utcNow = null)
+        Func<DateTime>? utcNow = null,
+        NetworkSensor? network = null,
+        AppLogger? logger = null)
     {
         _demand = (int)initialDemand;
         _paused = initialPaused ? 1 : 0;
         _readSnapshot = readSnapshot ?? ((demand, ct) => Read(_wmi, demand, ct));
         _nvidia = nvidia ?? new NvidiaSensor();
         _battery = battery ?? new BatterySensor();
+        _network = network ?? new NetworkSensor();
+        _logger = logger ?? AppLogger.Default;
         _batteryBackgroundCooldown = batteryBackgroundCooldown ?? DefaultBatteryBackgroundCooldown;
         _utcNow = utcNow ?? (() => DateTime.UtcNow);
         _joinTimeoutMs = joinTimeoutMs;
@@ -146,7 +155,8 @@ internal sealed partial class SensorService : IDisposable
         bool pillShowsDisk = true,
         bool pillShowsBattery = false,
         bool gpuAlertEnabled = false,
-        bool batteryAlertEnabled = false)
+        bool batteryAlertEnabled = false,
+        bool pillShowsNetwork = false)
     {
         var demand = SensorDemand.None;
         if (monitorVisible || pillVisible || flyoutActive)
@@ -154,11 +164,13 @@ internal sealed partial class SensorService : IDisposable
         if (monitorVisible || flyoutActive || (pillVisible && pillShowsDisk))
             demand |= SensorDemand.Disk;
         if (monitorVisible)
-            demand |= SensorDemand.GpuMemory | SensorDemand.NvidiaTemp | SensorDemand.Battery;
+            demand |= SensorDemand.GpuMemory | SensorDemand.NvidiaTemp | SensorDemand.Battery | SensorDemand.Network;
         if (flyoutActive)
-            demand |= SensorDemand.NvidiaTemp | SensorDemand.Battery;
+            demand |= SensorDemand.NvidiaTemp | SensorDemand.Battery | SensorDemand.Network;
         if (pillVisible && pillShowsBattery)
             demand |= SensorDemand.Battery;
+        if (pillVisible && pillShowsNetwork)
+            demand |= SensorDemand.Network;
         if (gpuAlertEnabled)
             demand |= SensorDemand.NvidiaTemp;
         if (batteryAlertEnabled)
@@ -211,6 +223,9 @@ internal sealed partial class SensorService : IDisposable
             try { _wake.Set(); } catch (ObjectDisposedException) { }
         }
     }
+
+    /// <summary>Define o adaptador de rede fixado pelo usuário (null/vazio = automático).</summary>
+    public void SetNetworkAdapter(string? adapter) => _network.SelectedAdapter = adapter;
 
     /// <summary>Limpa o cache de dispositivos e o intervalo de espera da bateria, forçando nova leitura imediata.</summary>
     public void InvalidateBatteryCache()
@@ -285,9 +300,11 @@ internal sealed partial class SensorService : IDisposable
                     if (Volatile.Read(ref _paused) != 0) continue;
                     double? gpuTemp = demand.HasFlag(SensorDemand.NvidiaTemp) ? _nvidia.Read() : null; // NVML só nesta thread e só sob demanda
                     var battery = snapshot.Battery ?? ReadBatteryWithCooldown(demand);
-                    published = snapshot with { GpuTemp = gpuTemp, Battery = battery };
+                    NetworkTelemetry? network = snapshot.Network ?? (demand.HasFlag(SensorDemand.Network) ? _network.Read() : null);
+                    published = snapshot with { GpuTemp = gpuTemp, Battery = battery, Network = network };
                     _latest = published;
                     _lastError = _wmi.ActiveError(demand);
+                    _logger.LogStateTransition("Sensores", _lastError);
                 }
                 catch (OperationCanceledException) when (token.IsCancellationRequested)
                 {
@@ -297,6 +314,7 @@ internal sealed partial class SensorService : IDisposable
                 {
                     _wmi.ResetAll();
                     _lastError = FormatLoopError(ex);
+                    _logger.LogStateTransition("Sensores", _lastError);
                 }
                 if (token.IsCancellationRequested) break;
                 if (published is not null)
@@ -337,7 +355,11 @@ internal sealed partial class SensorService : IDisposable
     }
 
     public static Snapshot Read(SensorDemand demand = SensorDemand.All) =>
-        Read(new WmiSessions(), demand, CancellationToken.None) with { Battery = new BatterySensor().Read() };
+        Read(new WmiSessions(), demand, CancellationToken.None) with
+        {
+            Battery = new BatterySensor().Read(),
+            Network = demand.HasFlag(SensorDemand.Network) ? new NetworkSensor().Read() : null,
+        };
 
     private static Snapshot Read(WmiSessions wmi, SensorDemand demand, CancellationToken cancellationToken = default)
     {

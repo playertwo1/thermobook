@@ -1507,8 +1507,18 @@ public class SettingsPageTests
         Assert.True(pagina.OnExternalDisplay.Enabled);
         Assert.True(pagina.OnSessionLock.Enabled);
         Assert.True(pagina.OnIdle.Enabled);
-        Assert.True(pagina.IdleMinutes.Enabled);
+        Assert.False(pagina.IdleMinutes.Enabled);
         Assert.True(pagina.OnSchedule.Enabled);
+        Assert.False(pagina.ScheduleStartHour.Enabled);
+        Assert.False(pagina.ScheduleStartMinute.Enabled);
+        Assert.False(pagina.ScheduleEndHour.Enabled);
+        Assert.False(pagina.ScheduleEndMinute.Enabled);
+        Assert.All(pagina.ScheduleDayChecks.Values, cb => Assert.False(cb.Enabled));
+
+        pagina.OnIdle.SelectedItem = "Economia";
+        Assert.True(pagina.IdleMinutes.Enabled);
+
+        pagina.OnSchedule.SelectedItem = "Frio";
         Assert.True(pagina.ScheduleStartHour.Enabled);
         Assert.True(pagina.ScheduleStartMinute.Enabled);
         Assert.True(pagina.ScheduleEndHour.Enabled);

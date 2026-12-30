@@ -1277,6 +1277,7 @@ internal sealed partial class HistoryWriter : IDisposable
                         catch (Exception ex) when (!IsFatal(ex))
                         {
                             Debug.WriteLine(ex);
+                            AppLogger.Default.Warn("Histórico", $"Falha ao limpar arquivos antigos: {ex.Message}");
                         }
                         finally
                         {
@@ -1330,6 +1331,7 @@ internal sealed partial class HistoryWriter : IDisposable
                 catch (Exception ex) when (!IsFatal(ex))
                 {
                     Debug.WriteLine(ex);
+                    AppLogger.Default.Error("Histórico", "Erro inesperado no loop de gravação do histórico.", ex);
                     HistoryWriteStatus? statusToNotify = null;
                     lock (_gate)
                     {
@@ -1432,6 +1434,7 @@ internal sealed partial class HistoryWriter : IDisposable
             catch (Exception ex) when (!IsFatal(ex))
             {
                 Debug.WriteLine(ex);
+                AppLogger.Default.LogRateLimited("Historico", $"Falha ao gravar CSV de {day.Key:yyyy-MM-dd}: {ex.Message}");
                 failed.AddRange(rows);
                 lastError = string.IsNullOrWhiteSpace(ex.Message) ? ex.GetType().Name : ex.Message;
             }
@@ -1464,10 +1467,10 @@ internal sealed partial class HistoryWriter : IDisposable
                 var m = FileName().Match(Path.GetFileName(path));
                 if (!m.Success || !DateTime.TryParseExact(m.Groups[1].Value, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var day)) continue;
                 if (today.Date - day > TimeSpan.FromDays(KeepDays))
-                    try { File.Delete(path); } catch (Exception ex) when (!IsFatal(ex)) { Debug.WriteLine(ex); }
+                    try { File.Delete(path); } catch (Exception ex) when (!IsFatal(ex)) { Debug.WriteLine(ex); AppLogger.Default.Warn("Histórico", $"Não foi possível apagar {Path.GetFileName(path)}: {ex.Message}"); }
             }
         }
-        catch (Exception ex) when (!IsFatal(ex)) { Debug.WriteLine(ex); }
+        catch (Exception ex) when (!IsFatal(ex)) { Debug.WriteLine(ex); AppLogger.Default.Warn("Histórico", $"Erro ao enumerar pasta de histórico: {ex.Message}"); }
     }
 
     private static bool IsFatal(Exception ex) =>

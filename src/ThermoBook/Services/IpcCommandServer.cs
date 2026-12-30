@@ -43,6 +43,7 @@ internal sealed class IpcCommandServer : IDisposable
         catch (Exception ex)
         {
             Debug.WriteLine(ex);
+            AppLogger.Default.Error("IPC", "Falha ao inicializar o servidor de comandos IPC.", ex);
         }
 
         _listenTask = Task.Run(() => ListenLoopAsync(initialServer, _cts.Token));
@@ -118,6 +119,7 @@ internal sealed class IpcCommandServer : IDisposable
                 if (ct.IsCancellationRequested)
                     break;
                 Debug.WriteLine(ex);
+                AppLogger.Default.LogRateLimited("IPC", $"Erro no loop de escuta IPC: {ex.Message}", level: "AVISO");
                 try { await Task.Delay(250, ct).ConfigureAwait(false); }
                 catch (OperationCanceledException) { break; }
             }
@@ -246,6 +248,7 @@ internal sealed class IpcCommandServer : IDisposable
                 catch (Exception ex)
                 {
                     Debug.WriteLine(ex);
+                    AppLogger.Default.Error("IPC", "Erro ao processar comando IPC.", ex);
                     response = new IpcResponse(false, IpcExitCodes.CommandFailed, $"Erro ao processar comando: {ex.Message}");
                 }
 
@@ -262,6 +265,7 @@ internal sealed class IpcCommandServer : IDisposable
                 catch (Exception ex)
                 {
                     Debug.WriteLine(ex);
+                    AppLogger.Default.Warn("IPC", $"Falha ao enviar resposta IPC: {ex.Message}");
                 }
             }
         }

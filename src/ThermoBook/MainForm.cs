@@ -27,6 +27,20 @@ internal sealed record MonitorBannerState(
     public bool Visible => Kind != MonitorBannerKind.None;
 }
 
+/// <summary>Erro de execução persistente exibido no banner superior do painel principal.</summary>
+internal sealed record RuntimeErrorState(
+    string Headline,
+    string Guidance,
+    string Details,
+    Action? RetryAction = null,
+    bool ShowOpenSettings = true)
+{
+    public string FormatClipboardDetails() =>
+        string.IsNullOrWhiteSpace(Details)
+            ? $"{Headline}\r\n{Guidance}"
+            : $"{Headline}\r\n{Guidance}\r\n\r\nDetalhes técnicos:\r\n{Details}";
+}
+
 /// <summary>
 /// Painel completo em abas (12.1), no jeito do OpenUsage: faixa de botões de segmento no topo, uma página por vez e rodapé com o status.
 /// Monitor e Modos são montados aqui; Ferramentas e Configurações chegam prontas do TrayApp.
@@ -72,7 +86,8 @@ internal sealed class MainForm : Form
     private readonly Func<string, CustomProfileAutoImpact>? _getCustomProfileAutoImpact;
     private readonly Func<string, bool> _confirm;
     private readonly Card _temp = new("Temperatura", Theme.TempOk, 30, 100), _cpu = new("Processador", Theme.Cpu), _gpu = new("GPU", Theme.Gpu),
-        _ram = new("Memória RAM", Theme.Ram), _disk = new("Disco (SSD)", Theme.Disk), _bat = new("Bateria", Theme.Fg);
+        _ram = new("Memória RAM", Theme.Ram), _disk = new("Disco (SSD)", Theme.Disk), _bat = new("Bateria", Theme.Fg),
+        _net = new("Rede", Theme.Accent, 0, 1024 * 1024, autoScale: true, formatValue: NetworkFormatter.FormatRate);
     private MetricThresholds _thresholds = MetricThresholds.Default;
     private readonly Dictionary<PowerMode, Button> _profileButtons = [];
     private readonly Dictionary<PowerMode, Button> _customProfileButtons = [];
@@ -119,6 +134,11 @@ internal sealed class MainForm : Form
     private readonly BannerPanel _monitorBanner;
     private readonly Label _bannerText;
     private readonly Button _bannerRetryButton, _bannerFolderButton, _bannerSettingsButton;
+    private readonly BannerPanel _runtimeErrorBanner;
+    private readonly Label _runtimeErrorHeadline, _runtimeErrorGuidance;
+    private readonly Button _runtimeErrorRetryButton, _runtimeErrorSettingsButton, _runtimeErrorCopyButton, _runtimeErrorDismissButton;
+    private readonly Action<string> _copyToClipboard;
+    private RuntimeErrorState? _runtimeError;
     private MonitorBannerState _bannerState = MonitorBannerState.Hidden;
     private long _dayLoadId;
     private DateTime _dayLoaded;
@@ -133,6 +153,7 @@ internal sealed class MainForm : Form
     private string? _lastStatusToolTip;
     private bool _dirty;
     private bool _lastBatteryAvailable;
+    private bool _lastNetworkAvailable;
     private FormWindowState _lastWindowState = FormWindowState.Normal;
     private bool _wasMonitorVisible;
     private bool _wasSettingsVisible;
@@ -149,13 +170,40 @@ internal sealed class MainForm : Form
     /// <summary>Disparado quando <see cref="IsSettingsVisible"/> muda (troca de aba, exibir/ocultar ou minimizar/restaurar).</summary>
     internal event Action? SettingsVisibilityChanged;
 
-    internal int MinCardHistoryCount => Math.Min(Math.Min(_temp.HistoryCount, _cpu.HistoryCount),
-        Math.Min(Math.Min(_gpu.HistoryCount, _ram.HistoryCount),
-            _lastBatteryAvailable ? Math.Min(_disk.HistoryCount, _bat.HistoryCount) : _disk.HistoryCount));
+    /// <summary>Disparado quando o usuário dispensa o banner persistente de erro de execução.</summary>
+    internal event Action? RuntimeErrorDismissed;
+
+    internal int MinCardHistoryCount
+    {
+        get
+        {
+            int min = Math.Min(Math.Min(_temp.HistoryCount, _cpu.HistoryCount),
+                Math.Min(Math.Min(_gpu.HistoryCount, _ram.HistoryCount), _disk.HistoryCount));
+            if (_lastBatteryAvailable) min = Math.Min(min, _bat.HistoryCount);
+            if (_lastNetworkAvailable) min = Math.Min(min, _net.HistoryCount);
+            return min;
+        }
+    }
     internal int DiskHistoryCount => _disk.HistoryCount;
     internal int TempHistoryCount => _temp.HistoryCount;
     internal int RamHistoryCount => _ram.HistoryCount;
     internal int BatteryHistoryCount => _bat.HistoryCount;
+    internal int NetworkHistoryCount => _net.HistoryCount;
+    internal string NetworkValueText => _net.ValueText;
+    internal string NetworkDetailText => _net.DetailText;
+    internal bool NetworkLiveBadgeVisible => _net.LiveBadgeVisible;
+    internal string NetworkLiveBadgeText => _net.LiveBadgeText;
+    internal (string Title, Color Color) NetworkCardMeta => (_net.Title, _net.CardColor);
+    internal Control NetworkCard => _net;
+    internal Control NetworkGraph => _net.GraphControl;
+    internal bool RuntimeErrorBannerVisible => _runtimeErrorBanner.Visible;
+    internal string RuntimeErrorHeadlineText => _runtimeErrorHeadline.Text;
+    internal string RuntimeErrorGuidanceText => _runtimeErrorGuidance.Text;
+    internal Button RuntimeErrorRetryButton => _runtimeErrorRetryButton;
+    internal Button RuntimeErrorSettingsButton => _runtimeErrorSettingsButton;
+    internal Button RuntimeErrorCopyButton => _runtimeErrorCopyButton;
+    internal Button RuntimeErrorDismissButton => _runtimeErrorDismissButton;
+    internal RuntimeErrorState? CurrentRuntimeError => _runtimeError;
     internal string TempValueText => _temp.ValueText;
     internal string TempDetailText => _temp.DetailText;
     internal string TempStatsText => _temp.StatsText;
@@ -209,9 +257,9 @@ internal sealed class MainForm : Form
     internal TableLayoutPanel CustomProfilesTable => _customTable;
     private int EffectiveDpi => Math.Max(96, _scaledDpi ?? DeviceDpi);
     internal int TotalGraphSummaryFormats => _temp.SummaryFormatCount + _cpu.SummaryFormatCount +
-        _gpu.SummaryFormatCount + _ram.SummaryFormatCount + _disk.SummaryFormatCount + _bat.SummaryFormatCount;
+        _gpu.SummaryFormatCount + _ram.SummaryFormatCount + _disk.SummaryFormatCount + _bat.SummaryFormatCount + _net.SummaryFormatCount;
     internal int TotalGraphInvalidations => _temp.GraphInvalidationCount + _cpu.GraphInvalidationCount +
-        _gpu.GraphInvalidationCount + _ram.GraphInvalidationCount + _disk.GraphInvalidationCount + _bat.GraphInvalidationCount;
+        _gpu.GraphInvalidationCount + _ram.GraphInvalidationCount + _disk.GraphInvalidationCount + _bat.GraphInvalidationCount + _net.GraphInvalidationCount;
     internal int PowerStatusReadCount { get; private set; }
     internal Control TempCard => _temp;
     internal Control TempGraph => _temp.GraphControl;
@@ -222,11 +270,12 @@ internal sealed class MainForm : Form
     internal Control CpuGraph => _cpu.GraphControl;
     internal Control DiskGraph => _disk.GraphControl;
     internal Control BatteryGraph => _bat.GraphControl;
-    internal Control[] AllGraphs => [_temp.GraphControl, _cpu.GraphControl, _gpu.GraphControl, _ram.GraphControl, _disk.GraphControl, _bat.GraphControl];
+    internal Control[] AllGraphs => [_temp.GraphControl, _cpu.GraphControl, _gpu.GraphControl, _ram.GraphControl, _disk.GraphControl, _bat.GraphControl, _net.GraphControl];
     internal (TableLayoutPanel Header, Label Title, string FullTitle)[] AllCardHeaders =>
         [(_temp.HeaderPanel, _temp.TitleLabel, _temp.Title), (_cpu.HeaderPanel, _cpu.TitleLabel, _cpu.Title),
          (_gpu.HeaderPanel, _gpu.TitleLabel, _gpu.Title), (_ram.HeaderPanel, _ram.TitleLabel, _ram.Title),
-         (_disk.HeaderPanel, _disk.TitleLabel, _disk.Title), (_bat.HeaderPanel, _bat.TitleLabel, _bat.Title)];
+         (_disk.HeaderPanel, _disk.TitleLabel, _disk.Title), (_bat.HeaderPanel, _bat.TitleLabel, _bat.Title),
+         (_net.HeaderPanel, _net.TitleLabel, _net.Title)];
     internal bool HandleTempGraphKey(Keys key) => _temp.HandleGraphKey(key);
     internal void SimulateTempGraphHover(float x, float y) => _temp.SimulateMouseHover(x, y);
     internal void SimulateTempGraphMouseLeave() => _temp.SimulateMouseLeave();
@@ -256,7 +305,8 @@ internal sealed class MainForm : Form
     internal (Font Value, Font Title, Font Day)[] AllCardFonts =>
         [(_temp.ValueFont, _temp.TitleFont, _temp.DayFont), (_cpu.ValueFont, _cpu.TitleFont, _cpu.DayFont),
          (_gpu.ValueFont, _gpu.TitleFont, _gpu.DayFont), (_ram.ValueFont, _ram.TitleFont, _ram.DayFont),
-         (_disk.ValueFont, _disk.TitleFont, _disk.DayFont), (_bat.ValueFont, _bat.TitleFont, _bat.DayFont)];
+         (_disk.ValueFont, _disk.TitleFont, _disk.DayFont), (_bat.ValueFont, _bat.TitleFont, _bat.DayFont),
+         (_net.ValueFont, _net.TitleFont, _net.DayFont)];
 
     /// <summary>Os gráficos mostram as últimas 24 h do histórico em vez do último minuto.</summary>
     internal bool DayMode { get; private set; }
@@ -268,6 +318,7 @@ internal sealed class MainForm : Form
         Theme.Highlight(_day, on);
         _disk.SetLiveBadge(on);
         _bat.SetLiveBadge(on);
+        _net.SetLiveBadge(on);
         if (on)
         {
             LoadDay(showLoading: true);
@@ -407,12 +458,14 @@ internal sealed class MainForm : Form
         Action? toggleKeepScreenOn = null,
         Func<string, CustomProfileAutoImpact>? getCustomProfileAutoImpact = null,
         Func<string, bool>? confirm = null,
-        Action? resumeAutoMode = null)
+        Action? resumeAutoMode = null,
+        Action<string>? copyToClipboard = null)
     {
         _applyMode = applyMode;
         _saveCustomProfile = saveCustomProfile;
         _deleteCustomProfile = deleteCustomProfile;
         _getCustomProfileAutoImpact = getCustomProfileAutoImpact;
+        _copyToClipboard = copyToClipboard ?? Clipboard.SetText;
         _confirm = confirm ?? (text => ConfirmDialog.Show(
             this,
             text,
@@ -452,11 +505,18 @@ internal sealed class MainForm : Form
         StartPosition = FormStartPosition.CenterScreen;
         _bold = new Font(_baseFont, FontStyle.Bold);
 
-        var grid = new TableLayoutPanel { Padding = new Padding(6), ColumnCount = 3, RowCount = 2 };
+        var grid = new TableLayoutPanel { Padding = new Padding(6), ColumnCount = 3, RowCount = 3 };
         for (int i = 0; i < 3; i++) grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 33.33f));
-        for (int i = 0; i < 2; i++) grid.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
-        grid.Controls.AddRange([_temp, _cpu, _gpu, _ram, _disk, _bat]);
-        foreach (var card in new[] { _temp, _cpu, _gpu, _ram, _disk, _bat })
+        for (int i = 0; i < 3; i++) grid.RowStyles.Add(new RowStyle(SizeType.Percent, 33.33f));
+        grid.Controls.Add(_temp, 0, 0);
+        grid.Controls.Add(_cpu, 1, 0);
+        grid.Controls.Add(_gpu, 2, 0);
+        grid.Controls.Add(_ram, 0, 1);
+        grid.Controls.Add(_disk, 1, 1);
+        grid.Controls.Add(_bat, 2, 1);
+        grid.Controls.Add(_net, 0, 2);
+        grid.SetColumnSpan(_net, 3);
+        foreach (var card in new[] { _temp, _cpu, _gpu, _ram, _disk, _bat, _net })
             card.AttachToolTip(_tip);
 
         // Aba Modos: os 6 modos com descrição e, embaixo, os controles avançados da v0.1.
@@ -820,7 +880,7 @@ internal sealed class MainForm : Form
         _day.Click += (_, _) => SetDayMode(true);
         var openFolder = Theme.Button("Abrir pasta do histórico");
         openFolder.Click += (_, _) => OpenHistoryFolder();
-        _tip.SetToolTip(_day, "Temperatura, CPU, GPU e RAM das últimas 24 h, lidas dos arquivos do histórico (um ponto por minuto). Disco e bateria continuam ao vivo (1 min).");
+        _tip.SetToolTip(_day, "Temperatura, CPU, GPU e RAM das últimas 24 h, lidas dos arquivos do histórico (um ponto por minuto). Disco, bateria e rede continuam ao vivo (1 min).");
         var bar = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, Padding = new Padding(6, 4, 6, 0), BackColor = Bg };
         bar.Controls.AddRange([_live, _day, openFolder]);
 
@@ -888,8 +948,89 @@ internal sealed class MainForm : Form
             host.Controls.Add(page);
         }
 
+        _runtimeErrorHeadline = new Label
+        {
+            AutoSize = true,
+            Font = _bold,
+            ForeColor = Theme.TempHot,
+            Margin = new Padding(0, 0, 0, 2),
+            AccessibleRole = AccessibleRole.Alert,
+        };
+        _runtimeErrorGuidance = new Label
+        {
+            AutoSize = true,
+            ForeColor = Fg,
+            Margin = new Padding(0, 0, 0, 6),
+        };
+        _runtimeErrorRetryButton = Theme.Button("Tentar novamente");
+        _runtimeErrorRetryButton.Height = 28;
+        _runtimeErrorRetryButton.Visible = false;
+        _runtimeErrorRetryButton.Click += (_, _) =>
+        {
+            var retry = _runtimeError?.RetryAction;
+            ClearRuntimeError();
+            retry?.Invoke();
+        };
+        _runtimeErrorSettingsButton = Theme.Button("Abrir Configurações");
+        _runtimeErrorSettingsButton.Height = 28;
+        _runtimeErrorSettingsButton.Click += (_, _) => ShowTab(PanelTab.Settings);
+        _runtimeErrorCopyButton = Theme.Button("Copiar detalhes");
+        _runtimeErrorCopyButton.Height = 28;
+        _runtimeErrorCopyButton.Click += (_, _) => CopyRuntimeErrorDetails();
+        _runtimeErrorDismissButton = Theme.Button("Dispensar");
+        _runtimeErrorDismissButton.Height = 28;
+        _runtimeErrorDismissButton.Click += (_, _) => DismissRuntimeError();
+
+        var runtimeActions = new FlowLayoutPanel
+        {
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            WrapContents = true,
+            BackColor = CardBg,
+            Margin = Padding.Empty,
+            Padding = Padding.Empty,
+        };
+        runtimeActions.Controls.AddRange([_runtimeErrorRetryButton, _runtimeErrorSettingsButton, _runtimeErrorCopyButton, _runtimeErrorDismissButton]);
+
+        var runtimeContent = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            FlowDirection = FlowDirection.TopDown,
+            WrapContents = false,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            BackColor = CardBg,
+            Margin = Padding.Empty,
+            Padding = Padding.Empty,
+        };
+        runtimeContent.Controls.AddRange([_runtimeErrorHeadline, _runtimeErrorGuidance, runtimeActions]);
+
+        _runtimeErrorBanner = new BannerPanel
+        {
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            BackColor = CardBg,
+            Padding = new Padding(14, 8, 12, 8),
+            Visible = false,
+            AccessibleName = "Aviso de erro de execução",
+        };
+        _runtimeErrorBanner.SetAccentColor(Theme.TempHot);
+        _runtimeErrorBanner.Controls.Add(runtimeContent);
+
+        void UpdateRuntimeErrorWrap()
+        {
+            int viewportW = ClientSize.Width > 0 ? ClientSize.Width : 820;
+            int maxW = Math.Max(220, viewportW - _runtimeErrorBanner.Padding.Horizontal - 28);
+            _runtimeErrorHeadline.MaximumSize = new Size(maxW, 0);
+            _runtimeErrorGuidance.MaximumSize = new Size(maxW, 0);
+            runtimeActions.MaximumSize = new Size(maxW, 0);
+        }
+        SizeChanged += (_, _) => UpdateRuntimeErrorWrap();
+        UpdateRuntimeErrorWrap();
+
         // Fill primeiro: o docking processa do último para o primeiro.
-        Controls.AddRange([host, nav, _status]);
+        Controls.AddRange([host, _runtimeErrorBanner, nav, _status]);
         UpdateLimitLabelSize(96);
         ShowTab(PanelTab.Monitor);
         ResumeLayout(true);
@@ -999,9 +1140,10 @@ internal sealed class MainForm : Form
         for (int i = 0; i < _tabButtons.Length; i++)
             if (i == (int)Tab || ReferenceEquals(_tabButtons[i].Font, prevBold))
                 _tabButtons[i].Font = nextBold;
+        _runtimeErrorHeadline.Font = nextBold;
         prevBold.Dispose();
 
-        foreach (var card in new[] { _temp, _cpu, _gpu, _ram, _disk, _bat })
+        foreach (var card in new[] { _temp, _cpu, _gpu, _ram, _disk, _bat, _net })
             card.RescaleDpi(oldDpi, newDpi);
 
         foreach (var page in _pages)
@@ -1073,6 +1215,11 @@ internal sealed class MainForm : Form
         _bat.Record(battery.HasBattery ? battery.Percent : double.NaN);
         _bat.SetLiveEmptyMessage(battery.HasBattery ? null : "Sem bateria");
 
+        bool netOk = s.Network is { Available: true };
+        _lastNetworkAvailable = netOk;
+        _net.Record(netOk ? s.Network!.DownloadBytesPerSec + s.Network.UploadBytesPerSec : double.NaN);
+        _net.SetLiveEmptyMessage(netOk ? null : "Sem rede ativa");
+
         if (!IsMonitorVisible)
         {
             _dirty = true;
@@ -1080,6 +1227,51 @@ internal sealed class MainForm : Form
         }
 
         RenderSnapshot(s, battery);
+    }
+
+    /// <summary>Exibe o banner persistente de erro de execução no topo do painel (compartilhado entre todas as abas).</summary>
+    public void ShowRuntimeError(RuntimeErrorState error)
+    {
+        ArgumentNullException.ThrowIfNull(error);
+        _runtimeError = error;
+        _runtimeErrorBanner.SuspendLayout();
+        _runtimeErrorHeadline.Text = error.Headline;
+        _runtimeErrorGuidance.Text = error.Guidance;
+        _runtimeErrorGuidance.Visible = !string.IsNullOrWhiteSpace(error.Guidance);
+        _runtimeErrorRetryButton.Visible = error.RetryAction is not null;
+        _runtimeErrorSettingsButton.Visible = error.ShowOpenSettings;
+        _runtimeErrorCopyButton.Text = "Copiar detalhes";
+        _runtimeErrorBanner.Visible = true;
+        _runtimeErrorBanner.ResumeLayout(true);
+        _runtimeErrorBanner.Invalidate();
+    }
+
+    /// <summary>Oculta e limpa o banner persistente de erro de execução.</summary>
+    public void ClearRuntimeError()
+    {
+        if (_runtimeError is null && !_runtimeErrorBanner.Visible) return;
+        _runtimeError = null;
+        _runtimeErrorBanner.Visible = false;
+    }
+
+    private void DismissRuntimeError()
+    {
+        ClearRuntimeError();
+        RuntimeErrorDismissed?.Invoke();
+    }
+
+    private void CopyRuntimeErrorDetails()
+    {
+        if (_runtimeError is not { } err) return;
+        try
+        {
+            _copyToClipboard(err.FormatClipboardDetails());
+            _runtimeErrorCopyButton.Text = "Detalhes copiados";
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Default.Warn("Painel", $"Falha ao copiar detalhes do erro: {ex.Message}");
+        }
     }
 
     private BatteryTelemetry ResolveBattery(Snapshot s)
@@ -1283,6 +1475,19 @@ internal sealed class MainForm : Form
                 ? TrayIconRenderer.BatteryWarningColor(battery.Percent, battery.Plugged, _thresholds.LowBatteryAlertPercent) ?? Theme.Fg
                 : Theme.Muted;
             _bat.Render(double.IsFinite(battery.Percent) ? $"{battery.Percent:0}%" : "--", BatteryText(battery), batColor);
+        }
+
+        if (s.Network is { Available: true } net)
+        {
+            double totalBps = net.DownloadBytesPerSec + net.UploadBytesPerSec;
+            string adapter = string.IsNullOrWhiteSpace(net.AdapterName) ? "" : $"   {net.AdapterName}";
+            _net.Render(NetworkFormatter.FormatRate(totalBps),
+                $"↓ {NetworkFormatter.FormatRate(net.DownloadBytesPerSec)}   ↑ {NetworkFormatter.FormatRate(net.UploadBytesPerSec)}{adapter}",
+                Theme.Accent);
+        }
+        else
+        {
+            _net.Render("--", "Sem rede ativa", Theme.Muted, liveEmptyMessage: "Sem rede ativa");
         }
 
         if (DayMode && DayState != DayViewState.Loading && DateTime.Now - _dayLoaded > TimeSpan.FromMinutes(1))
@@ -2453,6 +2658,8 @@ internal sealed class MainForm : Form
 
         private readonly string _title, _unit;
         private readonly bool _isTemperature;
+        private readonly bool _autoScale;
+        private readonly Func<double, string>? _formatValue;
         private readonly Label _titleLabel, _value, _detail, _liveBadge, _statsLabel;
         private readonly TableLayoutPanel _header;
         private readonly Graph _graph;
@@ -2505,9 +2712,9 @@ internal sealed class MainForm : Form
             if (_isTemperature) _graph.InvalidateGraph();
         }
 
-        public Card(string title, Color color, double min = 0, double max = 100)
+        public Card(string title, Color color, double min = 0, double max = 100, bool autoScale = false, Func<double, string>? formatValue = null)
         {
-            (_title, _color, _min, _max) = (title, color, min, max);
+            (_title, _color, _min, _max, _autoScale, _formatValue) = (title, color, min, max, autoScale, formatValue);
             _isTemperature = title == "Temperatura";
             _unit = _isTemperature ? " °C" : "%";
             _graph = new Graph(FormatCurrentGraphSummary) { Dock = DockStyle.Fill };
@@ -2626,14 +2833,48 @@ internal sealed class MainForm : Form
         public void SetLiveEmptyMessage(string? message) =>
             _liveEmptyMessage = string.IsNullOrWhiteSpace(message) ? null : message.Trim();
 
+        private double EffectiveMax()
+        {
+            if (!_autoScale) return _max;
+            double peak = 0;
+            for (int i = 0; i < _history.Count; i++)
+            {
+                double v = _history[i];
+                if (double.IsFinite(v) && v > peak) peak = v;
+            }
+            return NextNiceRateCeiling(peak);
+        }
+
+        private static double NextNiceRateCeiling(double peakBytesPerSec)
+        {
+            const double kb = 1024.0;
+            const double mb = 1024.0 * 1024.0;
+            double[] steps = [100 * kb, 250 * kb, 500 * kb, 1 * mb, 2 * mb, 5 * mb, 10 * mb, 25 * mb, 50 * mb, 100 * mb, 250 * mb, 500 * mb, 1024 * mb];
+            foreach (double step in steps)
+                if (peakBytesPerSec <= step) return step;
+            return Math.Ceiling(peakBytesPerSec / (256 * mb)) * (256 * mb);
+        }
+
+        private string FormatAxisValue(double value) =>
+            _formatValue is not null ? _formatValue(value) : $"{value:0}{_unit}";
+
         private void RefreshStatsLabel()
         {
-            string? text = _dayState switch
+            string? text;
+            if (_formatValue is not null)
             {
-                CardDayState.Loading or CardDayState.Error => null,
-                CardDayState.Loaded => FormatMinMaxBadge(ComputeDayStats(_daySeries.Segments), _unit),
-                _ => FormatMinMaxBadge(ComputeLiveStats(_history), _unit),
-            };
+                var liveStats = ComputeLiveStats(_history);
+                text = liveStats.HasData ? $"mín {_formatValue(liveStats.Min)} · máx {_formatValue(liveStats.Max)}" : null;
+            }
+            else
+            {
+                text = _dayState switch
+                {
+                    CardDayState.Loading or CardDayState.Error => null,
+                    CardDayState.Loaded => FormatMinMaxBadge(ComputeDayStats(_daySeries.Segments), _unit),
+                    _ => FormatMinMaxBadge(ComputeLiveStats(_history), _unit),
+                };
+            }
             bool visible = !string.IsNullOrEmpty(text);
             if (_statsLabel.Visible != visible) _statsLabel.Visible = visible;
             if (visible && !string.Equals(_statsLabel.Text, text, StringComparison.Ordinal))
@@ -2825,10 +3066,11 @@ internal sealed class MainForm : Form
         {
             _hoverPointer = new PointF(x, y);
             _keyboardInspecting = false;
+            double effMax = EffectiveMax();
             HoverSample? next = _dayState switch
             {
-                CardDayState.Live => HitTestLive(_history, _historyTimes, _lastLayout.PlotRect, _min, _max, x, y),
-                CardDayState.Loaded => HitTestDay(_daySeries.Segments, _dayNow.AddHours(-24), _lastLayout.PlotRect, _min, _max, x, y),
+                CardDayState.Live => HitTestLive(_history, _historyTimes, _lastLayout.PlotRect, _min, effMax, x, y),
+                CardDayState.Loaded => HitTestDay(_daySeries.Segments, _dayNow.AddHours(-24), _lastLayout.PlotRect, _min, effMax, x, y),
                 _ => null,
             };
             if (_hover == next) return;
@@ -2874,10 +3116,11 @@ internal sealed class MainForm : Form
                 return true;
             }
 
+            double effMax = EffectiveMax();
             HoverSample? next = _dayState switch
             {
-                CardDayState.Live => StepLiveSample(_history, _historyTimes, _lastLayout.PlotRect, _min, _max, _keyboardInspecting ? _hover?.SampleIndex : null, key),
-                CardDayState.Loaded => StepDaySample(_daySeries.Segments, _dayNow.AddHours(-24), _lastLayout.PlotRect, _min, _max, _keyboardInspecting ? _hover?.SampleIndex : null, key),
+                CardDayState.Live => StepLiveSample(_history, _historyTimes, _lastLayout.PlotRect, _min, effMax, _keyboardInspecting ? _hover?.SampleIndex : null, key),
+                CardDayState.Loaded => StepDaySample(_daySeries.Segments, _dayNow.AddHours(-24), _lastLayout.PlotRect, _min, effMax, _keyboardInspecting ? _hover?.SampleIndex : null, key),
                 _ => null,
             };
             if (next is null) return true;
@@ -2927,7 +3170,8 @@ internal sealed class MainForm : Form
 
         private GraphLayout MeasureLayout(Graphics g, float w, float h)
         {
-            string maxLabel = $"{_max:0}{_unit}";
+            double effMax = EffectiveMax();
+            string maxLabel = FormatAxisValue(effMax);
             float yLabelW = g.MeasureString(maxLabel, _dayFont).Width;
             float leftGutter = yLabelW + Math.Max(4f, LogicalToDeviceUnits(4));
             float bottomGutter = _dayFont.Height + Math.Max(3f, LogicalToDeviceUnits(3));
@@ -2939,6 +3183,7 @@ internal sealed class MainForm : Form
         private void DrawYAxisAndGrid(Graphics g, GraphLayout layout)
         {
             var plot = layout.PlotRect;
+            double effMax = EffectiveMax();
             for (int i = 0; i < GridRatios.Length; i++)
             {
                 float y = plot.Top + plot.Height * GridRatios[i];
@@ -2949,8 +3194,8 @@ internal sealed class MainForm : Form
             for (int i = 0; i < LabelRatios.Length; i++)
             {
                 float ratio = LabelRatios[i];
-                double val = _max - ratio * (_max - _min);
-                string text = $"{val:0}{_unit}";
+                double val = effMax - ratio * (effMax - _min);
+                string text = FormatAxisValue(val);
                 SizeF sz = g.MeasureString(text, _dayFont);
                 float lineY = plot.Top + plot.Height * ratio;
                 float textY = Math.Clamp(lineY - sz.Height / 2f, 0f, Math.Max(0f, plot.Bottom - sz.Height));
@@ -2995,7 +3240,7 @@ internal sealed class MainForm : Form
                 ? plot.Left + (float)(Math.Clamp((sample.Timestamp - _dayNow.AddHours(-24)).TotalMinutes / (24 * 60.0), 0, 1) * plot.Width)
                 : plot.Right - Math.Max(0, _history.Count - 1 - sample.SampleIndex) * (plot.Width / (HistoryLength - 1));
             x = Math.Clamp(x, plot.Left, plot.Right);
-            float y = ValueToPlotY(sample.Value, _min, _max, plot);
+            float y = ValueToPlotY(sample.Value, _min, EffectiveMax(), plot);
 
             float stroke = Math.Max(1f, LogicalToDeviceUnits(1));
             _crosshairPen.Width = stroke;
@@ -3008,7 +3253,9 @@ internal sealed class MainForm : Form
             g.DrawEllipse(_hoverRingPen, x - r, y - r, r * 2, r * 2);
 
             DateTime referenceNow = sample.IsDayMode && _dayNow != default ? _dayNow : DateTime.Now;
-            string text = FormatHoverReadout(sample, _unit, referenceNow);
+            string text = _formatValue is not null
+                ? $"{_formatValue(sample.Value)}{(sample.Timestamp != default ? $" · {((int)Math.Round(Math.Max(0, (referenceNow - sample.Timestamp).TotalSeconds)) < 1 ? "agora" : $"-{(int)Math.Round(Math.Max(0, (referenceNow - sample.Timestamp).TotalSeconds))} s")}" : "")}"
+                : FormatHoverReadout(sample, _unit, referenceNow);
             SizeF textSz = g.MeasureString(text, _dayFont);
             float padX = Math.Max(5f, LogicalToDeviceUnits(5));
             float padY = Math.Max(2f, LogicalToDeviceUnits(2));
@@ -3129,7 +3376,7 @@ internal sealed class MainForm : Form
             }
             if (_liveLineBuf.Length != n) _liveLineBuf = new PointF[n];
             if (_livePolyBuf.Length != n + 2) _livePolyBuf = new PointF[n + 2];
-            FillLiveBuffers(_history, plot, _min, _max, _liveLineBuf, _livePolyBuf);
+            FillLiveBuffers(_history, plot, _min, EffectiveMax(), _liveLineBuf, _livePolyBuf);
 
             var state = g.Save();
             g.SetClip(plot);

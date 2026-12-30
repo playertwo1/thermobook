@@ -25,6 +25,11 @@ internal sealed class SettingsPage : ScrollablePage
     private readonly Func<string, SettingsImportResult>? _importSettings;
     private readonly Func<string?> _pickExportPath;
     private readonly Func<string?> _pickImportPath;
+    private readonly Func<string>? _buildDiagnosticsReport;
+    private readonly Func<string>? _getDiagnosticsSummary;
+    private readonly Action? _openLogsFolder;
+    private readonly Action<string> _copyToClipboard;
+    private readonly Func<string?> _pickDiagnosticsExportPath;
     private readonly ToolTip _tip = new();
     private Settings _shown = new();
     private bool _syncing;
@@ -34,9 +39,12 @@ internal sealed class SettingsPage : ScrollablePage
     private int? _editingProgramIndex;
     private ProgramRule? _editingProgramRule;
     private string? _lastProgramToolTip;
+    private string _activeJumpSection = "Pílula";
+    private bool _scheduleLastDayBlocked;
     private readonly List<Panel> _separators = [];
     private readonly HotkeyBinding _displayHotkey, _cycleModeHotkey, _quickPanelHotkey;
     private readonly HotkeyBinding[] _hotkeyBindings;
+    private readonly HotkeyBinding[] _optionalHotkeyBindings;
     private readonly Dictionary<TrayApp.HotkeyAction, HotkeyBinding> _hotkeyBindingsByAction;
     private readonly System.Windows.Forms.Timer _numericDebounceTimer;
     private PendingNumericEdit _pendingNumericEdits;
@@ -69,13 +77,18 @@ internal sealed class SettingsPage : ScrollablePage
     internal const int ModeBoxMaxWidth = 130;
 
     internal readonly CheckBox Pill, PillLockPosition, PillClickThrough, ModeOsd, Startup, AutoCool, GpuAlertEnabled, RamAlertEnabled, LowBatteryAlertEnabled, AutoOn, AutoRefreshRate, AutoBrightness, AutoClamshell, History, CheckUpdates, UpdateBeta;
+    internal readonly FlowLayoutPanel SectionJumpBar;
+    internal readonly Dictionary<string, Button> SectionJumpButtons = [];
+    internal readonly Dictionary<string, Label> SectionHeaders = [];
     internal readonly Dictionary<PillMetric, CheckBox> PillMetricChecks = [];
     internal readonly Dictionary<int, Button> PillOpacityPresetButtons = [];
+    internal readonly Button OptionalHotkeysToggle;
+    internal readonly FlowLayoutPanel OptionalHotkeysPanel;
     internal readonly CheckBox ProgramKeepAwake, ProgramKeepScreenOn;
-    internal readonly Label PillClickThroughNote, UpdateStatus, RefreshRateStatus, BrightnessStatus, ClamshellStatus, BackupStatus;
+    internal readonly Label PillClickThroughNote, UpdateStatus, RefreshRateStatus, BrightnessStatus, ClamshellStatus, BackupStatus, ScheduleStatus, DiagnosticsSummary, DiagnosticsStatus;
     internal readonly UpdateProgressBar UpdateProgress;
-    internal readonly Button CheckNow, UpdateNow, ExportSettings, ImportSettings;
-    internal readonly ComboBox OnBattery, OnAc, OnFullscreen, OnExternalDisplay, OnSessionLock, OnIdle, OnSchedule, ProgramName, ProgramMode;
+    internal readonly Button CheckNow, UpdateNow, ExportSettings, ImportSettings, CopyDiagnostics, ExportDiagnostics, OpenLogsFolder;
+    internal readonly ComboBox OnBattery, OnAc, OnFullscreen, OnExternalDisplay, OnSessionLock, OnIdle, OnSchedule, ProgramName, ProgramMode, NetworkAdapter;
     internal readonly ListBox Programs;
     internal readonly Label ProgramsEmptyState, ProgramStatus;
     internal readonly Button ProgramAdd, ProgramCancel, ProgramEdit, ProgramRemove, ProgramMoveUp, ProgramMoveDown;
@@ -89,6 +102,8 @@ internal sealed class SettingsPage : ScrollablePage
     internal readonly Label HotkeyStatus, CycleModeHotkeyStatus, QuickPanelHotkeyStatus;
     internal bool HasPendingNumericChanges => _pendingNumericEdits != PendingNumericEdit.None;
     internal bool IsNumericDebounceTimerRunning => !_disposed && _numericDebounceTimer.Enabled;
+    internal bool OptionalHotkeysExpanded => OptionalHotkeysPanel.Visible;
+    internal string ActiveJumpSection => _activeJumpSection;
     internal IReadOnlyList<Panel> Separators => _separators;
     internal Font SubHeaderFont => _fonts.Get(Theme.FontRole.SubHeader);
     internal int? EditingProgramIndex => _editingProgramIndex;
@@ -119,7 +134,12 @@ internal sealed class SettingsPage : ScrollablePage
         Func<string, SettingsBackupResult>? exportSettings = null,
         Func<string, SettingsImportResult>? importSettings = null,
         Func<string?>? pickExportPath = null,
-        Func<string?>? pickImportPath = null)
+        Func<string?>? pickImportPath = null,
+        Func<string>? buildDiagnosticsReport = null,
+        Func<string>? getDiagnosticsSummary = null,
+        Action? openLogsFolder = null,
+        Action<string>? copyToClipboard = null,
+        Func<string?>? pickDiagnosticsExportPath = null)
     {
         _change = change;
         _applyHotkey = applyHotkey;
@@ -128,39 +148,69 @@ internal sealed class SettingsPage : ScrollablePage
         _importSettings = importSettings;
         _pickExportPath = pickExportPath ?? ShowExportFileDialog;
         _pickImportPath = pickImportPath ?? ShowImportFileDialog;
+        _buildDiagnosticsReport = buildDiagnosticsReport;
+        _getDiagnosticsSummary = getDiagnosticsSummary;
+        _openLogsFolder = openLogsFolder;
+        _copyToClipboard = copyToClipboard ?? Clipboard.SetText;
+        _pickDiagnosticsExportPath = pickDiagnosticsExportPath ?? ShowDiagnosticsExportFileDialog;
         _numericDebounceTimer = new System.Windows.Forms.Timer { Interval = NumericDebounceMs };
         _numericDebounceTimer.Tick += OnNumericDebounceTick;
         SuspendLayout();
 
-        Label AddNote(string text)
+        SectionJumpBar = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            WrapContents = true,
+            BackColor = Theme.Bg,
+            Padding = new Padding(12, 6, 12, 4),
+            Margin = Padding.Empty,
+            AccessibleName = "Navegação por seções das Configurações",
+        };
+        foreach (string sectionKey in new[] { "Pílula", "Atalhos", "Alertas", "Automático", "Sistema", "Diagnóstico" })
+        {
+            string key = sectionKey;
+            var btn = Theme.Button(key);
+            btn.Height = 28;
+            btn.Margin = new Padding(0, 2, 6, 2);
+            btn.AccessibleName = $"Ir para a seção {key}";
+            btn.Click += (_, _) => JumpToSection(key);
+            SectionJumpButtons[key] = btn;
+            SectionJumpBar.Controls.Add(btn);
+        }
+
+        Label AddNote(string text, Control? parent = null)
         {
             var note = Theme.Note(text);
             _wrapLabels.Add(note);
-            _list.Controls.Add(note);
+            (parent ?? _list).Controls.Add(note);
             return note;
         }
 
-        CheckBox AddCheck(string text)
+        CheckBox AddCheck(string text, Control? parent = null)
         {
             var check = Theme.Check(text);
             _wrapChecks.Add(check);
-            _list.Controls.Add(check);
+            (parent ?? _list).Controls.Add(check);
             return check;
         }
 
-        FlowLayoutPanel AddWrapRow(params Control[] controls)
+        FlowLayoutPanel AddWrapRow(Control? parent, params Control[] controls)
         {
             var row = Theme.WrapRow(controls);
             _wrapRows.Add(row);
-            _list.Controls.Add(row);
+            (parent ?? _list).Controls.Add(row);
             return row;
         }
 
-        void AddSubHeader(string text)
+        FlowLayoutPanel AddWrapRowDefault(params Control[] controls) => AddWrapRow(_list, controls);
+
+        void AddSubHeader(string text, Control? parent = null)
         {
             var sub = _fonts.Bind(new Label { Text = text, AutoSize = true, ForeColor = Theme.Fg, Margin = new Padding(12, 8, 3, 2) }, Theme.FontRole.SubHeader);
             _wrapLabels.Add(sub);
-            _list.Controls.Add(sub);
+            (parent ?? _list).Controls.Add(sub);
         }
 
         Panel AddSeparator()
@@ -171,7 +221,15 @@ internal sealed class SettingsPage : ScrollablePage
             return sep;
         }
 
-        _list.Controls.Add(Theme.Header("Pílula", _fonts));
+        Label AddSectionHeader(string jumpKey, string title)
+        {
+            var header = Theme.Header(title, _fonts);
+            _list.Controls.Add(header);
+            SectionHeaders[jumpKey] = header;
+            return header;
+        }
+
+        AddSectionHeader("Pílula", "Pílula");
         Pill = AddCheck("Mostrar a pílula flutuante");
         Pill.CheckedChanged += (_, _) => Change(s => s with { ShowPill = Pill.Checked });
         AddNote("Some sozinha quando um app está em tela cheia. Arraste para mudar de borda.");
@@ -189,7 +247,7 @@ internal sealed class SettingsPage : ScrollablePage
             PillMetricChecks[metric] = check;
             pillMetricControls[i] = check;
         }
-        AddWrapRow(pillMetricControls);
+        AddWrapRowDefault(pillMetricControls);
         AddNote("Pelo menos um indicador permanece visível. A ordem na pílula é fixa.");
         PillLockPosition = AddCheck("Travar posição da pílula");
         PillLockPosition.CheckedChanged += (_, _) => Change(s => s with { PillLockPosition = PillLockPosition.Checked });
@@ -200,7 +258,11 @@ internal sealed class SettingsPage : ScrollablePage
         PillOpacity.Increment = 5;
         PillOpacity.Value = SettingsStore.MaxPillOpacityPercent;
         PillOpacity.AccessibleName = "Opacidade da pílula em porcentagem";
-        PillOpacity.ValueChanged += (_, _) => ScheduleNumericChange(PendingNumericEdit.PillOpacity);
+        PillOpacity.ValueChanged += (_, _) =>
+        {
+            SyncPillOpacityPresetHighlights();
+            ScheduleNumericChange(PendingNumericEdit.PillOpacity);
+        };
         PillOpacity.Leave += (_, _) => FlushPendingNumericChanges();
         var opacityRowControls = new List<Control> { Theme.Caption("Opacidade da pílula:"), PillOpacity, Theme.Caption("%") };
         foreach (int preset in PillOpacityPresets)
@@ -212,13 +274,13 @@ internal sealed class SettingsPage : ScrollablePage
             PillOpacityPresetButtons[value] = btn;
             opacityRowControls.Add(btn);
         }
-        AddWrapRow([.. opacityRowControls]);
+        AddWrapRowDefault([.. opacityRowControls]);
         ModeOsd = AddCheck("Mostrar aviso na tela ao trocar de modo");
         ModeOsd.CheckedChanged += (_, _) => Change(s => s with { ShowModeOsd = ModeOsd.Checked });
         AddNote("Exibe brevemente o aviso na tela ao alternar de modo por atalho, no modo automático ou ao ativar/desativar o modo tampa fechada automático.");
         AddSeparator();
 
-        _list.Controls.Add(Theme.Header("Atalhos globais", _fonts));
+        AddSectionHeader("Atalhos", "Atalhos globais");
 
         HotkeyBinding AddHotkeyRow(
             TrayApp.HotkeyAction action,
@@ -226,11 +288,13 @@ internal sealed class SettingsPage : ScrollablePage
             string accessibleName,
             string defaultBinding,
             Func<Settings, string> get,
-            Func<Settings, string, Settings> set)
+            Func<Settings, string, Settings> set,
+            Control? parent = null)
         {
+            var host = parent ?? _list;
             var captionLabel = new Label { Text = caption, AutoSize = true, ForeColor = Theme.Fg, Margin = new Padding(12, 6, 3, 0) };
             _wrapLabels.Add(captionLabel);
-            _list.Controls.Add(captionLabel);
+            host.Controls.Add(captionLabel);
             var input = new HotkeyCaptureBox
             {
                 Width = HotkeyInputMaxWidth,
@@ -271,31 +335,64 @@ internal sealed class SettingsPage : ScrollablePage
                 if (binding.HasError && !binding.HasPersistentError)
                     SetHotkeyStatus(binding, "", isError: false);
             };
-            AddWrapRow(input, apply, clear, reset);
+            AddWrapRow(host, input, apply, clear, reset);
             _wrapLabels.Add(status);
-            _list.Controls.Add(status);
+            host.Controls.Add(status);
             return binding;
         }
 
         AddSubHeader("Ações principais");
         _displayHotkey = AddHotkeyRow(TrayApp.HotkeyAction.DisplayOff, "Desligar a tela", "Atalho para desligar a tela", HotkeyService.Default, s => s.Hotkey, (s, v) => s with { Hotkey = v });
         _cycleModeHotkey = AddHotkeyRow(TrayApp.HotkeyAction.CycleMode, "Alternar modo de energia", "Atalho para alternar modo de energia", HotkeyService.DefaultCycleMode, s => s.CycleModeHotkey, (s, v) => s with { CycleModeHotkey = v });
-        var cycleModeBackwardHotkey = AddHotkeyRow(TrayApp.HotkeyAction.CycleModeBackward, "Modo de energia anterior", "Atalho para o modo de energia anterior", "", s => s.CycleModeBackwardHotkey, (s, v) => s with { CycleModeBackwardHotkey = v });
         _quickPanelHotkey = AddHotkeyRow(TrayApp.HotkeyAction.QuickPanel, "Abrir/fechar painel rápido", "Atalho para abrir ou fechar o painel rápido", HotkeyService.DefaultQuickPanel, s => s.QuickPanelHotkey, (s, v) => s with { QuickPanelHotkey = v });
 
-        AddSubHeader("Pílula e segundo plano");
-        var togglePillHotkey = AddHotkeyRow(TrayApp.HotkeyAction.TogglePill, "Mostrar/ocultar pílula flutuante", "Atalho para mostrar ou ocultar a pílula flutuante", "", s => s.TogglePillHotkey, (s, v) => s with { TogglePillHotkey = v });
-        var togglePillClickThroughHotkey = AddHotkeyRow(TrayApp.HotkeyAction.TogglePillClickThrough, "Alternar ignorar cliques na pílula (click-through)", "Atalho para alternar ignorar cliques na pílula", "", s => s.TogglePillClickThroughHotkey, (s, v) => s with { TogglePillClickThroughHotkey = v });
-        var toggleBackgroundHotkey = AddHotkeyRow(TrayApp.HotkeyAction.ToggleBackground, "Alternar modo segundo plano", "Atalho para ligar ou desligar o modo segundo plano", "", s => s.ToggleBackgroundHotkey, (s, v) => s with { ToggleBackgroundHotkey = v });
+        OptionalHotkeysToggle = Theme.Button("Mais atalhos opcionais (0/10 configurados)");
+        OptionalHotkeysToggle.Margin = new Padding(12, 8, 3, 4);
+        _list.Controls.Add(OptionalHotkeysToggle);
 
-        AddSubHeader("Modos de energia diretos");
-        var modeEconomiaHotkey = AddHotkeyRow(TrayApp.HotkeyAction.ModeEconomia, "Modo Economia", "Atalho direto para o modo Economia", "", s => s.ModeEconomiaHotkey, (s, v) => s with { ModeEconomiaHotkey = v });
-        var modeFrioHotkey = AddHotkeyRow(TrayApp.HotkeyAction.ModeFrio, "Modo Frio", "Atalho direto para o modo Frio", "", s => s.ModeFrioHotkey, (s, v) => s with { ModeFrioHotkey = v });
-        var modeEficienciaHotkey = AddHotkeyRow(TrayApp.HotkeyAction.ModeEficiencia, "Modo Eficiência", "Atalho direto para o modo Eficiência", "", s => s.ModeEficienciaHotkey, (s, v) => s with { ModeEficienciaHotkey = v });
-        var modeEquilibradoHotkey = AddHotkeyRow(TrayApp.HotkeyAction.ModeEquilibrado, "Modo Equilibrado", "Atalho direto para o modo Equilibrado", "", s => s.ModeEquilibradoHotkey, (s, v) => s with { ModeEquilibradoHotkey = v });
-        var modeAltoHotkey = AddHotkeyRow(TrayApp.HotkeyAction.ModeAlto, "Modo Alto", "Atalho direto para o modo Alto", "", s => s.ModeAltoHotkey, (s, v) => s with { ModeAltoHotkey = v });
-        var modeMaximoHotkey = AddHotkeyRow(TrayApp.HotkeyAction.ModeMaximo, "Modo Máximo", "Atalho direto para o modo Máximo", "", s => s.ModeMaximoHotkey, (s, v) => s with { ModeMaximoHotkey = v });
+        OptionalHotkeysPanel = new FlowLayoutPanel
+        {
+            FlowDirection = FlowDirection.TopDown,
+            WrapContents = false,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            BackColor = Theme.Bg,
+            Margin = Padding.Empty,
+            Padding = Padding.Empty,
+            Visible = false,
+            AccessibleName = "Atalhos opcionais",
+        };
+        OptionalHotkeysToggle.Click += (_, _) => SetOptionalHotkeysExpanded(!OptionalHotkeysPanel.Visible);
+        _list.Controls.Add(OptionalHotkeysPanel);
 
+        var cycleModeBackwardHotkey = AddHotkeyRow(TrayApp.HotkeyAction.CycleModeBackward, "Modo de energia anterior", "Atalho para o modo de energia anterior", "", s => s.CycleModeBackwardHotkey, (s, v) => s with { CycleModeBackwardHotkey = v }, OptionalHotkeysPanel);
+
+        AddSubHeader("Pílula e segundo plano", OptionalHotkeysPanel);
+        var togglePillHotkey = AddHotkeyRow(TrayApp.HotkeyAction.TogglePill, "Mostrar/ocultar pílula flutuante", "Atalho para mostrar ou ocultar a pílula flutuante", "", s => s.TogglePillHotkey, (s, v) => s with { TogglePillHotkey = v }, OptionalHotkeysPanel);
+        var togglePillClickThroughHotkey = AddHotkeyRow(TrayApp.HotkeyAction.TogglePillClickThrough, "Alternar ignorar cliques na pílula (click-through)", "Atalho para alternar ignorar cliques na pílula", "", s => s.TogglePillClickThroughHotkey, (s, v) => s with { TogglePillClickThroughHotkey = v }, OptionalHotkeysPanel);
+        var toggleBackgroundHotkey = AddHotkeyRow(TrayApp.HotkeyAction.ToggleBackground, "Alternar modo segundo plano", "Atalho para ligar ou desligar o modo segundo plano", "", s => s.ToggleBackgroundHotkey, (s, v) => s with { ToggleBackgroundHotkey = v }, OptionalHotkeysPanel);
+
+        AddSubHeader("Modos de energia diretos", OptionalHotkeysPanel);
+        var modeEconomiaHotkey = AddHotkeyRow(TrayApp.HotkeyAction.ModeEconomia, "Modo Economia", "Atalho direto para o modo Economia", "", s => s.ModeEconomiaHotkey, (s, v) => s with { ModeEconomiaHotkey = v }, OptionalHotkeysPanel);
+        var modeFrioHotkey = AddHotkeyRow(TrayApp.HotkeyAction.ModeFrio, "Modo Frio", "Atalho direto para o modo Frio", "", s => s.ModeFrioHotkey, (s, v) => s with { ModeFrioHotkey = v }, OptionalHotkeysPanel);
+        var modeEficienciaHotkey = AddHotkeyRow(TrayApp.HotkeyAction.ModeEficiencia, "Modo Eficiência", "Atalho direto para o modo Eficiência", "", s => s.ModeEficienciaHotkey, (s, v) => s with { ModeEficienciaHotkey = v }, OptionalHotkeysPanel);
+        var modeEquilibradoHotkey = AddHotkeyRow(TrayApp.HotkeyAction.ModeEquilibrado, "Modo Equilibrado", "Atalho direto para o modo Equilibrado", "", s => s.ModeEquilibradoHotkey, (s, v) => s with { ModeEquilibradoHotkey = v }, OptionalHotkeysPanel);
+        var modeAltoHotkey = AddHotkeyRow(TrayApp.HotkeyAction.ModeAlto, "Modo Alto", "Atalho direto para o modo Alto", "", s => s.ModeAltoHotkey, (s, v) => s with { ModeAltoHotkey = v }, OptionalHotkeysPanel);
+        var modeMaximoHotkey = AddHotkeyRow(TrayApp.HotkeyAction.ModeMaximo, "Modo Máximo", "Atalho direto para o modo Máximo", "", s => s.ModeMaximoHotkey, (s, v) => s with { ModeMaximoHotkey = v }, OptionalHotkeysPanel);
+
+        _optionalHotkeyBindings =
+        [
+            cycleModeBackwardHotkey,
+            togglePillHotkey,
+            togglePillClickThroughHotkey,
+            toggleBackgroundHotkey,
+            modeEconomiaHotkey,
+            modeFrioHotkey,
+            modeEficienciaHotkey,
+            modeEquilibradoHotkey,
+            modeAltoHotkey,
+            modeMaximoHotkey,
+        ];
         _hotkeyBindings =
         [
             _displayHotkey,
@@ -319,18 +416,28 @@ internal sealed class SettingsPage : ScrollablePage
         AddNote("Clique no campo e pressione a combinação desejada (Ctrl, Alt, Shift ou Win + letra, número ou F1–F24). Use Limpar para desligar ou Padrão para restaurar.");
         AddSeparator();
 
-        _list.Controls.Add(Theme.Header("Alertas e limites", _fonts));
-        AlertCelsius = Theme.Number((int)SettingsStore.MinAlertCelsius, (int)SettingsStore.MaxAlertCelsius);
-        AlertCelsius.AccessibleName = "Temperatura limite do alerta de CPU em graus Celsius";
+        AddSectionHeader("Alertas", "Alertas e limites");
         AlertSeconds = Theme.Number(SettingsStore.MinAlertSeconds, SettingsStore.MaxAlertSeconds);
         AlertSeconds.AccessibleName = "Duração do alerta em segundos";
-        AlertCelsius.ValueChanged += (_, _) => ScheduleNumericChange(PendingNumericEdit.AlertCelsius);
         AlertSeconds.ValueChanged += (_, _) => ScheduleNumericChange(PendingNumericEdit.AlertSeconds);
-        AlertCelsius.Leave += (_, _) => FlushPendingNumericChanges();
         AlertSeconds.Leave += (_, _) => FlushPendingNumericChanges();
-        AddWrapRow(Theme.Caption("Avisar CPU acima de"), AlertCelsius, Theme.Caption("°C por"), AlertSeconds, Theme.Caption("segundos seguidos"));
+        AddWrapRowDefault(Theme.Caption("Confirmar alertas após"), AlertSeconds, Theme.Caption("segundos seguidos"));
+        AddNote("Vale para os alertas de CPU, GPU NVIDIA, RAM e bateria.");
+
+        AlertCelsius = Theme.Number((int)SettingsStore.MinAlertCelsius, (int)SettingsStore.MaxAlertCelsius);
+        AlertCelsius.AccessibleName = "Temperatura limite do alerta de CPU em graus Celsius";
+        AlertCelsius.ValueChanged += (_, _) => ScheduleNumericChange(PendingNumericEdit.AlertCelsius);
+        AlertCelsius.Leave += (_, _) => FlushPendingNumericChanges();
+        AddWrapRowDefault(Theme.Caption("Avisar CPU acima de"), AlertCelsius, Theme.Caption("°C"));
         AutoCool = AddCheck("No aviso de CPU, trocar sozinho para o modo Frio");
         AutoCool.CheckedChanged += (_, _) => Change(s => s with { AutoCool = AutoCool.Checked });
+
+        static Label HintCaption(string text)
+        {
+            var lbl = Theme.Caption(text);
+            lbl.ForeColor = Theme.Muted;
+            return lbl;
+        }
 
         GpuAlertEnabled = Theme.Check("Avisar GPU NVIDIA acima de");
         GpuAlertEnabled.Margin = new Padding(12, 4, 4, 2);
@@ -350,7 +457,7 @@ internal sealed class SettingsPage : ScrollablePage
             _pendingNumericEdits &= ~PendingNumericEdit.GpuAlertCelsius;
             Change(s => s with { GpuAlertCelsius = GpuAlertEnabled.Checked ? (double)GpuAlertCelsius.Value : null });
         };
-        AddWrapRow(GpuAlertEnabled, GpuAlertCelsius, Theme.Caption("°C"));
+        AddWrapRowDefault(GpuAlertEnabled, GpuAlertCelsius, Theme.Caption("°C"), HintCaption("— Clique no aviso para aplicar Frio"));
 
         RamAlertEnabled = Theme.Check("Avisar RAM acima de");
         RamAlertEnabled.Margin = new Padding(12, 4, 4, 2);
@@ -370,7 +477,7 @@ internal sealed class SettingsPage : ScrollablePage
             _pendingNumericEdits &= ~PendingNumericEdit.RamAlertPercent;
             Change(s => s with { RamAlertPercent = RamAlertEnabled.Checked ? (int)RamAlertPercent.Value : null });
         };
-        AddWrapRow(RamAlertEnabled, RamAlertPercent, Theme.Caption("%"));
+        AddWrapRowDefault(RamAlertEnabled, RamAlertPercent, Theme.Caption("%"), HintCaption("— Clique no aviso para abrir o Monitor"));
 
         LowBatteryAlertEnabled = Theme.Check("Avisar bateria abaixo de");
         LowBatteryAlertEnabled.Margin = new Padding(12, 4, 4, 2);
@@ -390,11 +497,11 @@ internal sealed class SettingsPage : ScrollablePage
             _pendingNumericEdits &= ~PendingNumericEdit.LowBatteryAlertPercent;
             Change(s => s with { LowBatteryAlertPercent = LowBatteryAlertEnabled.Checked ? (int)LowBatteryAlertPercent.Value : null });
         };
-        AddWrapRow(LowBatteryAlertEnabled, LowBatteryAlertPercent, Theme.Caption("% (fora da tomada)"));
+        AddWrapRowDefault(LowBatteryAlertEnabled, LowBatteryAlertPercent, Theme.Caption("% (fora da tomada)"), HintCaption("— Clique no aviso para aplicar Economia"));
         AddNote("Os limites configurados também destacam os valores na bandeja, pílula, detalhes e cartões do Monitor.");
         AddSeparator();
 
-        _list.Controls.Add(Theme.Header("Modo automático", _fonts));
+        AddSectionHeader("Automático", "Modo automático");
         AutoOn = AddCheck("Trocar de modo sozinho");
         AutoOn.CheckedChanged += (_, _) =>
         {
@@ -432,24 +539,57 @@ internal sealed class SettingsPage : ScrollablePage
         OnFullscreen.SelectedIndexChanged += (_, _) => ChangeRules(r => r with { OnFullscreen = ModeOf(OnFullscreen) });
         OnExternalDisplay.SelectedIndexChanged += (_, _) => ChangeRules(r => r with { OnExternalDisplay = ModeOf(OnExternalDisplay) });
         OnSessionLock.SelectedIndexChanged += (_, _) => ChangeRules(r => r with { OnSessionLock = ModeOf(OnSessionLock) });
-        OnIdle.SelectedIndexChanged += (_, _) => ChangeRules(r => r with { OnIdle = ModeOf(OnIdle) });
+        OnIdle.SelectedIndexChanged += (_, _) =>
+        {
+            if (!_syncing)
+            {
+                _pendingNumericEdits &= ~PendingNumericEdit.IdleMinutes;
+                SyncAutomationControlStates();
+            }
+            ChangeRules(r => r with { OnIdle = ModeOf(OnIdle) });
+        };
         IdleMinutes.ValueChanged += (_, _) => ScheduleNumericChange(PendingNumericEdit.IdleMinutes);
         IdleMinutes.Leave += (_, _) => FlushPendingNumericChanges();
-        OnSchedule.SelectedIndexChanged += (_, _) => ChangeRules(r => r with { OnSchedule = ModeOf(OnSchedule) });
-        ScheduleStartHour.ValueChanged += (_, _) => ScheduleNumericChange(PendingNumericEdit.ScheduleStart);
-        ScheduleStartMinute.ValueChanged += (_, _) => ScheduleNumericChange(PendingNumericEdit.ScheduleStart);
+        OnSchedule.SelectedIndexChanged += (_, _) =>
+        {
+            if (!_syncing)
+            {
+                _pendingNumericEdits &= ~(PendingNumericEdit.ScheduleStart | PendingNumericEdit.ScheduleEnd);
+                _scheduleLastDayBlocked = false;
+                SyncAutomationControlStates();
+            }
+            ChangeRules(r => r with { OnSchedule = ModeOf(OnSchedule) });
+        };
+        ScheduleStartHour.ValueChanged += (_, _) =>
+        {
+            UpdateScheduleStatus();
+            ScheduleNumericChange(PendingNumericEdit.ScheduleStart);
+        };
+        ScheduleStartMinute.ValueChanged += (_, _) =>
+        {
+            UpdateScheduleStatus();
+            ScheduleNumericChange(PendingNumericEdit.ScheduleStart);
+        };
         ScheduleStartHour.Leave += (_, _) => FlushPendingNumericChanges();
         ScheduleStartMinute.Leave += (_, _) => FlushPendingNumericChanges();
-        ScheduleEndHour.ValueChanged += (_, _) => ScheduleNumericChange(PendingNumericEdit.ScheduleEnd);
-        ScheduleEndMinute.ValueChanged += (_, _) => ScheduleNumericChange(PendingNumericEdit.ScheduleEnd);
+        ScheduleEndHour.ValueChanged += (_, _) =>
+        {
+            UpdateScheduleStatus();
+            ScheduleNumericChange(PendingNumericEdit.ScheduleEnd);
+        };
+        ScheduleEndMinute.ValueChanged += (_, _) =>
+        {
+            UpdateScheduleStatus();
+            ScheduleNumericChange(PendingNumericEdit.ScheduleEnd);
+        };
         ScheduleEndHour.Leave += (_, _) => FlushPendingNumericChanges();
         ScheduleEndMinute.Leave += (_, _) => FlushPendingNumericChanges();
-        AddWrapRow(Theme.Caption("Na bateria:"), OnBattery, Theme.Caption("Na tomada:"), OnAc);
-        AddWrapRow(Theme.Caption("Em tela cheia:"), OnFullscreen);
-        AddWrapRow(Theme.Caption("Em monitor externo:"), OnExternalDisplay);
-        AddWrapRow(Theme.Caption("Ao bloquear a sessão:"), OnSessionLock);
-        AddWrapRow(Theme.Caption("Após inatividade:"), OnIdle, Theme.Caption("depois de"), IdleMinutes, Theme.Caption("min"));
-        AddWrapRow(Theme.Caption("Horário agendado:"), OnSchedule, Theme.Caption("das"), ScheduleStartHour, Theme.Caption(":"), ScheduleStartMinute, Theme.Caption("às"), ScheduleEndHour, Theme.Caption(":"), ScheduleEndMinute);
+        AddWrapRowDefault(Theme.Caption("Na bateria:"), OnBattery, Theme.Caption("Na tomada:"), OnAc);
+        AddWrapRowDefault(Theme.Caption("Em tela cheia:"), OnFullscreen);
+        AddWrapRowDefault(Theme.Caption("Em monitor externo:"), OnExternalDisplay);
+        AddWrapRowDefault(Theme.Caption("Ao bloquear a sessão:"), OnSessionLock);
+        AddWrapRowDefault(Theme.Caption("Após inatividade:"), OnIdle, Theme.Caption("depois de"), IdleMinutes, Theme.Caption("min"));
+        AddWrapRowDefault(Theme.Caption("Horário agendado:"), OnSchedule, Theme.Caption("das"), ScheduleStartHour, Theme.Caption(":"), ScheduleStartMinute, Theme.Caption("às"), ScheduleEndHour, Theme.Caption(":"), ScheduleEndMinute);
         var scheduleDayControls = new Control[AutoMode.WeekDaysOrder.Length + 1];
         scheduleDayControls[0] = Theme.Caption("Dias:");
         for (int i = 0; i < AutoMode.WeekDaysOrder.Length; i++)
@@ -459,11 +599,23 @@ internal sealed class SettingsPage : ScrollablePage
             var dayCheck = Theme.Check(shortLabel, @checked: true);
             dayCheck.Margin = new Padding(4, 6, 6, 2);
             dayCheck.AccessibleName = accessibleLabel;
-            dayCheck.CheckedChanged += (_, _) => OnScheduleDaysChanged();
+            dayCheck.CheckedChanged += (_, _) => OnScheduleDaysChanged(dayCheck);
             ScheduleDayChecks[day] = dayCheck;
             scheduleDayControls[i + 1] = dayCheck;
         }
-        AddWrapRow(scheduleDayControls);
+        AddWrapRowDefault(scheduleDayControls);
+        ScheduleStatus = new Label
+        {
+            AutoSize = true,
+            MaximumSize = new Size(640, 0),
+            ForeColor = Theme.TempHot,
+            Margin = new Padding(12, 2, 3, 2),
+            Visible = false,
+            AccessibleRole = AccessibleRole.Alert,
+            AccessibleName = "Aviso de validação do horário agendado",
+        };
+        _wrapLabels.Add(ScheduleStatus);
+        _list.Controls.Add(ScheduleStatus);
         AddSubHeader("Regras por programa");
         Programs = new ListBox { Width = ProgramsMaxWidth, Height = ProgramsLogicalHeight, HorizontalScrollbar = true, BackColor = Theme.Raised, ForeColor = Theme.Fg, BorderStyle = BorderStyle.FixedSingle, Margin = new Padding(12, 6, 3, 3), AccessibleName = "Regras por programa" };
         Theme.ApplyDarkExplorer(Programs);
@@ -574,8 +726,8 @@ internal sealed class SettingsPage : ScrollablePage
         ProgramMoveDown = Theme.Button("Descer");
         ProgramMoveDown.AccessibleName = "Descer prioridade do programa";
         ProgramMoveDown.Click += (_, _) => MoveProgram(1);
-        AddWrapRow(ProgramName, Theme.Caption("→"), ProgramMode, ProgramAdd, ProgramCancel, ProgramEdit, ProgramRemove, ProgramMoveUp, ProgramMoveDown);
-        AddWrapRow(ProgramKeepAwake, ProgramKeepScreenOn);
+        AddWrapRowDefault(ProgramName, Theme.Caption("→"), ProgramMode, ProgramAdd, ProgramCancel, ProgramEdit, ProgramRemove, ProgramMoveUp, ProgramMoveDown);
+        AddWrapRowDefault(ProgramKeepAwake, ProgramKeepScreenOn);
         ProgramStatus = new Label
         {
             AutoSize = true,
@@ -606,7 +758,7 @@ internal sealed class SettingsPage : ScrollablePage
         AutoBrightnessAc.ValueChanged += (_, _) => ScheduleNumericChange(PendingNumericEdit.AutoBrightnessAc);
         AutoBrightnessBattery.Leave += (_, _) => FlushPendingNumericChanges();
         AutoBrightnessAc.Leave += (_, _) => FlushPendingNumericChanges();
-        AddWrapRow(
+        AddWrapRowDefault(
             Theme.Caption("Na bateria:"), AutoBrightnessBattery, Theme.Caption("%"),
             Theme.Caption("Na tomada:"), AutoBrightnessAc, Theme.Caption("%"));
         BrightnessStatus = AddNote(FormatBrightnessStatus(null, _shown.AutoBrightnessBattery, _shown.AutoBrightnessAc, probed: false));
@@ -616,10 +768,23 @@ internal sealed class SettingsPage : ScrollablePage
         ClamshellStatus = AddNote("Quando há monitor externo ativo e o notebook está na tomada, fechar a tampa não suspende. Só altera a tomada; na bateria segue o padrão do Windows.");
         AddSeparator();
 
-        _list.Controls.Add(Theme.Header("Histórico", _fonts));
+        AddSectionHeader("Sistema", "Histórico");
         History = AddCheck("Gravar o histórico (um minuto por linha, 30 dias)");
         History.CheckedChanged += (_, _) => Change(s => s with { History = History.Checked });
         AddNote("Arquivos CSV em %AppData%\\ThermoBook\\historico, um por dia. Abrem direto no Excel.");
+        AddSubHeader("Monitoramento de rede");
+        NetworkAdapter = Theme.Combo(240);
+        NetworkAdapter.Items.Add("Automático");
+        NetworkAdapter.SelectedIndex = 0;
+        NetworkAdapter.AccessibleName = "Adaptador de rede monitorado";
+        NetworkAdapter.SelectedIndexChanged += (_, _) =>
+        {
+            if (_syncing) return;
+            string? selected = NetworkAdapter.SelectedIndex <= 0 ? null : NetworkAdapter.SelectedItem as string;
+            Change(s => s with { NetworkAdapter = selected });
+        };
+        AddWrapRowDefault(Theme.Caption("Adaptador de rede:"), NetworkAdapter);
+        AddNote("Em \"Automático\", escolhe o adaptador Wi-Fi ou Ethernet ativo com tráfego. Você pode fixar um adaptador específico.");
         AddSeparator();
 
         _list.Controls.Add(Theme.Header("Atualizações", _fonts));
@@ -642,7 +807,7 @@ internal sealed class SettingsPage : ScrollablePage
         UpdateNow = Theme.Button("Atualizar agora");
         UpdateNow.Click += (_, _) => installUpdate?.Invoke();
         _list.Controls.AddRange([UpdateStatus, UpdateProgress]);
-        AddWrapRow(CheckNow, UpdateNow);
+        AddWrapRowDefault(CheckNow, UpdateNow);
         AddNote("Só consulta a página de Releases do GitHub, sem enviar dado seu. Nada é baixado sem o seu clique; o instalador é conferido pelo SHA-256 da Release.");
         ShowUpdate(UpdateUiState.Idle());
         AddSeparator();
@@ -659,7 +824,7 @@ internal sealed class SettingsPage : ScrollablePage
         ImportSettings = Theme.Button("Importar configurações...");
         ImportSettings.AccessibleName = "Importar configurações";
         ImportSettings.Click += (_, _) => ImportSettingsClick();
-        AddWrapRow(ExportSettings, ImportSettings);
+        AddWrapRowDefault(ExportSettings, ImportSettings);
         BackupStatus = new Label
         {
             AutoSize = true,
@@ -672,11 +837,41 @@ internal sealed class SettingsPage : ScrollablePage
         _wrapLabels.Add(BackupStatus);
         _list.Controls.Add(BackupStatus);
         AddNote("Salva perfis personalizados, modo automático, atalhos e alertas em um arquivo JSON portável. Snapshots desta máquina (energia, registro e posição da pílula) são preservados ao importar.");
+        AddSeparator();
+
+        AddSectionHeader("Diagnóstico", "Diagnóstico e logs");
+        DiagnosticsSummary = AddNote("Resumo do plano de energia e logs locais disponível abaixo.");
+        CopyDiagnostics = Theme.Button("Copiar diagnóstico");
+        CopyDiagnostics.AccessibleName = "Copiar relatório de diagnóstico";
+        CopyDiagnostics.Click += (_, _) => CopyDiagnosticsClick();
+        ExportDiagnostics = Theme.Button("Exportar relatório...");
+        ExportDiagnostics.AccessibleName = "Exportar relatório de diagnóstico em arquivo de texto";
+        ExportDiagnostics.Click += (_, _) => ExportDiagnosticsClick();
+        OpenLogsFolder = Theme.Button("Abrir pasta de logs");
+        OpenLogsFolder.AccessibleName = "Abrir pasta de logs do ThermoBook";
+        OpenLogsFolder.Click += (_, _) => OpenLogsFolderClick();
+        AddWrapRowDefault(CopyDiagnostics, ExportDiagnostics, OpenLogsFolder);
+        DiagnosticsStatus = new Label
+        {
+            AutoSize = true,
+            MaximumSize = new Size(640, 0),
+            ForeColor = Theme.Muted,
+            Margin = new Padding(12, 4, 3, 2),
+            Visible = false,
+            AccessibleName = "Status do diagnóstico e logs",
+        };
+        _wrapLabels.Add(DiagnosticsStatus);
+        _list.Controls.Add(DiagnosticsStatus);
+        AddNote("Registra erros e transições de sensores em %AppData%\\ThermoBook\\log.txt (até 2.000 linhas). O relatório inclui leitura dos sensores, alinhamento do plano de energia e as últimas linhas do log.");
 
         _list.SizeChanged += (_, _) => UpdateWrap();
         VisibleChanged += (_, _) =>
         {
-            if (Visible) UpdateWrap();
+            if (Visible)
+            {
+                RefreshDiagnosticsSummary();
+                UpdateWrap();
+            }
             else
             {
                 FlushPendingNumericChanges();
@@ -684,8 +879,13 @@ internal sealed class SettingsPage : ScrollablePage
             }
         };
 
-        Controls.Add(_list);
+        // Fill primeiro: SectionJumpBar fica fixada no topo e _list ocupa o restante.
+        Controls.AddRange([_list, SectionJumpBar]);
+        SyncJumpBarHighlights();
+        SyncPillOpacityPresetHighlights();
+        UpdateOptionalHotkeysToggleText();
         SyncAutomationControlStates();
+        RefreshDiagnosticsSummary();
         ResumeLayout();
         UpdateWrap();
     }
@@ -711,6 +911,8 @@ internal sealed class SettingsPage : ScrollablePage
         ClampRowInputWidth(OnIdle, ModeBoxMaxWidth, viewportW, listPaddingH);
         ClampRowInputWidth(OnSchedule, ModeBoxMaxWidth, viewportW, listPaddingH);
         ClampRowInputWidth(ProgramMode, ModeBoxMaxWidth, viewportW, listPaddingH);
+        ClampRowInputWidth(NetworkAdapter, 240, viewportW, listPaddingH);
+        OptionalHotkeysPanel.MaximumSize = new Size(ComputeWrapWidth(viewportW, listPaddingH, OptionalHotkeysPanel.Margin.Horizontal), 0);
         foreach (var sep in _separators)
             sep.Width = ComputeWrapWidth(viewportW, listPaddingH, sep.Margin.Horizontal);
     }
@@ -746,6 +948,8 @@ internal sealed class SettingsPage : ScrollablePage
                 TrayApp.ActiveShortcutText(s, TrayApp.HotkeyAction.TogglePillClickThrough, hotkeyStates));
             if ((_pendingNumericEdits & PendingNumericEdit.PillOpacity) == 0)
                 PillOpacity.Value = Math.Clamp(SettingsStore.ClampPillOpacity(s.PillOpacityPercent), PillOpacity.Minimum, PillOpacity.Maximum);
+            SyncPillOpacityPresetHighlights();
+            SyncNetworkAdapterSelection(s.NetworkAdapter);
             ModeOsd.Checked = s.ShowModeOsd;
             AutoCool.Checked = s.AutoCool;
             History.Checked = s.History;
@@ -825,6 +1029,7 @@ internal sealed class SettingsPage : ScrollablePage
             LowBatteryAlertPercent.Enabled = LowBatteryAlertEnabled.Checked;
             if ((_pendingNumericEdits & PendingNumericEdit.LowBatteryAlertPercent) == 0)
                 LowBatteryAlertPercent.Value = Math.Clamp(s.LowBatteryAlertPercent ?? SettingsStore.DefaultLowBatteryAlertPercent, LowBatteryAlertPercent.Minimum, LowBatteryAlertPercent.Maximum);
+            bool expandOptionalForError = false;
             foreach (var binding in _hotkeyBindings)
             {
                 if (!binding.Input.Focused)
@@ -837,6 +1042,8 @@ internal sealed class SettingsPage : ScrollablePage
                 {
                     binding.HasPersistentError = true;
                     SetHotkeyStatus(binding, slotState.Message, isError: true);
+                    if (Array.IndexOf(_optionalHotkeyBindings, binding) >= 0)
+                        expandOptionalForError = true;
                 }
                 else
                 {
@@ -845,6 +1052,10 @@ internal sealed class SettingsPage : ScrollablePage
                         SetHotkeyStatus(binding, "", isError: false);
                 }
             }
+            if (expandOptionalForError && !OptionalHotkeysPanel.Visible)
+                SetOptionalHotkeysExpanded(true);
+            else
+                UpdateOptionalHotkeysToggleText();
             SyncAutomationControlStates();
         }
         finally { _syncing = false; }
@@ -1080,7 +1291,125 @@ internal sealed class SettingsPage : ScrollablePage
         _syncing = true;
         try { PillOpacity.Value = Math.Clamp(clamped, PillOpacity.Minimum, PillOpacity.Maximum); }
         finally { _syncing = false; }
+        SyncPillOpacityPresetHighlights();
         Change(s => s with { PillOpacityPercent = clamped });
+    }
+
+    internal void SyncPillOpacityPresetHighlights()
+    {
+        int current = (int)PillOpacity.Value;
+        foreach (var (value, btn) in PillOpacityPresetButtons)
+        {
+            bool selected = current == value;
+            Theme.Highlight(btn, selected);
+            btn.AccessibleName = selected
+                ? $"Definir opacidade da pílula em {value}%, selecionado"
+                : $"Definir opacidade da pílula em {value}%";
+        }
+    }
+
+    internal void JumpToSection(string sectionKey)
+    {
+        if (!SectionHeaders.TryGetValue(sectionKey, out var header)) return;
+        _activeJumpSection = sectionKey;
+        SyncJumpBarHighlights();
+        _list.ScrollControlIntoView(header);
+        int targetY = Math.Max(0, header.Top - _list.AutoScrollPosition.Y - _list.Padding.Top);
+        _list.AutoScrollPosition = new Point(0, targetY);
+    }
+
+    private void SyncJumpBarHighlights()
+    {
+        foreach (var (key, btn) in SectionJumpButtons)
+            Theme.Highlight(btn, string.Equals(key, _activeJumpSection, StringComparison.Ordinal));
+    }
+
+    internal void SetOptionalHotkeysExpanded(bool expanded)
+    {
+        OptionalHotkeysPanel.Visible = expanded;
+        UpdateOptionalHotkeysToggleText();
+        UpdateWrap(force: true);
+    }
+
+    private void UpdateOptionalHotkeysToggleText()
+    {
+        int configured = 0;
+        foreach (var binding in _optionalHotkeyBindings)
+        {
+            if (!string.IsNullOrWhiteSpace(binding.Get(_shown)))
+                configured++;
+        }
+        string text = OptionalHotkeysPanel.Visible
+            ? $"Ocultar atalhos opcionais ({configured}/{_optionalHotkeyBindings.Length} configurados)"
+            : $"Mais atalhos opcionais ({configured}/{_optionalHotkeyBindings.Length} configurados)";
+        OptionalHotkeysToggle.Text = text;
+        OptionalHotkeysToggle.AccessibleName = text;
+    }
+
+    /// <summary>Atualiza a lista de adaptadores de rede detectados mantendo a seleção atual.</summary>
+    public void UpdateNetworkAdapters(IEnumerable<string> adapters)
+    {
+        var names = adapters
+            .Where(n => !string.IsNullOrWhiteSpace(n))
+            .Select(n => n.Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Order(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        string? pinned = string.IsNullOrWhiteSpace(_shown.NetworkAdapter) ? null : _shown.NetworkAdapter.Trim();
+        if (pinned is not null && !names.Any(n => string.Equals(n, pinned, StringComparison.OrdinalIgnoreCase)))
+            names.Add(pinned);
+
+        bool prevSyncing = _syncing;
+        _syncing = true;
+        try
+        {
+            bool same = NetworkAdapter.Items.Count == names.Count + 1
+                && Equals(NetworkAdapter.Items[0], "Automático");
+            if (same)
+            {
+                for (int i = 0; i < names.Count; i++)
+                {
+                    if (!string.Equals(NetworkAdapter.Items[i + 1] as string, names[i], StringComparison.Ordinal))
+                    {
+                        same = false;
+                        break;
+                    }
+                }
+            }
+            if (!same)
+            {
+                NetworkAdapter.BeginUpdate();
+                try
+                {
+                    NetworkAdapter.Items.Clear();
+                    NetworkAdapter.Items.Add("Automático");
+                    foreach (var n in names) NetworkAdapter.Items.Add(n);
+                }
+                finally { NetworkAdapter.EndUpdate(); }
+            }
+            SyncNetworkAdapterSelection(pinned);
+        }
+        finally { _syncing = prevSyncing; }
+    }
+
+    private void SyncNetworkAdapterSelection(string? adapter)
+    {
+        if (string.IsNullOrWhiteSpace(adapter))
+        {
+            if (NetworkAdapter.Items.Count > 0) NetworkAdapter.SelectedIndex = 0;
+            return;
+        }
+        string trimmed = adapter.Trim();
+        for (int i = 1; i < NetworkAdapter.Items.Count; i++)
+        {
+            if (string.Equals(NetworkAdapter.Items[i] as string, trimmed, StringComparison.OrdinalIgnoreCase))
+            {
+                NetworkAdapter.SelectedIndex = i;
+                return;
+            }
+        }
+        NetworkAdapter.Items.Add(trimmed);
+        NetworkAdapter.SelectedIndex = NetworkAdapter.Items.Count - 1;
     }
 
     /// <summary>Aplica apenas os campos numéricos pendentes sobre o estado salvo mais recente.</summary>
@@ -1230,7 +1559,7 @@ internal sealed class SettingsPage : ScrollablePage
             ScheduleDayChecks[day].Checked = days is null || days.Contains(day);
     }
 
-    private void OnScheduleDaysChanged()
+    private void OnScheduleDaysChanged(CheckBox changed)
     {
         if (_syncing) return;
         var selected = new List<DayOfWeek>(AutoMode.WeekDaysOrder.Length);
@@ -1239,6 +1568,17 @@ internal sealed class SettingsPage : ScrollablePage
             if (ScheduleDayChecks[day].Checked)
                 selected.Add(day);
         }
+        if (selected.Count == 0)
+        {
+            _syncing = true;
+            try { changed.Checked = true; }
+            finally { _syncing = false; }
+            _scheduleLastDayBlocked = true;
+            SyncAutomationControlStates();
+            return;
+        }
+        _scheduleLastDayBlocked = false;
+        SyncAutomationControlStates();
         List<DayOfWeek>? persisted = selected.Count == AutoMode.WeekDaysOrder.Length ? null : selected;
         ChangeRules(r => r with { ScheduleDays = persisted });
     }
@@ -1349,20 +1689,30 @@ internal sealed class SettingsPage : ScrollablePage
     internal void SyncAutomationControlStates()
     {
         bool autoEnabled = AutoOn.Checked;
+        bool idleEnabled = autoEnabled && ModeOf(OnIdle) is not null;
+        bool scheduleEnabled = autoEnabled && ModeOf(OnSchedule) is not null;
+
         OnBattery.Enabled = autoEnabled;
         OnAc.Enabled = autoEnabled;
         OnFullscreen.Enabled = autoEnabled;
         OnExternalDisplay.Enabled = autoEnabled;
         OnSessionLock.Enabled = autoEnabled;
         OnIdle.Enabled = autoEnabled;
-        IdleMinutes.Enabled = autoEnabled;
+        IdleMinutes.Enabled = idleEnabled;
         OnSchedule.Enabled = autoEnabled;
-        ScheduleStartHour.Enabled = autoEnabled;
-        ScheduleStartMinute.Enabled = autoEnabled;
-        ScheduleEndHour.Enabled = autoEnabled;
-        ScheduleEndMinute.Enabled = autoEnabled;
+        ScheduleStartHour.Enabled = scheduleEnabled;
+        ScheduleStartMinute.Enabled = scheduleEnabled;
+        ScheduleEndHour.Enabled = scheduleEnabled;
+        ScheduleEndMinute.Enabled = scheduleEnabled;
+
+        int checkedDays = 0;
         foreach (var dayCheck in ScheduleDayChecks.Values)
-            dayCheck.Enabled = autoEnabled;
+            if (dayCheck.Checked) checkedDays++;
+        foreach (var dayCheck in ScheduleDayChecks.Values)
+            dayCheck.Enabled = scheduleEnabled && !(dayCheck.Checked && checkedDays == 1);
+
+        UpdateScheduleStatus();
+
         Programs.Enabled = autoEnabled;
         ProgramName.Enabled = autoEnabled;
         ProgramMode.Enabled = autoEnabled;
@@ -1374,6 +1724,43 @@ internal sealed class SettingsPage : ScrollablePage
         bool brightnessEnabled = AutoBrightness.Checked && brightnessSupported;
         AutoBrightnessBattery.Enabled = brightnessEnabled;
         AutoBrightnessAc.Enabled = brightnessEnabled;
+    }
+
+    internal void UpdateScheduleStatus()
+    {
+        bool scheduleActive = AutoOn.Checked && ModeOf(OnSchedule) is not null;
+        if (!scheduleActive)
+        {
+            _scheduleLastDayBlocked = false;
+            ScheduleStatus.Visible = false;
+            ScheduleStatus.Text = "";
+            return;
+        }
+
+        int checkedDays = 0;
+        foreach (var dayCheck in ScheduleDayChecks.Values)
+            if (dayCheck.Checked) checkedDays++;
+
+        if (ScheduleStartHour.Value == ScheduleEndHour.Value && ScheduleStartMinute.Value == ScheduleEndMinute.Value)
+        {
+            ScheduleStatus.Text = "Horário de início e fim iguais: a regra agendada não será ativada.";
+            ScheduleStatus.Visible = true;
+        }
+        else if (checkedDays == 0)
+        {
+            ScheduleStatus.Text = "Nenhum dia da semana selecionado: a regra agendada não será ativada.";
+            ScheduleStatus.Visible = true;
+        }
+        else if (_scheduleLastDayBlocked)
+        {
+            ScheduleStatus.Text = "Pelo menos um dia da semana deve permanecer marcado.";
+            ScheduleStatus.Visible = true;
+        }
+        else
+        {
+            ScheduleStatus.Visible = false;
+            ScheduleStatus.Text = "";
+        }
     }
 
     internal void LoadSelectedProgramForEdit()
@@ -1769,13 +2156,111 @@ internal sealed class SettingsPage : ScrollablePage
 
         if (result.HotkeyWarnings is { Count: > 0 })
         {
+            bool expandOptional = false;
             foreach (var (action, warning) in result.HotkeyWarnings)
             {
                 var binding = _hotkeyBindings.FirstOrDefault(b => b.Action == action);
                 if (binding is not null)
+                {
                     SetHotkeyStatus(binding, warning, isError: true);
+                    if (Array.IndexOf(_optionalHotkeyBindings, binding) >= 0)
+                        expandOptional = true;
+                }
             }
+            if (expandOptional && !OptionalHotkeysPanel.Visible)
+                SetOptionalHotkeysExpanded(true);
         }
+    }
+
+    /// <summary>Atualiza o resumo exibido na seção Diagnóstico e logs.</summary>
+    public void RefreshDiagnosticsSummary()
+    {
+        if (_getDiagnosticsSummary is null) return;
+        try
+        {
+            string summary = _getDiagnosticsSummary();
+            if (!string.IsNullOrWhiteSpace(summary))
+                DiagnosticsSummary.Text = summary;
+        }
+        catch (Exception ex)
+        {
+            DiagnosticsSummary.Text = $"Não foi possível ler o resumo de diagnóstico: {ex.Message}";
+        }
+    }
+
+    internal void CopyDiagnosticsClick()
+    {
+        if (_buildDiagnosticsReport is null) return;
+        try
+        {
+            string report = _buildDiagnosticsReport();
+            _copyToClipboard(report);
+            SetDiagnosticsStatus("Relatório de diagnóstico copiado para a área de transferência.", isError: false);
+        }
+        catch (Exception ex)
+        {
+            SetDiagnosticsStatus($"Não foi possível copiar o diagnóstico: {ex.Message}", isError: true);
+        }
+    }
+
+    internal void ExportDiagnosticsClick()
+    {
+        if (_buildDiagnosticsReport is null) return;
+        string? path = _pickDiagnosticsExportPath();
+        if (string.IsNullOrWhiteSpace(path)) return;
+        try
+        {
+            string report = _buildDiagnosticsReport();
+            var dir = Path.GetDirectoryName(path);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            File.WriteAllText(path, report, new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
+            SetDiagnosticsStatus($"Relatório salvo em {Path.GetFileName(path)}.", isError: false);
+        }
+        catch (Exception ex)
+        {
+            SetDiagnosticsStatus($"Não foi possível exportar o relatório: {ex.Message}", isError: true);
+        }
+    }
+
+    internal void OpenLogsFolderClick()
+    {
+        try
+        {
+            if (_openLogsFolder is not null)
+                _openLogsFolder();
+            else
+            {
+                string dir = Path.GetDirectoryName(AppLogger.DefaultPath)!;
+                Directory.CreateDirectory(dir);
+                System.Diagnostics.Process.Start("explorer.exe", dir);
+            }
+            SetDiagnosticsStatus("Pasta de logs aberta no Explorador de Arquivos.", isError: false);
+        }
+        catch (Exception ex)
+        {
+            SetDiagnosticsStatus($"Não foi possível abrir a pasta de logs: {ex.Message}", isError: true);
+        }
+    }
+
+    private void SetDiagnosticsStatus(string text, bool isError)
+    {
+        DiagnosticsStatus.Text = text;
+        DiagnosticsStatus.ForeColor = isError ? Theme.TempHot : Theme.TempOk;
+        DiagnosticsStatus.Visible = !string.IsNullOrWhiteSpace(text);
+    }
+
+    private string? ShowDiagnosticsExportFileDialog()
+    {
+        using var dialog = new SaveFileDialog
+        {
+            Title = "Exportar relatório de diagnóstico do ThermoBook",
+            Filter = "Arquivo de texto (*.txt)|*.txt|Todos os arquivos (*.*)|*.*",
+            DefaultExt = "txt",
+            AddExtension = true,
+            OverwritePrompt = true,
+            FileName = $"thermobook-diagnostico-{DateTime.Now:yyyyMMdd-HHmm}.txt",
+        };
+        return dialog.ShowDialog(FindForm()) == DialogResult.OK ? dialog.FileName : null;
     }
 
     private void SetBackupStatus(string text, bool isError, bool isWarning)

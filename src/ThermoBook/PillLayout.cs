@@ -9,6 +9,7 @@ internal enum PillMetric
     Ram,
     Disk,
     Battery,
+    Network,
     Mode,
 }
 
@@ -24,6 +25,7 @@ internal static class PillMetrics
         PillMetric.Ram,
         PillMetric.Disk,
         PillMetric.Battery,
+        PillMetric.Network,
         PillMetric.Mode,
     ];
 
@@ -49,6 +51,7 @@ internal static class PillMetrics
         PillMetric.Ram => "ram",
         PillMetric.Disk => "disk",
         PillMetric.Battery => "battery",
+        PillMetric.Network => "network",
         PillMetric.Mode => "mode",
         _ => throw new ArgumentOutOfRangeException(nameof(metric), metric, null),
     };
@@ -68,6 +71,7 @@ internal static class PillMetrics
             case "ram": metric = PillMetric.Ram; return true;
             case "disk": metric = PillMetric.Disk; return true;
             case "battery": metric = PillMetric.Battery; return true;
+            case "network": metric = PillMetric.Network; return true;
             case "mode": metric = PillMetric.Mode; return true;
             default: metric = default; return false;
         }
@@ -82,6 +86,7 @@ internal static class PillMetrics
         PillMetric.Ram => "RAM",
         PillMetric.Disk => "Disco",
         PillMetric.Battery => "Bateria",
+        PillMetric.Network => "Rede",
         PillMetric.Mode => "Modo de energia",
         _ => throw new ArgumentOutOfRangeException(nameof(metric), metric, null),
     };
@@ -95,6 +100,7 @@ internal static class PillMetrics
         PillMetric.Ram => "Memória RAM",
         PillMetric.Disk => "Disco",
         PillMetric.Battery => "Bateria",
+        PillMetric.Network => "Rede",
         PillMetric.Mode => "Modo de energia",
         _ => throw new ArgumentOutOfRangeException(nameof(metric), metric, null),
     };
@@ -197,7 +203,7 @@ internal static class PillLayout
                 int d = S(DotPx);
                 items[i] = new PillItem(row, new Rectangle(row.X + (row.Width - d) / 2, row.Y + (row.Height - d) / 2, d, d), null);
             }
-            else if (metric == PillMetric.Temp)
+            else if (metric is PillMetric.Temp or PillMetric.Network)
                 items[i] = new PillItem(row, Rectangle.Inflate(row, -pad, -pad), null);
             else if (vertical) // medidor embaixo do número
                 items[i] = new PillItem(row,

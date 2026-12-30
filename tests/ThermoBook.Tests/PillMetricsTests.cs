@@ -20,7 +20,7 @@ public class PillMetricsTests
     public void Catalogo_padrao_mantem_os_seis_indicadores_originais_em_ordem_canonica()
     {
         Assert.Equal(
-            [PillMetric.Temp, PillMetric.Cpu, PillMetric.Gpu, PillMetric.Ram, PillMetric.Disk, PillMetric.Battery, PillMetric.Mode],
+            [PillMetric.Temp, PillMetric.Cpu, PillMetric.Gpu, PillMetric.Ram, PillMetric.Disk, PillMetric.Battery, PillMetric.Network, PillMetric.Mode],
             PillMetrics.All);
         Assert.Equal(
             [PillMetric.Temp, PillMetric.Cpu, PillMetric.Gpu, PillMetric.Ram, PillMetric.Disk, PillMetric.Mode],

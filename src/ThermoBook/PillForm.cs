@@ -14,13 +14,29 @@ internal readonly record struct PillState(
     int? Disk,
     int? Battery = null,
     int? GpuTemp = null,
-    bool BatteryPlugged = false)
+    bool BatteryPlugged = false,
+    string? NetDown = null,
+    string? NetUp = null,
+    bool NetAvailable = false,
+    double NetDownBps = 0,
+    double NetUpBps = 0)
 {
-    public static PillState From(Snapshot s) => new(
-        Round(s.TempMax), Round(s.CpuUse), Round(s.Gpu), Round(s.RamPercent), Round(s.DiskActive),
-        s.Battery is { HasBattery: true } b ? Round(b.Percent) : null,
-        Round(s.GpuTemp),
-        s.Battery is { HasBattery: true, Plugged: true });
+    public static PillState From(Snapshot s)
+    {
+        bool netOk = s.Network is { Available: true };
+        double downBps = netOk ? s.Network!.DownloadBytesPerSec : 0;
+        double upBps = netOk ? s.Network!.UploadBytesPerSec : 0;
+        return new(
+            Round(s.TempMax), Round(s.CpuUse), Round(s.Gpu), Round(s.RamPercent), Round(s.DiskActive),
+            s.Battery is { HasBattery: true } b ? Round(b.Percent) : null,
+            Round(s.GpuTemp),
+            s.Battery is { HasBattery: true, Plugged: true },
+            netOk ? NetworkFormatter.FormatCompactPill("↓", downBps) : null,
+            netOk ? NetworkFormatter.FormatCompactPill("↑", upBps) : null,
+            netOk,
+            downBps,
+            upBps);
+    }
 
     private static int? Round(double? v) => v is { } d && double.IsFinite(d) ? (int)Math.Round(d) : null;
 }
@@ -92,6 +108,7 @@ internal sealed class PillForm : FloatingForm
     internal IReadOnlyList<PillMetric> Metrics => _metrics;
     private float _scale = 1f;
     private Font? _font;
+    private Font? _netFont;
     private readonly StringFormat _fmt = new(StringFormat.GenericTypographic)
     {
         Alignment = StringAlignment.Center,
@@ -110,6 +127,7 @@ internal sealed class PillForm : FloatingForm
         _scale = DeviceDpi / 96f;
         Relayout();
         _font = Theme.UiFont(13 * _scale, FontStyle.Bold, GraphicsUnit.Pixel);
+        _netFont = Theme.UiFont(9.5f * _scale, FontStyle.Bold, GraphicsUnit.Pixel);
         Font = _font;
         SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
     }
@@ -150,6 +168,10 @@ internal sealed class PillForm : FloatingForm
             _font = next;
             Font = next; // atribui a nova antes de descartar a anterior
             prev?.Dispose();
+            var nextNet = Theme.UiFont(9.5f * _scale, FontStyle.Bold, GraphicsUnit.Pixel);
+            var prevNet = _netFont;
+            _netFont = nextNet;
+            prevNet?.Dispose();
         }
         Relayout();
         SnapToEdge();
@@ -230,6 +252,8 @@ internal sealed class PillForm : FloatingForm
         _ringPenWidth = 0f;
         _font?.Dispose();
         _font = null;
+        _netFont?.Dispose();
+        _netFont = null;
     }
 
     [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
@@ -317,6 +341,12 @@ internal sealed class PillForm : FloatingForm
                     if (prev.Battery != next.Battery) return true;
                     if (thresholds.LowBatteryAlertPercent is not null && prev.BatteryPlugged != next.BatteryPlugged) return true;
                     break;
+                case PillMetric.Network:
+                    if (prev.NetAvailable != next.NetAvailable) return true;
+                    if (!string.Equals(prev.NetDown, next.NetDown, StringComparison.Ordinal)
+                        || !string.Equals(prev.NetUp, next.NetUp, StringComparison.Ordinal))
+                        return true;
+                    break;
             }
         }
 
@@ -371,6 +401,11 @@ internal sealed class PillForm : FloatingForm
             if (metric == PillMetric.Mode)
             {
                 DrawModeDot(g, item.Value);
+                continue;
+            }
+            if (metric == PillMetric.Network)
+            {
+                DrawNetwork(g, item.Value, st);
                 continue;
             }
             int? value = ValueFor(metric, st);
@@ -429,6 +464,21 @@ internal sealed class PillForm : FloatingForm
         g.FillRectangle(BrushFor(color), fill);
     }
 
+    private void DrawNetwork(Graphics g, Rectangle rect, PillState st)
+    {
+        if (!st.NetAvailable)
+        {
+            g.DrawString("–", Font, BrushFor(Muted), rect, _fmt);
+            return;
+        }
+        var netFont = _netFont ?? Font;
+        int half = rect.Height / 2;
+        var topRect = new Rectangle(rect.X, rect.Y, rect.Width, half);
+        var botRect = new Rectangle(rect.X, rect.Y + half, rect.Width, rect.Height - half);
+        g.DrawString(st.NetDown ?? "↓0K", netFont, BrushFor(Theme.Accent), topRect, _fmt);
+        g.DrawString(st.NetUp ?? "↑0K", netFont, BrushFor(Theme.TempOk), botRect, _fmt);
+    }
+
     private void DrawModeDot(Graphics g, Rectangle dot)
     {
         g.FillEllipse(BrushFor(_mode is null ? Muted : ModeColor(_mode)), dot);
@@ -481,6 +531,9 @@ internal sealed class PillForm : FloatingForm
         return metric switch
         {
             PillMetric.Temp => $"Temperatura: {(v is { } t ? $"{t} graus" : "indisponível")}",
+            PillMetric.Network => st is { NetAvailable: true } netState
+                ? $"Rede: download {NetworkFormatter.FormatRate(netState.NetDownBps)}, upload {NetworkFormatter.FormatRate(netState.NetUpBps)}"
+                : "Rede: indisponível",
             PillMetric.Mode => $"Modo de energia: {mode?.Name ?? "Personalizado"}{autoSuffix}{backgroundSuffix}{clamshellSuffix}",
             _ => $"{PillMetrics.AccessibleLabel(metric)}: {(v is { } p ? $"{p} por cento" : "indisponível")}",
         };
