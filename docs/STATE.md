@@ -73,6 +73,7 @@ Confirmar com o dono antes da subfase indicada. Se não houver resposta, siga a 
 
 ## Notas da última sessão
 
+- 19.1 (ajuste): cantos lisos no painel rápido com `ShapeBackdrop`, uma janela com transparência por pixel que acompanha o painel por trás. Falta ver no notebook, junto com o resto da 19.1.
 - 19.1 (redesign da pílula): `PillShape` (forma), `Motion` (tempos), `MetricIcons`, `DetailModel` (conteúdo dos detalhes) e `PanelButton`. `FloatingForm` desenha com transparência por pixel; o painel rápido segue com `Region`. Conferido no Wine em 100% e 150% (4 bordas, solta, arraste, detalhes, painel). Publicado na v0.12.0. As imagens de `docs/img/` (banner, pílula, detalhes e painel rápido) são prints das janelas reais no Windows do CI, com dados de exemplo; neles as curvas saem lisas. **Falta o notebook**: fluidez, 200%, troca de monitor e consumo de CPU.
 - Extra (fora do roadmap): o flyout da pílula mostra os 3 apps que mais usam CPU, RAM e disco (agrupados por nome). `ProcessSampler` amostra a cada 2 s só enquanto o flyout está aberto. 407 testes. **Não rodei o app**: falta ver no PC se os valores batem com o Gerenciador de Tarefas.
 - 13.2: `TrayApp.RunAutoMode` (tique de 1 s) + `PollProcesses` (timer de 5 s fora da interface) + `ModeState.Auto` mostrado no flyout, painel rápido, pílula (leitor de tela) e dica da bandeja. Ligar só pelo `settings.json` até a 13.3. Não rodei o app. 281 testes.

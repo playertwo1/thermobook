@@ -247,4 +247,51 @@ public class PillMorphWindowTests
         panel.SetTemperature(null, MetricThresholds.Default);
         Assert.Equal("", panel.TemperatureLabel.Text);
     }
+
+    [Theory]
+    [InlineData((int)DockEdges.None)]
+    [InlineData((int)DockEdges.Top)]
+    [InlineData((int)DockEdges.Right)]
+    public void Fundo_liso_acompanha_o_painel_rapido_e_esconde_o_recorte(int borda)
+    {
+        using var panel = new QuickPanel(_ => { }, () => { }, () => { }, () => { }, () => { });
+        panel.SetEdge((DockEdges)borda);
+        panel.Show();
+        Assert.True(panel.Backdrop.Visible);
+        Assert.Equal(panel.Bounds, panel.Backdrop.Bounds);
+
+        panel.Location = new Point(panel.Left + 30, panel.Top + 20);
+        Assert.Equal(panel.Bounds, panel.Backdrop.Bounds);
+
+        // O recorte nunca passa da forma lisa: senão o serrilhado voltaria a aparecer.
+        var shape = panel.Backdrop.Shape;
+        using var smooth = PillShape.Create(shape.Body, shape.Edge, shape.Radius, shape.Ear);
+        using var region = panel.Region!.Clone();
+        region.Exclude(smooth);
+        using var g = panel.CreateGraphics();
+        Assert.True(region.IsEmpty(g), $"recorte fora da forma: {region.GetBounds(g)}");
+
+        panel.Hide();
+        Assert.False(panel.Backdrop.Visible);
+    }
+
+    [Fact]
+    public void Criar_pilula_detalhes_ou_fundo_nao_desativa_a_janela_em_uso_e_eles_ficam_no_topo()
+    {
+        using var other = new Form();
+        int lost = 0;
+        other.Show();
+        other.Activate();
+        other.Deactivate += (_, _) => lost++;
+
+        using var pill = new PillForm();
+        using var flyout = new FlyoutForm();
+        using var backdrop = new ShapeBackdrop();
+        foreach (var form in new Form[] { pill, flyout, backdrop })
+        {
+            form.Show();
+            Assert.NotEqual(0, PillTests.GetWindowLongW(form.Handle, -20 /* GWL_EXSTYLE */) & 0x8 /* WS_EX_TOPMOST */);
+        }
+        Assert.Equal(0, lost);
+    }
 }

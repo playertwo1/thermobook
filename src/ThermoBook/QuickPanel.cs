@@ -1,3 +1,4 @@
+using System.Drawing.Drawing2D;
 using ThermoBook.Services;
 
 namespace ThermoBook;
@@ -60,7 +61,42 @@ internal sealed class QuickPanel : FloatingForm
     protected override RectangleF BodyBounds => _edge == DockEdges.None
         ? new RectangleF(0, 0, Width, Height)
         : PillShape.Body(Size, _edge is DockEdges.Top or DockEdges.Bottom, ShapeEar);
-    protected override Color? BorderColor => _edge == DockEdges.None ? Theme.Border : null;
+
+    /// <summary>Quanto o recorte (serrilhado) fica para dentro da forma lisa que o <see cref="ShapeBackdrop"/> pinta atrás.</summary>
+    private const float RegionInset = 2f;
+    private readonly ShapeBackdrop _backdrop = new();
+    internal ShapeBackdrop Backdrop => _backdrop;
+
+    protected override GraphicsPath CreateRegionPath()
+    {
+        var inner = RectangleF.Inflate(CurrentBody, -RegionInset, -RegionInset);
+        return PillShape.Create(inner, DockEdges.None, Math.Max(0, ShapeRadius - RegionInset), 0);
+    }
+
+    protected override void RefreshShape()
+    {
+        SyncBackdrop(); // antes do recorte: o preto liso chega primeiro e o conteúdo cresce por cima
+        base.RefreshShape();
+    }
+
+    private void SyncBackdrop()
+    {
+        if (!Visible || !IsHandleCreated || IsDisposed || Disposing) return;
+        _backdrop.Follow(Handle, Bounds, new ShapeState(CurrentBody, _edge, ShapeRadius, ShapeEar));
+    }
+
+    protected override void OnLocationChanged(EventArgs e)
+    {
+        base.OnLocationChanged(e);
+        SyncBackdrop();
+    }
+
+    protected override void OnActivated(EventArgs e)
+    {
+        base.OnActivated(e);
+        SyncBackdrop(); // ativar leva o painel para a frente; o fundo vem junto
+    }
+
     internal Label TemperatureLabel => _temperature;
     internal ContextMenuStrip? BackgroundMenu => _backgroundMenu;
     internal Button BackgroundButton => _background;
@@ -447,8 +483,10 @@ internal sealed class QuickPanel : FloatingForm
 
     protected override void OnVisibleChanged(EventArgs e)
     {
-        if (!Visible) StopMorph();
+        if (Visible) SyncBackdrop();
+        else StopMorph();
         base.OnVisibleChanged(e);
+        if (!Visible) _backdrop.Hide(); // depois do evento: a forma que encolhe até a pílula já está no lugar
     }
 
     private (Size MinSize, Size MaxSize, Padding Margin, Padding Padding) ComputeModeButtonMetrics(int dpi)
@@ -787,6 +825,7 @@ internal sealed class QuickPanel : FloatingForm
     {
         base.Dispose(disposing);
         if (!disposing) return;
+        _backdrop.Dispose();
         _backgroundMenuItems?.Dispose();
         _backgroundMenu?.Dispose();
         _tip.Dispose();
