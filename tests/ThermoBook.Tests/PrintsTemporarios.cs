@@ -127,7 +127,7 @@ public class PrintsTemporarios
                 if (h == last) { Thread.Sleep(1); continue; }
                 last = h;
                 frames++;
-                log.Append($"{t.ElapsedMilliseconds}:{h / 10} ");
+                log.Append(string.Create(CultureInfo.InvariantCulture, $"{t.ElapsedMilliseconds}:{h / 10} "));
                 if (k == 2 && !shot && t.ElapsedMilliseconds > ready + 25) { shot = true; Shot("flyout", new Rectangle(cx - 210, wa.Top, 420, 372)); }
             }
             Console.WriteLine($"MEDIDA {k} show={show} pronto={ready} quadros={frames} {log}");
