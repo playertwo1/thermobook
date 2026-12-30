@@ -423,11 +423,19 @@ public sealed class AutoModeTriggersTests
         Assert.Contains("Noite", page.OnIdle.Items.Cast<string>());
         Assert.Contains("Noite", page.OnSchedule.Items.Cast<string>());
 
+        Assert.False(page.IdleMinutes.Enabled);
+        Assert.False(page.ScheduleStartHour.Enabled);
+        Assert.False(page.ScheduleStartMinute.Enabled);
+        Assert.False(page.ScheduleEndHour.Enabled);
+        Assert.False(page.ScheduleEndMinute.Enabled);
+        Assert.All(page.ScheduleDayChecks.Values, cb => Assert.False(cb.Enabled));
+
         page.OnSessionLock.SelectedItem = "Noite";
         Assert.Equal("Noite", current.Auto?.OnSessionLock);
 
         page.OnIdle.SelectedItem = "Economia";
         Assert.Equal("Economia", current.Auto?.OnIdle);
+        Assert.True(page.IdleMinutes.Enabled);
 
         page.IdleMinutes.Value = 25;
         page.FlushNumericDebounceForTest();
@@ -435,6 +443,11 @@ public sealed class AutoModeTriggersTests
 
         page.OnSchedule.SelectedItem = "Noite";
         Assert.Equal("Noite", current.Auto?.OnSchedule);
+        Assert.True(page.ScheduleStartHour.Enabled);
+        Assert.True(page.ScheduleStartMinute.Enabled);
+        Assert.True(page.ScheduleEndHour.Enabled);
+        Assert.True(page.ScheduleEndMinute.Enabled);
+        Assert.All(page.ScheduleDayChecks.Values, cb => Assert.True(cb.Enabled));
 
         page.ScheduleStartHour.Value = 21;
         page.ScheduleStartMinute.Value = 30;
