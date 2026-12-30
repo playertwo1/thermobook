@@ -79,6 +79,8 @@ Pílula, detalhes e painel rápido são a **mesma forma preta** em três tamanho
 
 ### Pílula (estado padrão)
 
+![Pílula vertical presa à borda direita e horizontal presa ao topo](docs/img/pilula.png)
+
 ```
  topo: ──╮ 54°  (◔) 12  (◔) 3  (◕) 61  (◔) 8  ● ╭──      lateral:  54°
           ╰──────────────────────────────────────╯                 (◔)
