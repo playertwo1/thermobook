@@ -1,3 +1,4 @@
+using System.Drawing;
 using System.Globalization;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
@@ -318,6 +319,8 @@ public class DiagnosticReportTests
     {
         var none = DiagnosticReport.SummarizeAlignment(null, null, null);
         Assert.False(none.HasComparison);
+        Assert.Empty(none.Drifts);
+        Assert.False(none.CanReapply);
         Assert.Contains("sem modo salvo", none.Text, StringComparison.Ordinal);
 
         var alignedRows = PowerDiagnostics.Rows(Equilibrado, (_, setting) => ExpectedRow(Equilibrado, setting));
@@ -325,19 +328,118 @@ public class DiagnosticReportTests
         Assert.True(aligned.HasComparison);
         Assert.True(aligned.IsAligned);
         Assert.Equal(0, aligned.DiffCount);
+        Assert.Empty(aligned.Drifts);
+        Assert.False(aligned.CanReapply);
         Assert.Contains("alinhado com o modo Equilibrado", aligned.Text, StringComparison.Ordinal);
 
         var oneDiff = DiagnosticReport.SummarizeAlignment(Equilibrado, alignedRows, PowerService.OverlayMaxPerformance);
         Assert.True(oneDiff.HasComparison);
         Assert.False(oneDiff.IsAligned);
         Assert.Equal(1, oneDiff.DiffCount);
+        Assert.True(oneDiff.CanReapply);
         Assert.Contains("1 divergência", oneDiff.Text, StringComparison.Ordinal);
+        var overlayDrift = Assert.Single(oneDiff.Drifts);
+        Assert.Equal("Overlay", overlayDrift.Name);
+        Assert.Equal("máximo desempenho", overlayDrift.Actual);
+        Assert.Equal("equilibrado", overlayDrift.Expected);
+        Assert.True(overlayDrift.IsOverlay);
 
         var driftedRows = PowerDiagnostics.Rows(Equilibrado, (_, setting) =>
             setting == PowerService.PerfBoostMode ? (0u, 0u) : ExpectedRow(Equilibrado, setting));
         var twoDiffs = DiagnosticReport.SummarizeAlignment(Equilibrado, driftedRows, PowerService.OverlayMaxPerformance);
         Assert.Equal(2, twoDiffs.DiffCount);
         Assert.Contains("2 divergências", twoDiffs.Text, StringComparison.Ordinal);
+        Assert.Equal(2, twoDiffs.Drifts.Count);
+        Assert.Equal(new PowerDriftItem("Turbo Boost", "0/0", "1/1", IsOverlay: false), twoDiffs.Drifts[0]);
+        Assert.Equal(new PowerDriftItem("Overlay", "máximo desempenho", "equilibrado", IsOverlay: true), twoDiffs.Drifts[1]);
+    }
+
+    [Fact]
+    public void SummarizeAlignment_em_perfil_personalizado_habilita_reaplicacao_apenas_quando_turbo_ou_cpu_max_divergem()
+    {
+        var customMode = PowerService.ToPowerMode(new CustomPowerProfile("Silencioso Pro", Turbo: 0, CpuMax: 80));
+
+        var secondaryOnlyRows = PowerDiagnostics.Rows(customMode, (_, setting) =>
+            setting == PowerService.DiskIdle ? (600u, 600u) : ExpectedRow(customMode, setting));
+        var secondaryOnly = DiagnosticReport.SummarizeAlignment(customMode, secondaryOnlyRows, PowerService.OverlayBestPerformance);
+        Assert.True(secondaryOnly.IsCustomMode);
+        Assert.Equal(2, secondaryOnly.DiffCount);
+        Assert.False(secondaryOnly.CanReapply);
+
+        var turboDriftRows = PowerDiagnostics.Rows(customMode, (_, setting) =>
+            setting == PowerService.PerfBoostMode ? (2u, 2u) : ExpectedRow(customMode, setting));
+        var turboDrift = DiagnosticReport.SummarizeAlignment(customMode, turboDriftRows, customMode.Overlay);
+        Assert.True(turboDrift.IsCustomMode);
+        Assert.Equal(1, turboDrift.DiffCount);
+        Assert.True(turboDrift.CanReapply);
+        Assert.Equal(new PowerDriftItem("Turbo Boost", "2/2", "0/0", IsOverlay: false), Assert.Single(turboDrift.Drifts));
+    }
+
+    [Fact]
+    public void ReapplyDiagnosticsModeCore_forca_aplicacao_atualiza_estado_e_trata_falhas_e_divergencias_residuais()
+    {
+        PowerMode? applied = null;
+        int powerRefreshes = 0;
+        int diagRefreshes = 0;
+        var alignedSummary = new PowerAlignmentSummary(
+            HasComparison: true,
+            IsAligned: true,
+            DiffCount: 0,
+            ModeName: Equilibrado.Name,
+            Text: "Plano de energia alinhado com o modo Equilibrado.",
+            DriftItems: []);
+
+        var ok = TrayApp.ReapplyDiagnosticsModeCore(
+            resolveComparedMode: () => Equilibrado,
+            applyMode: mode => applied = mode,
+            refreshPowerState: () => powerRefreshes++,
+            refreshDiagnostics: () => { diagRefreshes++; return alignedSummary; });
+
+        Assert.True(ok.Success);
+        Assert.Equal(Equilibrado, applied);
+        Assert.Equal(1, powerRefreshes);
+        Assert.Equal(1, diagRefreshes);
+        Assert.Contains("Equilibrado", ok.Message, StringComparison.Ordinal);
+
+        string? loggedMessage = null;
+        var failed = TrayApp.ReapplyDiagnosticsModeCore(
+            resolveComparedMode: () => Equilibrado,
+            applyMode: _ => throw new InvalidOperationException("acesso negado"),
+            refreshPowerState: () => powerRefreshes++,
+            refreshDiagnostics: () => { diagRefreshes++; return alignedSummary; },
+            logError: (msg, _) => loggedMessage = msg);
+
+        Assert.False(failed.Success);
+        Assert.Contains("acesso negado", failed.Message, StringComparison.Ordinal);
+        Assert.NotNull(loggedMessage);
+        Assert.Equal(2, powerRefreshes);
+        Assert.Equal(2, diagRefreshes);
+
+        var overlayRemainingSummary = new PowerAlignmentSummary(
+            HasComparison: true,
+            IsAligned: false,
+            DiffCount: 1,
+            ModeName: Equilibrado.Name,
+            Text: "1 divergência no plano de energia em relação ao modo Equilibrado.",
+            DriftItems: [new PowerDriftItem("Overlay", "melhor desempenho", "equilibrado", IsOverlay: true)]);
+
+        var overlayBlocked = TrayApp.ReapplyDiagnosticsModeCore(
+            resolveComparedMode: () => Equilibrado,
+            applyMode: _ => { },
+            refreshPowerState: () => { },
+            refreshDiagnostics: () => overlayRemainingSummary);
+
+        Assert.False(overlayBlocked.Success);
+        Assert.Contains("overlay", overlayBlocked.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("Equilibrado", overlayBlocked.Message, StringComparison.Ordinal);
+
+        var noMode = TrayApp.ReapplyDiagnosticsModeCore(
+            resolveComparedMode: () => null,
+            applyMode: _ => throw new InvalidOperationException("não deve aplicar"),
+            refreshPowerState: () => { },
+            refreshDiagnostics: () => DiagnosticReport.SummarizeAlignment(null, null, null));
+        Assert.False(noMode.Success);
+        Assert.Contains("modo salvo", noMode.Message, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
@@ -479,5 +581,98 @@ public class SettingsPageDiagnosticsTests
         page.OpenLogsFolderClick();
         Assert.True(folderOpened);
         Assert.Equal("Pasta de logs aberta no Explorador de Arquivos.", page.DiagnosticsStatus.Text);
+
+        Assert.DoesNotContain("%AppData%", page.DiagnosticsNote.Text, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("80 linhas", page.DiagnosticsNote.Text, StringComparison.Ordinal);
+        Assert.Contains("2.000 linhas", page.DiagnosticsNote.Text, StringComparison.Ordinal);
+        Assert.True(page.SectionJumpButtons.ContainsKey(SettingsPage.SettingsSection.Diagnostics));
+        Assert.Equal("Diagnóstico", page.SectionJumpButtons[SettingsPage.SettingsSection.Diagnostics].Text);
+    }
+
+    [Fact]
+    public void Cartao_de_divergencias_exibe_linhas_reaplica_e_oculta_quando_alinhado_ou_sem_comparacao()
+    {
+        bool reapplied = false;
+        SettingsPage? pageRef = null;
+
+        var alignedSummary = new PowerAlignmentSummary(
+            HasComparison: true,
+            IsAligned: true,
+            DiffCount: 0,
+            ModeName: "Equilibrado",
+            Text: "Plano de energia alinhado com o modo Equilibrado.",
+            DriftItems: []);
+
+        var driftedSummary = new PowerAlignmentSummary(
+            HasComparison: true,
+            IsAligned: false,
+            DiffCount: 2,
+            ModeName: "Equilibrado",
+            Text: "2 divergências no plano de energia em relação ao modo Equilibrado.",
+            DriftItems:
+            [
+                new PowerDriftItem("Turbo Boost", "2/2", "1/1", IsOverlay: false),
+                new PowerDriftItem("Overlay", "melhor desempenho", "equilibrado", IsOverlay: true),
+            ]);
+
+        using var page = new SettingsPage(
+            change: _ => null,
+            setStartup: _ => { },
+            reapplyDiagnosticsMode: () =>
+            {
+                reapplied = true;
+                pageRef!.ShowDiagnosticsSummary(alignedSummary);
+                return new DiagnosticsActionResult(true, "Modo Equilibrado reaplicado com sucesso.");
+            });
+        pageRef = page;
+
+        // Estado sem comparação: cartão e botão ocultos.
+        page.ShowDiagnosticsSummary(DiagnosticReport.SummarizeAlignment(null, null, null));
+        Assert.False(page.DiagnosticsDriftCard.Visible);
+        Assert.False(page.ReapplyDiagnosticsMode.Visible);
+
+        // Estado alinhado: cartão e botão ocultos.
+        page.ShowDiagnosticsSummary(alignedSummary);
+        Assert.False(page.DiagnosticsDriftCard.Visible);
+        Assert.False(page.ReapplyDiagnosticsMode.Visible);
+
+        // Estado com divergências: cartão visível com tabela e botão acentuado.
+        page.ShowDiagnosticsSummary(driftedSummary);
+        Assert.True(page.DiagnosticsDriftCard.Visible);
+        Assert.True(page.DiagnosticsDriftTable.Visible);
+        Assert.True(page.ReapplyDiagnosticsMode.Visible);
+        Assert.Equal("Reaplicar modo Equilibrado", page.ReapplyDiagnosticsMode.Text);
+        Assert.Equal(Theme.Accent, page.ReapplyDiagnosticsMode.BackColor);
+        Assert.Equal(Color.Black, page.ReapplyDiagnosticsMode.ForeColor);
+        Assert.Equal("Turbo Boost", page.DiagnosticsDriftTable.GetControlFromPosition(0, 1)?.Text);
+        Assert.Equal("2/2", page.DiagnosticsDriftTable.GetControlFromPosition(1, 1)?.Text);
+        Assert.Equal("1/1", page.DiagnosticsDriftTable.GetControlFromPosition(2, 1)?.Text);
+        Assert.Equal("Overlay", page.DiagnosticsDriftTable.GetControlFromPosition(0, 2)?.Text);
+        Assert.Equal("melhor desempenho", page.DiagnosticsDriftTable.GetControlFromPosition(1, 2)?.Text);
+        Assert.Equal("equilibrado", page.DiagnosticsDriftTable.GetControlFromPosition(2, 2)?.Text);
+
+        // Clique em reaplicar atualiza o resumo, oculta o cartão e mostra confirmação.
+        page.ReapplyDiagnosticsModeClick();
+        Assert.True(reapplied);
+        Assert.False(page.DiagnosticsDriftCard.Visible);
+        Assert.Equal(Theme.TempOk, page.DiagnosticsSummary.ForeColor);
+        Assert.True(page.DiagnosticsStatus.Visible);
+        Assert.Equal("Modo Equilibrado reaplicado com sucesso.", page.DiagnosticsStatus.Text);
+        Assert.Equal(Theme.TempOk, page.DiagnosticsStatus.ForeColor);
+
+        // Perfil personalizado com divergência apenas em configuração secundária: oculta botão e exibe nota explicativa.
+        var customSecondaryOnly = new PowerAlignmentSummary(
+            HasComparison: true,
+            IsAligned: false,
+            DiffCount: 1,
+            ModeName: "Meu Perfil",
+            Text: "1 divergência no plano de energia em relação ao modo Meu Perfil.",
+            DriftItems: [new PowerDriftItem("Overlay", "melhor desempenho", "equilibrado", IsOverlay: true)],
+            IsCustomMode: true);
+        page.ShowDiagnosticsSummary(customSecondaryOnly);
+        Assert.True(page.DiagnosticsDriftCard.Visible);
+        Assert.False(page.ReapplyDiagnosticsMode.Visible);
+        Assert.True(page.DiagnosticsDriftNote.Visible);
+        Assert.Contains("Turbo Boost e CPU máxima", page.DiagnosticsDriftNote.Text, StringComparison.Ordinal);
     }
 }

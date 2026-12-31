@@ -32,8 +32,10 @@ internal sealed class SettingsPage : ScrollablePage
     private readonly Func<string>? _buildDiagnosticsReport;
     private readonly Func<string, DiagnosticsActionResult>? _exportDiagnostics;
     private readonly Func<DiagnosticsActionResult>? _openLogsFolder;
+    private readonly Func<DiagnosticsActionResult>? _reapplyDiagnosticsMode;
     private readonly Func<string?> _pickDiagnosticsExportPath;
     private readonly Action<string> _copyToClipboard;
+    private readonly List<Label> _driftRowLabels = [];
     private readonly ToolTip _tip = new();
     private Settings _shown = new();
     private bool _syncing;
@@ -64,6 +66,7 @@ internal sealed class SettingsPage : ScrollablePage
         Alerts,
         AutoMode,
         System,
+        Diagnostics,
     }
 
     [Flags]
@@ -92,6 +95,7 @@ internal sealed class SettingsPage : ScrollablePage
     internal const int ProgramNameMaxWidth = 150;
     internal const int ModeBoxMaxWidth = 130;
     internal const int NetworkAdapterMaxWidth = 220;
+    internal const int DiagnosticsDriftCardMaxWidth = 560;
 
     internal readonly CheckBox Pill, PillLockPosition, PillClickThrough, ModeOsd, Startup, AutoCool, GpuAlertEnabled, RamAlertEnabled, LowBatteryAlertEnabled, AutoOn, AutoRefreshRate, AutoBrightness, AutoClamshell, History, CheckUpdates, UpdateBeta;
     internal readonly Dictionary<PillMetric, CheckBox> PillMetricChecks = [];
@@ -99,9 +103,11 @@ internal sealed class SettingsPage : ScrollablePage
     internal readonly Dictionary<SettingsSection, Button> SectionJumpButtons = [];
     internal readonly Button OptionalHotkeysToggle;
     internal readonly CheckBox ProgramKeepAwake, ProgramKeepScreenOn;
-    internal readonly Label PillClickThroughNote, AlertDurationNote, UpdateStatus, RefreshRateStatus, BrightnessStatus, ClamshellStatus, BackupStatus, DiagnosticsSummary, DiagnosticsStatus;
+    internal readonly Label PillClickThroughNote, AlertDurationNote, UpdateStatus, RefreshRateStatus, BrightnessStatus, ClamshellStatus, BackupStatus, DiagnosticsSummary, DiagnosticsDriftNote, DiagnosticsStatus, DiagnosticsNote;
+    internal readonly Panel DiagnosticsDriftCard;
+    internal readonly TableLayoutPanel DiagnosticsDriftTable;
     internal readonly UpdateProgressBar UpdateProgress;
-    internal readonly Button CheckNow, UpdateNow, ExportSettings, ImportSettings, CopyDiagnostics, ExportDiagnostics, OpenLogsFolder;
+    internal readonly Button CheckNow, UpdateNow, ExportSettings, ImportSettings, ReapplyDiagnosticsMode, CopyDiagnostics, ExportDiagnostics, OpenLogsFolder;
     internal readonly ComboBox OnBattery, OnAc, OnFullscreen, OnExternalDisplay, OnSessionLock, OnIdle, OnSchedule, ProgramName, ProgramMode, NetworkAdapter;
     internal readonly ListBox Programs;
     internal readonly Label ProgramsEmptyState, ProgramStatus, ScheduleStatus;
@@ -145,6 +151,7 @@ internal sealed class SettingsPage : ScrollablePage
     /// <param name="openLogsFolder">Abre a pasta de logs (<c>%AppData%\ThermoBook</c>) no Explorer.</param>
     /// <param name="pickDiagnosticsExportPath">Seletor de arquivo para exportação do relatório (padrão: <see cref="SaveFileDialog"/>).</param>
     /// <param name="copyToClipboard">Copia o texto para a área de transferência (padrão: <see cref="Clipboard.SetText(string)"/>).</param>
+    /// <param name="reapplyDiagnosticsMode">Reaplica o modo de energia comparado e atualiza o resumo de diagnóstico.</param>
     public SettingsPage(
         Func<Func<Settings, Settings>, string?> change,
         Action<bool> setStartup,
@@ -160,7 +167,8 @@ internal sealed class SettingsPage : ScrollablePage
         Func<string, DiagnosticsActionResult>? exportDiagnostics = null,
         Func<DiagnosticsActionResult>? openLogsFolder = null,
         Func<string?>? pickDiagnosticsExportPath = null,
-        Action<string>? copyToClipboard = null)
+        Action<string>? copyToClipboard = null,
+        Func<DiagnosticsActionResult>? reapplyDiagnosticsMode = null)
     {
         _change = change;
         _applyHotkey = applyHotkey;
@@ -172,6 +180,7 @@ internal sealed class SettingsPage : ScrollablePage
         _buildDiagnosticsReport = buildDiagnosticsReport;
         _exportDiagnostics = exportDiagnostics;
         _openLogsFolder = openLogsFolder;
+        _reapplyDiagnosticsMode = reapplyDiagnosticsMode;
         _pickDiagnosticsExportPath = pickDiagnosticsExportPath ?? ShowDiagnosticsExportFileDialog;
         _copyToClipboard = copyToClipboard ?? Clipboard.SetText;
         _numericDebounceTimer = new System.Windows.Forms.Timer { Interval = NumericDebounceMs };
@@ -240,6 +249,7 @@ internal sealed class SettingsPage : ScrollablePage
             (SettingsSection.Alerts, "Alertas"),
             (SettingsSection.AutoMode, "Automático"),
             (SettingsSection.System, "Sistema"),
+            (SettingsSection.Diagnostics, "Diagnóstico"),
         })
         {
             var targetSection = section;
@@ -873,7 +883,9 @@ internal sealed class SettingsPage : ScrollablePage
         AddNote("Salva perfis personalizados, modo automático, atalhos e alertas em um arquivo JSON portável. Snapshots desta máquina (energia, registro e posição da pílula) são preservados ao importar.");
         AddSeparator();
 
-        _list.Controls.Add(Theme.Header("Diagnóstico e logs", _fonts));
+        var diagnosticsHeader = Theme.Header("Diagnóstico e logs", _fonts);
+        _sectionHeaders[SettingsSection.Diagnostics] = diagnosticsHeader;
+        _list.Controls.Add(diagnosticsHeader);
         DiagnosticsSummary = new Label
         {
             Text = "Verificando alinhamento do plano de energia...",
@@ -885,6 +897,61 @@ internal sealed class SettingsPage : ScrollablePage
         };
         _wrapLabels.Add(DiagnosticsSummary);
         _list.Controls.Add(DiagnosticsSummary);
+
+        DiagnosticsDriftTable = new TableLayoutPanel
+        {
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            ColumnCount = 3,
+            RowCount = 1,
+            BackColor = Color.Transparent,
+            Margin = new Padding(0, 0, 0, 8),
+            AccessibleName = "Divergências no plano de energia",
+        };
+        DiagnosticsDriftTable.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 40f));
+        DiagnosticsDriftTable.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 30f));
+        DiagnosticsDriftTable.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 30f));
+        DiagnosticsDriftTable.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        AddDriftHeaderCell(0, "Configuração");
+        AddDriftHeaderCell(1, "Atual (AC/DC)");
+        AddDriftHeaderCell(2, "Esperado (AC/DC)");
+
+        ReapplyDiagnosticsMode = Theme.Button("Reaplicar modo");
+        ReapplyDiagnosticsMode.BackColor = Theme.Accent;
+        ReapplyDiagnosticsMode.ForeColor = Color.Black;
+        ReapplyDiagnosticsMode.FlatAppearance.MouseOverBackColor = Theme.Accent;
+        ReapplyDiagnosticsMode.Margin = new Padding(0, 2, 0, 0);
+        ReapplyDiagnosticsMode.Visible = false;
+        ReapplyDiagnosticsMode.Click += (_, _) => ReapplyDiagnosticsModeClick();
+
+        DiagnosticsDriftNote = new Label
+        {
+            AutoSize = true,
+            MaximumSize = new Size(DiagnosticsDriftCardMaxWidth - 32, 0),
+            ForeColor = Theme.Muted,
+            BackColor = Color.Transparent,
+            Margin = new Padding(0, 2, 0, 0),
+            Visible = false,
+            AccessibleName = "Observação sobre divergências do perfil personalizado",
+        };
+
+        DiagnosticsDriftCard = new DriftCardPanel
+        {
+            FlowDirection = FlowDirection.TopDown,
+            WrapContents = false,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            BackColor = Theme.Bg,
+            Padding = new Padding(14, 10, 12, 10),
+            Margin = new Padding(12, 6, 12, 8),
+            Visible = false,
+            AccessibleName = "Detalhes das divergências do plano de energia",
+        };
+        DiagnosticsDriftCard.Controls.Add(DiagnosticsDriftTable);
+        DiagnosticsDriftCard.Controls.Add(ReapplyDiagnosticsMode);
+        DiagnosticsDriftCard.Controls.Add(DiagnosticsDriftNote);
+        _list.Controls.Add(DiagnosticsDriftCard);
+
         CopyDiagnostics = Theme.Button("Copiar diagnóstico");
         CopyDiagnostics.AccessibleName = "Copiar diagnóstico";
         CopyDiagnostics.Click += (_, _) => CopyDiagnosticsClick();
@@ -906,7 +973,20 @@ internal sealed class SettingsPage : ScrollablePage
         };
         _wrapLabels.Add(DiagnosticsStatus);
         _list.Controls.Add(DiagnosticsStatus);
-        AddNote("Inclui leituras atuais dos sensores, tabela de energia e as últimas linhas de %AppData%\\ThermoBook\\log.txt (até 2.000 linhas).");
+        DiagnosticsNote = AddNote("O relatório inclui leituras atuais dos sensores, tabela de energia e as últimas 80 linhas do arquivo de log (até 2.000 linhas mantidas na pasta de logs).");
+
+        void AddDriftHeaderCell(int column, string text)
+        {
+            var header = _fonts.Bind(new Label
+            {
+                Text = text,
+                AutoSize = true,
+                ForeColor = Theme.Muted,
+                BackColor = Color.Transparent,
+                Margin = new Padding(0, 0, 8, 6),
+            }, Theme.FontRole.SubHeader);
+            DiagnosticsDriftTable.Controls.Add(header, column, 0);
+        }
 
         _list.SizeChanged += (_, _) => UpdateWrap();
         VisibleChanged += (_, _) =>
@@ -951,6 +1031,13 @@ internal sealed class SettingsPage : ScrollablePage
         ClampRowInputWidth(OnSchedule, ModeBoxMaxWidth, viewportW, listPaddingH);
         ClampRowInputWidth(ProgramMode, ModeBoxMaxWidth, viewportW, listPaddingH);
         ClampRowInputWidth(NetworkAdapter, NetworkAdapterMaxWidth, viewportW, listPaddingH);
+        int driftCardMax = Theme.Scale(DiagnosticsDriftCardMaxWidth, _currentDpi);
+        int driftCardWidth = Math.Min(driftCardMax, ComputeWrapWidth(viewportW, listPaddingH, DiagnosticsDriftCard.Margin.Horizontal));
+        int driftInnerWidth = Math.Max(120, driftCardWidth - DiagnosticsDriftCard.Padding.Horizontal);
+        DiagnosticsDriftCard.MinimumSize = new Size(driftCardWidth, 0);
+        DiagnosticsDriftCard.MaximumSize = new Size(driftCardWidth, 0);
+        DiagnosticsDriftTable.Width = driftInnerWidth;
+        DiagnosticsDriftNote.MaximumSize = new Size(driftInnerWidth, 0);
         foreach (var sep in _separators)
             sep.Width = ComputeWrapWidth(viewportW, listPaddingH, sep.Margin.Horizontal);
     }
@@ -2264,7 +2351,7 @@ internal sealed class SettingsPage : ScrollablePage
         return dialog.ShowDialog(FindForm()) == DialogResult.OK ? dialog.FileName : null;
     }
 
-    /// <summary>Atualiza a linha compacta de alinhamento do plano de energia na seção Diagnóstico e logs.</summary>
+    /// <summary>Atualiza a linha compacta de alinhamento do plano de energia e o cartão de divergências na seção Diagnóstico e logs.</summary>
     public void ShowDiagnosticsSummary(PowerAlignmentSummary summary)
     {
         DiagnosticsSummary.Text = summary.Text;
@@ -2273,6 +2360,93 @@ internal sealed class SettingsPage : ScrollablePage
             : summary.IsAligned
                 ? Theme.TempOk
                 : Theme.TempWarm;
+
+        bool showCard = summary.HasComparison && !summary.IsAligned && summary.DiffCount > 0;
+        DiagnosticsDriftCard.SuspendLayout();
+        DiagnosticsDriftTable.SuspendLayout();
+        try
+        {
+            ClearDriftRows();
+            if (showCard)
+            {
+                var drifts = summary.Drifts;
+                DiagnosticsDriftTable.Visible = drifts.Count > 0;
+                DiagnosticsDriftTable.RowCount = Math.Max(1, 1 + drifts.Count);
+                for (int i = 0; i < drifts.Count; i++)
+                {
+                    var item = drifts[i];
+                    int rowIndex = i + 1;
+                    DiagnosticsDriftTable.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+                    AddDriftCell(0, rowIndex, item.Name, Theme.Fg);
+                    AddDriftCell(1, rowIndex, item.Actual, Theme.TempWarm);
+                    AddDriftCell(2, rowIndex, item.Expected, Theme.Muted);
+                }
+
+                if (summary.CanReapply && !string.IsNullOrWhiteSpace(summary.ModeName))
+                {
+                    string buttonText = $"Reaplicar modo {summary.ModeName}";
+                    ReapplyDiagnosticsMode.Text = buttonText;
+                    ReapplyDiagnosticsMode.AccessibleName = buttonText;
+                    ReapplyDiagnosticsMode.Visible = true;
+                    DiagnosticsDriftNote.Visible = false;
+                }
+                else
+                {
+                    ReapplyDiagnosticsMode.Visible = false;
+                    DiagnosticsDriftNote.Text = "Perfis personalizados aplicam apenas Turbo Boost e CPU máxima; os demais parâmetros seguem o plano ativo do Windows.";
+                    DiagnosticsDriftNote.Visible = summary.IsCustomMode;
+                }
+            }
+            else
+            {
+                DiagnosticsDriftTable.Visible = false;
+                ReapplyDiagnosticsMode.Visible = false;
+                DiagnosticsDriftNote.Visible = false;
+            }
+            DiagnosticsDriftCard.Visible = showCard;
+        }
+        finally
+        {
+            DiagnosticsDriftTable.ResumeLayout(true);
+            DiagnosticsDriftCard.ResumeLayout(true);
+        }
+
+        if (_lastViewportWidth > 0)
+            UpdateWrap(force: true);
+    }
+
+    private void ClearDriftRows()
+    {
+        foreach (var label in _driftRowLabels)
+        {
+            DiagnosticsDriftTable.Controls.Remove(label);
+            label.Dispose();
+        }
+        _driftRowLabels.Clear();
+        while (DiagnosticsDriftTable.RowStyles.Count > 1)
+            DiagnosticsDriftTable.RowStyles.RemoveAt(DiagnosticsDriftTable.RowStyles.Count - 1);
+        DiagnosticsDriftTable.RowCount = 1;
+    }
+
+    private void AddDriftCell(int column, int row, string text, Color foreColor)
+    {
+        var cell = new Label
+        {
+            Text = text,
+            AutoSize = true,
+            ForeColor = foreColor,
+            BackColor = Color.Transparent,
+            Margin = new Padding(0, 3, 8, 3),
+        };
+        _driftRowLabels.Add(cell);
+        DiagnosticsDriftTable.Controls.Add(cell, column, row);
+    }
+
+    internal void ReapplyDiagnosticsModeClick()
+    {
+        if (_reapplyDiagnosticsMode is null) return;
+        var result = _reapplyDiagnosticsMode();
+        SetDiagnosticsStatus(result.Message, isError: !result.Success);
     }
 
     internal void CopyDiagnosticsClick()
@@ -2344,5 +2518,31 @@ internal sealed class SettingsPage : ScrollablePage
             Multiselect = false,
         };
         return dialog.ShowDialog(FindForm()) == DialogResult.OK ? dialog.FileName : null;
+    }
+
+    private sealed class DriftCardPanel : FlowLayoutPanel
+    {
+        public DriftCardPanel()
+        {
+            DoubleBuffered = true;
+            ResizeRedraw = true;
+        }
+
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            float k = DeviceDpi / 96f;
+            float radius = PanelShape.SegmentRadius * k;
+            PanelShape.Fill(e.Graphics, ClientRectangle, radius, BackColor, Parent?.BackColor ?? Theme.Raised);
+            PanelShape.Outline(e.Graphics, ClientRectangle, radius, Theme.Border, Math.Max(1f, k));
+
+            float accentWidth = Math.Max(2f, 2f * k);
+            float inset = Math.Max(3f, radius * 0.45f);
+            float barHeight = Height - 2f * inset;
+            if (barHeight > 0f)
+            {
+                using var accentBrush = new SolidBrush(Theme.TempWarm);
+                e.Graphics.FillRectangle(accentBrush, Math.Max(1f, k), inset, accentWidth, barHeight);
+            }
+        }
     }
 }

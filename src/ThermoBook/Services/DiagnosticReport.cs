@@ -3,13 +3,43 @@ using System.Text;
 
 namespace ThermoBook.Services;
 
+/// <summary>Uma divergência individual entre o plano de energia ativo e o modo comparado.</summary>
+internal sealed record PowerDriftItem(
+    string Name,
+    string Actual,
+    string Expected,
+    bool IsOverlay = false);
+
 /// <summary>Resumo compacto do alinhamento do plano de energia ativo com o modo comparado.</summary>
 internal sealed record PowerAlignmentSummary(
     bool HasComparison,
     bool IsAligned,
     int DiffCount,
     string? ModeName,
-    string Text);
+    string Text,
+    IReadOnlyList<PowerDriftItem>? DriftItems = null,
+    bool IsCustomMode = false)
+{
+    /// <summary>Itens divergentes do plano de energia (lista vazia quando alinhado ou sem comparação).</summary>
+    public IReadOnlyList<PowerDriftItem> Drifts => DriftItems ?? [];
+
+    /// <summary>Indica se reaplicar o modo comparado grava ao menos uma das divergências encontradas.</summary>
+    public bool CanReapply => HasComparison && !IsAligned && DiffCount > 0 && (!IsCustomMode || HasCustomWritableDrift(Drifts));
+
+    internal static bool IsCustomWritableSetting(string name) =>
+        string.Equals(name, "Turbo Boost", StringComparison.Ordinal)
+        || string.Equals(name, "CPU máxima (%)", StringComparison.Ordinal);
+
+    private static bool HasCustomWritableDrift(IReadOnlyList<PowerDriftItem> drifts)
+    {
+        foreach (var item in drifts)
+        {
+            if (!item.IsOverlay && IsCustomWritableSetting(item.Name))
+                return true;
+        }
+        return false;
+    }
+}
 
 /// <summary>Dados coletados para montar o relatório de diagnóstico (CLI e aba Configurações).</summary>
 internal sealed record DiagnosticData(
@@ -41,18 +71,34 @@ internal static class DiagnosticReport
                 IsAligned: false,
                 DiffCount: 0,
                 ModeName: null,
-                Text: "Plano personalizado sem modo salvo para comparar.");
+                Text: "Plano personalizado sem modo salvo para comparar.",
+                DriftItems: [],
+                IsCustomMode: false);
         }
 
-        int diffs = 0;
+        List<PowerDriftItem> drifts = [];
         foreach (var row in rows)
         {
-            if (row.Ok == false) diffs++;
+            if (row.Ok == false && row.Actual is { } actual)
+            {
+                drifts.Add(new PowerDriftItem(
+                    Name: row.Name,
+                    Actual: string.Create(CultureInfo.InvariantCulture, $"{actual.Ac}/{actual.Dc}"),
+                    Expected: string.Create(CultureInfo.InvariantCulture, $"{row.Expected.Ac}/{row.Expected.Dc}"),
+                    IsOverlay: false));
+            }
         }
 
         if (overlay is { } activeOverlay && activeOverlay != comparedMode.Overlay)
-            diffs++;
+        {
+            drifts.Add(new PowerDriftItem(
+                Name: "Overlay",
+                Actual: PowerDiagnostics.OverlayName(activeOverlay),
+                Expected: PowerDiagnostics.OverlayName(comparedMode.Overlay),
+                IsOverlay: true));
+        }
 
+        int diffs = drifts.Count;
         if (diffs == 0)
         {
             return new PowerAlignmentSummary(
@@ -60,7 +106,9 @@ internal static class DiagnosticReport
                 IsAligned: true,
                 DiffCount: 0,
                 ModeName: comparedMode.Name,
-                Text: $"Plano de energia alinhado com o modo {comparedMode.Name}.");
+                Text: $"Plano de energia alinhado com o modo {comparedMode.Name}.",
+                DriftItems: [],
+                IsCustomMode: comparedMode.IsCustom);
         }
 
         string text = diffs == 1
@@ -72,7 +120,9 @@ internal static class DiagnosticReport
             IsAligned: false,
             DiffCount: diffs,
             ModeName: comparedMode.Name,
-            Text: text);
+            Text: text,
+            DriftItems: drifts,
+            IsCustomMode: comparedMode.IsCustom);
     }
 
     /// <summary>Formata o relatório completo de sensores, tabela de energia e (opcionalmente) logs recentes.</summary>

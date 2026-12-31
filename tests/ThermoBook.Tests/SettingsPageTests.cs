@@ -1819,17 +1819,24 @@ public class SettingsPageTests
         form.ShowTab(PanelTab.Settings);
 
         Assert.Equal(DockStyle.Top, pagina.SectionJumpBar.Dock);
-        Assert.Equal(5, pagina.SectionJumpButtons.Count);
+        Assert.Equal(6, pagina.SectionJumpButtons.Count);
         Assert.Equal("Pílula", pagina.SectionJumpButtons[SettingsPage.SettingsSection.Pill].Text);
         Assert.Equal("Atalhos", pagina.SectionJumpButtons[SettingsPage.SettingsSection.Hotkeys].Text);
         Assert.Equal("Alertas", pagina.SectionJumpButtons[SettingsPage.SettingsSection.Alerts].Text);
         Assert.Equal("Automático", pagina.SectionJumpButtons[SettingsPage.SettingsSection.AutoMode].Text);
         Assert.Equal("Sistema", pagina.SectionJumpButtons[SettingsPage.SettingsSection.System].Text);
+        Assert.Equal("Diagnóstico", pagina.SectionJumpButtons[SettingsPage.SettingsSection.Diagnostics].Text);
 
         Assert.Equal(SettingsPage.SettingsSection.Pill, pagina.ActiveSection);
         Assert.Equal(Theme.Accent, pagina.SectionJumpButtons[SettingsPage.SettingsSection.Pill].BackColor);
         Assert.Equal(Color.Black, pagina.SectionJumpButtons[SettingsPage.SettingsSection.Pill].ForeColor);
         Assert.Equal(Theme.Raised, pagina.SectionJumpButtons[SettingsPage.SettingsSection.Alerts].BackColor);
+
+        pagina.SectionJumpButtons[SettingsPage.SettingsSection.Diagnostics].PerformClick();
+        Assert.Equal(SettingsPage.SettingsSection.Diagnostics, pagina.ActiveSection);
+        Assert.Equal(Theme.Accent, pagina.SectionJumpButtons[SettingsPage.SettingsSection.Diagnostics].BackColor);
+        Assert.Equal(Theme.Raised, pagina.SectionJumpButtons[SettingsPage.SettingsSection.Pill].BackColor);
+        Assert.True(pagina.ListPanel.AutoScrollPosition.Y < 0);
 
         pagina.SectionJumpButtons[SettingsPage.SettingsSection.System].PerformClick();
         Assert.Equal(SettingsPage.SettingsSection.System, pagina.ActiveSection);
