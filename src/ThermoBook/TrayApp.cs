@@ -213,7 +213,8 @@ internal sealed class TrayApp : ApplicationContext
             importSettings: ImportSettingsFromFile,
             buildDiagnosticsReport: BuildDiagnosticsReportText,
             exportDiagnostics: ExportDiagnosticsToFile,
-            openLogsFolder: OpenLogsFolder);
+            openLogsFolder: OpenLogsFolder,
+            reapplyDiagnosticsMode: ReapplyDiagnosticsMode);
         _sensors.SetNetworkAdapter(_settings.NetworkAdapter);
         _updateState = InitialUpdateState(_settings, DateTime.Now, Application.ProductVersion);
         _panel = new MainForm(
@@ -1586,27 +1587,117 @@ internal sealed class TrayApp : ApplicationContext
         }
     }
 
-    private void RefreshDiagnosticsSummary()
+    private DiagnosticsActionResult ReapplyDiagnosticsMode() =>
+        ReapplyDiagnosticsModeCore(
+            resolveComparedMode: () => PowerService.Current(_settings.CustomProfiles, _settings.Profile)
+                ?? PowerService.ModeByName(_settings.Profile, _settings.CustomProfiles),
+            applyMode: PowerService.Apply,
+            refreshPowerState: () => RefreshPowerState(syncControls: true),
+            refreshDiagnostics: RefreshDiagnosticsSummary,
+            logError: (message, ex) => AppLogger.Shared.Error("Diagnóstico", message, ex));
+
+    /// <summary>Núcleo testável de reaplicação forçada do modo comparado na seção Diagnóstico e logs.</summary>
+    internal static DiagnosticsActionResult ReapplyDiagnosticsModeCore(
+        Func<PowerMode?> resolveComparedMode,
+        Action<PowerMode> applyMode,
+        Action refreshPowerState,
+        Func<PowerAlignmentSummary> refreshDiagnostics,
+        Action<string, Exception>? logError = null)
     {
-        if (IsExiting || _panel.IsDisposed) return;
+        var compared = resolveComparedMode();
+        if (compared is null)
+        {
+            refreshDiagnostics();
+            return new DiagnosticsActionResult(false, "Não há um modo salvo para reaplicar neste plano.");
+        }
+
+        try
+        {
+            applyMode(compared);
+        }
+        catch (Exception ex)
+        {
+            logError?.Invoke($"Falha ao reaplicar o modo {compared.Name}.", ex);
+            refreshPowerState();
+            refreshDiagnostics();
+            return new DiagnosticsActionResult(false, $"Não foi possível reaplicar o modo {compared.Name}: {ex.Message}");
+        }
+
+        refreshPowerState();
+        var summary = refreshDiagnostics();
+        if (!summary.HasComparison)
+            return new DiagnosticsActionResult(false, summary.Text);
+
+        if (summary.IsAligned)
+            return new DiagnosticsActionResult(true, $"Modo {compared.Name} reaplicado com sucesso.");
+
+        bool hasOverlayDrift = false;
+        bool hasNonOverlayDrift = false;
+        foreach (var drift in summary.Drifts)
+        {
+            if (drift.IsOverlay) hasOverlayDrift = true;
+            else hasNonOverlayDrift = true;
+        }
+
+        if (hasOverlayDrift && !hasNonOverlayDrift)
+        {
+            return new DiagnosticsActionResult(
+                false,
+                "Configurações graváveis reaplicadas, mas o Windows manteve o overlay atual (o overlay só pode ser alterado com o plano Equilibrado ativo).");
+        }
+
+        if (summary.IsCustomMode && !summary.CanReapply)
+        {
+            return new DiagnosticsActionResult(
+                false,
+                "Turbo Boost e CPU máxima reaplicados, mas os demais parâmetros pertencem ao plano ativo do Windows.");
+        }
+
+        if (hasOverlayDrift)
+        {
+            return new DiagnosticsActionResult(
+                false,
+                "O modo foi reaplicado, mas algumas configurações e o overlay continuam divergentes (o Windows pode bloquear alterações fora do plano Equilibrado).");
+        }
+
+        return new DiagnosticsActionResult(
+            false,
+            "O modo foi reaplicado, mas o Windows manteve algumas configurações divergentes no plano de energia ativo.");
+    }
+
+    private PowerAlignmentSummary RefreshDiagnosticsSummary()
+    {
+        if (IsExiting || _panel.IsDisposed)
+        {
+            return new PowerAlignmentSummary(
+                HasComparison: false,
+                IsAligned: false,
+                DiffCount: 0,
+                ModeName: null,
+                Text: "Verificação de alinhamento indisponível.");
+        }
         try
         {
             var current = PowerService.Current(_settings.CustomProfiles, _settings.Profile);
             var compared = current ?? PowerService.ModeByName(_settings.Profile, _settings.CustomProfiles);
             List<DiagRow>? rows = compared is null ? null : PowerDiagnostics.Rows(compared, PowerService.Read);
             Guid? overlay = compared is null ? null : PowerService.GetOverlay();
-            _settingsPage.ShowDiagnosticsSummary(DiagnosticReport.SummarizeAlignment(compared, rows, overlay));
+            var summary = DiagnosticReport.SummarizeAlignment(compared, rows, overlay);
+            _settingsPage.ShowDiagnosticsSummary(summary);
+            return summary;
         }
         catch (Exception ex)
         {
             Debug.WriteLine(ex);
             AppLogger.Shared.Error("Diagnóstico", "Falha ao ler alinhamento do plano de energia.", ex);
-            _settingsPage.ShowDiagnosticsSummary(new PowerAlignmentSummary(
+            var errorSummary = new PowerAlignmentSummary(
                 HasComparison: false,
                 IsAligned: false,
                 DiffCount: 0,
                 ModeName: null,
-                Text: $"Não consegui verificar o plano de energia: {ex.Message}"));
+                Text: $"Não consegui verificar o plano de energia: {ex.Message}");
+            _settingsPage.ShowDiagnosticsSummary(errorSummary);
+            return errorSummary;
         }
     }
 
