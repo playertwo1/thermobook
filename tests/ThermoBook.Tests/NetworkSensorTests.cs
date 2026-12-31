@@ -85,6 +85,64 @@ public class NetworkSensorTests
         Assert.Equal("Rede: ↓ 12,4 MB/s · ↑ 1,2 MB/s · Wi-Fi", NetworkFormatter.FormatFlyoutLine(second));
     }
 
+    [Theory]
+    [InlineData(6u, NetworkSensor.TunnelTypeNone, PhysicalFlags, true)]
+    [InlineData(71u, NetworkSensor.TunnelTypeNone, PhysicalFlags, true)]
+    [InlineData(71u, NetworkSensor.TunnelTypeNone, NetworkSensor.FlagHardwareInterface, true)]
+    [InlineData(NetworkSensor.IfTypeSoftwareLoopback, NetworkSensor.TunnelTypeNone, PhysicalFlags, false)]
+    [InlineData(NetworkSensor.IfTypeTunnel, NetworkSensor.TunnelTypeNone, PhysicalFlags, false)]
+    [InlineData(53u, 1u, PhysicalFlags, false)]
+    [InlineData(6u, NetworkSensor.TunnelTypeNone, VirtualFlags, false)]
+    [InlineData(71u, NetworkSensor.TunnelTypeNone, FilterFlags, false)]
+    public void IsEligiblePhysicalAdapter_numerico_aplica_mesmas_regras_de_elegibilidade(
+        uint type,
+        uint tunnelType,
+        byte flags,
+        bool expected)
+    {
+        Assert.Equal(expected, NetworkSensor.IsEligiblePhysicalAdapter(type, tunnelType, flags));
+
+        var sample = PhysicalAdapter(1, "Adaptador", 0, 0, flags: flags, type: type, tunnelType: tunnelType);
+        Assert.Equal(expected, NetworkSensor.IsEligiblePhysicalAdapter(sample));
+    }
+
+    [Fact]
+    public void Read_remove_baseline_de_adaptador_desconectado_e_reinicia_ao_reconectar()
+    {
+        long nowMs = 1_000;
+        var api = new FakeNetworkApi
+        {
+            Samples =
+            [
+                PhysicalAdapter(1, "Wi-Fi", 1_000, 500),
+                PhysicalAdapter(2, "Ethernet", 2_000, 1_000, type: 6),
+            ],
+        };
+        var sensor = new NetworkSensor(api, () => nowMs);
+        _ = sensor.Read();
+
+        // Ethernet desaparece da lista -> baseline de LUID 2 deve ser podada
+        nowMs = 2_000;
+        api.Samples = [PhysicalAdapter(1, "Wi-Fi", 1_000 + 100_000, 500 + 50_000)];
+        var onlyWifi = sensor.Read();
+        Assert.True(onlyWifi.IsAvailable);
+        Assert.Equal(100_000, onlyWifi.DownloadBytesPerSec, precision: 1);
+        Assert.Equal(50_000, onlyWifi.UploadBytesPerSec, precision: 1);
+        Assert.Equal("Wi-Fi", onlyWifi.AdapterName);
+
+        // Ethernet retorna com contadores muito maiores -> como a baseline foi podada, não gera pico falso
+        nowMs = 3_000;
+        api.Samples =
+        [
+            PhysicalAdapter(1, "Wi-Fi", 1_000 + 200_000, 500 + 100_000),
+            PhysicalAdapter(2, "Ethernet", 9_000_000, 4_000_000, type: 6),
+        ];
+        var returned = sensor.Read();
+        Assert.True(returned.IsAvailable);
+        Assert.Equal(100_000, returned.DownloadBytesPerSec, precision: 1);
+        Assert.Equal(50_000, returned.UploadBytesPerSec, precision: 1);
+    }
+
     [Fact]
     public void Read_filtra_loopback_tuneis_filtros_ndis_e_interfaces_nao_fisicas()
     {
