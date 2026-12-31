@@ -16,7 +16,7 @@ internal static class FlyoutText
 
     internal static string Pct(double v) => double.IsFinite(v) ? $"{v:0}%" : "–";
 
-    private static string Rate(double bytesPerSec) =>
+    internal static string Rate(double bytesPerSec) =>
         bytesPerSec >= 1024 * 1024 ? $"{bytesPerSec / 1048576:0.#} MB/s" : $"{bytesPerSec / 1024:0} KB/s";
 
     /// <summary>Linhas "Apps com mais CPU/memória/disco"; categoria sem ninguém acima do ruído não aparece.</summary>
@@ -59,7 +59,8 @@ internal static class FlyoutText
             l.Add(new($"RAM: {MainForm.Bytes(s.RamUsed)} de {MainForm.Bytes(s.RamTotal)}", TextColor: TrayIconRenderer.RamWarningColor(ramPct, th.RamAlertPercent)));
         else
             l.Add(new("RAM: indisponível"));
-        l.Add(new($"Disco: {Pct(s.DiskActive)}"));
+        string diskExtra = double.IsFinite(s.DiskActive) ? DetailModel.DiskExtra(s.DiskRead, s.DiskWrite, s.CFree) : "";
+        l.Add(new(diskExtra.Length > 0 ? $"Disco: {Pct(s.DiskActive)} · {diskExtra}" : $"Disco: {Pct(s.DiskActive)}"));
         if (s.Battery is { HasBattery: true } bat)
             l.Add(new(BatteryFormatter.FormatFlyoutLine(bat), TextColor: TrayIconRenderer.BatteryWarningColor(bat.Percent, bat.Plugged, th.LowBatteryAlertPercent)));
         if (s.Network is { } net) // null = ainda não lida
@@ -128,13 +129,17 @@ internal static class FlyoutPlacement
 internal sealed class FlyoutForm : FloatingForm
 {
     internal const int MaxWidthLogical = 380, DetailWidthLogical = 348;
+    internal const int MaxInfoLines = 3, MinBarWidthLogical = 48, ExtraGapLogical = 8, MinExtraWidthLogical = 92;
     private const double MaxAreaWidthFraction = 0.45;
-    private const int PadX = 18, PadY = 16, HeaderHeight = 42, RowHeight = 18, RowGap = 10, InfoHeight = 21, SectionGap = 14, LabelWidth = 76;
+    private const int PadX = 18, PadY = 16, HeaderHeight = 42, ZonesGap = 2, ZonesRowHeight = 16, RowHeight = 18, RowGap = 10, InfoLineMinHeight = 16, InfoGap = 5, SectionGap = 14, LabelWidth = 76;
+
+    private readonly record struct CardLayout(int BodyWidth, int BodyHeight, int ExtraWidth, int ZonesHeight, int[] InfoHeights);
 
     private List<FlyoutLine> _lines = [];
     private DetailModel? _model;
     private float _scale = 1f;
     private int _maxWidth;
+    private int? _maxHeight;
     private Size _minBody;
     private DockEdges _edge;
     private Font? _font, _smallFont, _strongFont, _tempFont;
@@ -166,18 +171,60 @@ internal sealed class FlyoutForm : FloatingForm
         return Math.Max(1, Math.Min(byDpi, byArea));
     }
 
+    /// <summary>Calcula a largura do corpo e da coluna de complemento mantendo largura mínima para a barra de progresso.</summary>
+    internal static (int BodyWidth, int ExtraWidth) ComputeCardWidths(
+        int baseWidth,
+        int maxWidth,
+        int padX,
+        int headerRequiredInnerWidth,
+        int zonesWidth,
+        int measuredExtraWidth,
+        int fixedMetricColumnsWidth,
+        int minBarWidth,
+        int minExtraWidth)
+    {
+        int effectiveMaxWidth = Math.Max(1, maxWidth);
+        int minBodyWidth = Math.Min(Math.Max(1, baseWidth), effectiveMaxWidth);
+        int desiredExtra = measuredExtraWidth > 0 ? Math.Max(minExtraWidth, measuredExtraWidth) : 0;
+        int metricRequiredInner = fixedMetricColumnsWidth + minBarWidth + desiredExtra;
+        int requiredInner = Math.Max(Math.Max(headerRequiredInnerWidth, zonesWidth), metricRequiredInner);
+        int bodyWidth = Math.Clamp(requiredInner + 2 * padX, minBodyWidth, effectiveMaxWidth);
+        int innerWidth = Math.Max(0, bodyWidth - 2 * padX);
+        int maxAllowedExtra = Math.Max(0, innerWidth - fixedMetricColumnsWidth - minBarWidth);
+        int extraWidth = Math.Min(desiredExtra, maxAllowedExtra);
+        return (bodyWidth, extraWidth);
+    }
+
+    /// <summary>Mede a altura de um texto com quebra automática dentro de <paramref name="maxWidth"/>, limitado a <paramref name="maxLines"/> linhas.</summary>
+    internal static int MeasureWrappedHeight(Graphics g, string text, Font font, int maxWidth, int minHeight, int maxLines = MaxInfoLines)
+    {
+        if (string.IsNullOrEmpty(text) || maxWidth <= 0) return minHeight;
+        using var format = new StringFormat(StringFormat.GenericTypographic)
+        {
+            Trimming = StringTrimming.EllipsisWord,
+        };
+        float lineHeight = font.GetHeight(g);
+        int singleLine = Math.Max(minHeight, (int)Math.Ceiling(lineHeight));
+        int clampedLines = Math.Max(1, maxLines);
+        int maxHeight = Math.Max(singleLine, (int)Math.Ceiling(lineHeight * clampedLines) + 2);
+        var measured = g.MeasureString(text, font, new SizeF(maxWidth, Math.Max(maxHeight * 2f, 4096f)), format);
+        return Math.Clamp((int)Math.Ceiling(measured.Height) + 2, singleLine, maxHeight);
+    }
+
     public void SetLines(List<FlyoutLine> lines, float scale, int? maxWidth = null) =>
         SetContent(null, lines, scale, maxWidth, DockEdges.None, Size.Empty);
 
     /// <summary>Troca o conteúdo e ajusta a janela. <paramref name="minBody"/> é o corpo da pílula, que precisa ficar coberto.</summary>
-    public void SetContent(DetailModel? model, List<FlyoutLine> lines, float scale, int? maxWidth, DockEdges edge, Size minBody)
+    public void SetContent(DetailModel? model, List<FlyoutLine> lines, float scale, int? maxWidth, DockEdges edge, Size minBody, int? maxHeight = null)
     {
         int cap = maxWidth is > 0 ? maxWidth.Value : ComputeMaxWidth(scale);
-        if (model is null && _model is null && _lines.SequenceEqual(lines) && _scale == scale && _maxWidth == cap && _edge == edge && _minBody == minBody) return;
+        int? heightCap = maxHeight is > 0 ? maxHeight : null;
+        if (model is null && _model is null && _lines.SequenceEqual(lines) && _scale == scale && _maxWidth == cap && _maxHeight == heightCap && _edge == edge && _minBody == minBody) return;
         if (_font is null || _scale != scale) ApplyFonts(scale);
-        (_model, _lines, _scale, _maxWidth, _edge, _minBody) = (model, lines, scale, cap, edge, minBody);
+        (_model, _lines, _scale, _maxWidth, _maxHeight, _edge, _minBody) = (model, lines, scale, cap, heightCap, edge, minBody);
         var body = ContentSize();
         body = new Size(Math.Max(body.Width, minBody.Width), Math.Max(body.Height, minBody.Height));
+        if (_maxHeight is { } hCap) body = new Size(body.Width, Math.Min(body.Height, Math.Max(hCap, minBody.Height)));
         int ears = 2 * EarPx;
         ClientSize = edge switch
         {
@@ -202,18 +249,73 @@ internal sealed class FlyoutForm : FloatingForm
 
     private int S(float logical) => (int)Math.Round(logical * _scale);
 
+    private CardLayout ComputeCardLayout(Graphics g, DetailModel m)
+    {
+        var small = _smallFont ?? Font;
+        var strong = _strongFont ?? Font;
+        var tempFont = _tempFont ?? Font;
+
+        int padX = S(PadX);
+        int tempW = Measure(g, m.Temp, tempFont);
+        int chipW = Math.Min(Measure(g, m.Mode, strong) + S(36), S(140));
+        int heatW = Measure(g, m.Heat, strong);
+        int headerRequiredInner = tempW + S(10) + heatW + S(8) + chipW;
+        int zonesW = m.Zones.Length > 0 ? Measure(g, m.Zones, small) : 0;
+
+        int measuredExtraW = m.Rows.Count == 0 ? 0 : m.Rows.Max(r => r.Extra.Length == 0 ? 0 : Measure(g, r.Extra, small));
+        int fixedMetricCols = S(22) + S(50) + S(4) + S(38) + S(ExtraGapLogical);
+        var (bodyW, extraW) = ComputeCardWidths(
+            S(DetailWidthLogical),
+            _maxWidth,
+            padX,
+            headerRequiredInner,
+            zonesW,
+            measuredExtraW,
+            fixedMetricCols,
+            S(MinBarWidthLogical),
+            S(MinExtraWidthLogical));
+
+        int innerW = Math.Max(0, bodyW - 2 * padX);
+        int zonesH = m.Zones.Length > 0
+            ? MeasureWrappedHeight(g, m.Zones, small, innerW, S(ZonesRowHeight), maxLines: 2)
+            : 0;
+
+        int infoValueW = Math.Max(0, innerW - S(LabelWidth) - S(ExtraGapLogical));
+        var infoHeights = new int[m.Infos.Count];
+        int infosTotalH = 0;
+        for (int i = 0; i < m.Infos.Count; i++)
+        {
+            int h = MeasureWrappedHeight(g, m.Infos[i].Value, small, infoValueW, S(InfoLineMinHeight), MaxInfoLines);
+            infoHeights[i] = h;
+            infosTotalH += h;
+            if (i + 1 < m.Infos.Count) infosTotalH += S(InfoGap);
+        }
+
+        int rowsH = m.Rows.Count > 0 ? m.Rows.Count * S(RowHeight) + (m.Rows.Count - 1) * S(RowGap) : 0;
+        int height = 2 * S(PadY) + S(HeaderHeight)
+            + (zonesH > 0 ? S(ZonesGap) + zonesH : 0)
+            + S(SectionGap) + rowsH
+            + (m.Infos.Count > 0 ? 2 * S(SectionGap) - S(2) + infosTotalH : 0);
+        if (_maxHeight is { } hCap) height = Math.Min(height, hCap);
+
+        return new CardLayout(bodyW, height, extraW, zonesH, infoHeights);
+    }
+
     private Size ContentSize()
     {
         if (_model is { } m)
         {
-            int height = 2 * PadY + HeaderHeight
-                + SectionGap + m.Rows.Count * RowHeight + (m.Rows.Count - 1) * RowGap
-                + (m.Infos.Count > 0 ? 2 * SectionGap - 2 + m.Infos.Count * InfoHeight : 0);
-            return new Size(Math.Min(S(DetailWidthLogical), _maxWidth), S(height));
+            using var bmp = new Bitmap(1, 1);
+            using var g = Graphics.FromImage(bmp);
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+            var layout = ComputeCardLayout(g, m);
+            return new Size(layout.BodyWidth, layout.BodyHeight);
         }
         int pad = S(PadY), lineH = Font.Height + S(4);
         int textW = _lines.Count == 0 ? 0 : _lines.Max(l => TextRenderer.MeasureText(l.Text, Font, Size.Empty, TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix).Width);
-        return new Size(Math.Min(textW + 2 * pad + S(4), _maxWidth), _lines.Count == 0 ? 2 * pad : _lines.Count * lineH + 2 * pad - S(4));
+        int linesH = _lines.Count == 0 ? 2 * pad : _lines.Count * lineH + 2 * pad - S(4);
+        if (_maxHeight is { } hCap) linesH = Math.Min(linesH, hCap);
+        return new Size(Math.Min(textW + 2 * pad + S(4), _maxWidth), linesH);
     }
 
     /// <summary>Abre crescendo de <paramref name="fromScreen"/>, com o conteúdo da pílula esmaecendo para os detalhes.</summary>
@@ -291,10 +393,12 @@ internal sealed class FlyoutForm : FloatingForm
     {
         var body = Rectangle.Round(BodyBounds);
         int x = body.X + S(PadX), right = body.Right - S(PadX), y = body.Y + S(PadY);
+        int innerW = Math.Max(0, right - x);
         var small = _smallFont ?? Font;
         var strong = _strongFont ?? Font;
+        var layout = ComputeCardLayout(g, m);
 
-        // Cabeçalho: temperatura grande, estado e zonas, modo atual à direita.
+        // Cabeçalho: temperatura grande, estado por extenso ao lado e modo atual à direita.
         int tempW = Measure(g, m.Temp, _tempFont ?? Font);
         DrawText(g, m.Temp, _tempFont ?? Font, m.TempColor, new Rectangle(x, y, tempW, S(HeaderHeight)));
         int chipW = Math.Min(Measure(g, m.Mode, strong) + S(36), S(140)), chipH = S(28);
@@ -307,25 +411,32 @@ internal sealed class FlyoutForm : FloatingForm
         DrawText(g, m.Mode, strong, Theme.Fg, Rectangle.FromLTRB(chip.X + S(25), chip.Y, chip.Right - S(8), chip.Bottom));
         int stateX = x + tempW + S(10);
         var stateBox = Rectangle.FromLTRB(stateX, y, Math.Max(stateX, chip.X - S(8)), y + S(HeaderHeight));
-        if (m.Zones.Length == 0) DrawText(g, m.Heat, strong, Theme.Fg, stateBox);
+        if (Measure(g, m.Heat, strong) <= stateBox.Width)
+            DrawText(g, m.Heat, strong, Theme.Fg, stateBox);
         else
-        {
-            DrawText(g, m.Heat, strong, Theme.Fg, stateBox with { Height = stateBox.Height / 2 });
-            DrawText(g, m.Zones, small, Theme.Muted, stateBox with { Y = y + stateBox.Height / 2, Height = stateBox.Height / 2 });
-        }
-        y += S(HeaderHeight + SectionGap);
+            DrawWrappedText(g, m.Heat, strong, Theme.Fg, stateBox, StringAlignment.Near, StringAlignment.Center);
 
-        // Indicadores: ícone, nome, barra, porcentagem e complemento.
-        int extraW = S(106), pctW = S(38), nameW = S(50), icon = S(15);
+        y += S(HeaderHeight);
+        if (m.Zones.Length > 0 && layout.ZonesHeight > 0)
+        {
+            y += S(ZonesGap);
+            DrawWrappedText(g, m.Zones, small, Theme.Muted, new Rectangle(x, y, innerW, layout.ZonesHeight));
+            y += layout.ZonesHeight;
+        }
+        y += S(SectionGap);
+
+        // Indicadores: ícone, nome, barra, porcentagem e complemento com largura dinâmica.
+        int extraW = layout.ExtraWidth, extraGap = extraW > 0 ? S(ExtraGapLogical) : 0;
+        int pctW = S(38), nameW = S(50), icon = S(15);
         foreach (var row in m.Rows)
         {
             int h = S(RowHeight);
             MetricIcons.Draw(g, row.Metric, new RectangleF(x, y + (h - icon) / 2f, icon, icon), row.Percent is null ? Theme.Muted : row.Color);
             DrawText(g, row.Name, Font, Theme.Fg, new Rectangle(x + S(22), y, nameW, h));
             var extra = new Rectangle(right - extraW, y, extraW, h);
-            var pct = new Rectangle(extra.X - pctW, y, pctW, h);
+            var pct = new Rectangle(extra.X - extraGap - pctW, y, pctW, h);
             DrawText(g, row.Percent is { } p ? $"{p}%" : "–", strong, row.Percent is null ? Theme.Muted : row.Warning ? row.Color : Theme.Fg, pct, StringAlignment.Far);
-            DrawText(g, row.Extra, small, Theme.Muted, extra, StringAlignment.Far);
+            if (extraW > 0) DrawText(g, row.Extra, small, Theme.Muted, extra, StringAlignment.Far);
             int barX = x + S(22) + nameW;
             DrawBar(g, new RectangleF(barX, y + (h - S(4)) / 2f, Math.Max(0, pct.X - S(4) - barX), S(4)), row.Percent, row.Color);
             y += h + S(RowGap);
@@ -333,14 +444,23 @@ internal sealed class FlyoutForm : FloatingForm
         y += S(SectionGap - RowGap - 1);
 
         if (m.Infos.Count == 0) return;
+        int contentBottom = body.Bottom - S(PadY);
+        if (y >= contentBottom) return;
         using (var line = new Pen(Theme.Border, Math.Max(1f, _scale)))
             g.DrawLine(line, x, y, right, y);
         y += S(SectionGap - 1);
-        foreach (var info in m.Infos)
+        int labelW = S(LabelWidth);
+        int valueX = x + labelW + S(ExtraGapLogical);
+        int valueW = Math.Max(0, right - valueX);
+        for (int i = 0; i < m.Infos.Count; i++)
         {
-            DrawText(g, info.Label, small, Theme.Muted, new Rectangle(x, y, S(LabelWidth), S(InfoHeight)));
-            DrawText(g, info.Value, small, info.Color ?? Theme.Fg, Rectangle.FromLTRB(x + S(LabelWidth), y, right, y + S(InfoHeight)));
-            y += S(InfoHeight);
+            int infoH = layout.InfoHeights[i];
+            if (y >= contentBottom) break;
+            int drawH = Math.Min(infoH, contentBottom - y);
+            var info = m.Infos[i];
+            DrawText(g, info.Label, small, Theme.Muted, new Rectangle(x, y, labelW, Math.Min(S(InfoLineMinHeight) + 2, drawH)), StringAlignment.Near, StringAlignment.Near);
+            DrawWrappedText(g, info.Value, small, info.Color ?? Theme.Fg, new Rectangle(valueX, y, valueW, drawH), StringAlignment.Far);
+            y += infoH + S(InfoGap);
         }
     }
 
@@ -361,15 +481,29 @@ internal sealed class FlyoutForm : FloatingForm
     private static int Measure(Graphics g, string text, Font font) =>
         (int)Math.Ceiling(g.MeasureString(text, font, int.MaxValue, StringFormat.GenericTypographic).Width) + 2;
 
-    private static void DrawText(Graphics g, string text, Font font, Color color, Rectangle box, StringAlignment align = StringAlignment.Near)
+    private static void DrawText(Graphics g, string text, Font font, Color color, Rectangle box, StringAlignment align = StringAlignment.Near, StringAlignment lineAlign = StringAlignment.Center)
     {
-        if (text.Length == 0 || box.Width <= 0) return;
+        if (text.Length == 0 || box.Width <= 0 || box.Height <= 0) return;
         using var format = new StringFormat(StringFormat.GenericTypographic)
         {
             Alignment = align,
-            LineAlignment = StringAlignment.Center,
+            LineAlignment = lineAlign,
             Trimming = StringTrimming.EllipsisCharacter,
             FormatFlags = StringFormatFlags.NoWrap, // sem LineLimit: uma linha um pouco mais alta que a caixa sumiria
+        };
+        using var brush = new SolidBrush(color);
+        g.DrawString(text, font, brush, box, format);
+    }
+
+    private static void DrawWrappedText(Graphics g, string text, Font font, Color color, Rectangle box, StringAlignment align = StringAlignment.Near, StringAlignment lineAlign = StringAlignment.Near)
+    {
+        if (text.Length == 0 || box.Width <= 0 || box.Height <= 0) return;
+        using var format = new StringFormat(StringFormat.GenericTypographic)
+        {
+            Alignment = align,
+            LineAlignment = lineAlign,
+            Trimming = StringTrimming.EllipsisCharacter,
+            FormatFlags = StringFormatFlags.LineLimit,
         };
         using var brush = new SolidBrush(color);
         g.DrawString(text, font, brush, box, format);
@@ -649,7 +783,10 @@ internal sealed class PillFlyout : IDisposable
         var model = _latest is null ? null : DetailModel.From(_latest, mode, background, backgroundCountdown is null ? "ligado" : $"ligado ({backgroundCountdown} restantes)",
             auto, topApps, _sensorError, clamshell, autoState, autoReason, _thresholds);
         var edge = _pill.DockEdge;
-        _form.SetContent(model, lines, scale, maxWidth, edge, _pill.ScreenBody.Size);
+        int maxHeight = edge is DockEdges.Left or DockEdges.Right
+            ? Math.Max(1, area.Height - 2 * (int)Math.Round(PillShape.EarLogical * scale))
+            : area.Height;
+        _form.SetContent(model, lines, scale, maxWidth, edge, _pill.ScreenBody.Size, maxHeight);
         _form.Location = FlyoutPlacement.Cover(_pill.Bounds, edge, _form.Size, area);
     }
 

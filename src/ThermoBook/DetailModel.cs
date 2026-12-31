@@ -33,7 +33,7 @@ internal sealed record DetailModel(
             Row(PillMetric.Cpu, st.Cpu, $"{s.CpuGHz:0.00} GHz{(s.InTurbo ? " turbo" : "")}"),
             Row(PillMetric.Gpu, st.Gpu, st.GpuTemp is { } gt ? $"{gt} °C · {video}" : video),
             Row(PillMetric.Ram, st.Ram, st.Ram is null ? "" : Usage(s.RamUsed, s.RamTotal)),
-            Row(PillMetric.Disk, st.Disk, ""),
+            Row(PillMetric.Disk, st.Disk, DiskExtra(s.DiskRead, s.DiskWrite, s.CFree)),
         };
         if (s.Battery is { HasBattery: true } bat)
         {
@@ -71,6 +71,30 @@ internal sealed record DetailModel(
         int cut = a.LastIndexOf(' ');
         return cut > 0 && b.EndsWith(a[cut..], StringComparison.Ordinal) ? $"{a[..cut]} de {b}" : $"{a} de {b}";
     }
+
+    /// <summary>Complemento da linha de Disco: taxa combinada de leitura/gravação e/ou espaço livre em C:.</summary>
+    internal static string DiskExtra(double diskRead, double diskWrite, double cFree)
+    {
+        bool hasRead = double.IsFinite(diskRead) && diskRead >= 0;
+        bool hasWrite = double.IsFinite(diskWrite) && diskWrite >= 0;
+        double totalRate = (hasRead ? diskRead : 0) + (hasWrite ? diskWrite : 0);
+        bool hasRate = (hasRead || hasWrite) && totalRate >= 1024;
+        bool hasFree = double.IsFinite(cFree) && cFree > 0;
+
+        if (hasRate && hasFree) return $"{FlyoutText.Rate(totalRate)} · {FormatCompactSpace(cFree)}";
+        if (hasRate) return FlyoutText.Rate(totalRate);
+        if (hasFree) return $"{FormatCompactSpace(cFree)} livres";
+        return "";
+    }
+
+    private static string FormatCompactSpace(double bytes) => bytes switch
+    {
+        >= 1024d * 1024 * 1024 * 1024 => $"{bytes / (1024d * 1024 * 1024 * 1024):0.#} TB",
+        >= 10d * 1024 * 1024 * 1024 => $"{bytes / (1024d * 1024 * 1024):0} GB",
+        >= 1024d * 1024 * 1024 => $"{bytes / (1024d * 1024 * 1024):0.#} GB",
+        >= 1024d * 1024 => $"{bytes / (1024d * 1024):0} MB",
+        _ => $"{Math.Max(1, Math.Round(bytes / 1024d)):0} KB",
+    };
 
     private static string Capitalize(string text) => char.ToUpperInvariant(text[0]) + text[1..];
 }
