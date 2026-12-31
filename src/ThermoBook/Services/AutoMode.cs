@@ -2,8 +2,8 @@ using System.Globalization;
 
 namespace ThermoBook.Services;
 
-/// <summary>Programa que, aberto, pede um modo de energia e/ou mantém o PC acordado. <paramref name="Process"/> é o nome do executável, com ou sem ".exe".</summary>
-internal sealed record ProgramRule(string Process, string? Mode, bool KeepAwake = false, bool KeepScreenOn = false);
+/// <summary>Programa que, aberto, pede um modo de energia, taxa de atualização e/ou mantém o PC acordado. <paramref name="Process"/> é o nome do executável, com ou sem ".exe".</summary>
+internal sealed record ProgramRule(string Process, string? Mode, bool KeepAwake = false, bool KeepScreenOn = false, string? RefreshRate = null);
 
 /// <summary>Resultado da avaliação de regras de manter acordado por processo aberto.</summary>
 internal readonly record struct KeepAwakeDecision(bool KeepAwake, bool KeepScreenOn, string? ProcessName = null);
@@ -79,6 +79,24 @@ internal enum RefreshRateTarget
     High,
 }
 
+/// <summary>Alvo de taxa de atualização configurável: preset semântico (<see cref="RefreshRateTarget"/>) ou frequência concreta em Hz.</summary>
+internal readonly record struct RefreshRatePreference(RefreshRateTarget? Preset = null, int? ConcreteHz = null)
+{
+    public bool HasValue => Preset.HasValue || ConcreteHz.HasValue;
+    public static RefreshRatePreference Low => new(Preset: RefreshRateTarget.Low);
+    public static RefreshRatePreference High => new(Preset: RefreshRateTarget.High);
+    public static RefreshRatePreference FromTarget(RefreshRateTarget target) => new(Preset: target);
+    public static RefreshRatePreference FromHz(int hz) => new(ConcreteHz: hz);
+
+    /// <summary>Serializa o alvo na forma canônica persistida em <see cref="ProgramRule.RefreshRate"/> ("Low", "High" ou inteiro em Hz).</summary>
+    public string? ToCanonicalString() => Preset switch
+    {
+        RefreshRateTarget.Low => "Low",
+        RefreshRateTarget.High => "High",
+        _ => ConcreteHz is { } hz ? hz.ToString(CultureInfo.InvariantCulture) : null,
+    };
+}
+
 /// <summary>
 /// Decide o modo pelas regras. Prioridade: temperatura alta (Frio automático do alerta) > programa aberto > sessão bloqueada > inatividade > tela cheia > monitor externo > horário agendado > tomada/bateria.
 /// Só pede troca quando o modo que as regras querem <b>muda</b>: assim uma troca manual (pelo app ou pelo Windows)
@@ -89,6 +107,8 @@ internal sealed class AutoMode
     public const int MinIdleMinutes = 1;
     public const int MaxIdleMinutes = 120;
     public const int DefaultIdleMinutes = 10;
+    public const int MinConcreteRefreshRateHz = 20;
+    public const int MaxConcreteRefreshRateHz = 1000;
     public const string DefaultScheduleStart = "22:00";
     public const string DefaultScheduleEnd = "07:00";
 
@@ -181,8 +201,11 @@ internal sealed class AutoMode
     private AutoModeDecision _lastDecision;
     private bool _active;
     private RefreshRateTarget? _lastRefreshRate;
+    private RefreshRatePreference? _lastRefreshRatePreference;
     private string? _lastRefreshRateTopology;
     private bool _refreshRateActive;
+    private bool _preRuleRefreshRateActive;
+    private int? _preRuleRefreshRateHz;
     private int? _lastBrightness;
     private bool _lastBrightnessOnAc;
     private bool _brightnessActive;
@@ -193,8 +216,14 @@ internal sealed class AutoMode
     /// <summary>A decisão completa (modo e motivo) desde a última avaliação; vazio se desligado.</summary>
     public AutoModeDecision WantedDecision => _active ? _lastDecision : default;
 
-    /// <summary>O alvo de taxa de atualização desde a última <see cref="DecideRefreshRate"/>; null se desligado.</summary>
+    /// <summary>O alvo semântico de taxa de atualização desde a última <see cref="DecideRefreshRate"/>; null se desligado ou alvo concreto em Hz.</summary>
     public RefreshRateTarget? WantedRefreshRate => _refreshRateActive ? _lastRefreshRate : null;
+
+    /// <summary>O alvo completo de taxa de atualização (preset semântico ou Hz concreto) desde a última avaliação; null se desligado.</summary>
+    public RefreshRatePreference? WantedRefreshRatePreference => _refreshRateActive ? _lastRefreshRatePreference : null;
+
+    /// <summary>Indica se há uma regra automática de taxa de atualização (global ou por programa) ativa atualmente.</summary>
+    public bool HasActiveRefreshRate => _refreshRateActive;
 
     /// <summary>O brilho alvo (0..100%) desde a última <see cref="DecideBrightness"/>; null se desligado.</summary>
     public int? WantedBrightness => _brightnessActive ? _lastBrightness : null;
@@ -239,12 +268,16 @@ internal sealed class AutoMode
         return hadWanted;
     }
 
-    /// <summary>Desativa o estado interno de taxa de atualização; ao religar, aplica de novo. Devolve true se <see cref="WantedRefreshRate"/> estava definido.</summary>
+    /// <summary>Desativa o estado interno de taxa de atualização; ao religar, aplica de novo. Devolve true se havia alvo ativo.</summary>
     public bool ResetRefreshRate()
     {
-        bool hadWanted = WantedRefreshRate is not null;
+        bool hadWanted = _refreshRateActive && (_lastRefreshRate is not null || _lastRefreshRatePreference is not null);
         _refreshRateActive = false;
+        _lastRefreshRate = null;
+        _lastRefreshRatePreference = null;
         _lastRefreshRateTopology = null;
+        _preRuleRefreshRateActive = false;
+        _preRuleRefreshRateHz = null;
         return hadWanted;
     }
 
@@ -281,6 +314,74 @@ internal sealed class AutoMode
     /// <summary>Alvo de taxa de atualização para a fonte de energia atual: máxima na tomada, baixa (60 Hz) na bateria.</summary>
     public static RefreshRateTarget RefreshRateForPower(bool onAc) => onAc ? RefreshRateTarget.High : RefreshRateTarget.Low;
 
+    /// <summary>Interpreta uma configuração de taxa de atualização ("Low", "High", aliases em PT-BR ou inteiro em Hz).</summary>
+    public static bool TryParseRefreshRate(string? raw, out RefreshRatePreference preference)
+    {
+        preference = default;
+        if (string.IsNullOrWhiteSpace(raw))
+            return false;
+
+        string trimmed = raw.Trim();
+        if (string.Equals(trimmed, "Low", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "Baixa", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "Baixa (60 Hz)", StringComparison.OrdinalIgnoreCase))
+        {
+            preference = RefreshRatePreference.Low;
+            return true;
+        }
+
+        if (string.Equals(trimmed, "High", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "Alta", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "Máxima", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "Maxima", StringComparison.OrdinalIgnoreCase))
+        {
+            preference = RefreshRatePreference.High;
+            return true;
+        }
+
+        if (trimmed.EndsWith("Hz", StringComparison.OrdinalIgnoreCase))
+            trimmed = trimmed[..^2].Trim();
+
+        if (int.TryParse(trimmed, NumberStyles.None, CultureInfo.InvariantCulture, out int hz)
+            && hz is >= MinConcreteRefreshRateHz and <= MaxConcreteRefreshRateHz)
+        {
+            preference = RefreshRatePreference.FromHz(hz);
+            return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>Normaliza uma taxa de atualização para o formato canônico ("Low", "High" ou inteiro em Hz), ou null se inválida.</summary>
+    public static string? NormalizeRefreshRate(string? raw) =>
+        TryParseRefreshRate(raw, out var preference) ? preference.ToCanonicalString() : null;
+
+    /// <summary>Indica se a regra de programa define uma taxa de atualização válida.</summary>
+    public static bool HasValidRefreshRate(ProgramRule? rule) =>
+        rule is not null && TryParseRefreshRate(rule.RefreshRate, out _);
+
+    /// <summary>Indica se há ao menos uma regra de programa habilitada com taxa de atualização válida.</summary>
+    public static bool HasRefreshRateProgramRules(AutoRules? rules) =>
+        rules is { Enabled: true, Programs: { Count: > 0 } programs }
+        && programs.Any(p => !string.IsNullOrWhiteSpace(p.Process) && HasValidRefreshRate(p));
+
+    /// <summary>Avalia a regra de taxa de atualização do primeiro processo em execução na ordem de prioridade de <see cref="AutoRules.Programs"/>.</summary>
+    public static (RefreshRatePreference? Target, string? ProcessName) EvaluateProgramRefreshRate(AutoRules? rules, IReadOnlySet<string>? running)
+    {
+        if (rules is not { Enabled: true, Programs: { Count: > 0 } programs } || running is not { Count: > 0 })
+            return (null, null);
+
+        foreach (var rule in programs)
+        {
+            if (string.IsNullOrWhiteSpace(rule.Process) || !TryParseRefreshRate(rule.RefreshRate, out var pref))
+                continue;
+            if (running.Contains(Normalize(rule.Process)))
+                return (pref, rule.Process.Trim());
+        }
+
+        return (null, null);
+    }
+
     /// <summary>Traduz o alvo de taxa em Hz concretos para o monitor atual; devolve null se o monitor tiver apenas uma taxa.</summary>
     public static int? ResolveRefreshRate(RefreshRateTarget target, RefreshRateInfo? info)
     {
@@ -288,22 +389,91 @@ internal sealed class AutoMode
         return target == RefreshRateTarget.High ? rates.HighHz : rates.LowHz;
     }
 
+    /// <summary>Traduz um alvo semântico ou concreto em Hz suportados pelo monitor atual; para Hz concreto não suportado, escolhe a taxa suportada mais próxima.</summary>
+    public static int? ResolveRefreshRate(RefreshRatePreference preference, RefreshRateInfo? info)
+    {
+        if (!preference.HasValue || info is not { CanToggle: true } rates || rates.SupportedRates.Count == 0)
+            return null;
+
+        if (preference.Preset is { } preset)
+            return ResolveRefreshRate(preset, info);
+
+        int targetHz = preference.ConcreteHz!.Value;
+        int closest = rates.SupportedRates[0];
+        int minDistance = Math.Abs(closest - targetHz);
+        for (int i = 1; i < rates.SupportedRates.Count; i++)
+        {
+            int candidate = rates.SupportedRates[i];
+            int distance = Math.Abs(candidate - targetHz);
+            if (distance < minDistance || (distance == minDistance && candidate > closest))
+            {
+                closest = candidate;
+                minDistance = distance;
+            }
+        }
+        return closest;
+    }
+
     /// <returns>O alvo de taxa de atualização a aplicar agora, ou null se desligado ou sem mudança na fonte de energia nem na topologia do monitor principal.</returns>
     public RefreshRateTarget? DecideRefreshRate(bool enabled, bool onAc, string? topologyKey = null)
     {
-        if (!enabled)
+        var decision = DecideRefreshRate(enabled, onAc, rules: null, running: null, topologyKey, currentHz: null);
+        return decision?.Preset;
+    }
+
+    /// <summary>
+    /// Decide a taxa de atualização considerando regras por programa em ordem de prioridade antes do fallback AC/bateria.
+    /// Quando <paramref name="globalAutoRefreshRate"/> está desligado, captura <paramref name="currentHz"/> ao entrar em uma regra de programa
+    /// e devolve a restauração única ao encerrar o programa.
+    /// </summary>
+    public RefreshRatePreference? DecideRefreshRate(
+        bool globalAutoRefreshRate,
+        bool onAc,
+        AutoRules? rules,
+        IReadOnlySet<string>? running,
+        string? topologyKey = null,
+        int? currentHz = null)
+    {
+        var (programTarget, _) = EvaluateProgramRefreshRate(rules, running);
+
+        if (globalAutoRefreshRate)
         {
-            _refreshRateActive = false; // ao religar, aplica de novo o alvo da fonte de energia atual
-            _lastRefreshRateTopology = null;
-            return null;
+            var desired = programTarget ?? RefreshRatePreference.FromTarget(RefreshRateForPower(onAc));
+            bool topologyChanged = !string.Equals(topologyKey, _lastRefreshRateTopology, StringComparison.OrdinalIgnoreCase);
+            bool changed = !_refreshRateActive || desired != _lastRefreshRatePreference || topologyChanged;
+            _refreshRateActive = true;
+            _lastRefreshRatePreference = desired;
+            _lastRefreshRate = desired.Preset;
+            _lastRefreshRateTopology = topologyKey;
+            _preRuleRefreshRateActive = false;
+            _preRuleRefreshRateHz = null;
+            return changed ? desired : null;
         }
-        var target = RefreshRateForPower(onAc);
-        bool topologyChanged = !string.Equals(topologyKey, _lastRefreshRateTopology, StringComparison.OrdinalIgnoreCase);
-        bool changed = !_refreshRateActive || target != _lastRefreshRate || topologyChanged;
-        _refreshRateActive = true;
-        _lastRefreshRate = target;
-        _lastRefreshRateTopology = topologyKey;
-        return changed ? target : null;
+
+        if (programTarget is { HasValue: true } activeProgramTarget)
+        {
+            if (!_preRuleRefreshRateActive && !_refreshRateActive && currentHz is { } baseline && baseline > 1)
+                _preRuleRefreshRateHz = baseline;
+
+            bool topologyChanged = !string.Equals(topologyKey, _lastRefreshRateTopology, StringComparison.OrdinalIgnoreCase);
+            bool changed = !_refreshRateActive || activeProgramTarget != _lastRefreshRatePreference || topologyChanged;
+            _refreshRateActive = true;
+            _preRuleRefreshRateActive = true;
+            _lastRefreshRatePreference = activeProgramTarget;
+            _lastRefreshRate = activeProgramTarget.Preset;
+            _lastRefreshRateTopology = topologyKey;
+            return changed ? activeProgramTarget : null;
+        }
+
+        if (_refreshRateActive && _preRuleRefreshRateActive)
+        {
+            int? restoreHz = _preRuleRefreshRateHz;
+            ResetRefreshRate();
+            return restoreHz is { } hz && hz > 1 ? RefreshRatePreference.FromHz(hz) : null;
+        }
+
+        ResetRefreshRate();
+        return null;
     }
 
     /// <summary>Conjunto vazio de nomes de processos já normalizados.</summary>

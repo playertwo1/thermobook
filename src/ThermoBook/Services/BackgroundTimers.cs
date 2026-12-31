@@ -13,7 +13,8 @@ internal static class BackgroundTimers
     public static bool ShouldPollProcesses(Settings settings, SystemActivityMode activityMode = SystemActivityMode.Active) =>
         activityMode != SystemActivityMode.Suspended
         && settings.Auto is { Enabled: true, Programs: { Count: > 0 } programs }
-        && programs.Any(p => !string.IsNullOrWhiteSpace(p.Process) && (!string.IsNullOrWhiteSpace(p.Mode) || p.KeepAwake));
+        && programs.Any(p => !string.IsNullOrWhiteSpace(p.Process)
+            && (!string.IsNullOrWhiteSpace(p.Mode) || p.KeepAwake || AutoMode.HasValidRefreshRate(p)));
 
     public static bool ShouldPollFullscreenAuto(Settings settings) =>
         settings.Auto is { Enabled: true } auto && !string.IsNullOrWhiteSpace(auto.OnFullscreen);

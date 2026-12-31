@@ -91,7 +91,11 @@ internal sealed class SettingsPage : ScrollablePage
     internal const int HotkeyInputMaxWidth = 200;
     internal const int ProgramNameMaxWidth = 150;
     internal const int ModeBoxMaxWidth = 130;
+    internal const int RefreshRateBoxMaxWidth = 140;
     internal const int NetworkAdapterMaxWidth = 220;
+    internal const string ProgramRefreshRateNoneLabel = "(não alterar)";
+    internal const string ProgramRefreshRateLowLabel = "Baixa (60 Hz)";
+    internal const string ProgramRefreshRateHighLabel = "Máxima";
 
     internal readonly CheckBox Pill, PillLockPosition, PillClickThrough, ModeOsd, Startup, AutoCool, GpuAlertEnabled, RamAlertEnabled, LowBatteryAlertEnabled, AutoOn, AutoRefreshRate, AutoBrightness, AutoClamshell, History, CheckUpdates, UpdateBeta;
     internal readonly Dictionary<PillMetric, CheckBox> PillMetricChecks = [];
@@ -102,7 +106,7 @@ internal sealed class SettingsPage : ScrollablePage
     internal readonly Label PillClickThroughNote, AlertDurationNote, UpdateStatus, RefreshRateStatus, BrightnessStatus, ClamshellStatus, BackupStatus, DiagnosticsSummary, DiagnosticsStatus;
     internal readonly UpdateProgressBar UpdateProgress;
     internal readonly Button CheckNow, UpdateNow, ExportSettings, ImportSettings, CopyDiagnostics, ExportDiagnostics, OpenLogsFolder;
-    internal readonly ComboBox OnBattery, OnAc, OnFullscreen, OnExternalDisplay, OnSessionLock, OnIdle, OnSchedule, ProgramName, ProgramMode, NetworkAdapter;
+    internal readonly ComboBox OnBattery, OnAc, OnFullscreen, OnExternalDisplay, OnSessionLock, OnIdle, OnSchedule, ProgramName, ProgramMode, ProgramRefreshRate, NetworkAdapter;
     internal readonly ListBox Programs;
     internal readonly Label ProgramsEmptyState, ProgramStatus, ScheduleStatus;
     internal readonly Button ProgramAdd, ProgramCancel, ProgramEdit, ProgramRemove, ProgramMoveUp, ProgramMoveDown;
@@ -740,8 +744,12 @@ internal sealed class SettingsPage : ScrollablePage
         Select(ProgramMode, "Frio", includeNone: true);
         ProgramMode.SelectedIndexChanged += (_, _) => SyncProgramButtons();
         ProgramMode.KeyDown += HandleProgramEditorEscape;
+        ProgramRefreshRate = RefreshRateBox();
+        ProgramRefreshRate.AccessibleName = "Taxa de atualização para o programa";
+        ProgramRefreshRate.SelectedIndexChanged += (_, _) => SyncProgramButtons();
+        ProgramRefreshRate.KeyDown += HandleProgramEditorEscape;
         ProgramKeepAwake = Theme.Check("Manter acordado");
-        ProgramKeepAwake.Margin = new Padding(12, 4, 8, 3);
+        ProgramKeepAwake.Margin = new Padding(8, 4, 8, 3);
         ProgramKeepAwake.KeyDown += HandleProgramEditorEscape;
         ProgramKeepScreenOn = Theme.Check("Manter tela ligada");
         ProgramKeepScreenOn.Margin = new Padding(4, 4, 4, 3);
@@ -772,7 +780,9 @@ internal sealed class SettingsPage : ScrollablePage
         ProgramMoveDown.AccessibleName = "Descer prioridade do programa";
         ProgramMoveDown.Click += (_, _) => MoveProgram(1);
         AddWrapRow(ProgramName, Theme.Caption("→"), ProgramMode, ProgramAdd, ProgramCancel, ProgramEdit, ProgramRemove, ProgramMoveUp, ProgramMoveDown);
-        AddWrapRow(ProgramKeepAwake, ProgramKeepScreenOn);
+        var programRateLabel = Theme.Caption("Taxa:");
+        programRateLabel.Margin = new Padding(12, 6, 4, 3);
+        AddWrapRow(programRateLabel, ProgramRefreshRate, ProgramKeepAwake, ProgramKeepScreenOn);
         ProgramStatus = new Label
         {
             AutoSize = true,
@@ -950,6 +960,7 @@ internal sealed class SettingsPage : ScrollablePage
         ClampRowInputWidth(OnIdle, ModeBoxMaxWidth, viewportW, listPaddingH);
         ClampRowInputWidth(OnSchedule, ModeBoxMaxWidth, viewportW, listPaddingH);
         ClampRowInputWidth(ProgramMode, ModeBoxMaxWidth, viewportW, listPaddingH);
+        ClampRowInputWidth(ProgramRefreshRate, RefreshRateBoxMaxWidth, viewportW, listPaddingH);
         ClampRowInputWidth(NetworkAdapter, NetworkAdapterMaxWidth, viewportW, listPaddingH);
         foreach (var sep in _separators)
             sep.Width = ComputeWrapWidth(viewportW, listPaddingH, sep.Margin.Horizontal);
@@ -1099,9 +1110,12 @@ internal sealed class SettingsPage : ScrollablePage
         finally { _syncing = false; }
     }
 
-    /// <summary>Atualiza a nota de status da taxa de atualização conforme o monitor atual.</summary>
-    public void ShowRefreshRate(RefreshRateInfo? info) =>
+    /// <summary>Atualiza a nota de status da taxa de atualização e as opções concretas em Hz do editor de regras por programa.</summary>
+    public void ShowRefreshRate(RefreshRateInfo? info)
+    {
         RefreshRateStatus.Text = FormatRefreshRateStatus(info);
+        SyncProgramRefreshRateOptions(info?.SupportedRates);
+    }
 
     internal static string FormatRefreshRateStatus(RefreshRateInfo? info)
     {
@@ -1758,16 +1772,127 @@ internal sealed class SettingsPage : ScrollablePage
         }
     }
 
+    private static ComboBox RefreshRateBox()
+    {
+        var box = Theme.Combo(RefreshRateBoxMaxWidth);
+        box.Items.Add(ProgramRefreshRateNoneLabel);
+        box.Items.Add(ProgramRefreshRateLowLabel);
+        box.Items.Add(ProgramRefreshRateHighLabel);
+        box.SelectedIndex = 0;
+        return box;
+    }
+
+    private void SyncProgramRefreshRateOptions(IReadOnlyList<int>? supportedRates)
+    {
+        if (ProgramRefreshRate.DroppedDown) return;
+
+        string? currentSelection = RefreshRateOf(ProgramRefreshRate);
+        var options = new List<string>(3 + (supportedRates?.Count ?? 0))
+        {
+            ProgramRefreshRateNoneLabel,
+            ProgramRefreshRateLowLabel,
+            ProgramRefreshRateHighLabel,
+        };
+
+        SortedSet<int> rates = [];
+        if (supportedRates is not null)
+        {
+            foreach (int rate in supportedRates)
+            {
+                if (rate is >= AutoMode.MinConcreteRefreshRateHz and <= AutoMode.MaxConcreteRefreshRateHz)
+                    rates.Add(rate);
+            }
+        }
+        if (AutoMode.TryParseRefreshRate(currentSelection, out var currentPref) && currentPref.ConcreteHz is { } selectedHz)
+            rates.Add(selectedHz);
+
+        foreach (int rate in rates)
+            options.Add($"{rate} Hz");
+
+        bool sameItems = ProgramRefreshRate.Items.Count == options.Count;
+        if (sameItems)
+        {
+            for (int i = 0; i < options.Count; i++)
+            {
+                if (!string.Equals(ProgramRefreshRate.Items[i] as string, options[i], StringComparison.Ordinal))
+                {
+                    sameItems = false;
+                    break;
+                }
+            }
+        }
+
+        if (!sameItems)
+        {
+            bool prevSync = _syncing;
+            _syncing = true;
+            try
+            {
+                ProgramRefreshRate.BeginUpdate();
+                try
+                {
+                    ProgramRefreshRate.Items.Clear();
+                    foreach (var opt in options) ProgramRefreshRate.Items.Add(opt);
+                }
+                finally { ProgramRefreshRate.EndUpdate(); }
+                SelectRefreshRate(ProgramRefreshRate, currentSelection);
+            }
+            finally { _syncing = prevSync; }
+        }
+    }
+
+    internal static string? RefreshRateOf(ComboBox box)
+    {
+        if (box.SelectedIndex <= 0) return null;
+        return AutoMode.NormalizeRefreshRate(box.SelectedItem as string);
+    }
+
+    private static void SelectRefreshRate(ComboBox box, string? refreshRate)
+    {
+        if (!AutoMode.TryParseRefreshRate(refreshRate, out var pref))
+        {
+            if (box.Items.Count > 0) box.SelectedIndex = 0;
+            return;
+        }
+
+        string label = pref.Preset switch
+        {
+            RefreshRateTarget.Low => ProgramRefreshRateLowLabel,
+            RefreshRateTarget.High => ProgramRefreshRateHighLabel,
+            _ => $"{pref.ConcreteHz!.Value} Hz",
+        };
+
+        for (int i = 1; i < box.Items.Count; i++)
+        {
+            if (string.Equals(box.Items[i] as string, label, StringComparison.OrdinalIgnoreCase))
+            {
+                box.SelectedIndex = i;
+                return;
+            }
+        }
+
+        box.Items.Add(label);
+        box.SelectedIndex = box.Items.Count - 1;
+    }
+
     internal static string FormatProgramRule(ProgramRule rule)
     {
-        bool hasMode = !string.IsNullOrWhiteSpace(rule.Mode);
-        if (!rule.KeepAwake)
-            return $"{rule.Process} → {rule.Mode}";
+        List<string> parts = [];
+        if (!string.IsNullOrWhiteSpace(rule.Mode))
+            parts.Add(rule.Mode);
+        if (AutoMode.TryParseRefreshRate(rule.RefreshRate, out var ratePref))
+        {
+            parts.Add(ratePref.Preset switch
+            {
+                RefreshRateTarget.Low => "taxa baixa",
+                RefreshRateTarget.High => "taxa máxima",
+                _ => $"{ratePref.ConcreteHz!.Value} Hz",
+            });
+        }
+        if (rule.KeepAwake)
+            parts.Add(rule.KeepScreenOn ? "manter acordado (tela ligada)" : "manter acordado");
 
-        string awakeSuffix = rule.KeepScreenOn ? "manter acordado (tela ligada)" : "manter acordado";
-        return hasMode
-            ? $"{rule.Process} → {rule.Mode} · {awakeSuffix}"
-            : $"{rule.Process} → {awakeSuffix}";
+        return $"{rule.Process} → {string.Join(" · ", parts)}";
     }
 
     internal void UpdateProgramsHorizontalExtent()
@@ -1818,6 +1943,7 @@ internal sealed class SettingsPage : ScrollablePage
         Programs.Enabled = autoEnabled;
         ProgramName.Enabled = autoEnabled;
         ProgramMode.Enabled = autoEnabled;
+        ProgramRefreshRate.Enabled = autoEnabled;
         ProgramKeepAwake.Enabled = autoEnabled;
         ProgramKeepScreenOn.Enabled = autoEnabled && ProgramKeepAwake.Checked;
         SyncProgramButtons();
@@ -1839,6 +1965,7 @@ internal sealed class SettingsPage : ScrollablePage
         _editingProgramRule = rule;
         ProgramName.Text = rule.Process;
         Select(ProgramMode, rule.Mode, includeNone: true);
+        SelectRefreshRate(ProgramRefreshRate, rule.RefreshRate);
         ProgramKeepAwake.Checked = rule.KeepAwake;
         ProgramKeepScreenOn.Enabled = AutoOn.Checked && rule.KeepAwake;
         ProgramKeepScreenOn.Checked = rule.KeepAwake && rule.KeepScreenOn;
@@ -1854,6 +1981,7 @@ internal sealed class SettingsPage : ScrollablePage
         _editingProgramRule = null;
         ProgramName.Text = "";
         Select(ProgramMode, "Frio", includeNone: true);
+        SelectRefreshRate(ProgramRefreshRate, null);
         ProgramKeepAwake.Checked = false;
         ProgramKeepScreenOn.Checked = false;
         SetProgramStatus(null);
@@ -1867,6 +1995,7 @@ internal sealed class SettingsPage : ScrollablePage
         int count = Programs.Items.Count;
         string trimmedName = ProgramName.Text.Trim();
         bool hasMode = ProgramMode.SelectedIndex >= 0 && ModeOf(ProgramMode) is not null;
+        bool hasRefreshRate = RefreshRateOf(ProgramRefreshRate) is not null;
         var programs = (_shown.Auto ?? AutoRules.Default).Programs;
         if (_editingProgramIndex is int editIdx && (programs is null || editIdx < 0 || editIdx >= programs.Count))
         {
@@ -1878,7 +2007,7 @@ internal sealed class SettingsPage : ScrollablePage
 
         ProgramAdd.Text = isUpdate ? "Atualizar" : "Adicionar";
         ProgramAdd.AccessibleName = isUpdate ? "Atualizar regra do programa" : "Adicionar regra do programa";
-        ProgramAdd.Enabled = autoEnabled && trimmedName.Length > 0 && (hasMode || ProgramKeepAwake.Checked);
+        ProgramAdd.Enabled = autoEnabled && trimmedName.Length > 0 && (hasMode || ProgramKeepAwake.Checked || hasRefreshRate);
         ProgramCancel.Visible = isEditing;
         ProgramCancel.Enabled = autoEnabled && isEditing;
         ProgramEdit.Enabled = autoEnabled && index >= 0 && index < count;
@@ -1899,7 +2028,8 @@ internal sealed class SettingsPage : ScrollablePage
         string? mode = ProgramMode.SelectedIndex >= 0 ? ModeOf(ProgramMode) : null;
         bool keepAwake = ProgramKeepAwake.Checked;
         bool keepScreenOn = keepAwake && ProgramKeepScreenOn.Checked;
-        if (name.Length == 0 || (mode is null && !keepAwake)) return;
+        string? refreshRate = RefreshRateOf(ProgramRefreshRate);
+        if (name.Length == 0 || (mode is null && !keepAwake && refreshRate is null)) return;
         int? editIndex = _editingProgramIndex;
         _editingProgramIndex = null;
         _editingProgramRule = null;
@@ -1907,7 +2037,7 @@ internal sealed class SettingsPage : ScrollablePage
         ChangeRules(r =>
         {
             var list = new List<ProgramRule>(r.Programs ?? []);
-            var updated = new ProgramRule(name, mode, keepAwake, keepScreenOn);
+            var updated = new ProgramRule(name, mode, keepAwake, keepScreenOn, refreshRate);
             if (editIndex is int target && target >= 0 && target < list.Count)
             {
                 updatedExisting = true;
@@ -1935,6 +2065,7 @@ internal sealed class SettingsPage : ScrollablePage
             return r with { Programs = list };
         });
         ProgramName.Text = "";
+        SelectRefreshRate(ProgramRefreshRate, null);
         ProgramKeepAwake.Checked = false;
         ProgramKeepScreenOn.Checked = false;
         SetProgramStatus(updatedExisting ? $"Regra atualizada para {name}." : $"Regra adicionada para {name}.");
