@@ -1893,8 +1893,8 @@ internal sealed class SettingsPage : ScrollablePage
         var parts = new List<string>(3);
         if (!string.IsNullOrWhiteSpace(rule.Mode))
             parts.Add(rule.Mode);
-        if (AutoMode.FormatRefreshRateTargetLabel(rule.RefreshRate) is { } hzLabel)
-            parts.Add(hzLabel);
+        if (AutoMode.NormalizeRefreshRateTarget(rule.RefreshRate) is { } normalizedHz)
+            parts.Add(AutoMode.FormatRefreshRateTargetLabel(normalizedHz));
         if (rule.KeepAwake)
             parts.Add(rule.KeepScreenOn ? "manter acordado (tela ligada)" : "manter acordado");
 
