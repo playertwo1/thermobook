@@ -237,7 +237,8 @@ public class SettingsBackupTests
             AutoBrightnessAc: 150,
             GpuAlertCelsius: 150,
             RamAlertPercent: 120,
-            LowBatteryAlertPercent: 2);
+            LowBatteryAlertPercent: 2,
+            SensorPollIntervalMs: 50);
 
         var clean = SettingsStore.SanitizePortableSettings(raw);
 
@@ -254,6 +255,7 @@ public class SettingsBackupTests
         Assert.Equal(SettingsStore.MaxGpuAlertCelsius, clean.GpuAlertCelsius);
         Assert.Equal(SettingsStore.MaxRamAlertPercent, clean.RamAlertPercent);
         Assert.Equal(SettingsStore.MinLowBatteryAlertPercent, clean.LowBatteryAlertPercent);
+        Assert.Equal(SettingsStore.MinSensorPollIntervalMs, clean.SensorPollIntervalMs);
 
         Assert.NotNull(clean.Auto);
         Assert.Null(clean.Auto!.OnBattery);

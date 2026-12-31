@@ -57,6 +57,9 @@ internal sealed class NetworkSensor
     private readonly INetworkApi _api;
     private readonly Func<long> _timestampMs;
     private readonly Dictionary<ulong, CounterBaseline> _baselines = [];
+    private readonly List<NetworkInterfaceSample> _activeBuffer = [];
+    private readonly HashSet<ulong> _presentLuidsBuffer = [];
+    private readonly List<ulong> _staleLuidsBuffer = [];
     private string? _preferredAdapter;
 
     public NetworkSensor() : this(Win32NetworkApi.Instance, static () => Environment.TickCount64) { }
@@ -87,12 +90,6 @@ internal sealed class NetworkSensor
             _preferredAdapter = normalized;
             _baselines.Clear();
         }
-    }
-
-    /// <summary>Limpa a linha de base de contadores (ex.: após retomada de suspensão).</summary>
-    public void ResetBaseline()
-    {
-        lock (_gate) _baselines.Clear();
     }
 
     /// <summary>Lista os nomes amigáveis dos adaptadores físicos elegíveis disponíveis no sistema.</summary>
@@ -131,8 +128,8 @@ internal sealed class NetworkSensor
             long nowMs = _timestampMs();
             string? preferred = _preferredAdapter;
 
-            List<NetworkInterfaceSample>? active = null;
-            HashSet<ulong>? presentLuids = null;
+            _presentLuidsBuffer.Clear();
+            _activeBuffer.Clear();
 
             for (int i = 0; i < interfaces.Count; i++)
             {
@@ -140,17 +137,15 @@ internal sealed class NetworkSensor
                 if (!IsEligiblePhysicalAdapter(iface)) continue;
                 if (preferred is not null && !MatchesPreferredAdapter(iface, preferred)) continue;
 
-                presentLuids ??= [];
-                presentLuids.Add(iface.InterfaceLuid);
+                _presentLuidsBuffer.Add(iface.InterfaceLuid);
 
                 if (!IsOperational(iface)) continue;
-                active ??= [];
-                active.Add(iface);
+                _activeBuffer.Add(iface);
             }
 
-            PruneBaselines(presentLuids);
+            PruneBaselines(_presentLuidsBuffer);
 
-            if (active is null || active.Count == 0)
+            if (_activeBuffer.Count == 0)
                 return NetworkTelemetry.Unavailable;
 
             double totalDownload = 0;
@@ -158,9 +153,9 @@ internal sealed class NetworkSensor
             string? busiestName = null;
             double busiestRate = -1;
 
-            for (int i = 0; i < active.Count; i++)
+            for (int i = 0; i < _activeBuffer.Count; i++)
             {
-                var iface = active[i];
+                var iface = _activeBuffer[i];
                 double downRate = 0;
                 double upRate = 0;
 
@@ -190,7 +185,7 @@ internal sealed class NetworkSensor
                 }
             }
 
-            string? adapterLabel = BuildAdapterLabel(active, preferred, busiestName, busiestRate);
+            string? adapterLabel = BuildAdapterLabel(_activeBuffer, preferred, busiestName, busiestRate);
             return new NetworkTelemetry(
                 IsAvailable: true,
                 DownloadBytesPerSec: totalDownload,
@@ -199,18 +194,21 @@ internal sealed class NetworkSensor
         }
     }
 
-    internal static bool IsEligiblePhysicalAdapter(NetworkInterfaceSample iface)
+    internal static bool IsEligiblePhysicalAdapter(uint type, uint tunnelType, byte interfaceAndOperStatusFlags)
     {
-        if (iface.Type is IfTypeSoftwareLoopback or IfTypeTunnel)
+        if (type is IfTypeSoftwareLoopback or IfTypeTunnel)
             return false;
-        if (iface.TunnelType != TunnelTypeNone)
+        if (tunnelType != TunnelTypeNone)
             return false;
-        if ((iface.InterfaceAndOperStatusFlags & FlagHardwareInterface) == 0)
+        if ((interfaceAndOperStatusFlags & FlagHardwareInterface) == 0)
             return false;
-        if ((iface.InterfaceAndOperStatusFlags & FlagFilterInterface) != 0)
+        if ((interfaceAndOperStatusFlags & FlagFilterInterface) != 0)
             return false;
         return true;
     }
+
+    internal static bool IsEligiblePhysicalAdapter(NetworkInterfaceSample iface) =>
+        IsEligiblePhysicalAdapter(iface.Type, iface.TunnelType, iface.InterfaceAndOperStatusFlags);
 
     internal static bool IsOperational(NetworkInterfaceSample iface) =>
         iface.OperStatus == IfOperStatusUp && (iface.InterfaceAndOperStatusFlags & FlagNotMediaConnected) == 0;
@@ -262,27 +260,24 @@ internal sealed class NetworkSensor
         return first.Length > 0 ? $"{first} (+{active.Count - 1})" : $"{active.Count} adaptadores";
     }
 
-    private void PruneBaselines(HashSet<ulong>? presentLuids)
+    private void PruneBaselines(HashSet<ulong> presentLuids)
     {
         if (_baselines.Count == 0) return;
-        if (presentLuids is null || presentLuids.Count == 0)
+        if (presentLuids.Count == 0)
         {
             _baselines.Clear();
             return;
         }
 
-        List<ulong>? stale = null;
+        _staleLuidsBuffer.Clear();
         foreach (var luid in _baselines.Keys)
         {
             if (!presentLuids.Contains(luid))
-            {
-                stale ??= [];
-                stale.Add(luid);
-            }
+                _staleLuidsBuffer.Add(luid);
         }
-        if (stale is null) return;
-        for (int i = 0; i < stale.Count; i++)
-            _baselines.Remove(stale[i]);
+        for (int i = 0; i < _staleLuidsBuffer.Count; i++)
+            _baselines.Remove(_staleLuidsBuffer[i]);
+        _staleLuidsBuffer.Clear();
     }
 
     private IReadOnlyList<NetworkInterfaceSample> ReadInterfacesSafe()
@@ -427,11 +422,13 @@ internal sealed partial class Win32NetworkApi : INetworkApi
             // Em MIB_IF_TABLE2: NumEntries (ULONG, 4 bytes) + 4 bytes de padding para alinhar MIB_IF_ROW2 em 8 bytes.
             int rowSize = sizeof(MibIfRow2);
             byte* rowsBase = (byte*)tablePtr + 8;
-            var list = new List<NetworkInterfaceSample>((int)Math.Min(count, 512u));
+            var list = new List<NetworkInterfaceSample>((int)Math.Min(count, 8u));
 
             for (uint i = 0; i < count; i++)
             {
                 MibIfRow2* row = (MibIfRow2*)(rowsBase + (long)i * rowSize);
+                if (!NetworkSensor.IsEligiblePhysicalAdapter(row->Type, row->TunnelType, row->InterfaceAndOperStatusFlags))
+                    continue;
                 string alias = ReadFixedUtf16(row->Alias, IfMaxStringSize + 1);
                 string description = ReadFixedUtf16(row->Description, IfMaxStringSize + 1);
                 list.Add(new NetworkInterfaceSample(

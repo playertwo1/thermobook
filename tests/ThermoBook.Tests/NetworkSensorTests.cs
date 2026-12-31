@@ -452,6 +452,58 @@ public class NetworkSensorTests
             Math.Abs(c.R - Theme.Network.R) + Math.Abs(c.G - Theme.Network.G) + Math.Abs(c.B - Theme.Network.B) >= 120, $"{c}"));
     }
 
+    [Theory]
+    [InlineData(6u, 0u, (byte)0x01, true)]   // Ethernet física sem túnel
+    [InlineData(71u, 0u, (byte)0x01, true)]  // Wi-Fi física sem túnel
+    [InlineData(24u, 0u, (byte)0x01, false)] // Loopback excluída
+    [InlineData(131u, 0u, (byte)0x01, false)] // Tunnel excluído
+    [InlineData(6u, 1u, (byte)0x01, false)]  // TunnelType != 0 excluído
+    [InlineData(6u, 0u, (byte)0x00, false)]  // Adaptador virtual/não-hardware excluído
+    [InlineData(71u, 0u, (byte)0x03, false)] // Interface de filtro excluída
+    public void IsEligiblePhysicalAdapter_filtra_linhas_nativas_antes_de_ler_strings(
+        uint type, uint tunnelType, byte flags, bool expected)
+    {
+        Assert.Equal(expected, NetworkSensor.IsEligiblePhysicalAdapter(type, tunnelType, flags));
+    }
+
+    [Fact]
+    public void Read_reutiliza_buffers_e_limpa_adaptadores_removidos_entre_leituras()
+    {
+        long nowMs = 1_000;
+        var api = new FakeNetworkApi
+        {
+            Samples =
+            [
+                PhysicalAdapter(1, "Wi-Fi", 1_000, 1_000),
+                PhysicalAdapter(2, "Ethernet", 2_000, 2_000, type: 6),
+            ],
+        };
+        var sensor = new NetworkSensor(api, () => nowMs);
+
+        var first = sensor.Read();
+        Assert.True(first.IsAvailable);
+        Assert.Equal(0, first.DownloadBytesPerSec);
+
+        // Remove Ethernet e mantém Wi-Fi com tráfego
+        nowMs = 2_000;
+        api.Samples = [PhysicalAdapter(1, "Wi-Fi", 1_000 + 2_000_000, 1_000 + 500_000)];
+        var second = sensor.Read();
+        Assert.Equal(2_000_000, second.DownloadBytesPerSec, precision: 1);
+        Assert.Equal(500_000, second.UploadBytesPerSec, precision: 1);
+        Assert.Equal("Wi-Fi", second.AdapterName);
+
+        // Ethernet reconectada começa novo baseline sem somar salto antigo
+        nowMs = 3_000;
+        api.Samples =
+        [
+            PhysicalAdapter(1, "Wi-Fi", 1_000 + 2_500_000, 1_000 + 600_000),
+            PhysicalAdapter(2, "Ethernet", 9_000_000, 9_000_000, type: 6),
+        ];
+        var third = sensor.Read();
+        Assert.Equal(500_000, third.DownloadBytesPerSec, precision: 1);
+        Assert.Equal(100_000, third.UploadBytesPerSec, precision: 1);
+    }
+
     private sealed class StubBatteryApi : IBatteryApi
     {
         public IReadOnlyList<string> EnumerateBatteryDevices() => [];

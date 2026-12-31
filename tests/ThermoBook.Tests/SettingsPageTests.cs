@@ -826,6 +826,16 @@ public class SettingsPageTests
     }
 
     [Fact]
+    public void FormatProgramRule_omite_taxa_quando_ausente_e_exibe_quando_configurada()
+    {
+        Assert.Equal("ffmpeg → Frio", SettingsPage.FormatProgramRule(new ProgramRule("ffmpeg", "Frio")));
+        Assert.Equal("ffmpeg → Frio", SettingsPage.FormatProgramRule(new ProgramRule("ffmpeg", "Frio", RefreshRate: "  ")));
+        Assert.Equal("game.exe → Alto · 120 Hz", SettingsPage.FormatProgramRule(new ProgramRule("game.exe", "Alto", RefreshRate: "120")));
+        Assert.Equal("movie.exe → Baixa (60 Hz)", SettingsPage.FormatProgramRule(new ProgramRule("movie.exe", null, RefreshRate: "Low")));
+        Assert.Equal("app.exe → Máximo · Máxima · manter acordado", SettingsPage.FormatProgramRule(new ProgramRule("app.exe", "Máximo", KeepAwake: true, RefreshRate: "High")));
+    }
+
+    [Fact]
     public void Ligar_o_modo_automatico_grava_com_as_regras_de_exemplo()
     {
         List<Settings> salvas = [];
@@ -1090,7 +1100,7 @@ public class SettingsPageTests
         pagina.PerformLayout();
         pagina.ListPanel.PerformLayout();
 
-        Assert.Equal(34, pagina.WrapRows.Count); // 18 linhas de opções (indicadores da pílula, opacidade da pílula, adaptador de rede, duração dos alertas, alerta CPU, GPU, RAM, bateria, tomada/bateria, tela cheia, monitor externo, bloqueio, inatividade, horário, dias da semana, programa, manter acordado, brilho) + 13 linhas de captura de atalhos + 1 linha de botões de atualização + 1 linha de backup/restauração + 1 linha de diagnóstico/logs
+        Assert.Equal(35, pagina.WrapRows.Count); // 19 linhas de opções (indicadores da pílula, opacidade da pílula, adaptador de rede, duração dos alertas, alerta CPU, GPU, RAM, bateria, tomada/bateria, tela cheia, monitor externo, bloqueio, inatividade, horário, dias da semana, programa, taxa/manter acordado, brilho, intervalo de leitura ativa) + 13 linhas de captura de atalhos + 1 linha de botões de atualização + 1 linha de backup/restauração + 1 linha de diagnóstico/logs
         Assert.Equal(13, pagina.WrapChecks.Count);
         int viewportW = pagina.ListPanel.ClientSize.Width;
         foreach (var row in pagina.WrapRows)
@@ -1819,12 +1829,13 @@ public class SettingsPageTests
         form.ShowTab(PanelTab.Settings);
 
         Assert.Equal(DockStyle.Top, pagina.SectionJumpBar.Dock);
-        Assert.Equal(5, pagina.SectionJumpButtons.Count);
+        Assert.Equal(6, pagina.SectionJumpButtons.Count);
         Assert.Equal("Pílula", pagina.SectionJumpButtons[SettingsPage.SettingsSection.Pill].Text);
         Assert.Equal("Atalhos", pagina.SectionJumpButtons[SettingsPage.SettingsSection.Hotkeys].Text);
         Assert.Equal("Alertas", pagina.SectionJumpButtons[SettingsPage.SettingsSection.Alerts].Text);
         Assert.Equal("Automático", pagina.SectionJumpButtons[SettingsPage.SettingsSection.AutoMode].Text);
         Assert.Equal("Sistema", pagina.SectionJumpButtons[SettingsPage.SettingsSection.System].Text);
+        Assert.Equal("Diagnóstico", pagina.SectionJumpButtons[SettingsPage.SettingsSection.Diagnostics].Text);
 
         Assert.Equal(SettingsPage.SettingsSection.Pill, pagina.ActiveSection);
         Assert.Equal(Theme.Accent, pagina.SectionJumpButtons[SettingsPage.SettingsSection.Pill].BackColor);

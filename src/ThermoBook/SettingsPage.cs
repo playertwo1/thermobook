@@ -32,6 +32,7 @@ internal sealed class SettingsPage : ScrollablePage
     private readonly Func<string>? _buildDiagnosticsReport;
     private readonly Func<string, DiagnosticsActionResult>? _exportDiagnostics;
     private readonly Func<DiagnosticsActionResult>? _openLogsFolder;
+    private readonly Func<DiagnosticsActionResult>? _reapplyDiagnosticsMode;
     private readonly Func<string?> _pickDiagnosticsExportPath;
     private readonly Action<string> _copyToClipboard;
     private readonly ToolTip _tip = new();
@@ -40,6 +41,7 @@ internal sealed class SettingsPage : ScrollablePage
     private bool _capturingHotkey;
     private bool _brightnessProbed;
     private BrightnessInfo? _brightnessInfo;
+    private IReadOnlyList<int> _supportedRefreshRates = [];
     private int? _editingProgramIndex;
     private ProgramRule? _editingProgramRule;
     private string? _lastProgramToolTip;
@@ -64,6 +66,7 @@ internal sealed class SettingsPage : ScrollablePage
         Alerts,
         AutoMode,
         System,
+        Diagnostics,
     }
 
     [Flags]
@@ -81,6 +84,12 @@ internal sealed class SettingsPage : ScrollablePage
         IdleMinutes = 1 << 8,
         ScheduleStart = 1 << 9,
         ScheduleEnd = 1 << 10,
+        SensorPollIntervalMs = 1 << 11,
+    }
+
+    private sealed record RefreshRateOption(string? Value, string Label)
+    {
+        public override string ToString() => Label;
     }
 
     internal static readonly int[] PillOpacityPresets = TrayApp.PillOpacityPresets;
@@ -91,6 +100,7 @@ internal sealed class SettingsPage : ScrollablePage
     internal const int HotkeyInputMaxWidth = 200;
     internal const int ProgramNameMaxWidth = 150;
     internal const int ModeBoxMaxWidth = 130;
+    internal const int RefreshRateBoxMaxWidth = 140;
     internal const int NetworkAdapterMaxWidth = 220;
 
     internal readonly CheckBox Pill, PillLockPosition, PillClickThrough, ModeOsd, Startup, AutoCool, GpuAlertEnabled, RamAlertEnabled, LowBatteryAlertEnabled, AutoOn, AutoRefreshRate, AutoBrightness, AutoClamshell, History, CheckUpdates, UpdateBeta;
@@ -99,14 +109,16 @@ internal sealed class SettingsPage : ScrollablePage
     internal readonly Dictionary<SettingsSection, Button> SectionJumpButtons = [];
     internal readonly Button OptionalHotkeysToggle;
     internal readonly CheckBox ProgramKeepAwake, ProgramKeepScreenOn;
-    internal readonly Label PillClickThroughNote, AlertDurationNote, UpdateStatus, RefreshRateStatus, BrightnessStatus, ClamshellStatus, BackupStatus, DiagnosticsSummary, DiagnosticsStatus;
+    internal readonly Label PillClickThroughNote, AlertDurationNote, UpdateStatus, RefreshRateStatus, BrightnessStatus, ClamshellStatus, BackupStatus, DiagnosticsSummary, DiagnosticsStatus, DiagnosticsDriftNote;
+    internal readonly Panel DiagnosticsDriftCard;
+    internal readonly TableLayoutPanel DiagnosticsDriftTable;
     internal readonly UpdateProgressBar UpdateProgress;
-    internal readonly Button CheckNow, UpdateNow, ExportSettings, ImportSettings, CopyDiagnostics, ExportDiagnostics, OpenLogsFolder;
-    internal readonly ComboBox OnBattery, OnAc, OnFullscreen, OnExternalDisplay, OnSessionLock, OnIdle, OnSchedule, ProgramName, ProgramMode, NetworkAdapter;
+    internal readonly Button CheckNow, UpdateNow, ExportSettings, ImportSettings, CopyDiagnostics, ExportDiagnostics, OpenLogsFolder, ReapplyDiagnosticsMode, SensorPollIntervalReset;
+    internal readonly ComboBox OnBattery, OnAc, OnFullscreen, OnExternalDisplay, OnSessionLock, OnIdle, OnSchedule, ProgramName, ProgramMode, ProgramRefreshRate, NetworkAdapter;
     internal readonly ListBox Programs;
     internal readonly Label ProgramsEmptyState, ProgramStatus, ScheduleStatus;
     internal readonly Button ProgramAdd, ProgramCancel, ProgramEdit, ProgramRemove, ProgramMoveUp, ProgramMoveDown;
-    internal readonly NumericUpDown PillOpacity, AlertCelsius, AlertSeconds, GpuAlertCelsius, RamAlertPercent, LowBatteryAlertPercent, AutoBrightnessBattery, AutoBrightnessAc;
+    internal readonly NumericUpDown PillOpacity, AlertCelsius, AlertSeconds, GpuAlertCelsius, RamAlertPercent, LowBatteryAlertPercent, AutoBrightnessBattery, AutoBrightnessAc, SensorPollIntervalMs;
     internal readonly NumericUpDown IdleMinutes, ScheduleStartHour, ScheduleStartMinute, ScheduleEndHour, ScheduleEndMinute;
     internal readonly Dictionary<DayOfWeek, CheckBox> ScheduleDayChecks = [];
     internal readonly HotkeyCaptureBox Hotkey, CycleModeHotkey, QuickPanelHotkey;
@@ -160,7 +172,8 @@ internal sealed class SettingsPage : ScrollablePage
         Func<string, DiagnosticsActionResult>? exportDiagnostics = null,
         Func<DiagnosticsActionResult>? openLogsFolder = null,
         Func<string?>? pickDiagnosticsExportPath = null,
-        Action<string>? copyToClipboard = null)
+        Action<string>? copyToClipboard = null,
+        Func<DiagnosticsActionResult>? reapplyDiagnosticsMode = null)
     {
         _change = change;
         _applyHotkey = applyHotkey;
@@ -172,6 +185,7 @@ internal sealed class SettingsPage : ScrollablePage
         _buildDiagnosticsReport = buildDiagnosticsReport;
         _exportDiagnostics = exportDiagnostics;
         _openLogsFolder = openLogsFolder;
+        _reapplyDiagnosticsMode = reapplyDiagnosticsMode;
         _pickDiagnosticsExportPath = pickDiagnosticsExportPath ?? ShowDiagnosticsExportFileDialog;
         _copyToClipboard = copyToClipboard ?? Clipboard.SetText;
         _numericDebounceTimer = new System.Windows.Forms.Timer { Interval = NumericDebounceMs };
@@ -240,6 +254,7 @@ internal sealed class SettingsPage : ScrollablePage
             (SettingsSection.Alerts, "Alertas"),
             (SettingsSection.AutoMode, "Automático"),
             (SettingsSection.System, "Sistema"),
+            (SettingsSection.Diagnostics, "Diagnóstico"),
         })
         {
             var targetSection = section;
@@ -740,6 +755,20 @@ internal sealed class SettingsPage : ScrollablePage
         Select(ProgramMode, "Frio", includeNone: true);
         ProgramMode.SelectedIndexChanged += (_, _) => SyncProgramButtons();
         ProgramMode.KeyDown += HandleProgramEditorEscape;
+        ProgramRefreshRate = new DarkCombo
+        {
+            DropDownStyle = ComboBoxStyle.DropDownList,
+            Width = RefreshRateBoxMaxWidth,
+            BackColor = Theme.Border,
+            ForeColor = Theme.Fg,
+            FlatStyle = FlatStyle.Flat,
+            Margin = new Padding(4, 6, 8, 3),
+            AccessibleName = "Taxa de atualização para o programa",
+        };
+        Theme.ApplyDarkComboBox(ProgramRefreshRate);
+        SyncProgramRefreshRateOptions(selectedSpec: null);
+        ProgramRefreshRate.SelectedIndexChanged += (_, _) => SyncProgramButtons();
+        ProgramRefreshRate.KeyDown += HandleProgramEditorEscape;
         ProgramKeepAwake = Theme.Check("Manter acordado");
         ProgramKeepAwake.Margin = new Padding(12, 4, 8, 3);
         ProgramKeepAwake.KeyDown += HandleProgramEditorEscape;
@@ -772,7 +801,7 @@ internal sealed class SettingsPage : ScrollablePage
         ProgramMoveDown.AccessibleName = "Descer prioridade do programa";
         ProgramMoveDown.Click += (_, _) => MoveProgram(1);
         AddWrapRow(ProgramName, Theme.Caption("→"), ProgramMode, ProgramAdd, ProgramCancel, ProgramEdit, ProgramRemove, ProgramMoveUp, ProgramMoveDown);
-        AddWrapRow(ProgramKeepAwake, ProgramKeepScreenOn);
+        AddWrapRow(Theme.Caption("Taxa:"), ProgramRefreshRate, ProgramKeepAwake, ProgramKeepScreenOn);
         ProgramStatus = new Label
         {
             AutoSize = true,
@@ -819,6 +848,19 @@ internal sealed class SettingsPage : ScrollablePage
         History = AddCheck("Gravar o histórico (um minuto por linha, 30 dias)");
         History.CheckedChanged += (_, _) => Change(s => s with { History = History.Checked });
         AddNote("Arquivos CSV em %AppData%\\ThermoBook\\historico, um por dia. Abrem direto no Excel.");
+        AddSubHeader("Leitura dos sensores");
+        SensorPollIntervalMs = Theme.Number(SettingsStore.MinSensorPollIntervalMs, SettingsStore.MaxSensorPollIntervalMs);
+        SensorPollIntervalMs.Increment = 100;
+        SensorPollIntervalMs.Width = 76;
+        SensorPollIntervalMs.Value = SettingsStore.DefaultSensorPollIntervalMs;
+        SensorPollIntervalMs.AccessibleName = "Intervalo de leitura dos sensores em milissegundos";
+        SensorPollIntervalMs.ValueChanged += (_, _) => ScheduleNumericChange(PendingNumericEdit.SensorPollIntervalMs);
+        SensorPollIntervalMs.Leave += (_, _) => FlushPendingNumericChanges();
+        SensorPollIntervalReset = Theme.Button("Restaurar padrão");
+        SensorPollIntervalReset.AccessibleName = "Restaurar intervalo padrão dos sensores (1000 ms)";
+        SensorPollIntervalReset.Click += (_, _) => ResetSensorPollInterval();
+        AddWrapRow(Theme.Caption("Intervalo de leitura ativa:"), SensorPollIntervalMs, Theme.Caption("ms"), SensorPollIntervalReset);
+        AddNote("Intervalo entre leituras de temperatura, CPU, GPU, disco e rede quando a pílula ou o painel estão visíveis (200 a 30.000 ms; padrão: 1.000 ms). Valores menores aumentam o uso de CPU em segundo plano.");
         AddSeparator();
 
         _list.Controls.Add(Theme.Header("Atualizações", _fonts));
@@ -873,7 +915,9 @@ internal sealed class SettingsPage : ScrollablePage
         AddNote("Salva perfis personalizados, modo automático, atalhos e alertas em um arquivo JSON portável. Snapshots desta máquina (energia, registro e posição da pílula) são preservados ao importar.");
         AddSeparator();
 
-        _list.Controls.Add(Theme.Header("Diagnóstico e logs", _fonts));
+        var diagnosticsHeader = Theme.Header("Diagnóstico e logs", _fonts);
+        _sectionHeaders[SettingsSection.Diagnostics] = diagnosticsHeader;
+        _list.Controls.Add(diagnosticsHeader);
         DiagnosticsSummary = new Label
         {
             Text = "Verificando alinhamento do plano de energia...",
@@ -885,6 +929,60 @@ internal sealed class SettingsPage : ScrollablePage
         };
         _wrapLabels.Add(DiagnosticsSummary);
         _list.Controls.Add(DiagnosticsSummary);
+
+        DiagnosticsDriftCard = new Panel
+        {
+            BackColor = Theme.Raised,
+            Padding = new Padding(12, 10, 12, 10),
+            Margin = new Padding(12, 6, 3, 6),
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            Visible = false,
+            AccessibleName = "Diferenças detectadas no plano de energia",
+        };
+        var driftLayout = new FlowLayoutPanel
+        {
+            FlowDirection = FlowDirection.TopDown,
+            WrapContents = false,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            BackColor = Theme.Raised,
+            Margin = Padding.Empty,
+            Padding = Padding.Empty,
+        };
+        DiagnosticsDriftTable = new TableLayoutPanel
+        {
+            ColumnCount = 3,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            BackColor = Theme.Raised,
+            Margin = new Padding(0, 0, 0, 4),
+            Padding = Padding.Empty,
+            AccessibleName = "Tabela de diferenças do plano de energia",
+        };
+        DiagnosticsDriftTable.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 44f));
+        DiagnosticsDriftTable.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 28f));
+        DiagnosticsDriftTable.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 28f));
+        DiagnosticsDriftNote = new Label
+        {
+            AutoSize = true,
+            MaximumSize = new Size(600, 0),
+            ForeColor = Theme.Muted,
+            BackColor = Theme.Raised,
+            Margin = new Padding(0, 4, 0, 6),
+            Visible = false,
+            AccessibleName = "Observação sobre reaplicação do modo",
+        };
+        ReapplyDiagnosticsMode = Theme.Button("Reaplicar modo");
+        Theme.Highlight(ReapplyDiagnosticsMode, true);
+        ReapplyDiagnosticsMode.Margin = new Padding(0, 4, 0, 0);
+        ReapplyDiagnosticsMode.AccessibleName = "Reaplicar modo de energia";
+        ReapplyDiagnosticsMode.Visible = false;
+        ReapplyDiagnosticsMode.Click += (_, _) => ReapplyDiagnosticsModeClick();
+        driftLayout.Controls.AddRange([DiagnosticsDriftTable, DiagnosticsDriftNote, ReapplyDiagnosticsMode]);
+        DiagnosticsDriftCard.Controls.Add(driftLayout);
+        _list.Controls.Add(DiagnosticsDriftCard);
+
         CopyDiagnostics = Theme.Button("Copiar diagnóstico");
         CopyDiagnostics.AccessibleName = "Copiar diagnóstico";
         CopyDiagnostics.Click += (_, _) => CopyDiagnosticsClick();
@@ -906,7 +1004,7 @@ internal sealed class SettingsPage : ScrollablePage
         };
         _wrapLabels.Add(DiagnosticsStatus);
         _list.Controls.Add(DiagnosticsStatus);
-        AddNote("Inclui leituras atuais dos sensores, tabela de energia e as últimas linhas de %AppData%\\ThermoBook\\log.txt (até 2.000 linhas).");
+        AddNote("Inclui leituras atuais dos sensores, tabela de energia e as últimas 80 linhas do registro (até 2.000 linhas salvas em disco).");
 
         _list.SizeChanged += (_, _) => UpdateWrap();
         VisibleChanged += (_, _) =>
@@ -950,7 +1048,14 @@ internal sealed class SettingsPage : ScrollablePage
         ClampRowInputWidth(OnIdle, ModeBoxMaxWidth, viewportW, listPaddingH);
         ClampRowInputWidth(OnSchedule, ModeBoxMaxWidth, viewportW, listPaddingH);
         ClampRowInputWidth(ProgramMode, ModeBoxMaxWidth, viewportW, listPaddingH);
+        ClampRowInputWidth(ProgramRefreshRate, RefreshRateBoxMaxWidth, viewportW, listPaddingH);
         ClampRowInputWidth(NetworkAdapter, NetworkAdapterMaxWidth, viewportW, listPaddingH);
+        int driftCardW = ComputeWrapWidth(viewportW, listPaddingH, DiagnosticsDriftCard.Margin.Horizontal);
+        int driftInnerW = Math.Max(120, driftCardW - DiagnosticsDriftCard.Padding.Horizontal);
+        DiagnosticsDriftCard.MaximumSize = new Size(driftCardW, 0);
+        DiagnosticsDriftTable.Width = driftInnerW;
+        DiagnosticsDriftTable.MaximumSize = new Size(driftInnerW, 0);
+        DiagnosticsDriftNote.MaximumSize = new Size(driftInnerW, 0);
         foreach (var sep in _separators)
             sep.Width = ComputeWrapWidth(viewportW, listPaddingH, sep.Margin.Horizontal);
     }
@@ -1067,6 +1172,11 @@ internal sealed class SettingsPage : ScrollablePage
             LowBatteryAlertPercent.Enabled = LowBatteryAlertEnabled.Checked;
             if ((_pendingNumericEdits & PendingNumericEdit.LowBatteryAlertPercent) == 0)
                 LowBatteryAlertPercent.Value = Math.Clamp(s.LowBatteryAlertPercent ?? SettingsStore.DefaultLowBatteryAlertPercent, LowBatteryAlertPercent.Minimum, LowBatteryAlertPercent.Maximum);
+            if ((_pendingNumericEdits & PendingNumericEdit.SensorPollIntervalMs) == 0)
+                SensorPollIntervalMs.Value = Math.Clamp(
+                    SettingsStore.ClampSensorPollIntervalMs(s.SensorPollIntervalMs),
+                    SensorPollIntervalMs.Minimum,
+                    SensorPollIntervalMs.Maximum);
             bool hasOptionalHotkeyError = false;
             foreach (var binding in _hotkeyBindings)
             {
@@ -1100,8 +1210,12 @@ internal sealed class SettingsPage : ScrollablePage
     }
 
     /// <summary>Atualiza a nota de status da taxa de atualização conforme o monitor atual.</summary>
-    public void ShowRefreshRate(RefreshRateInfo? info) =>
+    public void ShowRefreshRate(RefreshRateInfo? info)
+    {
         RefreshRateStatus.Text = FormatRefreshRateStatus(info);
+        _supportedRefreshRates = info?.SupportedRates ?? [];
+        SyncProgramRefreshRateOptions(SelectedProgramRefreshRate());
+    }
 
     internal static string FormatRefreshRateStatus(RefreshRateInfo? info)
     {
@@ -1413,7 +1527,8 @@ internal sealed class SettingsPage : ScrollablePage
         int? lowBatteryAlertPercent = null,
         int? idleMinutes = null,
         string? scheduleStart = null,
-        string? scheduleEnd = null)
+        string? scheduleEnd = null,
+        int? sensorPollIntervalMs = null)
     {
         AutoRules? nextAuto = settings.Auto;
         if (idleMinutes is not null || scheduleStart is not null || scheduleEnd is not null)
@@ -1437,6 +1552,7 @@ internal sealed class SettingsPage : ScrollablePage
             GpuAlertCelsius = gpuAlertCelsius is { } gpu ? SettingsStore.ClampGpuAlertCelsius(gpu) : settings.GpuAlertCelsius,
             RamAlertPercent = ramAlertPercent is { } ram ? SettingsStore.ClampRamAlertPercent(ram) : settings.RamAlertPercent,
             LowBatteryAlertPercent = lowBatteryAlertPercent is { } bat ? SettingsStore.ClampLowBatteryAlertPercent(bat) : settings.LowBatteryAlertPercent,
+            SensorPollIntervalMs = sensorPollIntervalMs is { } poll ? SettingsStore.ClampSensorPollIntervalMs(poll) : settings.SensorPollIntervalMs,
             Auto = nextAuto,
         };
     }
@@ -1465,9 +1581,23 @@ internal sealed class SettingsPage : ScrollablePage
         string? scheduleEnd = (dirty & PendingNumericEdit.ScheduleEnd) != 0 && ModeOf(OnSchedule) is not null
             ? AutoMode.FormatScheduleTime((int)ScheduleEndHour.Value, (int)ScheduleEndMinute.Value)
             : null;
+        int? sensorPollIntervalMs = (dirty & PendingNumericEdit.SensorPollIntervalMs) != 0 ? (int)SensorPollIntervalMs.Value : null;
 
         _change(s => ApplyNumericEdits(s, alertCelsius, alertSeconds, brightnessBattery, brightnessAc, pillOpacity,
-            gpuAlertCelsius, ramAlertPercent, lowBatteryAlertPercent, idleMinutes, scheduleStart, scheduleEnd));
+            gpuAlertCelsius, ramAlertPercent, lowBatteryAlertPercent, idleMinutes, scheduleStart, scheduleEnd, sensorPollIntervalMs));
+    }
+
+    private void ResetSensorPollInterval()
+    {
+        if (_syncing || _disposed || IsDisposed) return;
+        ClearPendingNumericEdits(PendingNumericEdit.SensorPollIntervalMs);
+        _syncing = true;
+        try
+        {
+            SensorPollIntervalMs.Value = SettingsStore.DefaultSensorPollIntervalMs;
+        }
+        finally { _syncing = false; }
+        Change(s => s with { SensorPollIntervalMs = SettingsStore.DefaultSensorPollIntervalMs });
     }
 
     /// <summary>Descarta edições numéricas pendentes e interrompe o timer de debounce (ex.: antes de importar configurações).</summary>
@@ -1760,14 +1890,78 @@ internal sealed class SettingsPage : ScrollablePage
 
     internal static string FormatProgramRule(ProgramRule rule)
     {
-        bool hasMode = !string.IsNullOrWhiteSpace(rule.Mode);
-        if (!rule.KeepAwake)
-            return $"{rule.Process} → {rule.Mode}";
+        var parts = new List<string>(3);
+        if (!string.IsNullOrWhiteSpace(rule.Mode))
+            parts.Add(rule.Mode);
+        if (AutoMode.NormalizeRefreshRateTarget(rule.RefreshRate) is { } normalizedHz)
+            parts.Add(AutoMode.FormatRefreshRateTargetLabel(normalizedHz));
+        if (rule.KeepAwake)
+            parts.Add(rule.KeepScreenOn ? "manter acordado (tela ligada)" : "manter acordado");
 
-        string awakeSuffix = rule.KeepScreenOn ? "manter acordado (tela ligada)" : "manter acordado";
-        return hasMode
-            ? $"{rule.Process} → {rule.Mode} · {awakeSuffix}"
-            : $"{rule.Process} → {awakeSuffix}";
+        return parts.Count > 0
+            ? $"{rule.Process} → {string.Join(" · ", parts)}"
+            : rule.Process;
+    }
+
+    private string? SelectedProgramRefreshRate() =>
+        ProgramRefreshRate.SelectedItem is RefreshRateOption opt ? opt.Value : null;
+
+    private void SyncProgramRefreshRateOptions(string? selectedSpec)
+    {
+        string? normalized = AutoMode.NormalizeRefreshRateTarget(selectedSpec);
+        var options = new List<RefreshRateOption>
+        {
+            new(null, "(nenhuma)"),
+            new(AutoMode.RefreshRateLowSpec, "Baixa (60 Hz)"),
+            new(AutoMode.RefreshRateHighSpec, "Máxima"),
+        };
+
+        var seenHz = new HashSet<int>();
+        foreach (int hz in _supportedRefreshRates)
+        {
+            if (hz > 0 && seenHz.Add(hz))
+                options.Add(new(hz.ToString(System.Globalization.CultureInfo.InvariantCulture), $"{hz} Hz"));
+        }
+
+        if (normalized is not null
+            && int.TryParse(normalized, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out int customHz)
+            && seenHz.Add(customHz))
+        {
+            options.Add(new(normalized, $"{customHz} Hz"));
+        }
+
+        ProgramRefreshRate.BeginUpdate();
+        try
+        {
+            ProgramRefreshRate.Items.Clear();
+            foreach (var option in options)
+                ProgramRefreshRate.Items.Add(option);
+        }
+        finally { ProgramRefreshRate.EndUpdate(); }
+
+        SelectProgramRefreshRate(normalized);
+    }
+
+    private void SelectProgramRefreshRate(string? spec)
+    {
+        string? normalized = AutoMode.NormalizeRefreshRateTarget(spec);
+        for (int i = 0; i < ProgramRefreshRate.Items.Count; i++)
+        {
+            if (ProgramRefreshRate.Items[i] is RefreshRateOption opt
+                && string.Equals(opt.Value, normalized, StringComparison.OrdinalIgnoreCase))
+            {
+                ProgramRefreshRate.SelectedIndex = i;
+                return;
+            }
+        }
+        if (normalized is not null && AutoMode.FormatRefreshRateTargetLabel(normalized) is { } label)
+        {
+            ProgramRefreshRate.Items.Add(new RefreshRateOption(normalized, label));
+            ProgramRefreshRate.SelectedIndex = ProgramRefreshRate.Items.Count - 1;
+            return;
+        }
+        if (ProgramRefreshRate.Items.Count > 0)
+            ProgramRefreshRate.SelectedIndex = 0;
     }
 
     internal void UpdateProgramsHorizontalExtent()
@@ -1818,6 +2012,7 @@ internal sealed class SettingsPage : ScrollablePage
         Programs.Enabled = autoEnabled;
         ProgramName.Enabled = autoEnabled;
         ProgramMode.Enabled = autoEnabled;
+        ProgramRefreshRate.Enabled = autoEnabled;
         ProgramKeepAwake.Enabled = autoEnabled;
         ProgramKeepScreenOn.Enabled = autoEnabled && ProgramKeepAwake.Checked;
         SyncProgramButtons();
@@ -1839,6 +2034,7 @@ internal sealed class SettingsPage : ScrollablePage
         _editingProgramRule = rule;
         ProgramName.Text = rule.Process;
         Select(ProgramMode, rule.Mode, includeNone: true);
+        SyncProgramRefreshRateOptions(rule.RefreshRate);
         ProgramKeepAwake.Checked = rule.KeepAwake;
         ProgramKeepScreenOn.Enabled = AutoOn.Checked && rule.KeepAwake;
         ProgramKeepScreenOn.Checked = rule.KeepAwake && rule.KeepScreenOn;
@@ -1854,6 +2050,7 @@ internal sealed class SettingsPage : ScrollablePage
         _editingProgramRule = null;
         ProgramName.Text = "";
         Select(ProgramMode, "Frio", includeNone: true);
+        SelectProgramRefreshRate(null);
         ProgramKeepAwake.Checked = false;
         ProgramKeepScreenOn.Checked = false;
         SetProgramStatus(null);
@@ -1867,6 +2064,7 @@ internal sealed class SettingsPage : ScrollablePage
         int count = Programs.Items.Count;
         string trimmedName = ProgramName.Text.Trim();
         bool hasMode = ProgramMode.SelectedIndex >= 0 && ModeOf(ProgramMode) is not null;
+        bool hasRefreshRate = SelectedProgramRefreshRate() is not null;
         var programs = (_shown.Auto ?? AutoRules.Default).Programs;
         if (_editingProgramIndex is int editIdx && (programs is null || editIdx < 0 || editIdx >= programs.Count))
         {
@@ -1878,7 +2076,7 @@ internal sealed class SettingsPage : ScrollablePage
 
         ProgramAdd.Text = isUpdate ? "Atualizar" : "Adicionar";
         ProgramAdd.AccessibleName = isUpdate ? "Atualizar regra do programa" : "Adicionar regra do programa";
-        ProgramAdd.Enabled = autoEnabled && trimmedName.Length > 0 && (hasMode || ProgramKeepAwake.Checked);
+        ProgramAdd.Enabled = autoEnabled && trimmedName.Length > 0 && (hasMode || ProgramKeepAwake.Checked || hasRefreshRate);
         ProgramCancel.Visible = isEditing;
         ProgramCancel.Enabled = autoEnabled && isEditing;
         ProgramEdit.Enabled = autoEnabled && index >= 0 && index < count;
@@ -1897,9 +2095,10 @@ internal sealed class SettingsPage : ScrollablePage
     {
         string name = ProgramName.Text.Trim();
         string? mode = ProgramMode.SelectedIndex >= 0 ? ModeOf(ProgramMode) : null;
+        string? refreshRate = SelectedProgramRefreshRate();
         bool keepAwake = ProgramKeepAwake.Checked;
         bool keepScreenOn = keepAwake && ProgramKeepScreenOn.Checked;
-        if (name.Length == 0 || (mode is null && !keepAwake)) return;
+        if (name.Length == 0 || (mode is null && !keepAwake && refreshRate is null)) return;
         int? editIndex = _editingProgramIndex;
         _editingProgramIndex = null;
         _editingProgramRule = null;
@@ -1907,7 +2106,7 @@ internal sealed class SettingsPage : ScrollablePage
         ChangeRules(r =>
         {
             var list = new List<ProgramRule>(r.Programs ?? []);
-            var updated = new ProgramRule(name, mode, keepAwake, keepScreenOn);
+            var updated = new ProgramRule(name, mode, keepAwake, keepScreenOn, refreshRate);
             if (editIndex is int target && target >= 0 && target < list.Count)
             {
                 updatedExisting = true;
@@ -1935,6 +2134,7 @@ internal sealed class SettingsPage : ScrollablePage
             return r with { Programs = list };
         });
         ProgramName.Text = "";
+        SelectProgramRefreshRate(null);
         ProgramKeepAwake.Checked = false;
         ProgramKeepScreenOn.Checked = false;
         SetProgramStatus(updatedExisting ? $"Regra atualizada para {name}." : $"Regra adicionada para {name}.");
@@ -2264,7 +2464,7 @@ internal sealed class SettingsPage : ScrollablePage
         return dialog.ShowDialog(FindForm()) == DialogResult.OK ? dialog.FileName : null;
     }
 
-    /// <summary>Atualiza a linha compacta de alinhamento do plano de energia na seção Diagnóstico e logs.</summary>
+    /// <summary>Atualiza a linha compacta e o cartão inline de diferenças do plano de energia na seção Diagnóstico e logs.</summary>
     public void ShowDiagnosticsSummary(PowerAlignmentSummary summary)
     {
         DiagnosticsSummary.Text = summary.Text;
@@ -2273,6 +2473,69 @@ internal sealed class SettingsPage : ScrollablePage
             : summary.IsAligned
                 ? Theme.TempOk
                 : Theme.TempWarm;
+
+        var items = summary.DriftItems ?? [];
+        bool showCard = summary.HasComparison && !summary.IsAligned && summary.DiffCount > 0;
+        DiagnosticsDriftCard.SuspendLayout();
+        DiagnosticsDriftTable.SuspendLayout();
+        try
+        {
+            DiagnosticsDriftTable.Controls.Clear();
+            DiagnosticsDriftTable.RowStyles.Clear();
+            DiagnosticsDriftTable.RowCount = 0;
+
+            if (showCard && items.Count > 0)
+            {
+                AddDriftTableRow("Configuração", "Atual (AC/DC)", "Esperado (AC/DC)", Theme.Muted, Theme.Muted, Theme.Muted, isHeader: true);
+                foreach (var item in items)
+                    AddDriftTableRow(item.Name, item.Actual, item.Expected, Theme.Fg, Theme.TempWarm, Theme.Fg, isHeader: false);
+            }
+
+            DiagnosticsDriftNote.Text = summary.ReapplyNote ?? "";
+            DiagnosticsDriftNote.Visible = showCard && !string.IsNullOrWhiteSpace(summary.ReapplyNote);
+
+            string buttonText = string.IsNullOrWhiteSpace(summary.ModeName)
+                ? "Reaplicar modo"
+                : $"Reaplicar modo {summary.ModeName}";
+            ReapplyDiagnosticsMode.Text = buttonText;
+            ReapplyDiagnosticsMode.AccessibleName = buttonText;
+            bool canReapply = showCard && summary.CanReapply && _reapplyDiagnosticsMode is not null;
+            ReapplyDiagnosticsMode.Visible = canReapply;
+            ReapplyDiagnosticsMode.Enabled = canReapply;
+            DiagnosticsDriftCard.Visible = showCard;
+        }
+        finally
+        {
+            DiagnosticsDriftTable.ResumeLayout();
+            DiagnosticsDriftCard.ResumeLayout();
+        }
+        UpdateWrap(force: true);
+    }
+
+    private void AddDriftTableRow(string col1, string col2, string col3, Color c1, Color c2, Color c3, bool isHeader)
+    {
+        int row = DiagnosticsDriftTable.RowCount++;
+        DiagnosticsDriftTable.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        var pad = isHeader ? new Padding(0, 0, 8, 4) : new Padding(0, 2, 8, 2);
+        DiagnosticsDriftTable.Controls.Add(MakeDriftCell(col1, c1, pad), 0, row);
+        DiagnosticsDriftTable.Controls.Add(MakeDriftCell(col2, c2, pad), 1, row);
+        DiagnosticsDriftTable.Controls.Add(MakeDriftCell(col3, c3, new Padding(0, pad.Top, 0, pad.Bottom)), 2, row);
+    }
+
+    private static Label MakeDriftCell(string text, Color color, Padding margin) => new()
+    {
+        Text = text,
+        AutoSize = true,
+        ForeColor = color,
+        BackColor = Theme.Raised,
+        Margin = margin,
+    };
+
+    internal void ReapplyDiagnosticsModeClick()
+    {
+        if (_reapplyDiagnosticsMode is null) return;
+        var result = _reapplyDiagnosticsMode();
+        SetDiagnosticsStatus(result.Message, isError: !result.Success);
     }
 
     internal void CopyDiagnosticsClick()

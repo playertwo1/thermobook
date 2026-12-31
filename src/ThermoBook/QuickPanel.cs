@@ -450,6 +450,35 @@ internal sealed class QuickPanel : FloatingForm
         Padding = new Padding(pad + earX, pad + earY, pad + earX, pad + earY);
         MaximumSize = new Size(Theme.Scale(LogicalMaxWidth, dpi) + 2 * earX, short.MaxValue); // altura livre: 0 seria tratado como limite em WM_GETMINMAXINFO
         MinimumSize = new Size(Theme.Scale(LogicalMinWidth, dpi) + 2 * earX, 0);
+        UpdateModeCaptionMaxWidth();
+    }
+
+    /// <summary>Calcula a largura máxima do rótulo de cabeçalho para quebrar linhas sem sobrepor a temperatura ou exceder o painel.</summary>
+    internal static int ComputeModeCaptionMaxWidth(
+        int maxPanelBodyWidth,
+        int horizontalPadding,
+        int temperatureWidth,
+        int captionMarginHorizontal,
+        int temperatureMarginHorizontal) =>
+        Math.Max(60, maxPanelBodyWidth - horizontalPadding - temperatureWidth - captionMarginHorizontal - temperatureMarginHorizontal);
+
+    private void UpdateModeCaptionMaxWidth()
+    {
+        if (_modeCaption is null || _temperature is null) return;
+        int dpi = EffectiveDpi;
+        int maxBodyWidth = Theme.Scale(LogicalMaxWidth, dpi);
+        int pad = Theme.Scale(PanelLogicalPadding, dpi) * 2;
+        int tempW = string.IsNullOrEmpty(_temperature.Text)
+            ? 0
+            : TextRenderer.MeasureText(_temperature.Text, _temperature.Font, Size.Empty, TextFormatFlags.NoPadding | TextFormatFlags.SingleLine).Width;
+        int maxCaptionW = ComputeModeCaptionMaxWidth(
+            maxBodyWidth,
+            pad,
+            tempW,
+            _modeCaption.Margin.Horizontal,
+            _temperature.Margin.Horizontal);
+        if (_modeCaption.MaximumSize.Width != maxCaptionW)
+            _modeCaption.MaximumSize = new Size(maxCaptionW, 0);
     }
 
     /// <summary>Borda da tela em que o painel vai abrir (a mesma da pílula), ou nenhuma quando ele fica solto.</summary>
@@ -479,6 +508,7 @@ internal sealed class QuickPanel : FloatingForm
         _temperature.Text = known ? $"{celsius:0}°" : "";
         _temperature.ForeColor = known ? TrayIconRenderer.TempColor(celsius!.Value, thresholds.CpuAlertCelsius) : Muted;
         _temperature.AccessibleName = known ? $"Temperatura: {celsius:0} graus" : "Temperatura: indisponível";
+        UpdateModeCaptionMaxWidth();
     }
 
     protected override void OnVisibleChanged(EventArgs e)
@@ -565,6 +595,7 @@ internal sealed class QuickPanel : FloatingForm
         _shortcuts = (shortcuts ?? HotkeyHintSet.Empty).Normalized();
 
         _modeCaption.Text = FormatModeCaption(_currentMode, _auto, _shortcuts.CycleMode, _autoState, _autoReason);
+        UpdateModeCaptionMaxWidth();
         var captionParts = new List<string>();
         if (_shortcuts.CycleMode is { } cycle) captionParts.Add($"Alternar modo de energia: {cycle}");
         if (_shortcuts.CycleModeBackward is { } cycleBack) captionParts.Add($"Modo anterior: {cycleBack}");
@@ -652,6 +683,7 @@ internal sealed class QuickPanel : FloatingForm
         _autoState = AutoMode.ResolveEffectiveState(autoState, auto);
         _autoReason = autoReason;
         _modeCaption.Text = FormatModeCaption(current, auto, _shortcuts.CycleMode, _autoState, _autoReason);
+        UpdateModeCaptionMaxWidth();
         bool showResume = _autoState == AutoModeState.Overridden;
         _resumeAuto.Visible = showResume;
         if (showResume)
