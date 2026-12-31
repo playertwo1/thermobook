@@ -71,10 +71,61 @@ public class AppLoggerTests
                 logger.Info("Teste", string.Create(CultureInfo.InvariantCulture, $"entrada-{i}"));
 
             string[] lines = File.ReadAllLines(logPath, Encoding.UTF8);
-            Assert.Equal(AppLogger.DefaultMaxLines, lines.Length);
-            Assert.Contains("entrada-51", lines[0], StringComparison.Ordinal);
+            Assert.Equal(1, logger.TrimCount);
+            Assert.InRange(lines.Length, AppLogger.DefaultTailLines, AppLogger.DefaultMaxLines);
+            Assert.Equal(logger.TrimTargetLines + 49, lines.Length);
+            Assert.Contains("entrada-502", lines[0], StringComparison.Ordinal);
             Assert.Contains("entrada-2050", lines[^1], StringComparison.Ordinal);
             Assert.Empty(Directory.GetFiles(dir, "*.tmp"));
+
+            // Escritas adicionais dentro da janela de folga não devem disparar nova reescrita completa.
+            for (int i = 2051; i <= 2150; i++)
+                logger.Info("Teste", string.Create(CultureInfo.InvariantCulture, $"entrada-{i}"));
+
+            string[] afterMoreWrites = File.ReadAllLines(logPath, Encoding.UTF8);
+            Assert.Equal(1, logger.TrimCount);
+            Assert.InRange(afterMoreWrites.Length, AppLogger.DefaultTailLines, AppLogger.DefaultMaxLines);
+            Assert.Equal(lines.Length + 100, afterMoreWrites.Length);
+            Assert.Contains("entrada-2150", afterMoreWrites[^1], StringComparison.Ordinal);
+            Assert.Empty(Directory.GetFiles(dir, "*.tmp"));
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void Write_garante_diretorio_apenas_uma_vez_e_reverifica_apos_falha_de_io()
+    {
+        string dir = TempDir();
+        string logPath = Path.Combine(dir, "log.txt");
+        int createDirCalls = 0;
+        try
+        {
+            var logger = new AppLogger(
+                logPath,
+                maxLines: 100,
+                ensureDirectory: d =>
+                {
+                    createDirCalls++;
+                    Directory.CreateDirectory(d);
+                });
+
+            for (int i = 1; i <= 25; i++)
+                logger.Info("Teste", string.Create(CultureInfo.InvariantCulture, $"msg-{i}"));
+
+            Assert.Equal(1, createDirCalls);
+
+            // Remove o diretório para provocar falha de E/S na gravação seguinte e forçar nova verificação.
+            Directory.Delete(dir, recursive: true);
+            logger.Info("Teste", "falha-esperada");
+            logger.Info("Teste", "recuperacao");
+
+            Assert.Equal(2, createDirCalls);
+            string[] recovered = File.ReadAllLines(logPath, Encoding.UTF8);
+            Assert.Single(recovered);
+            Assert.Contains("recuperacao", recovered[0], StringComparison.Ordinal);
         }
         finally
         {
