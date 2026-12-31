@@ -90,6 +90,7 @@ internal sealed partial class SensorService : IDisposable
     private readonly Func<SensorDemand, CancellationToken, Snapshot> _readSnapshot;
     private readonly int _joinTimeoutMs;
     private int _demand;
+    private int _activePollIntervalMs = ActivePollIntervalMs;
     private int _paused;
     private int _networkAdaptersRequested;
     private volatile Snapshot? _latest;
@@ -112,6 +113,7 @@ internal sealed partial class SensorService : IDisposable
     public string? LastError => _lastError;
     internal bool IsWakeDisposed => _wake.SafeWaitHandle.IsClosed;
     internal SensorDemand Demand => (SensorDemand)Volatile.Read(ref _demand);
+    internal int ActiveIntervalMs => Volatile.Read(ref _activePollIntervalMs);
     internal bool IsPaused => Volatile.Read(ref _paused) != 0;
 
     /// <summary>Disparado na thread de sensores logo após <see cref="Latest"/> receber uma nova leitura.</summary>
@@ -135,9 +137,11 @@ internal sealed partial class SensorService : IDisposable
         Func<DateTime>? utcNow = null,
         NetworkSensor? network = null,
         AppLogger? logger = null,
-        TimeSpan? errorLogRepeatInterval = null)
+        TimeSpan? errorLogRepeatInterval = null,
+        int initialPollIntervalMs = ActivePollIntervalMs)
     {
         _demand = (int)initialDemand;
+        _activePollIntervalMs = SettingsStore.ClampSensorPollIntervalMs(initialPollIntervalMs);
         _paused = initialPaused ? 1 : 0;
         _readSnapshot = readSnapshot ?? ((demand, ct) => Read(_wmi, demand, ct));
         _nvidia = nvidia ?? new NvidiaSensor();
@@ -187,17 +191,31 @@ internal sealed partial class SensorService : IDisposable
     /// <summary>Indica se a transição adiciona algum sensor novo ou troca de repouso para cadência ativa.</summary>
     internal static bool ShouldWake(SensorDemand previous, SensorDemand next) => (next & ~previous) != SensorDemand.None;
 
-    internal static int PollIntervalMs(SensorDemand demand) =>
-        demand.HasFlag(SensorDemand.ActiveCadence) ? ActivePollIntervalMs : IdlePollIntervalMs;
-
-    internal static int PollIntervalMs(bool uiVisible) =>
-        PollIntervalMs(uiVisible ? SensorDemand.ActiveCadence : SensorDemand.None);
-
-    internal static int RemainingWaitMs(SensorDemand demand, long elapsedMs)
+    internal static int PollIntervalMs(SensorDemand demand, int activeIntervalMs = ActivePollIntervalMs)
     {
-        int interval = PollIntervalMs(demand);
+        int active = SettingsStore.ClampSensorPollIntervalMs(activeIntervalMs);
+        return demand.HasFlag(SensorDemand.ActiveCadence)
+            ? active
+            : Math.Max(IdlePollIntervalMs, active);
+    }
+
+    internal static int PollIntervalMs(bool uiVisible, int activeIntervalMs = ActivePollIntervalMs) =>
+        PollIntervalMs(uiVisible ? SensorDemand.ActiveCadence : SensorDemand.None, activeIntervalMs);
+
+    internal static int RemainingWaitMs(SensorDemand demand, long elapsedMs, int activeIntervalMs = ActivePollIntervalMs)
+    {
+        int interval = PollIntervalMs(demand, activeIntervalMs);
         long remaining = interval - Math.Max(0L, elapsedMs);
         return (int)Math.Max(MinPollWaitMs, remaining);
+    }
+
+    /// <summary>Atualiza o intervalo de coleta ativa em milissegundos e acorda o loop imediatamente quando o intervalo encurta.</summary>
+    public void SetPollIntervalMs(int intervalMs)
+    {
+        int clamped = SettingsStore.ClampSensorPollIntervalMs(intervalMs);
+        int previous = Interlocked.Exchange(ref _activePollIntervalMs, clamped);
+        if (clamped < previous)
+            Wake();
     }
 
     /// <summary>Atualiza os sensores e a cadência exigidos pelos consumidores visíveis, acordando a coleta quando há nova demanda.</summary>
@@ -368,7 +386,8 @@ internal sealed partial class SensorService : IDisposable
                 try
                 {
                     var waitDemand = (SensorDemand)Volatile.Read(ref _demand);
-                    if (WaitHandle.WaitAny(waitHandles, RemainingWaitMs(waitDemand, sw.ElapsedMilliseconds)) == 0)
+                    int activeIntervalMs = Volatile.Read(ref _activePollIntervalMs);
+                    if (WaitHandle.WaitAny(waitHandles, RemainingWaitMs(waitDemand, sw.ElapsedMilliseconds, activeIntervalMs)) == 0)
                         break;
                 }
                 catch (ObjectDisposedException)

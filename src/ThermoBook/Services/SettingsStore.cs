@@ -47,7 +47,8 @@ internal sealed record PortableSettings(
     double? GpuAlertCelsius = null,
     int? RamAlertPercent = null,
     int? LowBatteryAlertPercent = null,
-    string? NetworkAdapter = null);
+    string? NetworkAdapter = null,
+    int SensorPollIntervalMs = SettingsStore.DefaultSensorPollIntervalMs);
 
 /// <summary>Envelope versionado de backup portável das configurações do ThermoBook.</summary>
 internal sealed record PortableSettingsBackup(
@@ -104,6 +105,7 @@ internal sealed record PortableSettingsBackup(
 /// <param name="RamAlertPercent">Limite opcional de uso de RAM em % para alerta e cor de aviso; null = desativado.</param>
 /// <param name="LowBatteryAlertPercent">Limite opcional de bateria baixa em % (fora da tomada) para alerta e cor de aviso; null = desativado.</param>
 /// <param name="NetworkAdapter">Nome do adaptador de rede fixado pelo usuário; null = automático (soma todos os adaptadores físicos ativos).</param>
+/// <param name="SensorPollIntervalMs">Intervalo de coleta ativa dos sensores em milissegundos (200 a 30.000 ms; padrão: 1.000 ms).</param>
 internal sealed record Settings(string? Profile = null, double AlertCelsius = SettingsStore.DefaultAlertCelsius, int AlertSeconds = 30, bool AutoCool = false, string Hotkey = HotkeyService.Default,
     Dictionary<string, Dictionary<string, PairValue>>? BackgroundPlans = null,
     string? PillMonitor = null, Dictionary<string, PillPosition>? PillPositions = null,
@@ -135,7 +137,8 @@ internal sealed record Settings(string? Profile = null, double AlertCelsius = Se
     double? GpuAlertCelsius = null,
     int? RamAlertPercent = null,
     int? LowBatteryAlertPercent = null,
-    string? NetworkAdapter = null);
+    string? NetworkAdapter = null,
+    int SensorPollIntervalMs = SettingsStore.DefaultSensorPollIntervalMs);
 
 /// <summary>Guarda as configurações em %AppData%\ThermoBook\settings.json.</summary>
 internal sealed class SettingsStore(string path)
@@ -157,9 +160,15 @@ internal sealed class SettingsStore(string path)
     internal const int MaxAlertSeconds = 600;
     internal const int MinPillOpacityPercent = 40;
     internal const int MaxPillOpacityPercent = 100;
+    internal const int DefaultSensorPollIntervalMs = 1000;
+    internal const int MinSensorPollIntervalMs = 200;
+    internal const int MaxSensorPollIntervalMs = 30000;
 
     internal static int ClampPillOpacity(int percent) =>
         Math.Clamp(percent, MinPillOpacityPercent, MaxPillOpacityPercent);
+
+    internal static int ClampSensorPollIntervalMs(int intervalMs) =>
+        Math.Clamp(intervalMs, MinSensorPollIntervalMs, MaxSensorPollIntervalMs);
 
     internal static double? ClampGpuAlertCelsius(double? celsius) =>
         celsius is { } c && double.IsFinite(c) ? Math.Clamp(c, MinGpuAlertCelsius, MaxGpuAlertCelsius) : null;
@@ -194,11 +203,13 @@ internal sealed class SettingsStore(string path)
                 int? clampedRam = ClampRamAlertPercent(loaded.RamAlertPercent);
                 int? clampedBattery = ClampLowBatteryAlertPercent(loaded.LowBatteryAlertPercent);
                 string? normalizedNetwork = NormalizeNetworkAdapter(loaded.NetworkAdapter);
+                int clampedPollIntervalMs = ClampSensorPollIntervalMs(loaded.SensorPollIntervalMs);
                 var result = clampedOpacity == loaded.PillOpacityPercent
                     && clampedGpu == loaded.GpuAlertCelsius
                     && clampedRam == loaded.RamAlertPercent
                     && clampedBattery == loaded.LowBatteryAlertPercent
                     && string.Equals(normalizedNetwork, loaded.NetworkAdapter, StringComparison.Ordinal)
+                    && clampedPollIntervalMs == loaded.SensorPollIntervalMs
                     ? loaded
                     : loaded with
                     {
@@ -207,6 +218,7 @@ internal sealed class SettingsStore(string path)
                         RamAlertPercent = clampedRam,
                         LowBatteryAlertPercent = clampedBattery,
                         NetworkAdapter = normalizedNetwork,
+                        SensorPollIntervalMs = clampedPollIntervalMs,
                     };
                 if (result.Auto is { } loadedAuto)
                 {
@@ -269,7 +281,8 @@ internal sealed class SettingsStore(string path)
         GpuAlertCelsius: ClampGpuAlertCelsius(settings.GpuAlertCelsius),
         RamAlertPercent: ClampRamAlertPercent(settings.RamAlertPercent),
         LowBatteryAlertPercent: ClampLowBatteryAlertPercent(settings.LowBatteryAlertPercent),
-        NetworkAdapter: NormalizeNetworkAdapter(settings.NetworkAdapter));
+        NetworkAdapter: NormalizeNetworkAdapter(settings.NetworkAdapter),
+        SensorPollIntervalMs: ClampSensorPollIntervalMs(settings.SensorPollIntervalMs));
 
     /// <summary>Cria o envelope versionado de backup portável com metadados de versão e data UTC.</summary>
     internal static PortableSettingsBackup CreatePortableBackup(Settings settings, string appVersion, DateTime? exportedAtUtc = null)
@@ -431,6 +444,7 @@ internal sealed class SettingsStore(string path)
         int autoBrightnessBattery = DisplayService.ClampBrightness(raw.AutoBrightnessBattery);
         int autoBrightnessAc = DisplayService.ClampBrightness(raw.AutoBrightnessAc);
         int pillOpacityPercent = ClampPillOpacity(raw.PillOpacityPercent);
+        int sensorPollIntervalMs = ClampSensorPollIntervalMs(raw.SensorPollIntervalMs);
         List<string>? pillMetrics = raw.PillMetrics is null ? null : ThermoBook.PillMetrics.NormalizeToIds(raw.PillMetrics);
 
         return new PortableSettings(
@@ -471,7 +485,8 @@ internal sealed class SettingsStore(string path)
             GpuAlertCelsius: gpuAlertCelsius,
             RamAlertPercent: ramAlertPercent,
             LowBatteryAlertPercent: lowBatteryAlertPercent,
-            NetworkAdapter: NormalizeNetworkAdapter(raw.NetworkAdapter));
+            NetworkAdapter: NormalizeNetworkAdapter(raw.NetworkAdapter),
+            SensorPollIntervalMs: sensorPollIntervalMs);
     }
 
     /// <summary>Aplica as configurações portáveis higienizadas preservando todos os snapshots e campos locais da máquina.</summary>
@@ -518,6 +533,7 @@ internal sealed class SettingsStore(string path)
             RamAlertPercent = clean.RamAlertPercent,
             LowBatteryAlertPercent = clean.LowBatteryAlertPercent,
             NetworkAdapter = clean.NetworkAdapter,
+            SensorPollIntervalMs = clean.SensorPollIntervalMs,
         };
     }
 

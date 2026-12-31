@@ -17,6 +17,7 @@ public class SettingsNumericDebounceTests
         nameof(SettingsPage.AlertSeconds) => page.AlertSeconds,
         nameof(SettingsPage.AutoBrightnessBattery) => page.AutoBrightnessBattery,
         nameof(SettingsPage.AutoBrightnessAc) => page.AutoBrightnessAc,
+        nameof(SettingsPage.SensorPollIntervalMs) => page.SensorPollIntervalMs,
         _ => throw new ArgumentOutOfRangeException(nameof(name), name, null),
     };
 
@@ -31,7 +32,7 @@ public class SettingsNumericDebounceTests
             AutoBrightnessBattery: 40,
             AutoBrightnessAc: 80);
 
-        var partial = SettingsPage.ApplyNumericEdits(original, alertCelsius: 92, autoBrightnessAc: 65);
+        var partial = SettingsPage.ApplyNumericEdits(original, alertCelsius: 92, autoBrightnessAc: 65, sensorPollIntervalMs: 400);
 
         Assert.False(partial.ShowPill);
         Assert.Equal(92, partial.AlertCelsius);
@@ -39,6 +40,9 @@ public class SettingsNumericDebounceTests
         Assert.True(partial.AutoBrightness);
         Assert.Equal(40, partial.AutoBrightnessBattery);
         Assert.Equal(65, partial.AutoBrightnessAc);
+        Assert.Equal(400, partial.SensorPollIntervalMs);
+        Assert.Equal(SettingsStore.MinSensorPollIntervalMs, SettingsPage.ApplyNumericEdits(original, sensorPollIntervalMs: 50).SensorPollIntervalMs);
+        Assert.Equal(SettingsStore.MaxSensorPollIntervalMs, SettingsPage.ApplyNumericEdits(original, sensorPollIntervalMs: 99999).SensorPollIntervalMs);
     }
 
     [Theory]
@@ -464,5 +468,58 @@ public class SettingsNumericDebounceTests
         Assert.Equal(85m, page.AlertCelsius.Value);
         Assert.Equal(40m, page.AutoBrightnessBattery.Value);
         Assert.Contains("40%", page.BrightnessStatus.Text);
+    }
+
+    [Fact]
+    public void SensorPollIntervalMs_usa_debounce_salva_no_Leave_e_restaura_padrao_imediatamente()
+    {
+        var current = new Settings(SensorPollIntervalMs: 1000);
+        int changeCalls = 0;
+
+        SettingsPage? page = null;
+        page = new SettingsPage(
+            edit =>
+            {
+                changeCalls++;
+                current = edit(current);
+                page!.Show(current, startup: false);
+                return null;
+            },
+            _ => { });
+        using var _ = page;
+        page.Show(current, startup: false);
+
+        Assert.Equal(SettingsStore.MinSensorPollIntervalMs, (int)page.SensorPollIntervalMs.Minimum);
+        Assert.Equal(SettingsStore.MaxSensorPollIntervalMs, (int)page.SensorPollIntervalMs.Maximum);
+        Assert.Equal(100m, page.SensorPollIntervalMs.Increment);
+        Assert.Equal(1000m, page.SensorPollIntervalMs.Value);
+
+        // Rajada de passos fica pendente no debounce e não perde o valor em Show().
+        page.SensorPollIntervalMs.Value = 500;
+        page.SensorPollIntervalMs.Value = 400;
+        page.SensorPollIntervalMs.Value = 300;
+        Assert.Equal(0, changeCalls);
+        Assert.True(page.HasPendingNumericChanges);
+        Assert.True(page.IsNumericDebounceTimerRunning);
+
+        page.Show(current, startup: false);
+        Assert.Equal(300m, page.SensorPollIntervalMs.Value);
+
+        // Leave confirma imediatamente em uma única chamada.
+        TriggerLeave(page.SensorPollIntervalMs);
+        Assert.Equal(1, changeCalls);
+        Assert.Equal(300, current.SensorPollIntervalMs);
+        Assert.False(page.HasPendingNumericChanges);
+
+        // Edição pendente cancelada pelo botão Padrão restaura 1000 ms imediatamente.
+        page.SensorPollIntervalMs.Value = 2500;
+        Assert.True(page.HasPendingNumericChanges);
+        page.SensorPollIntervalReset.PerformClick();
+
+        Assert.Equal(2, changeCalls);
+        Assert.Equal(SettingsStore.DefaultSensorPollIntervalMs, current.SensorPollIntervalMs);
+        Assert.Equal(1000m, page.SensorPollIntervalMs.Value);
+        Assert.False(page.HasPendingNumericChanges);
+        Assert.False(page.IsNumericDebounceTimerRunning);
     }
 }

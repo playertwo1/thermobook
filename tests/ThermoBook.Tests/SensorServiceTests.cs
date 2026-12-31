@@ -984,6 +984,94 @@ public partial class SensorServiceTests
             if (Directory.Exists(dir)) Directory.Delete(dir, true);
         }
     }
+
+    [Theory]
+    [InlineData(true, 200, 200)]
+    [InlineData(true, 500, 500)]
+    [InlineData(true, 1000, 1000)]
+    [InlineData(true, 5000, 5000)]
+    [InlineData(true, 30000, 30000)]
+    [InlineData(true, 50, 200)]
+    [InlineData(true, 60000, 30000)]
+    [InlineData(false, 200, 2000)]
+    [InlineData(false, 1000, 2000)]
+    [InlineData(false, 5000, 5000)]
+    [InlineData(false, 30000, 30000)]
+    [InlineData(false, 60000, 30000)]
+    public void PollIntervalMs_respeita_intervalo_configurado_limites_e_cadencia_em_repouso(
+        bool activeCadence,
+        int configuredMs,
+        int expectedMs)
+    {
+        var demand = activeCadence ? SensorDemand.ActiveCadence : SensorDemand.None;
+        Assert.Equal(expectedMs, SensorService.PollIntervalMs(demand, configuredMs));
+        Assert.Equal(expectedMs, SensorService.PollIntervalMs(activeCadence, configuredMs));
+    }
+
+    [Theory]
+    [InlineData(true, 200, 0, 200)]
+    [InlineData(true, 200, 150, 100)]
+    [InlineData(true, 200, 400, 100)]
+    [InlineData(true, 5000, 1200, 3800)]
+    [InlineData(false, 200, 500, 1500)]
+    [InlineData(false, 5000, 1000, 4000)]
+    public void RemainingWaitMs_usa_intervalo_configurado_e_mantem_piso_de_100ms(
+        bool activeCadence,
+        int configuredMs,
+        long elapsedMs,
+        int expectedWaitMs)
+    {
+        var demand = activeCadence ? SensorDemand.ActiveCadence : SensorDemand.None;
+        Assert.Equal(expectedWaitMs, SensorService.RemainingWaitMs(demand, elapsedMs, configuredMs));
+    }
+
+    [Theory]
+    [InlineData(true, 200, 200)]
+    [InlineData(true, 1000, 1000)]
+    [InlineData(true, 2000, 2000)]
+    [InlineData(true, 5000, 2000)]
+    [InlineData(true, 30000, 2000)]
+    [InlineData(false, 200, 2000)]
+    [InlineData(false, 1000, 2000)]
+    [InlineData(false, 5000, 2000)]
+    public void ComputeUiTimerIntervalMs_acompanha_coleta_rapida_e_limita_timer_da_UI_ao_teto_de_repouso(
+        bool activeCadence,
+        int configuredMs,
+        int expectedTimerMs)
+    {
+        Assert.Equal(expectedTimerMs, TrayApp.ComputeUiTimerIntervalMs(activeCadence, configuredMs));
+    }
+
+    [Fact]
+    public void SetPollIntervalMs_limita_valor_e_acorda_loop_imediatamente_ao_encurtar()
+    {
+        int readCount = 0;
+        using var firstRead = new ManualResetEventSlim(false);
+        using var secondRead = new ManualResetEventSlim(false);
+
+        using var service = new SensorService(
+            readSnapshot: (_, _) =>
+            {
+                int n = Interlocked.Increment(ref readCount);
+                if (n == 1) firstRead.Set();
+                else if (n >= 2) secondRead.Set();
+                return new Snapshot(10, 2.0, 100, 0, 0, 0, 0, 4e9, 16e9, 0, 0, 0, 100e9, [50], Battery: new BatteryTelemetry(false, 0, true, false, -1));
+            },
+            nvidia: new NvidiaSensor(() => null),
+            initialDemand: SensorDemand.ActiveCadence,
+            initialPollIntervalMs: SettingsStore.MaxSensorPollIntervalMs);
+
+        Assert.Equal(SettingsStore.MaxSensorPollIntervalMs, service.ActiveIntervalMs);
+        Assert.True(firstRead.Wait(TimeSpan.FromSeconds(10)));
+
+        // Aumentar além do teto é limitado sem lançar; encurtar acorda o loop imediatamente (sem esperar 30 s).
+        service.SetPollIntervalMs(99999);
+        Assert.Equal(SettingsStore.MaxSensorPollIntervalMs, service.ActiveIntervalMs);
+
+        service.SetPollIntervalMs(50);
+        Assert.Equal(SettingsStore.MinSensorPollIntervalMs, service.ActiveIntervalMs);
+        Assert.True(secondRead.Wait(TimeSpan.FromSeconds(5)), "Encurtar o intervalo deveria acordar o loop imediatamente.");
+    }
 }
 
 public class NvidiaSensorTests

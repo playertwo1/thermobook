@@ -1090,7 +1090,7 @@ public class SettingsPageTests
         pagina.PerformLayout();
         pagina.ListPanel.PerformLayout();
 
-        Assert.Equal(34, pagina.WrapRows.Count); // 18 linhas de opções (indicadores da pílula, opacidade da pílula, adaptador de rede, duração dos alertas, alerta CPU, GPU, RAM, bateria, tomada/bateria, tela cheia, monitor externo, bloqueio, inatividade, horário, dias da semana, programa, manter acordado, brilho) + 13 linhas de captura de atalhos + 1 linha de botões de atualização + 1 linha de backup/restauração + 1 linha de diagnóstico/logs
+        Assert.Equal(35, pagina.WrapRows.Count); // 19 linhas de opções (indicadores da pílula, opacidade da pílula, adaptador de rede, duração dos alertas, alerta CPU, GPU, RAM, bateria, tomada/bateria, tela cheia, monitor externo, bloqueio, inatividade, horário, dias da semana, programa, manter acordado, brilho, intervalo de coleta dos sensores) + 13 linhas de captura de atalhos + 1 linha de botões de atualização + 1 linha de backup/restauração + 1 linha de diagnóstico/logs
         Assert.Equal(13, pagina.WrapChecks.Count);
         int viewportW = pagina.ListPanel.ClientSize.Width;
         foreach (var row in pagina.WrapRows)
@@ -1406,7 +1406,7 @@ public class SettingsPageTests
         List<Settings> salvas = [];
         using var pagina = Pagina(salvas);
 
-        Assert.Equal(9, pagina.Separators.Count);
+        Assert.Equal(10, pagina.Separators.Count);
         Assert.All(pagina.Separators, sep =>
         {
             Assert.Equal(1, sep.Height);
@@ -1422,6 +1422,7 @@ public class SettingsPageTests
             "Alertas e limites",
             "Modo automático",
             "Histórico",
+            "Sensores",
             "Atualizações",
             "Inicialização",
             "Backup e restauração",

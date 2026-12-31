@@ -81,6 +81,7 @@ internal sealed class SettingsPage : ScrollablePage
         IdleMinutes = 1 << 8,
         ScheduleStart = 1 << 9,
         ScheduleEnd = 1 << 10,
+        SensorPollIntervalMs = 1 << 11,
     }
 
     internal static readonly int[] PillOpacityPresets = TrayApp.PillOpacityPresets;
@@ -101,13 +102,13 @@ internal sealed class SettingsPage : ScrollablePage
     internal readonly CheckBox ProgramKeepAwake, ProgramKeepScreenOn;
     internal readonly Label PillClickThroughNote, AlertDurationNote, UpdateStatus, RefreshRateStatus, BrightnessStatus, ClamshellStatus, BackupStatus, DiagnosticsSummary, DiagnosticsStatus;
     internal readonly UpdateProgressBar UpdateProgress;
-    internal readonly Button CheckNow, UpdateNow, ExportSettings, ImportSettings, CopyDiagnostics, ExportDiagnostics, OpenLogsFolder;
+    internal readonly Button CheckNow, UpdateNow, ExportSettings, ImportSettings, CopyDiagnostics, ExportDiagnostics, OpenLogsFolder, SensorPollIntervalReset;
     internal readonly ComboBox OnBattery, OnAc, OnFullscreen, OnExternalDisplay, OnSessionLock, OnIdle, OnSchedule, ProgramName, ProgramMode, NetworkAdapter;
     internal readonly ListBox Programs;
     internal readonly Label ProgramsEmptyState, ProgramStatus, ScheduleStatus;
     internal readonly Button ProgramAdd, ProgramCancel, ProgramEdit, ProgramRemove, ProgramMoveUp, ProgramMoveDown;
     internal readonly NumericUpDown PillOpacity, AlertCelsius, AlertSeconds, GpuAlertCelsius, RamAlertPercent, LowBatteryAlertPercent, AutoBrightnessBattery, AutoBrightnessAc;
-    internal readonly NumericUpDown IdleMinutes, ScheduleStartHour, ScheduleStartMinute, ScheduleEndHour, ScheduleEndMinute;
+    internal readonly NumericUpDown IdleMinutes, ScheduleStartHour, ScheduleStartMinute, ScheduleEndHour, ScheduleEndMinute, SensorPollIntervalMs;
     internal readonly Dictionary<DayOfWeek, CheckBox> ScheduleDayChecks = [];
     internal readonly HotkeyCaptureBox Hotkey, CycleModeHotkey, QuickPanelHotkey;
     internal readonly Button HotkeyApply, HotkeyClear, HotkeyReset;
@@ -821,6 +822,19 @@ internal sealed class SettingsPage : ScrollablePage
         AddNote("Arquivos CSV em %AppData%\\ThermoBook\\historico, um por dia. Abrem direto no Excel.");
         AddSeparator();
 
+        _list.Controls.Add(Theme.Header("Sensores", _fonts));
+        SensorPollIntervalMs = Theme.Number(SettingsStore.MinSensorPollIntervalMs, SettingsStore.MaxSensorPollIntervalMs, width: 84);
+        SensorPollIntervalMs.Increment = 100;
+        SensorPollIntervalMs.AccessibleName = "Intervalo de coleta dos sensores em milissegundos";
+        SensorPollIntervalMs.ValueChanged += (_, _) => ScheduleNumericChange(PendingNumericEdit.SensorPollIntervalMs);
+        SensorPollIntervalMs.Leave += (_, _) => FlushPendingNumericChanges();
+        SensorPollIntervalReset = Theme.Button("Padrão");
+        SensorPollIntervalReset.AccessibleName = "Restaurar intervalo padrão dos sensores (1000 ms)";
+        SensorPollIntervalReset.Click += (_, _) => ResetSensorPollInterval();
+        AddWrapRow(Theme.Caption("Intervalo de coleta:"), SensorPollIntervalMs, Theme.Caption("ms"), SensorPollIntervalReset);
+        AddNote("Define de quantos em quantos milissegundos os sensores são lidos com o painel ou a pílula visíveis (200 a 30.000 ms; padrão: 1.000 ms). Em segundo plano, mantém no mínimo 2.000 ms.");
+        AddSeparator();
+
         _list.Controls.Add(Theme.Header("Atualizações", _fonts));
         CheckUpdates = AddCheck("Procurar versão nova ao abrir e uma vez por dia");
         CheckUpdates.CheckedChanged += (_, _) => Change(s => s with { CheckUpdates = CheckUpdates.Checked });
@@ -991,6 +1005,8 @@ internal sealed class SettingsPage : ScrollablePage
             RefreshNetworkAdapters(s.NetworkAdapter);
             AutoCool.Checked = s.AutoCool;
             History.Checked = s.History;
+            if ((_pendingNumericEdits & PendingNumericEdit.SensorPollIntervalMs) == 0)
+                SensorPollIntervalMs.Value = Math.Clamp(SettingsStore.ClampSensorPollIntervalMs(s.SensorPollIntervalMs), SensorPollIntervalMs.Minimum, SensorPollIntervalMs.Maximum);
             CheckUpdates.Checked = s.CheckUpdates;
             UpdateBeta.Checked = s.UpdateBeta;
             Startup.Checked = startup;
@@ -1400,6 +1416,16 @@ internal sealed class SettingsPage : ScrollablePage
         Change(s => s with { PillOpacityPercent = clamped });
     }
 
+    private void ResetSensorPollInterval()
+    {
+        if (_syncing || _disposed || IsDisposed) return;
+        ClearPendingNumericEdits(PendingNumericEdit.SensorPollIntervalMs);
+        _syncing = true;
+        try { SensorPollIntervalMs.Value = SettingsStore.DefaultSensorPollIntervalMs; }
+        finally { _syncing = false; }
+        Change(s => s with { SensorPollIntervalMs = SettingsStore.DefaultSensorPollIntervalMs });
+    }
+
     /// <summary>Aplica apenas os campos numéricos pendentes sobre o estado salvo mais recente.</summary>
     internal static Settings ApplyNumericEdits(
         Settings settings,
@@ -1413,7 +1439,8 @@ internal sealed class SettingsPage : ScrollablePage
         int? lowBatteryAlertPercent = null,
         int? idleMinutes = null,
         string? scheduleStart = null,
-        string? scheduleEnd = null)
+        string? scheduleEnd = null,
+        int? sensorPollIntervalMs = null)
     {
         AutoRules? nextAuto = settings.Auto;
         if (idleMinutes is not null || scheduleStart is not null || scheduleEnd is not null)
@@ -1438,6 +1465,9 @@ internal sealed class SettingsPage : ScrollablePage
             RamAlertPercent = ramAlertPercent is { } ram ? SettingsStore.ClampRamAlertPercent(ram) : settings.RamAlertPercent,
             LowBatteryAlertPercent = lowBatteryAlertPercent is { } bat ? SettingsStore.ClampLowBatteryAlertPercent(bat) : settings.LowBatteryAlertPercent,
             Auto = nextAuto,
+            SensorPollIntervalMs = sensorPollIntervalMs is { } pollMs
+                ? SettingsStore.ClampSensorPollIntervalMs(pollMs)
+                : settings.SensorPollIntervalMs,
         };
     }
 
@@ -1465,9 +1495,10 @@ internal sealed class SettingsPage : ScrollablePage
         string? scheduleEnd = (dirty & PendingNumericEdit.ScheduleEnd) != 0 && ModeOf(OnSchedule) is not null
             ? AutoMode.FormatScheduleTime((int)ScheduleEndHour.Value, (int)ScheduleEndMinute.Value)
             : null;
+        int? sensorPollIntervalMs = (dirty & PendingNumericEdit.SensorPollIntervalMs) != 0 ? (int)SensorPollIntervalMs.Value : null;
 
         _change(s => ApplyNumericEdits(s, alertCelsius, alertSeconds, brightnessBattery, brightnessAc, pillOpacity,
-            gpuAlertCelsius, ramAlertPercent, lowBatteryAlertPercent, idleMinutes, scheduleStart, scheduleEnd));
+            gpuAlertCelsius, ramAlertPercent, lowBatteryAlertPercent, idleMinutes, scheduleStart, scheduleEnd, sensorPollIntervalMs));
     }
 
     /// <summary>Descarta edições numéricas pendentes e interrompe o timer de debounce (ex.: antes de importar configurações).</summary>

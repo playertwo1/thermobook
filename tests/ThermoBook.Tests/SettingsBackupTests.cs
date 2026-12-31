@@ -58,7 +58,8 @@ public class SettingsBackupTests
         ModeMaximoHotkey: "Ctrl+Alt+Shift+6",
         GpuAlertCelsius: 82,
         RamAlertPercent: 88,
-        LowBatteryAlertPercent: 18);
+        LowBatteryAlertPercent: 18,
+        SensorPollIntervalMs: 500);
 
     [Fact]
     public void ExportPortable_grava_todos_campos_portaveis_metadados_e_nenhum_snapshot_local()
@@ -90,7 +91,7 @@ public class SettingsBackupTests
                 "ShowPill", "PillLockPosition", "PillClickThrough", "PillOpacityPercent", "ShowModeOsd", "AlertCelsius", "AlertSeconds", "AutoCool",
                 "AutoRefreshRate", "AutoBrightness", "AutoBrightnessBattery", "AutoBrightnessAc",
                 "AutoClamshell", "History", "CheckUpdates", "UpdateBeta",
-                "BackgroundKeepScreenOn", "GpuAlertCelsius", "RamAlertPercent", "LowBatteryAlertPercent",
+                "BackgroundKeepScreenOn", "GpuAlertCelsius", "RamAlertPercent", "LowBatteryAlertPercent", "SensorPollIntervalMs",
             ];
             foreach (string field in expectedPortableFields)
                 Assert.True(settingsEl.TryGetProperty(field, out _), $"Campo portável ausente: {field}");
@@ -170,6 +171,7 @@ public class SettingsBackupTests
             Assert.Equal(source.GpuAlertCelsius, merged.GpuAlertCelsius);
             Assert.Equal(source.RamAlertPercent, merged.RamAlertPercent);
             Assert.Equal(source.LowBatteryAlertPercent, merged.LowBatteryAlertPercent);
+            Assert.Equal(source.SensorPollIntervalMs, merged.SensorPollIntervalMs);
 
             // Todos os campos locais da máquina foram preservados intactos
             Assert.Same(localMachine.BackgroundPlans, merged.BackgroundPlans);
@@ -696,6 +698,54 @@ public class SettingsBackupTests
             Assert.Equal(SettingsStore.MinPillOpacityPercent, sanitized.PillOpacityPercent);
             Assert.Equal("Ctrl+Alt+Shift+O", sanitized.TogglePillHotkey);
             Assert.Equal("F17", sanitized.ModeFrioHotkey);
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void SensorPollIntervalMs_e_limitado_em_Load_ToPortable_e_SanitizePortableSettings_e_usa_padrao_em_arquivos_antigos()
+    {
+        var dir = TempDir();
+        var settingsPath = Path.Combine(dir, "settings.json");
+        try
+        {
+            Directory.CreateDirectory(dir);
+            var store = new SettingsStore(settingsPath);
+
+            // Arquivo antigo sem SensorPollIntervalMs usa o padrão de 1000 ms.
+            File.WriteAllText(settingsPath, """{"ShowPill": true}""");
+            Assert.Equal(SettingsStore.DefaultSensorPollIntervalMs, store.Load().SensorPollIntervalMs);
+
+            // Valores fora da faixa (200..30000 ms) são limitados ao carregar.
+            File.WriteAllText(settingsPath, """{"SensorPollIntervalMs": 50}""");
+            Assert.Equal(SettingsStore.MinSensorPollIntervalMs, store.Load().SensorPollIntervalMs);
+
+            File.WriteAllText(settingsPath, """{"SensorPollIntervalMs": 90000}""");
+            Assert.Equal(SettingsStore.MaxSensorPollIntervalMs, store.Load().SensorPollIntervalMs);
+
+            // ToPortable e SanitizePortableSettings também limitam valores fora da faixa.
+            Assert.Equal(SettingsStore.MinSensorPollIntervalMs, SettingsStore.ToPortable(new Settings(SensorPollIntervalMs: 10)).SensorPollIntervalMs);
+            Assert.Equal(SettingsStore.MaxSensorPollIntervalMs, SettingsStore.ToPortable(new Settings(SensorPollIntervalMs: 45000)).SensorPollIntervalMs);
+            Assert.Equal(SettingsStore.MinSensorPollIntervalMs, SettingsStore.SanitizePortableSettings(new PortableSettings(SensorPollIntervalMs: 0)).SensorPollIntervalMs);
+            Assert.Equal(SettingsStore.MaxSensorPollIntervalMs, SettingsStore.SanitizePortableSettings(new PortableSettings(SensorPollIntervalMs: 120000)).SensorPollIntervalMs);
+
+            // Backup v1 legado sem SensorPollIntervalMs assume 1000 ms ao importar.
+            string legacyV1 = """
+                {
+                  "schemaVersion": 1,
+                  "appVersion": "0.3.0",
+                  "exportedAtUtc": "2026-12-20T00:00:00Z",
+                  "settings": {
+                    "Profile": "Frio"
+                  }
+                }
+                """;
+            Assert.True(SettingsStore.TryParsePortableBackup(legacyV1, out var parsed, out var err), err);
+            var merged = SettingsStore.MergePortableSettings(new Settings(SensorPollIntervalMs: 500), parsed!.Settings);
+            Assert.Equal(SettingsStore.DefaultSensorPollIntervalMs, merged.SensorPollIntervalMs);
         }
         finally
         {
