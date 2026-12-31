@@ -412,9 +412,10 @@ internal sealed class SettingsStore(string path)
                             ? null
                             : PowerService.ModeByName(p.Mode, customProfiles)?.Name;
                         bool keepScreenOn = p.KeepAwake && p.KeepScreenOn;
-                        return new ProgramRule(process, mode, p.KeepAwake, keepScreenOn);
+                        string? refreshRate = AutoMode.NormalizeRefreshRate(p.RefreshRate);
+                        return new ProgramRule(process, mode, p.KeepAwake, keepScreenOn, refreshRate);
                     })
-                    .Where(p => p.Mode is not null || p.KeepAwake)
+                    .Where(p => p.Mode is not null || p.KeepAwake || p.RefreshRate is not null)
                     .ToList();
 
             auto = new AutoRules(rawAuto.Enabled, onBattery, onAc, programs, onFullscreen, onExternalDisplay,

@@ -1446,7 +1446,7 @@ internal sealed class TrayApp : ApplicationContext
                 if (committed.AutoRefreshRate != previous.AutoRefreshRate)
                 {
                     if (ActivityMode == SystemActivityMode.Active) SyncDisplayState();
-                    else if (!committed.AutoRefreshRate) _auto.ResetRefreshRate();
+                    else if (!committed.AutoRefreshRate && !AutoMode.HasRefreshRateProgramRules(committed.Auto)) _auto.ResetRefreshRate();
                 }
                 if (committed.AutoBrightness != previous.AutoBrightness
                     || committed.AutoBrightnessBattery != previous.AutoBrightnessBattery
@@ -2715,12 +2715,19 @@ internal sealed class TrayApp : ApplicationContext
             : null;
 
     /// <summary>Indica se o selo "automático" da taxa da tela deve aparecer no painel rápido.</summary>
-    internal static bool ShouldShowRefreshRateAuto(bool autoEnabled, RefreshRateTarget? wanted, RefreshRateInfo? info)
+    internal static bool ShouldShowRefreshRateAuto(bool autoEnabled, RefreshRateTarget? wanted, RefreshRateInfo? info) =>
+        autoEnabled && ShouldShowRefreshRateAuto(autoEnabled: true, wanted is { } target ? RefreshRatePreference.FromTarget(target) : (RefreshRatePreference?)null, info);
+
+    /// <summary>Indica se o selo "automático" da taxa da tela deve aparecer no painel rápido, considerando presets semânticos e Hz concretos por programa.</summary>
+    internal static bool ShouldShowRefreshRateAuto(bool autoEnabled, RefreshRatePreference? wanted, RefreshRateInfo? info)
     {
-        if (!autoEnabled || info is not { CanToggle: true } rates) return false;
-        if (wanted is not { } target) return true;
-        int expectedHz = target == RefreshRateTarget.High ? rates.HighHz : rates.LowHz;
-        return rates.CurrentHz == expectedHz;
+        if (info is not { CanToggle: true } rates) return false;
+        if (wanted is { HasValue: true } pref)
+        {
+            int? expectedHz = AutoMode.ResolveRefreshRate(pref, info);
+            return expectedHz is { } hz && rates.CurrentHz == hz;
+        }
+        return autoEnabled;
     }
 
     private bool CanRunDisplayDebouncer() => !IsExiting && !_panel.IsDisposed;
@@ -2794,11 +2801,13 @@ internal sealed class TrayApp : ApplicationContext
             RetryAction: SyncDisplayState,
             TargetTab: PanelTab.Settings)),
         onTopologyObserved: _displayCache.ObserveTopology,
-        syncBrightness: RunAutoBrightness);
+        syncBrightness: RunAutoBrightness,
+        autoRules: _settings.Auto,
+        runningProcesses: _running);
 
     /// <summary>
     /// Núcleo testável da sincronização de tela: lê o monitor principal, reavalia <see cref="AutoMode.DecideRefreshRate"/>
-    /// com a topologia atual, aplica a taxa quando necessário e sempre atualiza as views abertas.
+    /// com os processos em execução e a topologia atual, aplica a taxa quando necessário e sempre atualiza as views abertas.
     /// </summary>
     internal static void SyncDisplayStateCore(
         bool canRun,
@@ -2810,7 +2819,9 @@ internal sealed class TrayApp : ApplicationContext
         Action<RefreshRateInfo?, bool> updateViews,
         Action<string>? onError = null,
         Action<string?>? onTopologyObserved = null,
-        Action? syncBrightness = null)
+        Action? syncBrightness = null,
+        AutoRules? autoRules = null,
+        IReadOnlySet<string>? runningProcesses = null)
     {
         if (!canRun) return;
 
@@ -2819,22 +2830,16 @@ internal sealed class TrayApp : ApplicationContext
         var info = queryPrimary();
         if (info is null)
         {
-            if (!autoEnabled) auto.ResetRefreshRate();
+            if (!autoEnabled && !AutoMode.HasRefreshRateProgramRules(autoRules))
+                auto.ResetRefreshRate();
             updateViews(null, false);
             return;
         }
 
         onTopologyObserved?.Invoke(info.Value.TopologyKey);
 
-        if (!autoEnabled)
-        {
-            auto.ResetRefreshRate();
-            updateViews(info, false);
-            return;
-        }
-
-        var target = auto.DecideRefreshRate(enabled: true, onAc, info.Value.TopologyKey);
-        if (target is not null && AutoMode.ResolveRefreshRate(target.Value, info) is { } targetHz)
+        var target = auto.DecideRefreshRate(autoEnabled, onAc, autoRules, runningProcesses, info.Value.TopologyKey, info.Value.CurrentHz);
+        if (target is { HasValue: true } pref && AutoMode.ResolveRefreshRate(pref, info) is { } targetHz)
         {
             var result = setRefreshRate(targetHz);
             if (!result.Succeeded && result.Error is not null)
@@ -2847,38 +2852,53 @@ internal sealed class TrayApp : ApplicationContext
             }
         }
 
-        bool autoActive = ShouldShowRefreshRateAuto(autoEnabled: true, auto.WantedRefreshRate, info);
+        bool autoActive = ShouldShowRefreshRateAuto(autoEnabled, auto.WantedRefreshRatePreference, info);
         updateViews(info, autoActive);
     }
 
-    /// <summary>Aplica a troca automática de taxa de atualização (60 Hz na bateria, máxima na tomada) apenas com a tela ativa.</summary>
+    /// <summary>Aplica a troca automática de taxa de atualização (regras por programa e/ou 60 Hz na bateria, máxima na tomada) apenas com a tela ativa.</summary>
     private void RunAutoRefreshRate()
     {
         if (!CanSyncDisplay()) return;
-        if (!_settings.AutoRefreshRate)
-        {
-            if (_auto.ResetRefreshRate())
-                UpdateDisplayViews(_displayCache.GetOrQueryPrimary(DisplayService.QueryPrimary));
+        bool globalEnabled = _settings.AutoRefreshRate;
+        bool hasMatchingProgram = AutoMode.EvaluateProgramRefreshRate(_settings.Auto, _running).Target.HasValue;
+        if (!globalEnabled && !hasMatchingProgram && !_auto.HasActiveRefreshRate)
             return;
-        }
 
         bool onAc = IsOnAcPower();
-        var before = _auto.WantedRefreshRate;
-        var target = _auto.DecideRefreshRate(enabled: true, onAc, _displayCache.LastTopologyKey);
-        if (target is null)
+        var before = _auto.WantedRefreshRatePreference;
+        RefreshRateInfo? info = null;
+        int? currentHz = null;
+        string? topologyKey = _displayCache.LastTopologyKey;
+
+        // Ao entrar numa regra por programa com o modo global desligado, lê o monitor antes para capturar os Hz de restauração.
+        if (!globalEnabled && hasMatchingProgram && !_auto.HasActiveRefreshRate)
         {
-            if (_auto.WantedRefreshRate != before)
-                UpdateDisplayViews(_displayCache.GetOrQueryPrimary(DisplayService.QueryPrimary));
+            info = _displayCache.GetOrQueryPrimary(DisplayService.QueryPrimary);
+            currentHz = info?.CurrentHz;
+            if (info is { TopologyKey: { } observedKey })
+            {
+                _displayCache.ObserveTopology(observedKey);
+                topologyKey = observedKey;
+            }
+        }
+
+        var target = _auto.DecideRefreshRate(globalEnabled, onAc, _settings.Auto, _running, topologyKey, currentHz);
+        if (target is not { HasValue: true } pref)
+        {
+            if (_auto.WantedRefreshRatePreference != before)
+                UpdateDisplayViews(info ?? _displayCache.GetOrQueryPrimary(DisplayService.QueryPrimary));
             return;
         }
 
-        var info = _displayCache.GetOrQueryPrimary(DisplayService.QueryPrimary);
+        info ??= _displayCache.GetOrQueryPrimary(DisplayService.QueryPrimary);
         if (info is { TopologyKey: { } realKey } && !string.Equals(realKey, _displayCache.LastTopologyKey, StringComparison.OrdinalIgnoreCase))
         {
             _displayCache.ObserveTopology(realKey);
-            _auto.DecideRefreshRate(enabled: true, onAc, realKey);
+            if (_auto.HasActiveRefreshRate)
+                _auto.DecideRefreshRate(globalEnabled, onAc, _settings.Auto, _running, realKey, info.Value.CurrentHz);
         }
-        if (AutoMode.ResolveRefreshRate(target.Value, info) is not { } targetHz)
+        if (AutoMode.ResolveRefreshRate(pref, info) is not { } targetHz)
         {
             UpdateDisplayViews(info);
             return;
@@ -3146,7 +3166,7 @@ internal sealed class TrayApp : ApplicationContext
     }
 
     private void UpdateDisplayViews(RefreshRateInfo? info) =>
-        ApplyDisplayViews(info, ShouldShowRefreshRateAuto(_settings.AutoRefreshRate, _auto.WantedRefreshRate, info));
+        ApplyDisplayViews(info, ShouldShowRefreshRateAuto(_settings.AutoRefreshRate, _auto.WantedRefreshRatePreference, info));
 
     private void ApplyDisplayViews(RefreshRateInfo? info, bool autoActive)
     {

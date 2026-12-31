@@ -19,10 +19,13 @@ internal sealed record CustomProfileAutoImpact(
     bool OnExternalDisplay = false,
     bool OnSessionLock = false,
     bool OnIdle = false,
-    bool OnSchedule = false)
+    bool OnSchedule = false,
+    IReadOnlyList<string>? PreservedRefreshRatePrograms = null)
 {
     public IReadOnlyList<string> PreservedPrograms => PreservedKeepAwakePrograms ?? [];
-    public bool HasAny => OnBattery || OnAc || OnFullscreen || OnExternalDisplay || OnSessionLock || OnIdle || OnSchedule || Programs.Count > 0 || PreservedPrograms.Count > 0;
+    public IReadOnlyList<string> PreservedRefreshPrograms => PreservedRefreshRatePrograms ?? [];
+    public bool HasAny => OnBattery || OnAc || OnFullscreen || OnExternalDisplay || OnSessionLock || OnIdle || OnSchedule
+        || Programs.Count > 0 || PreservedPrograms.Count > 0 || PreservedRefreshPrograms.Count > 0;
 }
 
 /// <summary>
@@ -210,6 +213,7 @@ internal static partial class PowerService
         bool onSchedule = string.Equals(auto.OnSchedule, trimmed, StringComparison.OrdinalIgnoreCase);
         List<string> programs = [];
         List<string> preservedKeepAwake = [];
+        List<string> preservedRefreshRate = [];
         if (auto.Programs is not null)
         {
             foreach (var rule in auto.Programs)
@@ -219,13 +223,16 @@ internal static partial class PowerService
                     string process = string.IsNullOrWhiteSpace(rule.Process) ? "(programa)" : rule.Process.Trim();
                     if (rule.KeepAwake || rule.KeepScreenOn)
                         preservedKeepAwake.Add(process);
+                    else if (AutoMode.HasValidRefreshRate(rule))
+                        preservedRefreshRate.Add(process);
                     else
                         programs.Add(process);
                 }
             }
         }
         return new CustomProfileAutoImpact(onBattery, onAc, programs, preservedKeepAwake.Count > 0 ? preservedKeepAwake : null,
-            onFullscreen, onExternalDisplay, onSessionLock, onIdle, onSchedule);
+            onFullscreen, onExternalDisplay, onSessionLock, onIdle, onSchedule,
+            preservedRefreshRate.Count > 0 ? preservedRefreshRate : null);
     }
 
     /// <summary>Formata a mensagem de confirmação para exclusão de um perfil personalizado, listando regras do modo automático afetadas.</summary>
@@ -247,6 +254,8 @@ internal static partial class PowerService
             affected.Add($"Programa: {program} (regra será removida)");
         foreach (var program in impact.PreservedPrograms)
             affected.Add($"Programa: {program} (modo será limpo, mas manter acordado será preservado)");
+        foreach (var program in impact.PreservedRefreshPrograms)
+            affected.Add($"Programa: {program} (modo será limpo, mas taxa de atualização será preservada)");
 
         string rulesList = string.Join("\n", affected.Select(item => $"• {item}"));
         return $"Excluir o perfil personalizado \"{trimmed}\"?\n\nEste perfil está em uso nas seguintes regras do modo automático:\n{rulesList}";
@@ -283,7 +292,7 @@ internal static partial class PowerService
                         programs.Add(rule);
                         continue;
                     }
-                    if (rule.KeepAwake || rule.KeepScreenOn)
+                    if (rule.KeepAwake || rule.KeepScreenOn || AutoMode.HasValidRefreshRate(rule))
                         programs.Add(rule with { Mode = null });
                 }
             }
