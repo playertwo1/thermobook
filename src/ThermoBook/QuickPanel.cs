@@ -26,6 +26,8 @@ internal sealed class QuickPanel : FloatingForm
     private readonly Label _modeCaption;
     private readonly Label _temperature;
     private readonly Label _clamshellBadge;
+    private readonly TableLayoutPanel _header;
+    private bool _updatingCaptionWrap;
     private readonly ToolTip _tip = new();
     private readonly ContextMenuStrip? _backgroundMenu;
     private readonly BackgroundMenuItems? _backgroundMenuItems;
@@ -42,6 +44,7 @@ internal sealed class QuickPanel : FloatingForm
 
     private const int LogicalMinWidth = 328;
     private const int LogicalMaxWidth = 380;
+    private const int MinCaptionWrapLogicalWidth = 80;
     private const int ModeButtonLogicalMinWidth = 84;
     private const int ModeButtonLogicalMaxWidth = 108;
     private const int ModeButtonLogicalHeight = 48;
@@ -155,7 +158,7 @@ internal sealed class QuickPanel : FloatingForm
         for (int r = 0; r < 8; r++) layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
         // Cabeçalho: "Modo de energia" à esquerda (quebra linha se o texto for longo) e a temperatura à direita.
-        var header = new TableLayoutPanel
+        _header = new TableLayoutPanel
         {
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
@@ -166,14 +169,16 @@ internal sealed class QuickPanel : FloatingForm
             Margin = Padding.Empty,
             Padding = Padding.Empty,
         };
-        header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        _header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        _header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         _modeCaption = Caption("Modo de energia", new Padding(4, 2, 4, 6), _headerFont);
+        _modeCaption.Anchor = AnchorStyles.Top | AnchorStyles.Left;
         _temperature = Caption("", new Padding(4, 2, 4, 6), _headerFont);
-        header.Controls.Add(_modeCaption, 0, 0);
-        header.Controls.Add(_temperature, 1, 0);
-        layout.Controls.Add(header, 0, 0);
-        layout.SetColumnSpan(header, 3);
+        _temperature.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+        _header.Controls.Add(_modeCaption, 0, 0);
+        _header.Controls.Add(_temperature, 1, 0);
+        layout.Controls.Add(_header, 0, 0);
+        layout.SetColumnSpan(_header, 3);
 
         _modeGridPanel = new TableLayoutPanel
         {
@@ -450,6 +455,52 @@ internal sealed class QuickPanel : FloatingForm
         Padding = new Padding(pad + earX, pad + earY, pad + earX, pad + earY);
         MaximumSize = new Size(Theme.Scale(LogicalMaxWidth, dpi) + 2 * earX, short.MaxValue); // altura livre: 0 seria tratado como limite em WM_GETMINMAXINFO
         MinimumSize = new Size(Theme.Scale(LogicalMinWidth, dpi) + 2 * earX, 0);
+        UpdateModeCaptionWrap(dpi);
+    }
+
+    /// <summary>Calcula a largura máxima de quebra para o título do cabeçalho sem sobrepor a temperatura nem estourar a largura do painel.</summary>
+    internal static int ComputeModeCaptionMaxWidth(
+        int panelMaxBodyWidth,
+        int panelPaddingHorizontal,
+        int temperatureWidth,
+        int captionMarginHorizontal,
+        int temperatureMarginHorizontal,
+        int minWidth)
+    {
+        int headerInner = panelMaxBodyWidth - panelPaddingHorizontal;
+        int available = headerInner - temperatureWidth - captionMarginHorizontal - temperatureMarginHorizontal;
+        return Math.Max(minWidth, available);
+    }
+
+    private void UpdateModeCaptionWrap(int dpi)
+    {
+        if (_updatingCaptionWrap || _modeCaption is null || _temperature is null) return;
+        int padH = 2 * Theme.Scale(PanelLogicalPadding, dpi) + (_header?.Padding.Horizontal ?? 0);
+        int tempW = string.IsNullOrEmpty(_temperature.Text) ? 0 : _temperature.GetPreferredSize(Size.Empty).Width;
+        int maxW = ComputeModeCaptionMaxWidth(
+            Theme.Scale(LogicalMaxWidth, dpi),
+            padH,
+            tempW,
+            _modeCaption.Margin.Horizontal,
+            _temperature.Margin.Horizontal,
+            Theme.Scale(MinCaptionWrapLogicalWidth, dpi));
+        var target = new Size(maxW, 0);
+        if (_modeCaption.MaximumSize == target) return;
+        _updatingCaptionWrap = true;
+        try
+        {
+            _modeCaption.MaximumSize = target;
+        }
+        finally
+        {
+            _updatingCaptionWrap = false;
+        }
+    }
+
+    protected override void OnLayout(LayoutEventArgs levent)
+    {
+        UpdateModeCaptionWrap(EffectiveDpi);
+        base.OnLayout(levent);
     }
 
     /// <summary>Borda da tela em que o painel vai abrir (a mesma da pílula), ou nenhuma quando ele fica solto.</summary>
@@ -479,6 +530,7 @@ internal sealed class QuickPanel : FloatingForm
         _temperature.Text = known ? $"{celsius:0}°" : "";
         _temperature.ForeColor = known ? TrayIconRenderer.TempColor(celsius!.Value, thresholds.CpuAlertCelsius) : Muted;
         _temperature.AccessibleName = known ? $"Temperatura: {celsius:0} graus" : "Temperatura: indisponível";
+        UpdateModeCaptionWrap(EffectiveDpi);
     }
 
     protected override void OnVisibleChanged(EventArgs e)
