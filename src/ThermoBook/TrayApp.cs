@@ -215,6 +215,7 @@ internal sealed class TrayApp : ApplicationContext
             exportDiagnostics: ExportDiagnosticsToFile,
             openLogsFolder: OpenLogsFolder);
         _sensors.SetNetworkAdapter(_settings.NetworkAdapter);
+        _sensors.SetPollIntervalMs(_settings.SensorPollIntervalMs);
         _updateState = InitialUpdateState(_settings, DateTime.Now, Application.ProductVersion);
         _panel = new MainForm(
             m => ApplyMode(m),
@@ -559,11 +560,20 @@ internal sealed class TrayApp : ApplicationContext
             : ComputeSensorDemand(_panel.IsMonitorVisible, _pill.Visible, _flyout.IsActive)
               | (_menuOpen ? SensorDemand.ActiveCadence : SensorDemand.None);
 
+    /// <summary>Calcula o intervalo do timer da UI para acompanhar coletas rápidas sem deixar regressivas e automações lentas.</summary>
+    internal static int ComputeUiTimerIntervalMs(bool activeCadence, int configuredPollMs)
+    {
+        int pollIntervalMs = SensorService.PollIntervalMs(activeCadence, configuredPollMs);
+        return Math.Min(pollIntervalMs, SensorService.IdlePollIntervalMs);
+    }
+
     private void SyncSensorPolling()
     {
         if (IsExiting) return;
         var mode = ActivityMode;
         var demand = CurrentSensorDemand;
+        int configuredPollMs = SettingsStore.ClampSensorPollIntervalMs(_settings.SensorPollIntervalMs);
+        _sensors.SetPollIntervalMs(configuredPollMs);
         _sensors.SetDemand(demand);
         _sensors.SetPaused(SystemActivityPolicy.ShouldPauseSensors(_settings, mode));
         if (mode != SystemActivityMode.Active)
@@ -571,7 +581,7 @@ internal sealed class TrayApp : ApplicationContext
             if (_timer.Enabled) _timer.Stop();
             return;
         }
-        int interval = SensorService.PollIntervalMs(IsAnyUiVisible || demand.HasFlag(SensorDemand.ActiveCadence));
+        int interval = ComputeUiTimerIntervalMs(IsAnyUiVisible || demand.HasFlag(SensorDemand.ActiveCadence), configuredPollMs);
         if (_timer.Interval != interval) _timer.Interval = interval;
         if (!_timer.Enabled) _timer.Start();
     }
