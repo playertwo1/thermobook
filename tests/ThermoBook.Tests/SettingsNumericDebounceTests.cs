@@ -31,7 +31,7 @@ public class SettingsNumericDebounceTests
             AutoBrightnessBattery: 40,
             AutoBrightnessAc: 80);
 
-        var partial = SettingsPage.ApplyNumericEdits(original, alertCelsius: 92, autoBrightnessAc: 65);
+        var partial = SettingsPage.ApplyNumericEdits(original, alertCelsius: 92, autoBrightnessAc: 65, sensorPollIntervalMs: 500);
 
         Assert.False(partial.ShowPill);
         Assert.Equal(92, partial.AlertCelsius);
@@ -39,6 +39,7 @@ public class SettingsNumericDebounceTests
         Assert.True(partial.AutoBrightness);
         Assert.Equal(40, partial.AutoBrightnessBattery);
         Assert.Equal(65, partial.AutoBrightnessAc);
+        Assert.Equal(500, partial.SensorPollIntervalMs);
     }
 
     [Theory]

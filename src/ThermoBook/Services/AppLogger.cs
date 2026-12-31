@@ -14,6 +14,7 @@ internal sealed class AppLogger
     internal const int DefaultMaxLines = 2000;
     internal const int DefaultTailLines = 80;
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
+    private static readonly string UserProfilePath = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
 
     public static string DefaultDir =>
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "ThermoBook");
@@ -23,13 +24,22 @@ internal sealed class AppLogger
     public static AppLogger Shared { get; } = new(DefaultPath);
 
     private readonly string _path;
+    private readonly string? _dir;
     private readonly int _maxLines;
+    private readonly int _trimTargetLines;
     private readonly Func<DateTime> _now;
     private readonly Lock _sync = new();
+    private bool _dirEnsured;
     private int? _lineCount;
+    private int _trimCount;
 
     public string FilePath => _path;
     public int MaxLines => _maxLines;
+    internal int TrimTargetLines => _trimTargetLines;
+    internal int TrimCount => Volatile.Read(ref _trimCount);
+
+    internal static int ComputeTrimTarget(int maxLines) =>
+        maxLines <= 1 ? maxLines : Math.Clamp(maxLines * 3 / 4, 1, maxLines);
 
     internal AppLogger(string path, int maxLines = DefaultMaxLines, Func<DateTime>? now = null)
     {
@@ -37,7 +47,9 @@ internal sealed class AppLogger
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxLines);
 
         _path = path;
+        _dir = Path.GetDirectoryName(path);
         _maxLines = maxLines;
+        _trimTargetLines = ComputeTrimTarget(maxLines);
         _now = now ?? (() => DateTime.Now);
     }
 
@@ -87,16 +99,31 @@ internal sealed class AppLogger
         {
             try
             {
-                string? dir = Path.GetDirectoryName(_path);
-                if (!string.IsNullOrEmpty(dir))
-                    Directory.CreateDirectory(dir);
+                if (!_dirEnsured)
+                {
+                    if (!string.IsNullOrEmpty(_dir))
+                        Directory.CreateDirectory(_dir);
+                    _dirEnsured = true;
+                }
 
                 if (_lineCount is null)
                     _lineCount = CountLinesLocked();
 
-                using (var fs = new FileStream(_path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete))
-                using (var writer = new StreamWriter(fs, Utf8NoBom))
+                try
                 {
+                    using var fs = new FileStream(_path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
+                    using var writer = new StreamWriter(fs, Utf8NoBom);
+                    writer.WriteLine(formatted);
+                }
+                catch (DirectoryNotFoundException)
+                {
+                    _dirEnsured = false;
+                    if (!string.IsNullOrEmpty(_dir))
+                        Directory.CreateDirectory(_dir);
+                    _dirEnsured = true;
+                    _lineCount = 0;
+                    using var fs = new FileStream(_path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
+                    using var writer = new StreamWriter(fs, Utf8NoBom);
                     writer.WriteLine(formatted);
                 }
 
@@ -106,6 +133,7 @@ internal sealed class AppLogger
             }
             catch (Exception ioEx) when (IsIoException(ioEx))
             {
+                _dirEnsured = false;
                 Debug.WriteLine(ioEx);
             }
         }
@@ -125,14 +153,14 @@ internal sealed class AppLogger
 
     private void TrimLocked()
     {
-        var kept = new Queue<string>(_maxLines);
+        var kept = new Queue<string>(_trimTargetLines);
         using (var fs = new FileStream(_path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
         using (var reader = new StreamReader(fs, Encoding.UTF8, detectEncodingFromByteOrderMarks: true))
         {
             string? line;
             while ((line = reader.ReadLine()) is not null)
             {
-                if (kept.Count == _maxLines) kept.Dequeue();
+                if (kept.Count == _trimTargetLines) kept.Dequeue();
                 kept.Enqueue(line);
             }
         }
@@ -164,6 +192,7 @@ internal sealed class AppLogger
         }
 
         _lineCount = kept.Count;
+        Volatile.Write(ref _trimCount, _trimCount + 1);
     }
 
     internal static string FormatEntry(DateTime timestamp, string level, string source, string message, Exception? ex = null)
@@ -197,11 +226,8 @@ internal sealed class AppLogger
     }
 
     /// <summary>Troca a pasta do usuário (que leva o nome da conta do Windows) por %USERPROFILE%: o log vai em relatórios compartilháveis.</summary>
-    private static string RedactUserProfile(string text)
-    {
-        string profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-        return profile.Length > 3 ? text.Replace(profile, "%USERPROFILE%", StringComparison.OrdinalIgnoreCase) : text;
-    }
+    private static string RedactUserProfile(string text) =>
+        UserProfilePath.Length > 3 ? text.Replace(UserProfilePath, "%USERPROFILE%", StringComparison.OrdinalIgnoreCase) : text;
 
     private static string FirstLine(string? text)
     {

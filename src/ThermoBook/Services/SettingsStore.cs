@@ -47,7 +47,8 @@ internal sealed record PortableSettings(
     double? GpuAlertCelsius = null,
     int? RamAlertPercent = null,
     int? LowBatteryAlertPercent = null,
-    string? NetworkAdapter = null);
+    string? NetworkAdapter = null,
+    int SensorPollIntervalMs = SettingsStore.DefaultSensorPollIntervalMs);
 
 /// <summary>Envelope versionado de backup portável das configurações do ThermoBook.</summary>
 internal sealed record PortableSettingsBackup(
@@ -104,6 +105,7 @@ internal sealed record PortableSettingsBackup(
 /// <param name="RamAlertPercent">Limite opcional de uso de RAM em % para alerta e cor de aviso; null = desativado.</param>
 /// <param name="LowBatteryAlertPercent">Limite opcional de bateria baixa em % (fora da tomada) para alerta e cor de aviso; null = desativado.</param>
 /// <param name="NetworkAdapter">Nome do adaptador de rede fixado pelo usuário; null = automático (soma todos os adaptadores físicos ativos).</param>
+/// <param name="SensorPollIntervalMs">Intervalo de leitura ativa dos sensores em milissegundos (200 a 30000 ms; padrão 1000 ms).</param>
 internal sealed record Settings(string? Profile = null, double AlertCelsius = SettingsStore.DefaultAlertCelsius, int AlertSeconds = 30, bool AutoCool = false, string Hotkey = HotkeyService.Default,
     Dictionary<string, Dictionary<string, PairValue>>? BackgroundPlans = null,
     string? PillMonitor = null, Dictionary<string, PillPosition>? PillPositions = null,
@@ -135,7 +137,8 @@ internal sealed record Settings(string? Profile = null, double AlertCelsius = Se
     double? GpuAlertCelsius = null,
     int? RamAlertPercent = null,
     int? LowBatteryAlertPercent = null,
-    string? NetworkAdapter = null);
+    string? NetworkAdapter = null,
+    int SensorPollIntervalMs = SettingsStore.DefaultSensorPollIntervalMs);
 
 /// <summary>Guarda as configurações em %AppData%\ThermoBook\settings.json.</summary>
 internal sealed class SettingsStore(string path)
@@ -157,6 +160,12 @@ internal sealed class SettingsStore(string path)
     internal const int MaxAlertSeconds = 600;
     internal const int MinPillOpacityPercent = 40;
     internal const int MaxPillOpacityPercent = 100;
+    internal const int DefaultSensorPollIntervalMs = 1000;
+    internal const int MinSensorPollIntervalMs = 200;
+    internal const int MaxSensorPollIntervalMs = 30000;
+
+    internal static int ClampSensorPollIntervalMs(int ms) =>
+        Math.Clamp(ms, MinSensorPollIntervalMs, MaxSensorPollIntervalMs);
 
     internal static int ClampPillOpacity(int percent) =>
         Math.Clamp(percent, MinPillOpacityPercent, MaxPillOpacityPercent);
@@ -194,11 +203,13 @@ internal sealed class SettingsStore(string path)
                 int? clampedRam = ClampRamAlertPercent(loaded.RamAlertPercent);
                 int? clampedBattery = ClampLowBatteryAlertPercent(loaded.LowBatteryAlertPercent);
                 string? normalizedNetwork = NormalizeNetworkAdapter(loaded.NetworkAdapter);
+                int clampedPollMs = ClampSensorPollIntervalMs(loaded.SensorPollIntervalMs);
                 var result = clampedOpacity == loaded.PillOpacityPercent
                     && clampedGpu == loaded.GpuAlertCelsius
                     && clampedRam == loaded.RamAlertPercent
                     && clampedBattery == loaded.LowBatteryAlertPercent
                     && string.Equals(normalizedNetwork, loaded.NetworkAdapter, StringComparison.Ordinal)
+                    && clampedPollMs == loaded.SensorPollIntervalMs
                     ? loaded
                     : loaded with
                     {
@@ -207,6 +218,7 @@ internal sealed class SettingsStore(string path)
                         RamAlertPercent = clampedRam,
                         LowBatteryAlertPercent = clampedBattery,
                         NetworkAdapter = normalizedNetwork,
+                        SensorPollIntervalMs = clampedPollMs,
                     };
                 if (result.Auto is { } loadedAuto)
                 {
@@ -269,7 +281,8 @@ internal sealed class SettingsStore(string path)
         GpuAlertCelsius: ClampGpuAlertCelsius(settings.GpuAlertCelsius),
         RamAlertPercent: ClampRamAlertPercent(settings.RamAlertPercent),
         LowBatteryAlertPercent: ClampLowBatteryAlertPercent(settings.LowBatteryAlertPercent),
-        NetworkAdapter: NormalizeNetworkAdapter(settings.NetworkAdapter));
+        NetworkAdapter: NormalizeNetworkAdapter(settings.NetworkAdapter),
+        SensorPollIntervalMs: ClampSensorPollIntervalMs(settings.SensorPollIntervalMs));
 
     /// <summary>Cria o envelope versionado de backup portável com metadados de versão e data UTC.</summary>
     internal static PortableSettingsBackup CreatePortableBackup(Settings settings, string appVersion, DateTime? exportedAtUtc = null)
@@ -412,9 +425,10 @@ internal sealed class SettingsStore(string path)
                             ? null
                             : PowerService.ModeByName(p.Mode, customProfiles)?.Name;
                         bool keepScreenOn = p.KeepAwake && p.KeepScreenOn;
-                        return new ProgramRule(process, mode, p.KeepAwake, keepScreenOn);
+                        string? refreshRate = AutoMode.NormalizeRefreshRateTarget(p.RefreshRate);
+                        return new ProgramRule(process, mode, p.KeepAwake, keepScreenOn, refreshRate);
                     })
-                    .Where(p => p.Mode is not null || p.KeepAwake)
+                    .Where(p => p.Mode is not null || p.KeepAwake || p.RefreshRate is not null)
                     .ToList();
 
             auto = new AutoRules(rawAuto.Enabled, onBattery, onAc, programs, onFullscreen, onExternalDisplay,
@@ -471,7 +485,8 @@ internal sealed class SettingsStore(string path)
             GpuAlertCelsius: gpuAlertCelsius,
             RamAlertPercent: ramAlertPercent,
             LowBatteryAlertPercent: lowBatteryAlertPercent,
-            NetworkAdapter: NormalizeNetworkAdapter(raw.NetworkAdapter));
+            NetworkAdapter: NormalizeNetworkAdapter(raw.NetworkAdapter),
+            SensorPollIntervalMs: ClampSensorPollIntervalMs(raw.SensorPollIntervalMs));
     }
 
     /// <summary>Aplica as configurações portáveis higienizadas preservando todos os snapshots e campos locais da máquina.</summary>
@@ -518,6 +533,7 @@ internal sealed class SettingsStore(string path)
             RamAlertPercent = clean.RamAlertPercent,
             LowBatteryAlertPercent = clean.LowBatteryAlertPercent,
             NetworkAdapter = clean.NetworkAdapter,
+            SensorPollIntervalMs = clean.SensorPollIntervalMs,
         };
     }
 

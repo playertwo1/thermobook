@@ -71,8 +71,11 @@ public class AppLoggerTests
                 logger.Info("Teste", string.Create(CultureInfo.InvariantCulture, $"entrada-{i}"));
 
             string[] lines = File.ReadAllLines(logPath, Encoding.UTF8);
-            Assert.Equal(AppLogger.DefaultMaxLines, lines.Length);
-            Assert.Contains("entrada-51", lines[0], StringComparison.Ordinal);
+            int expectedCount = AppLogger.ComputeTrimTarget(AppLogger.DefaultMaxLines) + 49; // poda 1x na linha 2001 para 1500, depois +49
+            Assert.Equal(expectedCount, lines.Length);
+            Assert.True(lines.Length <= AppLogger.DefaultMaxLines);
+            Assert.Equal(1, logger.TrimCount);
+            Assert.Contains("entrada-502", lines[0], StringComparison.Ordinal);
             Assert.Contains("entrada-2050", lines[^1], StringComparison.Ordinal);
             Assert.Empty(Directory.GetFiles(dir, "*.tmp"));
         }
@@ -338,6 +341,100 @@ public class DiagnosticReportTests
         var twoDiffs = DiagnosticReport.SummarizeAlignment(Equilibrado, driftedRows, PowerService.OverlayMaxPerformance);
         Assert.Equal(2, twoDiffs.DiffCount);
         Assert.Contains("2 divergências", twoDiffs.Text, StringComparison.Ordinal);
+        Assert.NotNull(twoDiffs.DriftItems);
+        Assert.Equal(2, twoDiffs.DriftItems!.Count);
+        Assert.True(twoDiffs.CanReapply);
+        Assert.Contains(twoDiffs.DriftItems, item => item.IsOverlay);
+    }
+
+    [Fact]
+    public void SummarizeAlignment_aplica_guardrail_para_perfil_personalizado_e_ReapplyDiagnosticsModeCore_forca_reaplicacao()
+    {
+        var customMode = PowerService.ToPowerMode(new CustomPowerProfile("MeuPerfil", Turbo: 2, CpuMax: 85));
+
+        // Apenas Turbo divergente (campo gravável em perfil personalizado) -> CanReapply = true
+        var writableDriftRows = PowerDiagnostics.Rows(customMode, (_, setting) =>
+            setting == PowerService.PerfBoostMode ? (0u, 0u) : ExpectedRow(customMode, setting));
+        var writableSummary = DiagnosticReport.SummarizeAlignment(customMode, writableDriftRows, customMode.Overlay);
+        Assert.False(writableSummary.IsAligned);
+        Assert.True(writableSummary.CanReapply);
+        Assert.Single(writableSummary.DriftItems!);
+
+        // Apenas campo não gravável por perfil personalizado (ex.: EPP) -> CanReapply = false com explicação
+        var nonWritableDriftRows = PowerDiagnostics.Rows(customMode, (_, setting) =>
+            setting == PowerService.PerfEpp ? (99u, 99u) : ExpectedRow(customMode, setting));
+        var nonWritableSummary = DiagnosticReport.SummarizeAlignment(customMode, nonWritableDriftRows, customMode.Overlay);
+        Assert.False(nonWritableSummary.IsAligned);
+        Assert.False(nonWritableSummary.CanReapply);
+        Assert.False(string.IsNullOrWhiteSpace(nonWritableSummary.ReapplyNote));
+
+        // ReapplyDiagnosticsModeCore sempre chama applyMode e reporta alinhamento pós-reaplicação
+        int applyCalls = 0;
+        var alignedResult = TrayApp.ReapplyDiagnosticsModeCore(
+            resolveComparedMode: () => Equilibrado,
+            applyMode: _ => applyCalls++,
+            readSummary: () => new PowerAlignmentSummary(true, true, 0, Equilibrado.Name, "Alinhado"));
+        Assert.Equal(1, applyCalls);
+        Assert.True(alignedResult.Success);
+        Assert.Contains("alinhado", alignedResult.Message, StringComparison.OrdinalIgnoreCase);
+
+        // Quando só o overlay permanece divergente, explica a recusa do Windows
+        var overlayRejected = TrayApp.ReapplyDiagnosticsModeCore(
+            resolveComparedMode: () => Equilibrado,
+            applyMode: _ => { },
+            readSummary: () => new PowerAlignmentSummary(
+                HasComparison: true,
+                IsAligned: false,
+                DiffCount: 1,
+                ModeName: Equilibrado.Name,
+                Text: "1 divergência",
+                DriftItems: [new PowerDriftItem("Overlay de energia", "Alto desempenho", "Equilibrado", IsOverlay: true)],
+                CanReapply: true));
+        Assert.False(overlayRejected.Success);
+        Assert.Contains("overlay", overlayRejected.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void AppLogger_aplica_histerese_na_poda_e_recria_diretorio_apos_remocao()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "thermobook-log-hysteresis", Guid.NewGuid().ToString("N"));
+        string logPath = Path.Combine(dir, "log.txt");
+        try
+        {
+            var logger = new AppLogger(logPath, maxLines: 20);
+            for (int i = 1; i <= 20; i++)
+                logger.Info("Teste", $"Linha {i}");
+            Assert.Equal(0, logger.TrimCount);
+            Assert.Equal(20, File.ReadAllLines(logPath).Length);
+
+            // 21ª linha dispara uma única poda para 75% (15 linhas)
+            logger.Info("Teste", "Linha 21");
+            Assert.Equal(1, logger.TrimCount);
+            var afterTrim = File.ReadAllLines(logPath);
+            Assert.Equal(15, afterTrim.Length);
+            Assert.Contains("Linha 21", afterTrim[^1], StringComparison.Ordinal);
+
+            // Próximas 5 linhas (até 20) não disparam nova poda
+            for (int i = 22; i <= 26; i++)
+                logger.Info("Teste", $"Linha {i}");
+            Assert.Equal(1, logger.TrimCount);
+            Assert.Equal(20, File.ReadAllLines(logPath).Length);
+
+            // 27ª linha dispara a segunda poda
+            logger.Info("Teste", "Linha 27");
+            Assert.Equal(2, logger.TrimCount);
+            Assert.Equal(15, File.ReadAllLines(logPath).Length);
+
+            // Se o diretório for removido externamente, a próxima escrita recria a pasta
+            Directory.Delete(dir, recursive: true);
+            logger.Info("Teste", "Recuperado");
+            Assert.True(File.Exists(logPath));
+            Assert.Contains(logger.ReadTail(5), l => l.Contains("Recuperado", StringComparison.Ordinal));
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
     }
 
     [Fact]

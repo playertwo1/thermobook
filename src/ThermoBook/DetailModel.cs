@@ -33,7 +33,7 @@ internal sealed record DetailModel(
             Row(PillMetric.Cpu, st.Cpu, $"{s.CpuGHz:0.00} GHz{(s.InTurbo ? " turbo" : "")}"),
             Row(PillMetric.Gpu, st.Gpu, st.GpuTemp is { } gt ? $"{gt} °C · {video}" : video),
             Row(PillMetric.Ram, st.Ram, st.Ram is null ? "" : Usage(s.RamUsed, s.RamTotal)),
-            Row(PillMetric.Disk, st.Disk, ""),
+            Row(PillMetric.Disk, st.Disk, FormatDiskExtra(s.DiskRead, s.DiskWrite, s.CFree)),
         };
         if (s.Battery is { HasBattery: true } bat)
         {
@@ -62,6 +62,21 @@ internal sealed record DetailModel(
             hasTemp ? Capitalize(FlyoutText.Heat(s.TempMax!.Value, th.CpuAlertCelsius)) : "Temperatura indisponível",
             s.Temps.Length > 1 ? string.Join(" · ", s.Temps.Select((t, i) => $"Zona {i + 1}: {t:0}°")) : "",
             mode?.Name ?? "Personalizado", PillForm.ModeColor(mode), rows, infos);
+    }
+
+    /// <summary>Formata o complemento curto da linha de disco com taxa de leitura/escrita e espaço livre em C:.</summary>
+    internal static string FormatDiskExtra(double diskRead, double diskWrite, double cFree)
+    {
+        var parts = new List<string>(2);
+        if (double.IsFinite(diskRead) && double.IsFinite(diskWrite))
+        {
+            double total = Math.Max(0, diskRead) + Math.Max(0, diskWrite);
+            if (total >= 1024)
+                parts.Add(FlyoutText.Rate(total));
+        }
+        if (double.IsFinite(cFree) && cFree >= 0)
+            parts.Add($"C: {MainForm.Bytes(cFree)} livre");
+        return string.Join(" · ", parts);
     }
 
     /// <summary>"9,1 de 14,9 GB": a unidade só aparece uma vez quando é a mesma nos dois lados.</summary>

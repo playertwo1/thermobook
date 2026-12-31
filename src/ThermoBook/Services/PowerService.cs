@@ -283,7 +283,7 @@ internal static partial class PowerService
                         programs.Add(rule);
                         continue;
                     }
-                    if (rule.KeepAwake || rule.KeepScreenOn)
+                    if (rule.KeepAwake || rule.KeepScreenOn || AutoMode.NormalizeRefreshRateTarget(rule.RefreshRate) is not null)
                         programs.Add(rule with { Mode = null });
                 }
             }

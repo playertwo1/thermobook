@@ -257,6 +257,46 @@ public partial class SensorServiceTests
         Assert.Equal(expectedWaitMs, SensorService.RemainingWaitMs(demand, elapsedMs));
     }
 
+    [Theory]
+    [InlineData(true, 200, 200)]
+    [InlineData(true, 500, 500)]
+    [InlineData(true, 5000, 5000)]
+    [InlineData(true, 50, 200)]       // clamp mínimo
+    [InlineData(true, 60000, 30000)]  // clamp máximo
+    [InlineData(false, 500, 2000)]    // ocioso nunca acelera abaixo de 2000 ms
+    [InlineData(false, 5000, 5000)]   // ocioso respeita intervalo maior que 2000 ms
+    public void PollIntervalMs_respeita_intervalo_configurado_e_cadencia_ociosa(
+        bool activeCadence, int configuredMs, int expectedMs)
+    {
+        Assert.Equal(expectedMs, SensorService.PollIntervalMs(activeCadence, configuredMs));
+    }
+
+    [Fact]
+    public void SetPollIntervalMs_acorda_o_loop_imediatamente_ao_encurtar_o_intervalo()
+    {
+        int readCount = 0;
+        using var firstRead = new ManualResetEventSlim(false);
+        using var secondRead = new ManualResetEventSlim(false);
+        using var service = new SensorService(
+            readSnapshot: (_, _) =>
+            {
+                int n = Interlocked.Increment(ref readCount);
+                if (n == 1) firstRead.Set();
+                else if (n >= 2) secondRead.Set();
+                return new Snapshot(10, 2.0, 90, 5, 5, 0, 0, 4, 16, 1, 0, 0, 100, [50.0]);
+            },
+            initialDemand: SensorDemand.ActiveCadence);
+
+        service.SetPollIntervalMs(20_000);
+        Assert.Equal(20_000, service.CurrentActivePollIntervalMs);
+        Assert.True(firstRead.Wait(TimeSpan.FromSeconds(5)));
+
+        // Encurtar de 20s para 200ms acorda a espera longa sem aguardar os 20s
+        service.SetPollIntervalMs(200);
+        Assert.Equal(200, service.CurrentActivePollIntervalMs);
+        Assert.True(secondRead.Wait(TimeSpan.FromSeconds(3)));
+    }
+
     [Fact]
     public void Opcoes_WMI_e_filtro_GPU_estao_configurados_para_leitura_rapida()
     {
